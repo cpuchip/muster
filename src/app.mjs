@@ -100,7 +100,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const out = {
       mine: all.filter((t) => t.worker === name && OPEN.has(t.state) && t.state !== 'queued').map((t) => brief(t)),
       toReview: all.filter((t) => t.reviewer === name && t.state === 'claimed_done' && t.check && t.check.kind === 'review').map((t) => brief(t)),
-      claimable: all.filter((t) => t.state === 'queued' && (!t.worker || t.worker === name) && t.reviewer !== name && openBlockers(S, t).length === 0).map((t) => brief(t)),
+      // a seat limited to its own tickets is offered only what was assigned to it, never the open pool
+      claimable: all.filter((t) => t.state === 'queued' && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && t.reviewer !== name && openBlockers(S, t).length === 0).map((t) => brief(t)),
     };
     if (leads.length) {
       out.leads = leads;
@@ -223,6 +224,10 @@ export function makeApp(cfg = {}, deps = {}) {
     const status = (r) => (r.code === 'no_ticket' ? 404 : forbidden.has(r.code) ? 403 : r.code === 'bad_request' ? 400 : 409);
     const result = (r) => (r.ok ? { status: 200, body: { ok: true, ticket: r.ticket ? full(r.ticket) : null, events: r.events.map((e) => e.kind) } } : { status: status(r), body: r });
 
+    // a token limited to its own tickets: every other ticket is, to it, a ticket that does not exist
+    const own = actor.scope === 'own';
+    const mine = (t) => t.worker === actor.name || t.reviewer === actor.name || t.owner === actor.name || t.workedBy.includes(actor.name);
+
     if (seg[1] === 'me' && method === 'GET') return { status: 200, body: { ok: true, name: actor.name, role: actor.role, projects: projectsList(), ...readyFor(actor) } };
 
     if (seg[1] === 'projects') {
@@ -235,14 +240,14 @@ export function makeApp(cfg = {}, deps = {}) {
 
     if (seg[1] === 'tickets') {
       if (seg.length === 2 && method === 'GET') {
-        let list = [...S.tickets.values()];
+        let list = [...S.tickets.values()].filter((t) => !own || mine(t));
         for (const k of ['state', 'project', 'worker', 'reviewer']) if (q.get(k) !== null) list = list.filter((t) => String(t[k] ?? '') === q.get(k));
         if (q.get('open') === '1') list = list.filter((t) => OPEN.has(t.state));
         return { status: 200, body: { ok: true, tickets: list.map((t) => brief(t)) } };
       }
       if (seg.length === 2 && method === 'POST') return result(act(actor, { ...body, kind: 'open' }));
       const t = S.tickets.get(seg[2]);
-      if (!t) return bad(404, 'no_ticket', 'no such ticket');
+      if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
       if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id) } };
       if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
         const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
@@ -256,7 +261,7 @@ export function makeApp(cfg = {}, deps = {}) {
       return bad(404, 'not_found', 'no such ticket action');
     }
 
-    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().map((t) => full(t)) } };
+    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().filter((t) => !own || mine(t)).map((t) => full(t)) } };
 
     if (seg[1] === 'grants') {
       const out = (r, okBody) => (r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r });
@@ -280,7 +285,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (method === 'POST' && seg[2] === 'ack') return { status: 200, body: { ok: true, acked: store.inbox.ack(actor.name, Number.isFinite(body.upTo) ? body.upTo : 0, now()) } };
     }
 
-    if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats } };
+    if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats.filter((s) => !own || s.name === actor.name) } };
 
     if ((seg[1] === 'exceptions' || seg[1] === 'stats') && method === 'GET') {
       if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the foreman\'s');

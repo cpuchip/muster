@@ -2,9 +2,10 @@
 /* muster: the operator's command.
  *
  *   muster serve                         run the board
- *   muster token mint <name> [--role seat|foreman|reporter] [--out <file>]
+ *   muster token mint <name> [--role seat|foreman|reporter] [--own] [--out <file>]
  *                                        print a new token, once; with --out, write it to a new file that only
- *                                        its owner can read, and print nothing
+ *                                        its owner can read, and print nothing; --own limits a seat token to
+ *                                        the tickets its seat works, reviews or owns
  *   muster token revoke <name> | muster token list
  *   muster signin <name> [--page]        a one-time sign-in link for the human; --page sends it to his phone
  *                                        through ntfy and prints nothing
@@ -80,13 +81,13 @@ async function main() {
       const out = flag('out');
       if (out === true) die('--out needs a file name');
       if (out && existsSync(out)) die(`${out} exists; a token is written to a new file`);
-      const secret = store.tokens.mint(name, role);
+      const secret = store.tokens.mint(name, role, Date.now(), { scope: flag('own') ? 'own' : null });
       if (out) { writeFileSync(out, secret + String.fromCharCode(10), { mode: 0o600, flag: 'wx' }); console.error(`minted a ${role} token for ${name} into ${out}; nothing is printed`); }
       else { console.log(secret); console.error(`minted a ${role} token for ${name}; it is shown once`); }
     } else if (cmd === 'token' && sub === 'revoke') {
       console.log(JSON.stringify({ revoked: store.tokens.revoke(args[2] || die('token revoke <name>')) }));
     } else if (cmd === 'token' && sub === 'list') {
-      for (const t of store.tokens.list()) console.log(`${t.name}\t${t.role}\t${t.revoked ? 'revoked' : 'active'}`);
+      for (const t of store.tokens.list()) console.log(`${t.name}\t${t.role}${t.scope === 'own' ? ' (own tickets only)' : ''}\t${t.revoked ? 'revoked' : 'active'}`);
     } else if (cmd === 'signin') {
       const name = sub || die('signin <name> [--page]');
       const code = store.human.signinCode(name);

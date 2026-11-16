@@ -823,3 +823,48 @@ test('a project and a seat can each be opened as a page of their own', () => {
   assert.deepEqual(app.seatView('bob').leads, ['beta']);
   assert.equal(app.seatView('nobody'), null);
 });
+
+test('a seat walled off by its own rule holds a token that reads only its own tickets', () => {
+  const { app, as } = rig();
+  const tok = app.store.tokens.mint('sol', 'seat', 1, { scope: 'own' });
+  const sol = app.store.tokens.verify(tok);
+  assert.deepEqual(sol, { name: 'sol', role: 'seat', scope: 'own' });
+  assert.throws(() => app.store.tokens.mint('lead2', 'foreman', 1, { scope: 'own' }), /only a seat token/);
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'for sol', project: 'beta', worker: 'sol' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'SECRET title of another lane', project: 'alpha', worker: 'ann' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'SECRET open pool ticket', project: 'alpha' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/note', { text: 'SECRET text that must not reach it' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', { ...ASK, what: 'SECRET ask?' }));
+  const seen = [];
+  const read = (r) => { seen.push(JSON.stringify(r.body)); return r; };
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/me'))).claimable.map((t) => t.id), ['T1']); // only what was assigned to it
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/tickets'))).tickets.map((t) => t.id), ['T1']);
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/tickets?open=1'))).tickets.map((t) => t.id), ['T1']);
+  for (const [m, p] of [['GET', '/api/tickets/T2'], ['POST', '/api/tickets/T2/note'], ['POST', '/api/tickets/T3/claim'], ['GET', '/api/tickets/T3']]) {
+    refused(read(app.api(sol, m, p, { text: 'x' })), 404, 'no_ticket'); // to it, they do not exist
+  }
+  refused(app.api(sol, 'GET', '/api/tickets/T99'), 404, 'no_ticket'); // and that looks the same as one that truly does not
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/approvals'))).waiting, []);
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/seats'))).seats.map((s) => s.name), ['sol']);
+  ok(read(app.api(sol, 'GET', '/api/inbox')));
+  ok(read(app.api(sol, 'POST', '/api/tickets/T1/claim')));
+  ok(read(app.api(sol, 'POST', '/api/tickets/T1/note', { text: 'my own work' })));
+  assert.equal(ok(read(app.api(sol, 'POST', '/api/tickets/T1/ask', { what: 'ok?', options: ['y', 'n'] }))).ticket.state, 'needs_lead');
+  ok(read(app.api(sol, 'POST', '/api/tickets', { title: 'its own idea', project: 'beta' }))); // it can still open its own work
+  assert.deepEqual(ok(read(app.api(sol, 'GET', '/api/tickets'))).tickets.map((t) => t.id), ['T1', 'T4']);
+  assert.ok(!seen.join('\n').includes('SECRET'), 'nothing from another ticket reached it');
+  // an ordinary seat still sees the whole board
+  assert.equal(ok(app.api(as('cat'), 'GET', '/api/tickets')).tickets.length, 4);
+  assert.equal(ok(app.api(as('cat'), 'GET', '/api/tickets/T2')).ticket.title, 'SECRET title of another lane');
+  // the limit travels with the token through a backup and a restore
+  const fresh = openStore(':memory:');
+  assert.equal(restoreBackup(exportBackup(app.store).text, fresh).ok, true);
+  assert.deepEqual(fresh.tokens.verify(tok), { name: 'sol', role: 'seat', scope: 'own' });
+  // and a database made before the limit existed gains the column when it is opened
+  const dir = mkdtempSync(join(tmpdir(), 'muster-old-'));
+  const old = openStore(join(dir, 'm.db')); old.db.exec('ALTER TABLE tokens DROP COLUMN scope'); old.close();
+  const again = openStore(join(dir, 'm.db'));
+  assert.deepEqual(again.tokens.verify(again.tokens.mint('sol', 'seat', 1, { scope: 'own' })), { name: 'sol', role: 'seat', scope: 'own' });
+  again.close();
+});

@@ -31,6 +31,7 @@ export function openStore(path = ':memory:', opts = {}) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  if (!db.prepare('PRAGMA table_info(tokens)').all().some((c) => c.name === 'scope')) db.exec('ALTER TABLE tokens ADD COLUMN scope TEXT');
   const S = newStore(opts);
   for (const row of db.prepare('SELECT body FROM events ORDER BY id').all()) apply(S, JSON.parse(row.body));
 
@@ -73,27 +74,31 @@ export function openStore(path = ':memory:', opts = {}) {
   /* tokens: only hashes are stored; the secret is shown once, to whoever minted it. A name has one role, is
    * never the human's name, and is never one the board keeps for itself. */
   const tokens = {
-    mint(name, role, now = Date.now()) {
+    mint(name, role, now = Date.now(), opts = {}) {
       if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
       if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman or reporter');
       if (humanNames().includes(name)) throw new Error(`${name} is the human's name`);
       const other = db.prepare('SELECT role FROM tokens WHERE name = ? AND revoked IS NULL AND role != ?').get(name, role);
       if (other) throw new Error(`${name} already holds a ${other.role} token; one name, one role`);
+      // scope 'own': the token reads only tickets its seat works, reviews or owns (for a seat walled off by its own rule)
+      const scope = opts && opts.scope === 'own' ? 'own' : null;
+      if (scope && role !== 'seat') throw new Error('only a seat token can be limited to its own tickets');
       const secret = newSecret('mst_');
-      db.prepare('INSERT INTO tokens (hash, name, role, created) VALUES (?, ?, ?, ?)').run(sha256(secret), name, role, now);
+      db.prepare('INSERT INTO tokens (hash, name, role, created, scope) VALUES (?, ?, ?, ?, ?)').run(sha256(secret), name, role, now, scope);
       return secret;
     },
     verify(secret) {
       if (typeof secret !== 'string' || !secret) return null;
-      const row = db.prepare('SELECT name, role, revoked FROM tokens WHERE hash = ?').get(sha256(secret));
-      return row && !row.revoked && TOKEN_ROLES.includes(row.role) ? { name: row.name, role: row.role } : null;
+      const row = db.prepare('SELECT name, role, revoked, scope FROM tokens WHERE hash = ?').get(sha256(secret));
+      if (!row || row.revoked || !TOKEN_ROLES.includes(row.role)) return null;
+      return row.scope === 'own' ? { name: row.name, role: row.role, scope: 'own' } : { name: row.name, role: row.role };
     },
     revoke(name, now = Date.now()) {
       return db.prepare('UPDATE tokens SET revoked = ? WHERE name = ? AND revoked IS NULL').run(now, name).changes;
     },
-    list: () => db.prepare('SELECT name, role, created, revoked FROM tokens ORDER BY name').all(),
+    list: () => db.prepare('SELECT name, role, created, revoked, scope FROM tokens ORDER BY name').all(),
     names: (role) => db.prepare('SELECT DISTINCT name FROM tokens WHERE role = ? AND revoked IS NULL').all(role).map((r) => r.name),
-    dump: () => db.prepare('SELECT hash, name, role, created, revoked FROM tokens ORDER BY created, hash').all(),
+    dump: () => db.prepare('SELECT hash, name, role, created, revoked, scope FROM tokens ORDER BY created, hash').all(),
     /* load: for restore. A backup can only bring back the three token roles; anything else is refused whole. */
     load(rows) {
       for (const r of rows) {
@@ -101,8 +106,8 @@ export function openStore(path = ':memory:', opts = {}) {
           throw new Error('the backup holds a token line that is not a seat, foreman or reporter token');
         }
       }
-      const ins = db.prepare('INSERT OR IGNORE INTO tokens (hash, name, role, created, revoked) VALUES (?, ?, ?, ?, ?)');
-      for (const r of rows) ins.run(r.hash, r.name, r.role, r.created, Number.isFinite(r.revoked) ? r.revoked : null);
+      const ins = db.prepare('INSERT OR IGNORE INTO tokens (hash, name, role, created, revoked, scope) VALUES (?, ?, ?, ?, ?, ?)');
+      for (const r of rows) ins.run(r.hash, r.name, r.role, r.created, Number.isFinite(r.revoked) ? r.revoked : null, r.scope === 'own' && r.role === 'seat' ? 'own' : null);
     },
   };
 

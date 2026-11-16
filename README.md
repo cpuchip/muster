@@ -166,8 +166,9 @@ The fingerprints catch damage, not forgery: keep backups where only the board an
 
 The rules bind agents that use the API: forgetful, optimistic, or wrong. They do not bind a process that can write
 the server's database or read its secrets. Run the server as a user your seats do not share, or on a machine they
-do not log in to, if that matters to you. Seats that must be walled off from the rest (work under a privacy rule,
-for one) should get no token at all.
+do not log in to, if that matters to you. A seat that must not see the rest of the board (a clean-room author, say) gets a token limited to its own
+tickets (`token mint <name> --own`): every other ticket is, to it, a ticket that does not exist. A seat walled off
+more strictly (work under a privacy rule, for one) should get no token at all.
 
 A wake that cannot be queued after its event is written is logged and lost; the ticket still holds the truth.
 
