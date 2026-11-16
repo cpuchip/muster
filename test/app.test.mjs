@@ -937,3 +937,27 @@ test('intake: he hands in text and files for a seat, a box or nobody named, and 
   const v = verifyBackup(exportBackup(app.store).text);
   assert.equal(v.ok, true, v.reason);
 });
+
+test('a backup from earlier rules still verifies and restores (found by the drill machine with a real one)', () => {
+  // a rules-2 board: its events carry v 2, and its tickets were fingerprinted before a ticket kept files
+  const store = openStore(':memory:');
+  const at = 1_900_000_000_000;
+  const v2 = (e) => ({ ...e, v: 2 });
+  store.restoreAll({ tokens: [], drills: [], events: [
+    v2({ kind: 'project_set', project: { name: 'p', lead: null }, by: 'boss', role: 'human', at }),
+    v2({ kind: 'open', ticket: 'T1', seq: 0, by: 'lead', role: 'foreman', at, selfOpened: false,
+      fields: { title: 'x', why: '', project: 'p', labels: [], owner: 'lead', worker: null, reviewer: null, check: { kind: 'human' }, blockedBy: [], parent: null } }),
+    v2({ kind: 'claim', ticket: 'T1', seq: 1, by: 'ann', role: 'seat', at, lease: { holder: 'ann', n: 1, expires: at + 3600000 } }),
+  ] });
+  assert.notEqual(stateHash(store.S, 2), stateHash(store.S, 3)); // the field rules 3 added is in one and not the other
+  // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
+  const now = exportBackup(store, at);
+  const old = now.text.replace('"rules":3', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
+  const v = verifyBackup(old);
+  assert.equal(v.ok, true, v.reason);
+  const fresh = openStore(':memory:');
+  assert.equal(restoreBackup(old, fresh).ok, true);
+  assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
+  // and a rules-2 file whose fingerprint was taken the new way is still caught
+  assert.match(verifyBackup(now.text.replace('"rules":3', '"rules":2')).reason, /replayed state does not match/);
+});

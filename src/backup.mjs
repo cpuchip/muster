@@ -23,7 +23,15 @@ export function canonical(v) {
   return JSON.stringify(v === undefined ? null : v);
 }
 
-export const stateHash = (S) => hash(canonical({ tickets: S.tickets, grants: S.grants, projects: S.projects }));
+/* What each rules version added to a ticket. A backup written under earlier rules was fingerprinted without
+ * those fields, so its fingerprint is checked without them too. Add a line here with every rules change that
+ * changes what a ticket holds; the test "a backup from earlier rules still verifies" fails if one is forgotten. */
+const ADDED = { 3: ['files'] };
+export function stateHash(S, rules = RULES) {
+  const drop = Object.entries(ADDED).filter(([v]) => Number(v) > rules).flatMap(([, fields]) => fields);
+  const tickets = drop.length ? new Map([...S.tickets].map(([id, t]) => { const c = { ...t }; for (const k of drop) delete c[k]; return [id, c]; })) : S.tickets;
+  return hash(canonical({ tickets, grants: S.grants, projects: S.projects }));
+}
 export const logHash = (events) => { const h = createHash('sha256'); for (const e of events) h.update(JSON.stringify(e) + '\n'); return h.digest('hex'); };
 export const sideHash = (tokens, drills) => hash(canonical({ tokens, drills }));
 
@@ -69,7 +77,7 @@ export function verifyBackup(text) {
     if (sideHash(b.tokens, b.drills) !== b.trailer.side_sha256) return { ok: false, reason: 'the token and drill lines do not match their hash' };
     let S;
     try { S = replay(b.events); } catch (err) { return { ok: false, reason: 'the log does not replay: ' + err.message }; }
-    const sh = stateHash(S);
+    const sh = stateHash(S, b.header.rules);
     if (sh !== b.trailer.state_sha256) return { ok: false, reason: 'the replayed state does not match its hash' };
     return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, parsed: b };
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
@@ -81,7 +89,7 @@ export function restoreBackup(text, store) {
   if (!v.ok) return v;
   if (store.eventCount() !== 0) return { ok: false, reason: 'restore needs an empty database; this one already holds events' };
   try { store.restoreAll(v.parsed); } catch (err) { return { ok: false, reason: err.message }; }
-  if (stateHash(store.S) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
+  if (stateHash(store.S, v.parsed.header.rules) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
   const { parsed, ...rest } = v;
   return rest;
 }
