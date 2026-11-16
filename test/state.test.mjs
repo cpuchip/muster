@@ -644,3 +644,23 @@ test('requests that name no actor, no ticket or no known kind are refused, and s
   ok(go(H, { kind: 'grant_end', grant: 'G1' }));
   no(go(H, { kind: 'grant_end', grant: 'G1' }), 'no_grant'); // ended once is ended
 });
+
+test('a human check is a judgment or an acknowledgement, and its answers can be worded', () => {
+  const { S, go } = world();
+  const open = (check) => go(F, { kind: 'open', title: 'x', project: 'alpha', check });
+  no(open({ kind: 'human', mode: 'whenever' }), 'bad_request');
+  no(open({ kind: 'human', yes: 'x'.repeat(41) }), 'bad_request');
+  no(open({ kind: 'human', no: { a: 1 } }), 'bad_request');
+  no(open({ kind: 'human', yes: '' }), 'bad_request');
+  ok(open({ kind: 'human', mode: 'ack' }));
+  ok(open({ kind: 'human', mode: 'judge', yes: 'Ship it', no: 'Not yet', junk: 'dropped' }));
+  ok(open({ kind: 'human' }));
+  assert.deepEqual(S.tickets.get('T1').check, { kind: 'human', mode: 'ack' });
+  assert.deepEqual(S.tickets.get('T2').check, { kind: 'human', yes: 'Ship it', no: 'Not yet' });
+  assert.deepEqual(S.tickets.get('T3').check, { kind: 'human' });
+  // an acknowledgement is still his alone to give
+  ok(go(A, { kind: 'claim', ticket: 'T1' })); ok(go(A, { kind: 'done', ticket: 'T1' }));
+  no(go(F, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');
+  ok(go(H, { kind: 'check_result', ticket: 'T1', pass: true }));
+});

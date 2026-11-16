@@ -77,6 +77,18 @@ function cleanCheck(c, repos) {
     if (!text(c.workflow, 100) || !WORKFLOW.test(c.workflow)) return bad;
     return { kind: 'ci', repo: c.repo, workflow: c.workflow, commit: c.commit };
   }
+  if (c.kind === 'human') {
+    // a human check is either a judgment (is it right?) or an acknowledgement (he has seen it); whoever sets it
+    // may also word its two answers
+    const out = { kind: 'human' };
+    if (c.mode !== undefined && c.mode !== null && c.mode !== 'judge') { if (c.mode !== 'ack') return 'a human check is a judgment (mode judge) or an acknowledgement (mode ack)'; out.mode = 'ack'; }
+    for (const k of ['yes', 'no']) {
+      if (c[k] === undefined || c[k] === null) continue;
+      if (!text(c[k], 40, true)) return 'the words on a check button are 1 to 40 characters';
+      out[k] = c[k];
+    }
+    return out;
+  }
   return { kind: c.kind };
 }
 

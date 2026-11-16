@@ -8,7 +8,7 @@ export const TOOLS = [
   tool('muster_me', 'Your tickets, the reviews waiting on you, and the tickets you could claim. A foreman also sees the asks to triage and the stale tickets.'),
   tool('muster_ticket', 'One ticket with its whole event log.', { id: str }, ['id']),
   tool('muster_list', 'List tickets, optionally by state, project or worker; open=true for unfinished ones only.', { state: str, project: str, worker: str, open: { type: 'boolean' } }),
-  tool('muster_open', 'Open a ticket in a project that exists (muster_me lists them). A seat opens one for itself only, with a commit or ci check or none; a project\'s lead and the foreman open for anyone. check is {kind: commit|ci|review|human, ...}.',
+  tool('muster_open', 'Open a ticket in a project that exists (muster_me lists them). A seat opens one for itself only, with a commit or ci check or none; a project\'s lead and the foreman open for anyone. check is {kind: commit|ci|review|human, ...}; a human check may be {kind: human, mode: ack} when he only needs to see it, and may word its two answers with yes and no.',
     { title: str, why: str, project: str, worker: str, reviewer: str, check: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str } }, ['title']),
   tool('muster_claim', 'Claim a queued ticket. Starts your lease. A ticket that already has a worker is never taken; the foreman reassigns it.', { id: str }, ['id']),
   tool('muster_heartbeat', 'Renew the lease on every ticket you hold. Call it at the end of a turn.', { vendor: str, box: str }),

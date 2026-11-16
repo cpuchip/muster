@@ -79,7 +79,7 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.match(html, /<button type="button" data-pick="Yes" data-label="Yes" class="rec"><span class="tag">RECOMMENDED<\/span>Yes<\/button><button type="button" data-pick="No" data-label="No">No<\/button>/);
     assert.match(html, /<a href="\/p\/alpha">alpha<\/a><a href="\/s\/lead">lead<\/a>/);
     assert.match(html, /<a href="\/t\/T1">Ticket T1: 3 events<\/a>/);
-    assert.match(html, /Done when: you say so/);
+    assert.match(html, /Done when: you say it is right/);
     assert.match(html, /<a href="\/" class="on" aria-current="page">Short list<\/a>/);
     // the same ask can be decided from its ticket page, and he can say something there without deciding
     const askPage = await (await call('/t/T1', { cookie })).text();
@@ -128,6 +128,13 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.match(checkHome, /ann says:<\/span> ran the &lt;suite&gt;/); assert.match(checkHome, /Skipped:<\/span> the slow test/);
     assert.match(checkHome, /<a href="https:\/\/example.com\/pr\/7\?a=1&amp;b=2" rel="noreferrer noopener">the &lt;PR&gt;<\/a>/);
     assert.ok(!/class="rec"/.test(checkHome)); // nobody recommended anything on a check
+    assert.match(checkHome, /data-pick="pass" data-label="Looks right">Looks right<\/button><button type="button" data-pick="fail" data-label="Send it back">Send it back</);
+    // the same card as an acknowledgement, and with words its opener chose
+    assert.equal((await call('/api/tickets/T1/set', { method: 'POST', cookie, body: { fields: { check: { kind: 'human', mode: 'ack' } } }, origin: PUBLIC })).status, 200);
+    const ackHome = await (await call('/', { cookie })).text();
+    assert.match(ackHome, /For you to see\. It closes when you have\./); assert.match(ackHome, /data-label="Got it">Got it</); assert.match(ackHome, /data-label="Not what I asked">/);
+    assert.equal((await call('/api/tickets/T1/set', { method: 'POST', cookie, body: { fields: { check: { kind: 'human', yes: 'Ship <it>', no: 'Hold' } } }, origin: PUBLIC })).status, 200);
+    assert.match(await (await call('/', { cookie })).text(), /data-label="Ship &lt;it&gt;">Ship &lt;it&gt;<\/button><button type="button" data-pick="fail" data-label="Hold">Hold</);
     assert.equal((await call('/api/tickets/T1/check-result', { method: 'POST', cookie, body: { pass: true }, origin: PUBLIC })).status, 200);
     const closed = await (await call('/t/T1', { cookie })).text();
     assert.match(closed, /checked by you/);

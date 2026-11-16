@@ -868,3 +868,19 @@ test('a seat walled off by its own rule holds a token that reads only its own ti
   assert.deepEqual(again.tokens.verify(again.tokens.mint('sol', 'seat', 1, { scope: 'own' })), { name: 'sol', role: 'seat', scope: 'own' });
   again.close();
 });
+
+test('an acknowledgement waits on his page, after what needs deciding, and does not buzz his phone', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to see', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to judge', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'restarted it' }));
+  clock.t += 6 * MIN; await app.tick();
+  assert.equal(sent.ntfy.length, 0); // seen when he next looks, not pushed at him
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T1']);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done'));
+  clock.t += 6 * MIN; await app.tick();
+  assert.equal(sent.ntfy.length, 1); // a judgment does page him
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T1']); // and comes first
+  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
+  assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true })).ticket.state, 'checked_done');
+});

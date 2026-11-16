@@ -54,11 +54,12 @@ export function makeApp(cfg = {}, deps = {}) {
   const foremen = () => store.tokens.names('foreman');
   const ctx = () => ({ hasForeman: foremen().length > 0, repos });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
+  const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
    * oldest first within a project */
   const waiting = () => [...S.tickets.values()]
     .filter((t) => t.state === 'needs_human' || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'))
-    .sort((a, b) => rank(a) - rank(b) || a.updated - b.updated);
+    .sort((a, b) => fyi(a) - fyi(b) || rank(a) - rank(b) || a.updated - b.updated);
   // a page that is owed survives a restart
   const pageWanted = () => store.meta.get('page_wanted') === '1';
   const wantPage = (v) => store.meta.set('page_wanted', v ? '1' : '0');

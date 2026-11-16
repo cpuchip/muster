@@ -137,8 +137,9 @@ export function wantsPage(e, after) {
   if (!after) return false;
   if (e.kind === 'request_approval') return e.approval.to === 'human';
   if (e.kind === 'promote') return e.to === 'human';
-  if (e.kind === 'set') return after.state === 'claimed_done' && !!e.fields && !!e.fields.check && e.fields.check.kind === 'human';
-  return e.kind === 'done' && !!after.check && after.check.kind === 'human';
+  // an acknowledgement waits on his page without buzzing his phone
+  if (e.kind === 'set') return after.state === 'claimed_done' && !!e.fields && !!e.fields.check && e.fields.check.kind === 'human' && e.fields.check.mode !== 'ack';
+  return e.kind === 'done' && !!after.check && after.check.kind === 'human' && after.check.mode !== 'ack';
 }
 
 /* pageText(pending) -> {title, message}: several waiting items become one notification. It is given project

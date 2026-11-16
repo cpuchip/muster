@@ -105,7 +105,7 @@ async function post(path, body, keep){const r=await fetch(path,{method:'POST',ke
 let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));return j}
 function say(card,msg){const e=card.querySelector('.err');if(e){e.textContent=msg;e.hidden=!msg}}
 function pick(card,b){const kind=card.dataset.kind,note=(card.querySelector('textarea')||{}).value||'';say(card,'');
-if(kind==='check'&&b.dataset.pick==='fail'&&!note.trim()){say(card,'Say what is not right, so the seat knows what to fix.');return}
+if(kind==='check'&&b.dataset.pick==='fail'&&!note.trim()){say(card,'Say what is not right, so the seat knows what to change.');return}
 const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pick,note:note}:{pass:b.dataset.pick==='pass',evidence:note};
 const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'" in '+n+' s.'};tick();
@@ -125,7 +125,7 @@ if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.da
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.querySelectorAll('form[data-post]').forEach((f)=>f.addEventListener('submit',async(ev)=>{ev.preventDefault();const b={};
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
-if(f.dataset.check){if(b.check==='later')delete b.check;else b.check={kind:b.check}}
+if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button');btn.disabled=true;
 try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}}));
 `;
@@ -159,7 +159,7 @@ function pillFor(t, now) {
     case 'needs_lead': return `<span class="pill">with ${esc(t.lead || 'its lead')}</span>`;
     case 'needs_foreman': return '<span class="pill">with the foreman</span>';
     case 'blocked': return t.hold && t.hold.kind !== 'worker' ? `<span class="pill hold">${esc(holdWords(t))}</span>` : '<span class="pill">blocked by its worker</span>';
-    case 'claimed_done': return t.check && t.check.kind === 'human' ? '<span class="pill wait">done, yours to check</span>'
+    case 'claimed_done': return t.check && t.check.kind === 'human' ? `<span class="pill wait">${t.check.mode === 'ack' ? 'done, for you to see' : 'done, yours to check'}</span>`
       : `<span class="pill">done, waits on ${esc(t.check && t.check.kind === 'review' ? (t.reviewer || 'a reviewer') : 'the forge')}</span>`;
     case 'checked_done': return `<span class="pill ok">done · ${esc(checkedBy(t))}</span>`;
     case 'failed': return '<span class="pill bad">failed</span>';
@@ -182,7 +182,7 @@ function checkWords(t) {
   if (c.kind === 'commit') return `commit ${commit} is on ${esc(c.branch)} of ${esc(c.repo)}`;
   if (c.kind === 'ci') return `"${esc(c.workflow)}" passes on ${commit} in ${esc(c.repo)}`;
   if (c.kind === 'review') return t.reviewer ? `${sLink(t.reviewer)} reviews it` : 'a review, by a reviewer not yet named';
-  return 'you say so';
+  return c.mode === 'ack' ? 'you have seen it' : 'you say it is right';
 }
 
 /* the context row: the ticket's history, what it links, and what done means. Real links, with or without script. */
@@ -214,12 +214,16 @@ ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`
 /* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
 function checkCard(t, now) {
   const d = t.doneNote;
+  const ack = t.check && t.check.mode === 'ack';
+  const yes = (t.check && t.check.yes) || (ack ? 'Got it' : 'Looks right');
+  const no = (t.check && t.check.no) || (ack ? 'Not what I asked' : 'Send it back');
   return `<article class="card yours" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
 ${where(t, null, now)}<h3>${esc(t.title)}</h3>
-${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : '<p class="small muted">The worker gave no evidence. This ticket is done when you say it is.</p>'}
+${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
+<p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${esc(d.skipped)}</div>` : ''}
-<div class="opts"><button type="button" data-pick="pass" data-label="It is done">It is done</button><button type="button" data-pick="fail" data-label="Send it back">Send it back</button>
-<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed to send it back)"></textarea></div>
+<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
+<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea></div>
 ${sendBar}${context(t)}</article>`;
 }
 
@@ -285,7 +289,7 @@ const openForm = (project, worker) => `<form class="card" data-post="/api/ticket
 <label for="o-title">Open a ticket${worker ? ' for ' + esc(worker) : ' in ' + esc(project)}</label><input id="o-title" type="text" name="title" required maxlength="200" placeholder="What is to be done">
 ${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<label for="o-worker">For (a seat\'s name; empty for anyone)</label><input id="o-worker" type="text" name="worker" maxlength="64">'}
 <label for="o-why">Why (optional)</label><textarea id="o-why" name="why" rows="2" maxlength="2000"></textarea>
-<label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say so</option><option value="later">its lead or the foreman sets a check</option></select>
+<label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say it is right</option><option value="ack">I have seen it (nothing to judge)</option><option value="later">its lead or the foreman sets a check</option></select>
 <button type="submit" class="go">Open it</button></form>`;
 
 export function project(v, who) {
