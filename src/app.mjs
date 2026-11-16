@@ -90,7 +90,7 @@ export function makeApp(cfg = {}, deps = {}) {
     stale: isStale(t, at), lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened });
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -157,7 +157,12 @@ export function makeApp(cfg = {}, deps = {}) {
       at,
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
-      waiting: w.slice(0, showAtOnce).map((t) => full(t)),
+      waiting: w.slice(0, showAtOnce).map((t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length })),
+      afterThese: w.slice(showAtOnce).map((t) => brief(t, at)),
+      // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
+      justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d }))).sort((a, b) => b.at - a.at),
+      inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
+        holder: t.state === 'needs_lead' ? leadOf(S, t.project) : 'the foreman', climbsAt: t.approval.stageAt + (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs) })),
       waitingBehind: Math.max(0, w.length - showAtOnce),
       waitingTotal: w.length,
       withForeman: all.filter((t) => t.state === 'needs_foreman').length,
@@ -182,6 +187,26 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const stats = (since = 0) => statsOf(store, since);
+
+  /* one project, and one seat, as the human opens them */
+  function projectView(name) {
+    const p = S.projects.get(name);
+    if (!p) return null;
+    const at = now();
+    return { at, name: p.name, lead: p.lead, tickets: [...S.tickets.values()].filter((t) => t.project === name).sort((a, b) => b.updated - a.updated).map((t) => brief(t, at)) };
+  }
+  function seatView(name) {
+    const at = now();
+    const all = [...S.tickets.values()];
+    const s = exceptions().seats.find((x) => x.name === name);
+    const touches = all.some((t) => t.worker === name || t.reviewer === name || t.workedBy.includes(name));
+    if (!s && !touches && !store.tokens.list().some((r) => r.name === name)) return null;
+    return { at, name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.lastSeen || null, live: !!s?.live, wakes: s?.wakes || 0,
+      leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
+      holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
+      reviews: all.filter((t) => t.reviewer === name && t.state === 'claimed_done').map((t) => brief(t, at)),
+      closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)) };
+  }
 
   /* --- the API, as a function: (actor, method, path, body) -> {status, body} ----------------------- */
   function api(actor, method, path, body = {}) {
@@ -394,5 +419,5 @@ export function makeApp(cfg = {}, deps = {}) {
     } finally { ticking = false; }
   }
 
-  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, readyFor, full, brief, waiting, cfg };
+  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, readyFor, full, brief, waiting, cfg };
 }

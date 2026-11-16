@@ -75,7 +75,28 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.match(html, /1 thing waits on you/);
     assert.match(html, /go\?/);
     assert.match(html, /Against "Yes":<\/span> it is &lt;b&gt;late&lt;\/b&gt;/); // the case against, on the card, escaped
-    assert.match(html, /\(recommended\)/);
+    // the short list card: the recommended option first and tagged, and real links to the ticket, its project and the seat
+    assert.match(html, /<button type="button" data-pick="Yes" data-label="Yes" class="rec"><span class="tag">RECOMMENDED<\/span>Yes<\/button><button type="button" data-pick="No" data-label="No">No<\/button>/);
+    assert.match(html, /<a href="\/p\/alpha">alpha<\/a><a href="\/s\/lead">lead<\/a>/);
+    assert.match(html, /<a href="\/t\/T1">Ticket T1: 3 events<\/a>/);
+    assert.match(html, /Done when: you say so/);
+    assert.match(html, /<a href="\/" class="on" aria-current="page">Short list<\/a>/);
+    // the same ask can be decided from its ticket page, and he can say something there without deciding
+    const askPage = await (await call('/t/T1', { cookie })).text();
+    assert.match(askPage, /data-kind="approval" data-approval="A1" data-path="\/api\/tickets\/T1\/decide"/);
+    assert.match(askPage, /<form class="card" data-post="\/api\/tickets\/T1\/note"/);
+    assert.match(askPage, /Say to ann about T1 \(this decides nothing\)/);
+    assert.equal((await call('/api/tickets/T1/note', { method: 'POST', cookie, body: { text: 'mind the <b>edge</b> case' }, origin: PUBLIC })).status, 200);
+    const said = (await (await call('/api/inbox', { token: tok.ann })).json()).items.filter((i) => i.kind === 'said');
+    assert.equal(said.length, 1);
+    assert.match(said[0].text, /boss says, on the ticket \(not a decision; nothing on it changed\): "mind the <b>edge<\/b> case"/);
+    assert.equal(s.app.S.tickets.get('T1').state, 'needs_human'); // saying is not deciding
+    // every project and seat has a page of its own
+    for (const p of ['/p', '/p/alpha', '/s/ann', '/s/lead']) assert.equal((await call(p, { cookie })).status, 200, p);
+    for (const p of ['/p/nope', '/s/nobody', '/p/%', '/s/%E0%A4%A']) assert.equal((await call(p, { cookie })).status, 404, p);
+    const projectPage = await (await call('/p/alpha', { cookie })).text();
+    assert.match(projectPage, /<h2>Yours<\/h2>/); assert.match(projectPage, /data-post="\/api\/tickets" data-check="1"/);
+    assert.match(await (await call('/s/ann', { cookie })).text(), /<h2>What it holds<\/h2>/);
     assert.ok(!html.includes('<script>alert(1)</script>')); // ticket text is escaped
     assert.match(home.headers.get('content-security-policy'), /default-src 'none'/);
     for (const p of ['/tickets', '/tickets?project=alpha', '/crew', '/grants', '/t/T1']) assert.equal((await call(p, { cookie })).status, 200, p);
@@ -97,9 +118,16 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.equal((await call('/api/tickets/T1/decide', { method: 'POST', cookie, body: decide, origin: PUBLIC })).status, 200);
     assert.equal(s.app.S.tickets.get('T1').state, 'claimed');
     assert.equal(s.app.S.tickets.get('T1').decisions[0].by, 'boss');
+    assert.match(await (await call('/', { cookie })).text(), /You chose: <b>Yes<\/b> on "go\?" · note "ok" · ann is told within a few minutes/); // a decision leaves a trace
 
     // a closed ticket shows who checked it and offers him the way back
-    assert.equal((await call('/api/tickets/T1/done', { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call('/api/tickets/T1/link', { method: 'POST', token: tok.ann, body: { url: 'https://example.com/pr/7?a=1&b=2', label: 'the <PR>' } })).status, 200);
+    assert.equal((await call('/api/tickets/T1/done', { method: 'POST', token: tok.ann, body: { evidence: 'ran the <suite>', skipped: 'the slow test' } })).status, 200);
+    const checkHome = await (await call('/', { cookie })).text(); // his check card shows what the worker said and skipped, and the link
+    assert.match(checkHome, /data-kind="check" data-path="\/api\/tickets\/T1\/check-result"/);
+    assert.match(checkHome, /ann says:<\/span> ran the &lt;suite&gt;/); assert.match(checkHome, /Skipped:<\/span> the slow test/);
+    assert.match(checkHome, /<a href="https:\/\/example.com\/pr\/7\?a=1&amp;b=2" rel="noreferrer noopener">the &lt;PR&gt;<\/a>/);
+    assert.ok(!/class="rec"/.test(checkHome)); // nobody recommended anything on a check
     assert.equal((await call('/api/tickets/T1/check-result', { method: 'POST', cookie, body: { pass: true }, origin: PUBLIC })).status, 200);
     const closed = await (await call('/t/T1', { cookie })).text();
     assert.match(closed, /checked by you/);

@@ -443,7 +443,7 @@ export function apply(S, e) {
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
       checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
-      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0 });
+      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null });
     const n = Number(e.ticket.slice(1));
     if (n >= S.nextTicket) S.nextTicket = n + 1;
     return;
@@ -459,7 +459,8 @@ export function apply(S, e) {
       if (!t.workedBy.includes(t.worker)) t.workedBy.push(t.worker);
       break;
     case 'heartbeat': t.lease = { ...t.lease, expires: e.expires }; break;
-    case 'note': case 'link': break;
+    case 'note': break;
+    case 'link': t.links = [...t.links, { url: e.url, label: e.label, by: e.by, at: e.at }].slice(-30); break;
     case 'set':
       Object.assign(t, e.fields);
       if ('check' in e.fields) t.checkBy = e.fields.check ? e.by : null;
@@ -481,14 +482,14 @@ export function apply(S, e) {
       t.approval = null; t.state = 'claimed'; t.lease = e.lease;
       break;
     case 'decide_approval':
-      t.decisions.push({ approval: e.approval, what: t.approval ? t.approval.what : '', choice: e.choice, note: e.note || '', by: e.by, under: e.under, at: e.at });
+      t.decisions.push({ approval: e.approval, what: t.approval ? t.approval.what : '', choice: e.choice, note: e.note || '', by: e.by, byHuman: e.role === 'human', under: e.under, at: e.at });
       t.approval = null;
       if (e.ends) { t.state = 'canceled'; t.lease = null; } else { t.state = 'claimed'; t.lease = e.lease; }
       break;
     case 'approval_expire': t.approval = null; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); break;
     case 'block': t.state = 'blocked'; t.blocked = e.reason; t.hold = e.hold; pause(); break;
     case 'unblock': t.state = 'claimed'; t.blocked = null; t.hold = null; t.lease = e.lease; break;
-    case 'done': t.state = 'claimed_done'; pause(); break;
+    case 'done': t.state = 'claimed_done'; t.doneNote = { evidence: e.evidence, skipped: e.skipped, by: e.by, at: e.at }; pause(); break;
     case 'check_result':
       t.lastCheck = { pass: e.pass, by: e.by, evidence: e.evidence, how: e.how, self: !!e.self, at: e.at };
       if (e.pass) { t.state = 'checked_done'; t.lease = null; t.closedHow = e.how; t.closedSelf = !!e.self; } else { t.state = 'claimed'; t.lease = e.lease; }

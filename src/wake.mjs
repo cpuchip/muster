@@ -23,7 +23,14 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   const lead = leadOf(S, t.project);
   switch (e.kind) {
     case 'open':
-      if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you.`);
+      if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
+      break;
+    case 'note':
+      // skip-level: a note from the human is said to the seat that holds the work, in his words
+      if (e.role === 'human') {
+        const text = `${label(t)}: ${e.by} says, on the ticket (not a decision; nothing on it changed): "${e.text}". If he asked something, answer with a note on ${t.id}.`;
+        if (t.worker) tell(t.worker, 'said', text); else if (lead) tell(lead, 'said', text); else for (const f of foremen) tell(f, 'said', text);
+      }
       break;
     case 'set':
       if (e.fields && 'worker' in e.fields && e.fields.worker && e.fields.worker !== (before && before.worker)) {
@@ -39,7 +46,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       break;
     case 'request_approval': {
       const a = e.approval;
-      const text = `${label(t)}: ${e.by} asks "${a.what}". Answer it if it is theirs to do, or promote it.`;
+      const text = `${label(t)}: ${e.by} asks "${a.what}" (ask ${a.id}; options: ${a.options.join(' | ')}${a.recommend ? '; recommends "' + a.recommend + '"' : ''}). Answer it if it is theirs to do, or promote it.`;
       if (a.to === 'lead') tell(lead, 'triage', text);
       else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + ' You may also decide it under a grant.');
       else {
@@ -51,7 +58,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     case 'promote':
       if (e.to === 'foreman') {
         const what = t.approval ? t.approval.what : '';
-        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}". Answer it, decide it under a grant, or promote it to the human.`);
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). Answer it, decide it under a grant, or promote it to the human.`);
       }
       break;
     case 'answer':
@@ -61,7 +68,12 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       const what = before && before.approval ? before.approval.what : '';
       const note = e.note ? ` Note: "${e.note}"` : '';
       const who = e.under ? `${e.by} decided under grant ${e.under}` : `${e.by} decided`;
-      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : ''}`);
+      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : ' Your lease is fresh; carry on.'}`);
+      // when he steps in on an ask that had not reached him, whoever held it is told it is off their list
+      if (e.role === 'human' && before && (before.state === 'needs_lead' || before.state === 'needs_foreman')) {
+        const off = `${label(t)}: ${e.by} stepped in and decided "${what}": "${e.choice}". It is off your list.`;
+        if (before.state === 'needs_lead') tell(lead, 'stepped_in', off); else for (const f of foremen) tell(f, 'stepped_in', off);
+      }
       break;
     }
     case 'overturn': {
@@ -89,6 +101,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       if (!e.pass) {
         tell(t.worker, 'check_failed', `${label(t)}: its check failed${e.evidence ? ': ' + e.evidence.slice(0, 400) : '.'} It is yours again.`);
       } else {
+        tell(t.worker, 'passed', `${label(t)} passed its check (${e.how === 'forge' ? 'the forge' : e.by}). It is closed.`);
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
             const text = `${label(o)} can start: ${t.id} is done and checked.`;

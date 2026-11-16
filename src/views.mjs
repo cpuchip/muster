@@ -1,7 +1,14 @@
-/* views.mjs: the pages the human reads, rendered on the server. Exceptions first, on a phone.
+/* views.mjs: the pages the human reads, rendered on the server, for a phone.
+ *
+ * The seats are the board's first users and never see these pages; this is the human's way in. Its first screen is
+ * the short list: what waits on him, each card whole and linked to its full context (the ticket, its project, the
+ * seat, and whatever the ticket links). From there every element is a link to its own page, and every page lets him
+ * act on what it shows, as he would walk up to any seat.
+ *
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = (s) => encodeURIComponent(String(s ?? ''));
 
 export function ago(at, now) {
   if (!at) return 'never';
@@ -13,110 +20,214 @@ export function ago(at, now) {
   if (h < 36) return h + ' h ago';
   return Math.round(h / 24) + ' days ago';
 }
+const span = (ms) => { const m = Math.max(1, Math.round(ms / 60000)); return m < 90 ? m + ' min' : Math.round(m / 60) + ' h'; };
+const when = (at, now) => (at ? ago(at, now) : 'never');
 
 const CSS = `
-:root{--bg:#f3f5f4;--surface:#fff;--ink:#17201d;--muted:#5d6b66;--line:#dbe2df;--accent:#1f6f5b;--accent-ink:#fff;--soft:#e4f1ec;
---wait:#8a5a0c;--wait-bg:#f9efd9;--bad:#a1302a;--bad-bg:#f8e2df;--ok:#256b45;--ok-bg:#e1f1e7;
+:root{--bg:#f3f5f4;--surface:#fff;--ink:#17201d;--muted:#5d6b66;--line:#dbe2df;--accent:#1f6f5b;--accent-ink:#fff;--accent-soft:#e4f1ec;
+--wait:#8a5a0c;--wait-bg:#f9efd9;--hold:#5a4a8a;--hold-bg:#ece8f6;--bad:#a1302a;--bad-bg:#f8e2df;--ok:#256b45;--ok-bg:#e1f1e7;
 --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--bg:#101513;--surface:#18201d;--ink:#e3eae7;--muted:#98a8a1;--line:#2a3531;--accent:#74c7a9;--accent-ink:#0d1a15;--soft:#1c3129;
---wait:#e6bf73;--wait-bg:#3a2e17;--bad:#f0a29b;--bad-bg:#3d1f1c;--ok:#86d3a3;--ok-bg:#1b3225;color-scheme:dark}}
+@media (prefers-color-scheme:dark){:root{--bg:#101513;--surface:#18201d;--ink:#e3eae7;--muted:#98a8a1;--line:#2a3531;--accent:#74c7a9;--accent-ink:#0d1a15;--accent-soft:#1c3129;
+--wait:#e6bf73;--wait-bg:#3a2e17;--hold:#c3b5ee;--hold-bg:#29233d;--bad:#f0a29b;--bad-bg:#3d1f1c;--ok:#86d3a3;--ok-bg:#1b3225;color-scheme:dark}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--sans);padding:0 max(16px,env(safe-area-inset-right,0px)) 56px max(16px,env(safe-area-inset-left,0px))}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.5 var(--sans);padding:0 max(16px,env(safe-area-inset-right,0px)) 64px max(16px,env(safe-area-inset-left,0px))}
 main,header.top{max-width:720px;margin:0 auto}
-header.top{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:18px 0 10px}
-header.top .name{font-weight:700;font-size:1.15rem;letter-spacing:.01em;color:var(--ink);text-decoration:none}
-nav{display:flex;flex-wrap:wrap;gap:4px 14px}
-nav a{color:var(--muted);text-decoration:none;padding:4px 0;border-bottom:2px solid transparent}
-nav a.on{color:var(--ink);border-color:var(--accent)}
-main{display:flex;flex-direction:column;gap:26px}
-h1{font-size:1.5rem;margin:6px 0 0;text-wrap:balance}
-h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0 0 8px;font-weight:600}
-h3{font-size:1.08rem;margin:2px 0 6px;text-wrap:balance}
-p{margin:0 0 8px}
-a{color:var(--accent)}
+header.top{padding:16px 0 8px}
+header.top .name{font-weight:600;font-size:20px;color:var(--ink);text-decoration:none}
+nav{display:flex;flex-wrap:wrap;gap:0 16px;border-bottom:1px solid var(--line)}
+nav a{color:var(--muted);text-decoration:none;min-height:44px;display:inline-flex;align-items:center;border-bottom:2px solid transparent;font-size:14px}
+nav a.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+main{display:flex;flex-direction:column;gap:32px;padding-top:16px}
+h1{font-size:25px;font-weight:600;line-height:1.2;margin:0;text-wrap:balance}
+h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 8px}
+h3{font-size:20px;font-weight:600;line-height:1.25;margin:0;text-wrap:balance;overflow-wrap:anywhere}
+p{margin:0}
+a{color:var(--accent);display:inline-flex;align-items:center;min-height:44px}
 .muted{color:var(--muted)}
-.small{font-size:.86rem}
-.mono{font-family:var(--mono);font-size:.84em}
-.stack{display:flex;flex-direction:column;gap:10px}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;min-width:0}
-.ask{border-color:var(--wait)}
-.meta{font-size:.84rem;color:var(--muted);display:flex;flex-wrap:wrap;gap:2px 10px;align-items:center}
-.opts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}
-button{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:9px 14px;min-height:44px;cursor:pointer}
-button.rec{border-color:var(--accent)}
-button.sel{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
-button.go{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
-button.quiet{min-height:36px;padding:5px 10px;color:var(--muted)}
-button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-textarea,input[type=text]{font:inherit;width:100%;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);padding:8px 10px;margin-top:10px}
-textarea{min-height:64px;resize:vertical}
-.confirm{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.err{color:var(--bad);font-size:.9rem;margin-top:8px}
-ul.rows{list-style:none;margin:0;padding:0;background:var(--surface);border:1px solid var(--line);border-radius:10px}
-ul.rows li{padding:10px 14px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:2px 12px;align-items:baseline;min-width:0}
+.small{font-size:14px}
+.mono{font-family:var(--mono);font-size:.9em}
+.stack{display:flex;flex-direction:column;gap:12px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0;display:flex;flex-direction:column;gap:12px}
+.card.yours{border-left:4px solid var(--wait)}
+.meta{font-size:14px;color:var(--muted);display:flex;flex-wrap:wrap;gap:0 12px;align-items:center}
+.meta a,.chips a,.chips summary,a.tap{display:inline-flex;align-items:center;min-height:44px}
+.against,.skipped{background:var(--wait-bg);border-radius:8px;padding:12px;overflow-wrap:anywhere}
+.lab{display:block;font-size:13px;font-weight:600;color:var(--wait);letter-spacing:.02em}
+.opts{display:flex;flex-direction:column;gap:8px}
+button{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:10px 16px;min-height:48px;cursor:pointer;text-align:left}
+.opts button{width:100%;overflow-wrap:anywhere}
+button.rec{border-color:var(--accent);background:var(--accent-soft)}
+button .tag{display:block;font-size:13px;font-weight:600;color:var(--accent);letter-spacing:.06em}
+button.go{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600;text-align:center}
+button.quiet{color:var(--muted);min-height:44px}
+button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.6}
+textarea,input[type=text],select{font:inherit;width:100%;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);padding:10px 12px;min-height:44px}
+textarea{resize:vertical;min-height:48px}
+label{font-size:14px;color:var(--muted);display:block;margin-bottom:4px}
+form.card label{margin-top:4px}
+.confirm{display:flex;flex-direction:column;gap:8px}
+.sending{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;background:var(--accent-soft);border-radius:8px;padding:8px 12px}
+.err{color:var(--bad);font-size:14px}
+.chips{display:flex;flex-wrap:wrap;gap:0 16px;font-size:14px;align-items:flex-start}
+.chips details{min-width:0}.chips details a{display:flex;overflow-wrap:anywhere}
+.chips .when{display:inline-block;overflow-wrap:anywhere}
+dd a.tap{display:flex}
+summary{cursor:pointer;color:var(--accent)}
+ul.rows{list-style:none;margin:0;padding:0;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+ul.rows li{padding:4px 16px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:0 12px;align-items:center;min-width:0;min-height:48px}
 ul.rows li:first-child{border-top:0}
 ul.rows .t{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}
-.pill{font-size:.76rem;font-family:var(--mono);padding:1px 8px;border-radius:999px;background:var(--soft);color:var(--accent);white-space:nowrap}
-.pill.wait{background:var(--wait-bg);color:var(--wait)}.pill.bad{background:var(--bad-bg);color:var(--bad)}.pill.ok{background:var(--ok-bg);color:var(--ok)}
-.calm{background:var(--ok-bg);color:var(--ok);border-radius:10px;padding:12px 16px}
-.warn{background:var(--bad-bg);color:var(--bad);border-radius:10px;padding:12px 16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.proj b{display:block;overflow-wrap:anywhere}
-.proj .n{font-variant-numeric:tabular-nums;color:var(--muted);font-size:.9rem}
+ul.rows .t a{display:inline-flex;min-height:44px;align-items:center}
+ul.rows .sub{flex-basis:100%;font-size:14px;color:var(--muted);padding-bottom:8px;overflow-wrap:anywhere}
+.pill{font-size:13px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--bg);color:var(--muted);border:1px solid var(--line);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.pill.wait{background:var(--wait-bg);color:var(--wait);border-color:transparent}.pill.hold{background:var(--hold-bg);color:var(--hold);border-color:transparent}
+.pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
+.calm{background:var(--ok-bg);color:var(--ok);border-radius:12px;padding:12px 16px}
+.warn{background:var(--bad-bg);color:var(--bad);border-radius:12px;padding:12px 16px}
+.strip{background:var(--ok-bg);border-radius:12px;padding:8px 16px;overflow-wrap:anywhere}
+.strip a{display:inline-flex;min-height:44px;align-items:center}
+.tally{display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:14px;color:var(--muted)}
+.tally i{width:11px;height:11px;border-radius:3px;border:1px solid var(--muted);display:inline-block}.tally i.d{background:var(--ok);border-color:var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.proj{text-decoration:none;color:inherit;gap:4px;display:flex;align-items:stretch}.proj b{overflow-wrap:anywhere}.proj span{font-size:14px;color:var(--muted)}
 dl.kv{display:grid;grid-template-columns:minmax(0,7rem) minmax(0,1fr);gap:4px 12px;margin:0}
-dl.kv dt{color:var(--muted)}dl.kv dd{margin:0;overflow-wrap:anywhere}
+dl.kv dt{color:var(--muted);font-size:14px;padding-top:2px}dl.kv dd{margin:0;overflow-wrap:anywhere}
 ol.log{list-style:none;margin:0;padding:0}
 ol.log li{padding:8px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 ol.log li:first-child{border-top:0}
+details.more>summary{min-height:44px;display:flex;align-items:center}
 `;
 
 const JS = `
-async function post(path, body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+async function post(path, body, keep){const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));return j}
+function say(card,msg){const e=card.querySelector('.err');if(e){e.textContent=msg;e.hidden=!msg}}
+function pick(card,b){const kind=card.dataset.kind,note=(card.querySelector('textarea')||{}).value||'';say(card,'');
+if(kind==='check'&&b.dataset.pick==='fail'&&!note.trim()){say(card,'Say what is not right, so the seat knows what to fix.');return}
+const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pick,note:note}:{pass:b.dataset.pick==='pass',evidence:note};
+const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
+opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'" in '+n+' s.'};tick();
+card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
+try{await post(card.dataset.path,body,keep);location.reload()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
+function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
+addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
-if(b.dataset.pick!==undefined&&card){card.querySelectorAll('[data-pick]').forEach(x=>x.classList.toggle('sel',x===b));
-const c=card.querySelector('.confirm');c.hidden=false;c.querySelector('.go').textContent=(card.dataset.verb||'Decide')+': '+b.dataset.label;card.dataset.choice=b.dataset.pick;return}
-if(b.classList.contains('go')&&card){const err=card.querySelector('.err');err.hidden=true;b.disabled=true;
-const note=(card.querySelector('textarea')||{}).value||'';let body;
-if(card.dataset.kind==='approval')body={approval:card.dataset.approval,choice:card.dataset.choice,note};
-else if(card.dataset.kind==='check')body={pass:card.dataset.choice==='pass',evidence:note};
-else if(card.dataset.kind==='overturn')body={approval:card.dataset.approval,note};
-else if(card.dataset.kind==='reopen')body={note};
-else body={};
-try{await post(card.dataset.path,body);location.reload()}catch(e){err.textContent=e.message;err.hidden=false;b.disabled=false}return}
+if(b.dataset.pick!==undefined&&card){pick(card,b);return}
+if(b.dataset.undo!==undefined&&card){undo(card);return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
-if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));location.reload()}catch(e){alertLine(b,e.message);b.disabled=false}}});
-function alertLine(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
+if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
+const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
+try{await post(card.dataset.path,body);location.reload()}catch(e){say(card,e.message);b.disabled=false}return}
+if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));location.reload()}catch(e){line(b,e.message);b.disabled=false}}});
+function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.querySelectorAll('form[data-post]').forEach((f)=>f.addEventListener('submit',async(ev)=>{ev.preventDefault();const b={};
-new FormData(f).forEach((v,k)=>{b[k]=v===''?null:v});
-try{await post(f.dataset.post,b);location.reload()}catch(e){alertLine(f.querySelector('button'),e.message)}}));
+new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
+if(f.dataset.check){if(b.check==='later')delete b.check;else b.check={kind:b.check}}
+const btn=f.querySelector('button');btn.disabled=true;
+try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}}));
 `;
 
 function layout(title, active, body, who) {
-  const nav = [['/', 'Waiting'], ['/tickets', 'Tickets'], ['/crew', 'Crew'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${CSS}</style></head><body>
-<header class="top"><a class="name" href="/">muster</a>${who ? `<nav>${nav}</nav>` : ''}</header>
+<header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
 <main>${body}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
 
-const pillFor = (t) => {
-  if (t.stale) return '<span class="pill bad">stale</span>';
-  const cls = { needs_human: 'wait', needs_foreman: 'wait', needs_lead: 'wait', blocked: 'wait', failed: 'bad', canceled: 'bad', checked_done: 'ok' }[t.state] || '';
-  const words = { needs_human: 'waits on you', needs_foreman: 'with the foreman', needs_lead: 'with its lead', blocked: t.hold && t.hold.kind !== 'worker' ? 'held' : 'blocked', claimed_done: 'done, unchecked', checked_done: 'done, ' + checkedBy(t) }[t.state] || t.state.replace('_', ' ');
-  return `<span class="pill ${cls}">${esc(words)}</span>`;
-};
+/* every project, seat and ticket is a link to its own page */
+const pLink = (name) => (name ? `<a href="/p/${enc(name)}">${esc(name)}</a>` : '<span>no project</span>');
+const sLink = (name) => (name ? `<a href="/s/${enc(name)}">${esc(name)}</a>` : '');
+const tLink = (id, text) => `<a href="/t/${esc(id)}">${text === undefined ? esc(id) : text}</a>`;
+
 /* who stood behind a closed ticket: the forge (a commit or a CI run the board read), a peer, or the human */
-const checkedBy = (t) => ({ forge: t.closedSelf ? 'checked by the forge, on a check its worker chose' : 'checked by the forge', peer: 'checked by a peer', human: 'checked by you' }[t.closedHow] || 'checked');
+const checkedBy = (t) => ({ forge: t.closedSelf ? 'checked by the forge, on a check its worker chose' : 'checked by the forge',
+  peer: 'checked by ' + (t.lastCheck ? t.lastCheck.by : 'a peer'), human: 'checked by you' }[t.closedHow] || 'checked');
 const holdWords = (t) => (!t.hold ? '' : t.hold.kind === 'expired' ? 'an ask expired with no decision' : t.hold.kind === 'overturn' ? 'you overturned a decision; it waits for you'
   : t.hold.kind === 'worker' ? 'blocked by its worker' : 'held by ' + t.hold.by);
-const when = (at, now) => (at ? ago(at, now) : 'never');
-const row = (t, now, extra = '') => `<li><span class="t"><a href="/t/${esc(t.id)}">${esc(t.id)}</a> ${esc(t.title)}</span>
-<span class="small muted">${esc(t.project || '')}${t.worker ? ' · ' + esc(t.worker) : ''} · ${ago(t.updated, now)}</span>${pillFor(t)}${extra}</li>`;
+
+/* a pill is color plus words, and the words name the person */
+function pillFor(t, now) {
+  if (t.stale) return `<span class="pill bad">stale${t.lease && t.lease.expires ? ' ' + span(now - t.lease.expires) : ''}</span>`;
+  const a = t.approval;
+  switch (t.state) {
+    case 'needs_human': return '<span class="pill wait">yours</span>';
+    case 'needs_lead': return `<span class="pill">with ${esc(t.lead || 'its lead')}</span>`;
+    case 'needs_foreman': return '<span class="pill">with the foreman</span>';
+    case 'blocked': return t.hold && t.hold.kind !== 'worker' ? `<span class="pill hold">${esc(holdWords(t))}</span>` : '<span class="pill">blocked by its worker</span>';
+    case 'claimed_done': return t.check && t.check.kind === 'human' ? '<span class="pill wait">done, yours to check</span>'
+      : `<span class="pill">done, waits on ${esc(t.check && t.check.kind === 'review' ? (t.reviewer || 'a reviewer') : 'the forge')}</span>`;
+    case 'checked_done': return `<span class="pill ok">done · ${esc(checkedBy(t))}</span>`;
+    case 'failed': return '<span class="pill bad">failed</span>';
+    case 'canceled': return '<span class="pill bad">canceled</span>';
+    case 'claimed': return `<span class="pill">with ${esc(t.worker || 'a seat')}</span>`;
+    default: return `<span class="pill">${esc(a ? 'asked' : 'queued' + (t.worker ? ' for ' + t.worker : ''))}</span>`;
+  }
+}
+
+const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id)} ${esc(t.title)}</span>
+<span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
 const section = (title, inner) => (inner ? `<section><h2>${esc(title)}</h2>${inner}</section>` : '');
-const rows = (list, now) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now)).join('')}</ul>` : '');
+const rows = (list, now, sub) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now, sub ? sub(t) : '')).join('')}</ul>` : '');
+
+/* what "done" means for a ticket, with a link to the commit when the forge is the judge */
+function checkWords(t) {
+  const c = t.check;
+  if (!c) return 'no check set yet';
+  const commit = (c.kind === 'commit' || c.kind === 'ci') ? `<a href="https://github.com/${esc(c.repo)}/commit/${esc(c.commit)}" rel="noreferrer noopener">${esc(c.commit.slice(0, 9))}</a>` : '';
+  if (c.kind === 'commit') return `commit ${commit} is on ${esc(c.branch)} of ${esc(c.repo)}`;
+  if (c.kind === 'ci') return `"${esc(c.workflow)}" passes on ${commit} in ${esc(c.repo)}`;
+  if (c.kind === 'review') return t.reviewer ? `${sLink(t.reviewer)} reviews it` : 'a review, by a reviewer not yet named';
+  return 'you say so';
+}
+
+/* the context row: the ticket's history, what it links, and what done means. Real links, with or without script. */
+function context(t) {
+  const links = (t.links || []).map((l) => `<a href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('');
+  return `<div class="chips">${tLink(t.id, `Ticket ${esc(t.id)}${t.eventCount ? ': ' + t.eventCount + ' events' : ''}`)}
+${links ? `<details><summary>${t.links.length} link${t.links.length === 1 ? '' : 's'}</summary>${links}</details>` : ''}
+<span class="when muted">Done when: ${checkWords(t)}</span></div>`;
+}
+
+const where = (t, a, now) => `<div class="meta">${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
+
+/* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
+function askCard(t, now) {
+  const a = t.approval;
+  const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
+  const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
+  const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
+  const why = a.why && a.why.length > 300 ? `<p>${esc(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${esc(a.why.slice(300))}</p></details>` : a.why ? `<p>${esc(a.why)}</p>` : '';
+  return `<article class="card yours" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
+${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
+<h3>${esc(a.what)}</h3>${why}
+${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</div>` : ''}
+<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea></div>
+${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
+}
+
+/* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
+function checkCard(t, now) {
+  const d = t.doneNote;
+  return `<article class="card yours" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
+${where(t, null, now)}<h3>${esc(t.title)}</h3>
+${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : '<p class="small muted">The worker gave no evidence. This ticket is done when you say it is.</p>'}
+${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${esc(d.skipped)}</div>` : ''}
+<div class="opts"><button type="button" data-pick="pass" data-label="It is done">It is done</button><button type="button" data-pick="fail" data-label="Send it back">Send it back</button>
+<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed to send it back)"></textarea></div>
+${sendBar}${context(t)}</article>`;
+}
+
+/* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words. */
+const sayBox = (t) => `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The foreman')} is told within a few minutes.">
+<label for="say-${esc(t.id)}">Say to ${esc(t.worker || t.lead || 'the foreman')} about ${esc(t.id)} (this decides nothing)</label>
+<textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="4000"></textarea>
+<button type="submit" class="go">Send to ${esc(t.worker || t.lead || 'the foreman')}</button><p class="done small" hidden role="status"></p></form>`;
 
 /* the page a sign-in link opens: one button. The code is spent only when the button is pressed. */
 export function signinConfirm(code) {
@@ -131,54 +242,87 @@ export function signedOut(message = '') {
 
 export function home(x, who) {
   const now = x.at;
-  const asks = x.waiting.map((t) => {
-    if (t.state === 'needs_human' && t.approval) {
-      const a = t.approval;
-      const opts = a.options.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${esc(o)}${a.recommend === o ? ' <span class="small">(recommended)</span>' : ''}</button>`).join('');
-      return `<article class="card ask" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
-<div class="meta"><span>${esc(t.project || 'no project')}</span><a href="/t/${esc(t.id)}">${esc(t.id)}</a><span>asked ${ago(a.askedAt, now)} by ${esc(a.by)}</span></div>
-<h3>${esc(a.what)}</h3>${a.why ? `<p>${esc(a.why)}</p>` : ''}
-${a.against ? `<p><span class="small muted">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</p>` : ''}
-${a.auto ? `<p class="small muted">The foreman did not triage this in time, so it came to you as the seat wrote it${a.recommend ? '' : ', with no recommendation'}.</p>` : (a.promotedBy ? `<p class="small muted">Brought to you by ${esc(a.promotedBy)}.</p>` : '')}
-<p class="small muted">On: ${esc(t.title)}</p>
-<div class="opts">${opts}</div><div class="confirm" hidden><textarea aria-label="A note for the seat" placeholder="A note for the seat (optional)"></textarea><button type="button" class="go">Decide</button></div><p class="err" hidden></p></article>`;
-    }
-    return `<article class="card ask" data-card data-kind="check" data-verb="Record" data-path="/api/tickets/${esc(t.id)}/check-result">
-<div class="meta"><span>${esc(t.project || 'no project')}</span><a href="/t/${esc(t.id)}">${esc(t.id)}</a><span>done ${ago(t.updated, now)}${t.worker ? ' by ' + esc(t.worker) : ''}</span></div>
-<h3>${esc(t.title)}</h3><p class="small muted">This ticket is done when you say it is.</p>
-<div class="opts"><button type="button" data-pick="pass" data-label="It is done" class="rec">It is done</button><button type="button" data-pick="fail" data-label="Send it back">Send it back</button></div>
-<div class="confirm" hidden><textarea aria-label="A note for the seat" placeholder="A note for the seat (optional)"></textarea><button type="button" class="go">Record</button></div><p class="err" hidden></p></article>`;
-  }).join('');
-  const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block">
-<div class="meta"><span>${esc(c.ticket.project || 'no project')}</span><a href="/t/${esc(c.ticket.id)}">${esc(c.ticket.id)}</a><span>${esc(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
+  const n = x.waitingTotal;
+  const cards = x.waiting.map((t) => (t.state === 'needs_human' && t.approval ? askCard(t, now) : checkCard(t, now))).join('');
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.note ? ` · note "${esc(d.note)}"` : ''} · ${d.ticket.worker ? esc(d.ticket.worker) + ' is told within a few minutes' : 'no seat holds it'} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
+  const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
+<div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
-<div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat and the foreman are told)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden></p>`}</li>`).join('');
+<div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the foreman are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
   const trouble = x.stale.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
-  const n = x.waitingTotal;
   const rv = x.reviews;
-  const body = `<h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>
-${asks ? `<section class="stack">${asks}${x.waitingBehind ? `<p class="small muted">${x.waitingBehind} more behind ${x.waiting.length === 1 ? 'this one' : 'these'}. They show as you decide.</p>` : ''}</section>` : (trouble ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
-${x.withForeman + x.withLead ? `<p class="small muted">${x.withForeman + x.withLead === 1 ? '1 ask is' : (x.withForeman + x.withLead) + ' asks are'} with a lead or the foreman, not yet yours.</p>` : ''}
-<p class="small ${x.pulse.quiet ? 'err' : 'muted'}">Last write by a seat: ${when(x.pulse.lastSeatWrite, now)}. Your last decision here: ${when(x.pulse.lastHumanAct, now)}.${x.pulse.quiet ? ' No seat has written in three days: the board is not being used.' : ''}</p>
+  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
+${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
+${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
+${section('With a lead or the foreman, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
-${section('Blocked', x.blocked.length ? `<ul class="rows">${x.blocked.map((t) => row(t, now, `<span class="small muted" style="flex-basis:100%">${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</span>`)).join('')}</ul>` : '')}
-${section('Cannot start: waits on a ticket that was canceled or failed', x.deadBlocked.length ? `<ul class="rows">${x.deadBlocked.map((t) => row(t, now, `<span class="small muted" style="flex-basis:100%">waits on ${t.deadBlockers.map(esc).join(', ')}</span>`)).join('')}</ul>` : '')}
+${section('Held or blocked', rows(x.blocked, now, (t) => `${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}`))}
+${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}
 ${section('Failed this week', rows(x.failed, now))}
-${section('Calls the foreman made for you (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
+${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
+<section class="stack"><h2>The board</h2>
+<p class="small ${x.pulse.quiet ? 'err' : 'muted'}">Last write by a seat: ${when(x.pulse.lastSeatWrite, now)}. Your last decision here: ${when(x.pulse.lastHumanAct, now)}.${x.pulse.quiet ? ' No seat has written in three days: the board is not being used.' : ''}</p>
 ${rv.passed + rv.failed ? `<p class="small muted">Peer reviews this week: ${rv.passed} passed, ${rv.failed} sent back.${rv.failed === 0 && rv.passed >= 5 ? ' Not one was sent back. When everyone agrees, look at one yourself.' : ''}</p>` : ''}
 ${rv.selfChecked ? `<p class="small muted">${rv.selfChecked} closed this week on a forge check its own worker chose. That proves a push, not more.</p>` : ''}
-${section('Projects', x.projects.length ? `<div class="grid">${x.projects.map((p) => `<a class="card proj" style="text-decoration:none;color:inherit" href="/tickets?project=${encodeURIComponent(p.name)}"><b>${esc(p.name || 'no project')}</b><span class="n">${p.lead ? 'lead ' + esc(p.lead) + ' · ' : ''}${p.open} open${p.waiting ? ' · ' + p.waiting + ' on you' : ''} · ${p.done} done</span></a>`).join('')}</div>` : '<p class="muted">No tickets yet.</p>')}
-${x.backup.configured && !x.backup.problems.length ? `<p class="small muted">Last backup ${ago(x.backup.last?.at, now)}; last restore drill ${ago(x.backup.restore?.at, now)}.</p>` : ''}`;
+${x.backup.configured && !x.backup.problems.length ? `<p class="small muted">Last backup ${ago(x.backup.last?.at, now)}; last restore drill ${ago(x.backup.restore?.at, now)}.</p>` : ''}</section>
+${section('Projects', projectGrid(x.projects))}`;
   return layout('muster', '/', body, who);
+}
+
+const projectGrid = (list) => (list.length ? `<div class="grid">${list.map((p) => `<a class="card proj" href="/p/${enc(p.name)}"><b>${esc(p.name)}</b>
+<span>${p.lead ? 'lead ' + esc(p.lead) : 'no lead'}</span><span>${p.open} open${p.waiting ? ' · ' + p.waiting + ' yours' : ''} · ${p.done} done</span></a>`).join('')}</div>` : '<p class="muted">No projects yet. Make one on the Setup page.</p>');
+
+export function projects(x, who) {
+  return layout('Projects', '/p', `<h1>Projects</h1>${projectGrid(x.projects)}`, who);
+}
+
+const openForm = (project, worker) => `<form class="card" data-post="/api/tickets" data-check="1"><input type="hidden" name="project" value="${esc(project)}">
+<label for="o-title">Open a ticket${worker ? ' for ' + esc(worker) : ' in ' + esc(project)}</label><input id="o-title" type="text" name="title" required maxlength="200" placeholder="What is to be done">
+${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<label for="o-worker">For (a seat\'s name; empty for anyone)</label><input id="o-worker" type="text" name="worker" maxlength="64">'}
+<label for="o-why">Why (optional)</label><textarea id="o-why" name="why" rows="2" maxlength="2000"></textarea>
+<label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say so</option><option value="later">its lead or the foreman sets a check</option></select>
+<button type="submit" class="go">Open it</button></form>`;
+
+export function project(v, who) {
+  const now = v.at;
+  const isOpen = (t) => !['checked_done', 'failed', 'canceled'].includes(t.state);
+  const yours = v.tickets.filter((t) => t.state === 'needs_human' || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'));
+  const asks = v.tickets.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman');
+  const open = v.tickets.filter((t) => isOpen(t) && !yours.includes(t) && !asks.includes(t));
+  const closed = v.tickets.filter((t) => !isOpen(t)).slice(0, 10);
+  const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span>Lead: ${v.lead ? sLink(v.lead) : 'none; asks go to the foreman'}</span></p></div>
+${section('Yours', rows(yours, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
+${section('Asks with its lead or the foreman', rows(asks, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)}`))}
+${section('Open', rows(open, now, (t) => (t.state === 'blocked' ? esc(holdWords(t)) + (t.blocked ? ': ' + esc(t.blocked) : '') : '')) || '<p class="muted">Nothing open.</p>')}
+${section('Closed (latest 10)', rows(closed, now))}
+<section class="stack"><h2>Act on this project</h2>${openForm(v.name, '')}
+<form class="card" data-post="/api/projects"><input type="hidden" name="name" value="${esc(v.name)}"><label for="p-lead">Lead (a seat's name; empty for none)</label>
+<input id="p-lead" type="text" name="lead" maxlength="64" value="${esc(v.lead || '')}"><button type="submit" class="go">Set the lead</button></form></section>`;
+  return layout(v.name, '/p', body, who);
+}
+
+export function seat(v, who) {
+  const now = v.at;
+  const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span class="pill ${v.live ? 'ok' : ''}">${v.live ? 'live' : 'quiet'}</span>
+<span>${[v.vendor, v.box].filter(Boolean).map(esc).join(' on ')}</span><span>seen ${ago(v.lastSeen, now)}</span><span>woken ${v.wakes} time${v.wakes === 1 ? '' : 's'} this week</span>
+${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p></div>
+${section('What it holds', rows(v.holds, now, (t) => (t.approval ? `asks: ${esc(t.approval.what)}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
+${section('Reviews it owes', rows(v.reviews, now))}
+${section('Closed lately', rows(v.closed, now))}
+<p class="small muted">To say something to ${esc(v.name)}, open one of its tickets: what you say there reaches it in your words.</p>
+<section class="stack"><h2>Give it work</h2>${v.leads.length ? openForm(v.leads[0], v.name) : `<p class="small muted">Open a ticket for ${esc(v.name)} from a project's page.</p>`}</section>`;
+  return layout(v.name, '/crew', body, who);
 }
 
 export function tickets(list, now, filter, who) {
   const open = list.filter((t) => !['checked_done', 'failed', 'canceled'].includes(t.state));
   const closed = list.filter((t) => ['checked_done', 'failed', 'canceled'].includes(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 50);
-  const body = `<h1>${filter ? esc(filter) : 'All tickets'}</h1>${filter ? '<p><a href="/tickets">All projects</a></p>' : ''}
+  const body = `<h1>${filter ? esc(filter) : 'All tickets'}</h1>${filter ? '<p><a class="tap" href="/tickets">All projects</a></p>' : ''}
 ${section('Open', rows(open.sort((a, b) => b.updated - a.updated), now) || '<p class="muted">Nothing open.</p>')}
 ${section('Closed (latest 50)', rows(closed, now))}`;
   return layout('Tickets', '/tickets', body, who);
@@ -186,33 +330,31 @@ ${section('Closed (latest 50)', rows(closed, now))}`;
 
 export function crew(x, who) {
   const now = x.at;
-  const body = `<h1>Crew</h1><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${esc(s.name)}</b>
-<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span><span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(esc).join(', ')}</span>` : ''}</div>
-${s.open.length ? `<ul class="rows" style="margin-top:8px;border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted" style="margin:6px 0 0">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
+  const body = `<h1>Crew</h1><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>
+<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span><span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>
+${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
 }
 
 export function grants(list, now, who, projects = []) {
-  const body = `<h1>Grants</h1><p class="muted">A grant lets the foreman decide one kind of approval for you. Every call it makes shows on the first page for a week, and you can overturn it.</p>
+  const body = `<h1>Setup</h1><section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the foreman decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
 <ul class="rows">${list.map((g) => `<li><span class="t"><b>${esc(g.kind)}</b> <span class="muted">${esc(g.scope)}</span></span><span class="small muted">${esc(g.id)} · ${ago(g.at, now)}</span>
-${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class="quiet" data-post="/api/grants/${esc(g.id)}/end">End it</button>`}</li>`).join('') || '<li class="muted">No grants. The foreman decides nothing.</li>'}</ul>
-<section><h2>New grant</h2><form data-post="/api/grants" class="card"><label class="small muted" for="g-kind">Kind (a short name seats put on their asks)</label><input id="g-kind" type="text" name="kind" required maxlength="40">
-<label class="small muted" for="g-scope" style="display:block;margin-top:10px">Scope, in your words</label><input id="g-scope" type="text" name="scope" required maxlength="300">
-<div class="confirm"><button type="submit" class="go">Create grant</button></div></form></section>
-<section><h2>Projects</h2><p class="muted">Every ticket belongs to a project. A project's lead hears its seats' asks first and assigns and reviews its work.</p>
-<ul class="rows">${projects.map((p) => `<li><span class="t"><b>${esc(p.name)}</b></span><span class="small muted">${p.lead ? 'lead ' + esc(p.lead) : 'no lead: asks go to the foreman'}</span></li>`).join('') || '<li class="muted">No projects yet. Nothing can be opened until there is one.</li>'}</ul>
-<form data-post="/api/projects" class="card" style="margin-top:10px"><label class="small muted" for="p-name">Project name (new, or an existing one to change its lead)</label><input id="p-name" type="text" name="name" required maxlength="60">
-<label class="small muted" for="p-lead" style="display:block;margin-top:10px">Lead (a seat's name; leave empty for none)</label><input id="p-lead" type="text" name="lead" maxlength="64">
-<div class="confirm"><button type="submit" class="go">Save project</button></div></form></section>`;
-  return layout('Grants and projects', '/grants', body, who);
+${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class="quiet" data-post="/api/grants/${esc(g.id)}/end">End it</button>`}</li>`).join('') || '<li class="muted">No grants. The foreman decides nothing.</li>'}</ul></section>
+<section><h2>New grant</h2><form data-post="/api/grants" class="card"><label for="g-kind">Kind (a short name seats put on their asks)</label><input id="g-kind" type="text" name="kind" required maxlength="40">
+<label for="g-scope">Scope, in your words</label><input id="g-scope" type="text" name="scope" required maxlength="300">
+<button type="submit" class="go">Create grant</button></form></section>
+<section><h2>Projects</h2><p class="muted small" style="margin-bottom:8px">Every ticket belongs to a project. A project's lead hears its seats' asks first and assigns and reviews its work.</p>
+<ul class="rows">${projects.map((p) => `<li><span class="t"><a href="/p/${enc(p.name)}"><b>${esc(p.name)}</b></a></span><span class="small muted">${p.lead ? 'lead ' + esc(p.lead) : 'no lead: asks go to the foreman'}</span></li>`).join('') || '<li class="muted">No projects yet. Nothing can be opened until there is one.</li>'}</ul>
+<form data-post="/api/projects" class="card" style="margin-top:12px"><label for="p-name">Project name (new, or an existing one to change its lead)</label><input id="p-name" type="text" name="name" required maxlength="60">
+<label for="p-lead">Lead (a seat's name; leave empty for none)</label><input id="p-lead" type="text" name="lead" maxlength="64">
+<button type="submit" class="go">Save project</button></form></section>`;
+  return layout('Setup', '/grants', body, who);
 }
 
 export function ticket(t, events, now, who) {
-  const check = t.check ? (t.check.kind === 'commit' ? `commit ${t.check.commit} on ${t.check.branch} of ${t.check.repo}`
-    : t.check.kind === 'ci' ? `"${t.check.workflow}" passes on ${t.check.commit} in ${t.check.repo}`
-      : t.check.kind === 'review' ? `review by ${t.reviewer || 'a reviewer not yet assigned'}` : 'you say so') : 'none set yet';
   const line = (e) => {
-    const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it', note: e.text, link: `${e.label || 'link'}: ${e.url}`,
+    if (e.kind === 'link') return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${sLink(e.by)}</span><br>linked <a href="${esc(e.url)}" rel="noreferrer noopener">${esc(e.label || e.url)}</a></li>`;
+    const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it', note: e.text,
       set: 'changed ' + Object.keys(e.fields || {}).join(', '), reassign: `reassigned${e.from ? ' from ' + e.from : ''} to ${e.to}`,
       request_approval: `asked ${e.approval?.to === 'foreman' ? 'the foreman' : e.approval?.to === 'lead' ? 'its lead' : 'you'}: ${e.approval?.what}`,
       promote: e.auto ? `nobody triaged it in time; it went up to ${e.to === 'human' ? 'you' : 'the foreman'}` : e.to === 'human' ? `took the ask to you, recommending "${e.recommend}"` : 'passed the ask up to the foreman',
@@ -223,21 +365,36 @@ export function ticket(t, events, now, who) {
       check_result: `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
-    return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${esc(e.by)}</span><br>${esc(d)}</li>`;
+    return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}</span><br>${esc(d)}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
-  const body = `<p class="meta"><span>${esc(t.project || 'no project')}</span><span class="mono">${esc(t.id)}</span>${pillFor(t)}</p><h1>${esc(t.title)}</h1>
-${t.why ? `<p>${esc(t.why)}</p>` : ''}
-<section class="card"><dl class="kv"><dt>Owner</dt><dd>${esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${esc(t.lead || 'none')}</dd><dt>Worker</dt><dd>${esc(t.worker || 'unclaimed')}</dd><dt>Reviewer</dt><dd>${esc(t.reviewer || 'none')}</dd>
-<dt>Done when</dt><dd>${esc(check)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => `<a href="/t/${esc(id)}">${esc(id)}</a>`).join(', ')}</dd>` : ''}
+  const a = t.approval;
+  const mine = t.state === 'needs_human' && a;
+  const early = (t.state === 'needs_lead' || t.state === 'needs_foreman') && a;
+  const path = `/api/tickets/${esc(t.id)}`;
+  const act = (label, form) => `<details class="more"><summary>${label}</summary>${form}</details>`;
+  const more = closed ? '' : `<section class="stack"><h2>More you can do</h2>
+${t.state === 'claimed' ? act('Put it on hold', `<form class="card" data-post="${path}/block"><label for="a-hold">Why (the worker is told; only you can lift it)</label><input id="a-hold" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Hold it</button></form>`) : ''}
+${['queued', 'claimed', 'blocked'].includes(t.state) ? act('Give it to another seat', `<form class="card" data-post="${path}/reassign"><label for="a-to">To (a seat's name; both seats are told)</label><input id="a-to" type="text" name="to" required maxlength="64"><button type="submit" class="go">Reassign</button></form>`) : ''}
+${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take the check into your own hands', `<div class="card"><p class="small muted">It will be done when you say so, not when ${t.check.kind === 'review' ? esc(t.reviewer || 'a reviewer') + ' passes it' : 'the forge sees the commit'}.</p><button type="button" class="go" data-post="${path}/set" data-body='{"fields":{"check":{"kind":"human"}}}'>Make it mine to check</button></div>`) : ''}
+${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
+${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
+  const body = `<div class="stack"><p class="meta">${pLink(t.project)}<span class="mono">${esc(t.id)}</span>${pillFor(t, now)}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${esc(t.why)}</p>` : ''}</div>
+${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</section>` : ''}
+${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
+${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the foreman')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
+<section class="card"><dl class="kv"><dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>
+<dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${esc(t.lastCheck.evidence || '')}</dd>` : ''}
-${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
-${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}</dl></section>
-${t.state === 'blocked' ? `<section data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
-<div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden></p></section>` : ''}
-${closed ? `<section data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
-<div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat and the foreman are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden></p></section>` : ''}
+${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
+${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
+${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
+${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
+<div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}
+${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
+<div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the foreman are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
+${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${t.id} ${t.title}`, '', body, who);
 }

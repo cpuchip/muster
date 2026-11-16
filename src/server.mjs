@@ -122,6 +122,14 @@ export function makeServer(cfg = {}, deps = {}) {
     const x = app.exceptions();
     if (path === '/') return send(res, 200, views.home(x, actor));
     if (path === '/crew') return send(res, 200, views.crew(x, actor));
+    if (path === '/p') return send(res, 200, views.projects(x, actor));
+    if (path.startsWith('/p/') || path.startsWith('/s/')) {
+      let name = '';
+      try { name = decodeURIComponent(path.slice(3)); } catch { name = ''; }
+      const v = path.startsWith('/p/') ? app.projectView(name) : app.seatView(name);
+      if (!v) return send(res, 404, views.signedOut(path.startsWith('/p/') ? 'No such project.' : 'No such seat.'));
+      return send(res, 200, path.startsWith('/p/') ? views.project(v, actor) : views.seat(v, actor));
+    }
     if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
     if (path === '/tickets') {
       const project = url.searchParams.get('project');

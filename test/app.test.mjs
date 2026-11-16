@@ -169,6 +169,10 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   assert.deepEqual(ok(app.api(as('bob'), 'GET', '/api/me')).toReview.map((t) => t.id), ['T1']);
   const closed = ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'ran it: green' })).ticket;
   assert.equal(closed.state, 'checked_done'); assert.equal(closed.closedHow, 'peer');
+  assert.deepEqual(closed.doneNote, { evidence: 'commit abc', skipped: 'the slow suite', by: 'ann', at: closed.doneNote.at });
+  clock.t += 4 * MIN; await app.tick();
+  assert.match(sent.dm.at(-1).text, /"ship the thing" passed its check \(bob\)\. It is closed\./); // the worker hears the yes
+  assert.equal(sent.dm.at(-1).to, 'ann');
   const got = ok(app.api(as('ann'), 'GET', '/api/tickets/T1'));
   assert.deepEqual(got.events.map((e) => e.kind), ['open', 'claim', 'request_approval', 'promote', 'decide_approval', 'done', 'check_result']);
   const x = ok(app.api(H, 'GET', '/api/exceptions'));
@@ -197,6 +201,8 @@ test('a project\'s lead hears its crew first: it answers what is theirs to do an
   assert.equal(sent.ntfy.length, 0);
   assert.deepEqual(ok(app.api(as('bob'), 'GET', '/api/me')).toTriage.map((t) => t.id), ['T1']);
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).withLead, 1);
+  const flight = ok(app.api(H, 'GET', '/api/exceptions')).inFlight; // he can see what is on its way and who holds it
+  assert.deepEqual([flight[0].id, flight[0].holder, flight[0].climbsAt - flight[0].approval.stageAt], ['T1', 'bob', 60 * MIN]);
   refused(app.api(as('cat'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'sure' }), 403);
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours: it is inside the ticket' }));
   const ex = ok(app.api(H, 'GET', '/api/exceptions'));
@@ -320,8 +326,14 @@ test('his page shows three asks at a time, his projects first, with the rest cou
   assert.equal(sent.ntfy[0].headers.Click, 'http://board.example:8150');
   const ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.deepEqual(ex.waiting.map((t) => t.id), ['T3', 'T1', 'T5']);
+  assert.deepEqual(ex.afterThese.map((t) => t.id), ['T2', 'T4']); // the rest are listed by name, never a hidden pile
+  assert.equal(ex.waiting[0].eventCount, 3);
+  ok(app.api(H, 'POST', '/api/tickets/T3/decide', { approval: 'A3', choice: 'No', note: 'not this week' }));
+  const after = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.deepEqual(after.justDecided.map((d) => [d.ticket.id, d.choice, d.note]), [['T3', 'No', 'not this week']]); // his decision stays in sight
+  assert.deepEqual(after.waiting.map((t) => t.id), ['T1', 'T5', 'T2']);
   assert.equal(ex.waitingBehind, 2); assert.equal(ex.waitingTotal, 5);
-  assert.equal(ok(app.api(H, 'GET', '/api/approvals')).waiting.length, 5);
+  assert.equal(ok(app.api(H, 'GET', '/api/approvals')).waiting.length, 4); // one was just decided
 });
 
 test('pages: an ask decided before the gap passes is not paged again', async () => {
@@ -760,4 +772,54 @@ test('the state fingerprint covers projects and their leads', () => {
   const S = (lead) => ({ tickets: new Map(), grants: new Map(), projects: new Map([['alpha', { name: 'alpha', lead }]]) });
   assert.notEqual(stateHash(S('ann')), stateHash(S('bob')));
   assert.equal(stateHash(S('ann')), stateHash(S('ann')));
+});
+
+test('skip-level: what he says on a ticket reaches the seat in his words, and decides nothing', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'beta work', project: 'beta', worker: 'ann' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'nobody has it yet', project: 'beta' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'no lane lead here', project: 'alpha' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 4 * MIN; await app.tick();
+  const n = sent.dm.length;
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'a seat thinking aloud' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'a lead thinking aloud' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.equal(sent.dm.length, n); // seats' notes wake no one
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'which test did you skip?' }));
+  ok(app.api(H, 'POST', '/api/tickets/T2/note', { text: 'who should take this?' }));
+  ok(app.api(H, 'POST', '/api/tickets/T3/note', { text: 'is this still wanted?' }));
+  clock.t += 4 * MIN; await app.tick();
+  const said = (to) => sent.dm.filter((m) => m.to === to && /boss says, on the ticket/.test(m.text)).map((m) => m.text).join(' ');
+  assert.match(said('ann'), /T1 \(beta\) "beta work": boss says, on the ticket \(not a decision; nothing on it changed\): "which test did you skip\?"\. If he asked something, answer with a note on T1\./);
+  assert.match(said('bob'), /"who should take this\?"/); // no worker: its lead
+  assert.match(said('lead'), /"is this still wanted\?"/); // no worker and no lead: the foreman
+  assert.equal(app.S.tickets.get('T1').state, 'claimed');
+  // stepping in: he decides an ask that had not reached him, and whoever held it is told it is off their list
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'rename it?', options: ['Yes', 'No'] }));
+  assert.equal(app.S.tickets.get('T1').state, 'needs_lead');
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'No', note: 'leave the name' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.ok(sent.dm.some((m) => m.to === 'bob' && /boss stepped in and decided "rename it\?": "No"\. It is off your list\./.test(m.text)));
+  assert.ok(sent.dm.some((m) => m.to === 'ann' && /boss decided "rename it\?": "No"\. Note: "leave the name" Your lease is fresh; carry on\./.test(m.text)));
+  // a ticket keeps what its seat linked, for the context row
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/link', { url: 'https://example.com/c/1', label: 'the commit' }));
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/tickets/T1')).ticket.links.map((l) => [l.url, l.label, l.by]), [['https://example.com/c/1', 'the commit', 'ann']]);
+});
+
+test('a project and a seat can each be opened as a page of their own', () => {
+  const { app, as } = rig();
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'one', project: 'beta', worker: 'ann', reviewer: 'cat', check: { kind: 'review' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', project: 'alpha', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  const p = app.projectView('beta');
+  assert.deepEqual([p.name, p.lead, p.tickets.map((t) => t.id)], ['beta', 'bob', ['T1']]);
+  assert.equal(app.projectView('nowhere'), null);
+  const ann = app.seatView('ann');
+  assert.deepEqual([ann.holds.map((t) => t.id).sort(), ann.reviews.length, ann.leads], [['T1', 'T2'], 0, []]);
+  const cat = app.seatView('cat');
+  assert.deepEqual([cat.holds.length, cat.reviews.map((t) => t.id)], [0, ['T1']]);
+  assert.deepEqual(app.seatView('bob').leads, ['beta']);
+  assert.equal(app.seatView('nobody'), null);
 });
