@@ -272,3 +272,47 @@ test('http: the New page, a file handed in from the browser, and how a file is s
     assert.deepEqual(logs.filter((m) => /request failed/.test(m)), []);
   } finally { await s.close(); }
 });
+
+test('http: a follow-up from a card decides nothing, reaches the seat, and the exchange shows on the card', async () => {
+  const { s, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    const H = { name: 'boss', role: 'human' };
+    const mk = async (title) => (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title, project: 'alpha', check: { kind: 'human' } } })).json()).ticket;
+    // a decision, a to-do and a check, each on his page
+    const a = await mk('a decision'); const b = await mk('a to-do'); const c = await mk('a check');
+    for (const t of [a, b, c]) assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.lead, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${a.id}/ask`, { method: 'POST', token: tok.lead, body: ASK })).status, 200);
+    assert.equal((await call(`/api/tickets/${b.id}/ask`, { method: 'POST', token: tok.lead, body: { action: true, what: 'Watch both cuts' } })).status, 200);
+    assert.equal((await call(`/api/tickets/${c.id}/done`, { method: 'POST', token: tok.lead, body: { evidence: 'built it' } })).status, 200);
+    let home = await (await call('/', { cookie })).text();
+    for (const t of [a, b, c]) assert.match(home, new RegExp(`data-follow="/api/tickets/${t.id}/note">Send this as a follow-up, without answering`));
+    assert.doesNotMatch(home, /class="talk"/); // nothing said yet
+    // he follows up on the decision card: the same route a note takes, from his own page only
+    assert.equal((await call(`/api/tickets/${a.id}/note`, { method: 'POST', cookie, body: { text: 'Which <b>site</b> do you mean?' } })).status, 403);
+    const r = await call(`/api/tickets/${a.id}/note`, { method: 'POST', cookie, origin: PUBLIC, body: { text: 'Which <b>site</b> do you mean?' } });
+    assert.equal(r.status, 200);
+    const after = (await r.json()).ticket;
+    assert.equal(after.state, 'needs_human'); assert.equal(after.approval.what, ASK.what); assert.equal(after.decisions.length, 0); // nothing decided, the ask still open
+    // the seat is told in his words, and replies with a note while the ticket waits on him
+    assert.ok(s.app.store.inbox.pending('lead').some((m) => /boss says/.test(m.text) && /Which <b>site<\/b> do you mean\?/.test(m.text) && /not a decision/.test(m.text)));
+    assert.equal((await call(`/api/tickets/${a.id}/note`, { method: 'POST', token: tok.lead, body: { text: 'The public one, cpuchip.net.' } })).status, 200);
+    home = await (await call('/', { cookie })).text();
+    assert.match(home, /<div class="talk" aria-label="Said on this card"><p><span class="small muted">You · [^<]*:<\/span> Which &lt;b&gt;site&lt;\/b&gt; do you mean\?<\/p><p><span class="small muted">lead · [^<]*:<\/span> The public one, cpuchip\.net\.<\/p><\/div>/);
+    assert.equal((home.match(/class="talk"/g) || []).length, 1); // only on the card it was said on
+    // the card he followed up on keeps its place: saying something does not send it to the back of the list
+    const first = s.app.exceptions().waiting.map((t) => t.id);
+    assert.equal(s.app.api(H, 'POST', `/api/tickets/${first[0]}/note`, { text: 'one more thing' }).status, 200);
+    assert.deepEqual(s.app.exceptions().waiting.map((t) => t.id), first);
+    // a note from before the ask is not part of the exchange; the ticket page shows the same exchange
+    const d = await mk('older talk');
+    await call(`/api/tickets/${d.id}/claim`, { method: 'POST', token: tok.lead, body: {} });
+    await call(`/api/tickets/${d.id}/note`, { method: 'POST', token: tok.lead, body: { text: 'progress before asking' } });
+    await call(`/api/tickets/${d.id}/ask`, { method: 'POST', token: tok.lead, body: { action: true, what: 'Record it' } });
+    assert.deepEqual(s.app.exceptions().todo.find((t) => t.id === d.id).talk, []);
+    assert.match(await (await call('/t/' + a.id, { cookie })).text(), /<div class="talk" aria-label="Said on this card">/);
+    // he can still answer afterwards, and the card is gone
+    assert.equal(s.app.api(H, 'POST', `/api/tickets/${a.id}/decide`, { approval: after.approval.id, choice: 'Yes' }).status, 200);
+    assert.doesNotMatch(await (await call('/', { cookie })).text(), new RegExp(`data-follow="/api/tickets/${a.id}/note"`));
+  } finally { await s.close(); }
+});

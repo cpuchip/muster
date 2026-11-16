@@ -1123,3 +1123,24 @@ test('yours to do, not to decide: it climbs like an ask, needs no recommendation
   const y = app.exceptions();
   assert.deepEqual(y.todo.map((z) => z.id), [u.id]); assert.deepEqual(y.waiting.map((z) => z.id), [v.id]);
 });
+
+test('the nudge about something for him to do never offers a grant, and says what it is', async () => {
+  const { app, as, sent, clock } = rig();
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the film cut', project: 'beta', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  const a = ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts' })).ticket.approval;
+  await app.deliver();
+  const toLead = sent.dm.filter((m) => m.to === 'bob').map((m) => m.text).join(' ');
+  assert.match(toLead, /waits on something only the human can do: "Watch both cuts"/); assert.doesNotMatch(toLead, /grant|options:/);
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.id }));
+  await app.tick(); await app.deliver();
+  const toForeman = sent.dm.filter((m) => m.to === 'lead').map((m) => m.text).join(' ');
+  assert.match(toForeman, /It is something for the human to do: promote it to him/); assert.doesNotMatch(toForeman, /under a grant/);
+  // an ordinary ask still says a grant may decide it
+  const u = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'plain', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${u.id}/claim`, {}));
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${u.id}/ask`, ASK));
+  clock.t += 10 * MIN; // past the gap between two nudges to one seat
+  await app.tick(); await app.deliver();
+  assert.match(sent.dm.filter((m) => m.to === 'lead').map((m) => m.text).join(' '), /You may also decide it under a grant/);
+});

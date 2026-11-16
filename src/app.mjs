@@ -63,10 +63,12 @@ export function makeApp(cfg = {}, deps = {}) {
    * oldest first within a project */
   const isTodo = (t) => t.state === 'needs_human' && !!t.approval && t.approval.action === true;
   // what is his to do, not to decide: kept apart from the short list, oldest first
-  const todos = () => [...S.tickets.values()].filter(isTodo).sort((a, b) => rank(a) - rank(b) || a.updated - b.updated);
+  // a card keeps its place when something is said on it: it is ordered by when it came to him, not by its last event
+  const cameAt = (t) => (t.approval ? t.approval.stageAt : t.doneNote ? t.doneNote.at : t.updated);
+  const todos = () => [...S.tickets.values()].filter(isTodo).sort((a, b) => rank(a) - rank(b) || cameAt(a) - cameAt(b));
   const waiting = () => [...S.tickets.values()]
     .filter((t) => (t.state === 'needs_human' && !isTodo(t)) || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'))
-    .sort((a, b) => fyi(a) - fyi(b) || rank(a) - rank(b) || a.updated - b.updated);
+    .sort((a, b) => fyi(a) - fyi(b) || rank(a) - rank(b) || cameAt(a) - cameAt(b));
   // a page that is owed survives a restart
   const pageWanted = () => store.meta.get('page_wanted') === '1';
   const wantPage = (v) => store.meta.set('page_wanted', v ? '1' : '0');
@@ -91,6 +93,16 @@ export function makeApp(cfg = {}, deps = {}) {
     const k = key + ':' + new Date(now()).toISOString().slice(0, 10);
     if (!urgentTold.has(k)) { urgentTold.add(k); urgent.push(text); }
   }
+
+  /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
+   * to him (the ask, or the worker saying it was done), so a follow-up and its reply are read where he decides */
+  const talkOf = (t) => {
+    const ev = store.eventsOf(t.id);
+    let from = 0;
+    for (let i = ev.length - 1; i >= 0; i--) if (ev[i].kind === 'request_approval' || ev[i].kind === 'done') { from = i; break; }
+    return ev.slice(from + 1).filter((e) => e.kind === 'note').slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
+  };
+  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t) });
 
   /* --- views of the state ------------------------------------------------------------------------- */
   const brief = (t, at = now()) => ({ id: t.id, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
@@ -166,9 +178,9 @@ export function makeApp(cfg = {}, deps = {}) {
       at,
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
-      waiting: w.slice(0, showAtOnce).map((t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length })),
+      waiting: w.slice(0, showAtOnce).map((t) => card(t)),
       afterThese: w.slice(showAtOnce).map((t) => brief(t, at)),
-      todo: todos().map((t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length })),
+      todo: todos().map((t) => card(t)),
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d }))).sort((a, b) => b.at - a.at),
       inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
@@ -514,5 +526,5 @@ export function makeApp(cfg = {}, deps = {}) {
     } finally { ticking = false; }
   }
 
-  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, waiting, cfg };
+  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, cfg };
 }

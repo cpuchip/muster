@@ -53,9 +53,11 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       break;
     case 'request_approval': {
       const a = e.approval;
-      const text = `${label(t)}: ${e.by} asks "${a.what}" (ask ${a.id}; options: ${a.options.join(' | ')}${a.recommend ? '; recommends "' + a.recommend + '"' : ''}). Answer it if it is theirs to do, or promote it.`;
+      const text = a.action
+        ? `${label(t)}: ${e.by} says this waits on something only the human can do: "${a.what}" (ask ${a.id}). Promote it if it is his to do, or answer it if it is not.`
+        : `${label(t)}: ${e.by} asks "${a.what}" (ask ${a.id}; options: ${a.options.join(' | ')}${a.recommend ? '; recommends "' + a.recommend + '"' : ''}). Answer it if it is theirs to do, or promote it.`;
       if (a.to === 'lead') tell(lead, 'triage', text);
-      else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + ' You may also decide it under a grant.');
+      else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + (a.action ? '' : ' You may also decide it under a grant.'));
       else {
         const g = a.grantKind && [...S.grants.values()].find((x) => !x.ended && x.kind === a.grantKind && (x.ends === null || x.ends === undefined || e.at < x.ends));
         if (g) for (const f of foremen) tell(f, 'grant_call', `${label(t)} asks "${a.what}". It is a ${g.kind} call, yours under grant ${g.id}.`);
@@ -65,7 +67,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     case 'promote':
       if (e.to === 'foreman') {
         const what = t.approval ? t.approval.what : '';
-        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). Answer it, decide it under a grant, or promote it to the human.`);
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). ${t.approval && t.approval.action ? 'It is something for the human to do: promote it to him, or answer it if it is not his.' : 'Answer it, decide it under a grant, or promote it to the human.'}`);
       }
       break;
     case 'answer':

@@ -154,7 +154,7 @@ export function makeServer(cfg = {}, deps = {}) {
       try { id = decodeURIComponent(path.slice(3)); } catch { id = ''; }
       const t = app.S.tickets.get(id);
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
-      return send(res, 200, views.ticket(app.full(t), app.store.eventsOf(t.id), now(), actor));
+      return send(res, 200, views.ticket(app.card(t), app.store.eventsOf(t.id), now(), actor));
     }
     return send(res, 404, views.signedOut('No such page.'));
   }

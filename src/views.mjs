@@ -86,6 +86,8 @@ ul.rows .sub{flex-basis:100%;font-size:14px;color:var(--muted);padding-bottom:8p
 .pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
 .calm{background:var(--ok-bg);color:var(--ok);border-radius:12px;padding:12px 16px}
 .warn{background:var(--bad-bg);color:var(--bad);border-radius:12px;padding:12px 16px}
+.talk{border-left:3px solid var(--line);padding-left:12px;display:grid;gap:4px;overflow-wrap:anywhere}.talk p{margin:0}
+.opts button.follow{border:0;background:none;padding:8px 0;text-align:left;text-decoration:underline}
 .strip{background:var(--ok-bg);border-radius:12px;padding:8px 16px;overflow-wrap:anywhere}
 .strip a{display:inline-flex;min-height:44px;align-items:center}
 .tally{display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:14px;color:var(--muted)}
@@ -117,6 +119,9 @@ addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEac
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
+if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
+if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
+b.disabled=true;try{await post(b.dataset.follow,{text:text});location.reload()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
 if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
@@ -200,6 +205,12 @@ ${links ? `<details><summary>${t.links.length} link${t.links.length === 1 ? '' :
 }
 
 const where = (t, a, now) => `<div class="meta">${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+/* what was said on a card since it came to him, and the way to say more without answering */
+function talk(t, now) {
+  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${esc(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text)}</p>`).join('');
+  return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
+}
+const followBtn = (t) => `<button type="button" class="quiet follow" data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`;
 const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
 
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
@@ -214,7 +225,7 @@ ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
 ${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</div>` : ''}
-<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea></div>
+${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
 
@@ -229,8 +240,8 @@ ${where(t, null, now)}<h3>${esc(t.title)}</h3>
 ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${esc(d.skipped)}</div>` : ''}
-<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
-<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea></div>
+${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
+<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t)}</div>
 ${sendBar}${context(t)}</article>`;
 }
 
