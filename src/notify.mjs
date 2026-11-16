@@ -6,6 +6,8 @@
  */
 import { readFileSync } from 'node:fs';
 
+const TIMEOUT_MS = 10 * 1000; // a hub or a phone service that hangs must not hang the board
+
 function secretFrom(file) {
   if (!file) return '';
   try { return readFileSync(file, 'utf8').trim(); } catch { return ''; }
@@ -22,7 +24,7 @@ export function makeNtfy(cfg, { fetch: f = fetch } = {}) {
     if (tags) headers.Tags = header(tags);
     if (click) headers.Click = header(click);
     if (token) headers.Authorization = 'Bearer ' + token;
-    const res = await f(cfg.url.replace(/\/+$/, '') + '/' + encodeURIComponent(cfg.topic), { method: 'POST', headers, body: message });
+    const res = await f(cfg.url.replace(/\/+$/, '') + '/' + encodeURIComponent(cfg.topic), { method: 'POST', headers, body: message, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!res.ok) throw new Error('ntfy ' + res.status);
     return true;
   };
@@ -37,6 +39,7 @@ export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-chillacks-token': token },
       body: JSON.stringify({ from: cfg.from, to, channel: null, text }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) throw new Error('chillacks ' + res.status);
     return true;

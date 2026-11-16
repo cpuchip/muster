@@ -8,8 +8,8 @@
  * win the same ticket: the second is decided against the state the first left.
  */
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { newStore, decide, apply } from './state.mjs';
+import { createHash, randomBytes } from 'node:crypto';
+import { newStore, decide, apply, validName } from './state.mjs';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS drills (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTE
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
+export const TOKEN_ROLES = ['seat', 'foreman', 'reporter'];
 export const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const newSecret = (prefix) => prefix + randomBytes(24).toString('base64url');
 
@@ -34,17 +35,22 @@ export function openStore(path = ':memory:', opts = {}) {
   for (const row of db.prepare('SELECT body FROM events ORDER BY id').all()) apply(S, JSON.parse(row.body));
 
   const insertEvent = db.prepare('INSERT INTO events (ticket, kind, at, body) VALUES (?, ?, ?, ?)');
+  const meta = {
+    get: (k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value ?? null,
+    set: (k, v) => db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(k, String(v)),
+  };
+  const humanNames = () => { try { return JSON.parse(meta.get('humans') || '[]'); } catch { return []; } };
 
-  /* submit: fill in the seq and lease a caller left out (the state rules still hold), decide, append, apply. */
-  function submit(actor, req, now) {
-    const r = { ...req };
-    const t = r.ticket ? S.tickets.get(r.ticket) : null;
+  /* submit: fill in the seq and lease a caller left out (the rules still hold), decide, append, apply. */
+  function submit(actor, req, now, ctx = {}) {
+    const r = req && typeof req === 'object' ? { ...req } : req;
+    const t = r && typeof r.ticket === 'string' ? S.tickets.get(r.ticket) : null;
     if (t) {
       if (r.seq === undefined || r.seq === null) r.seq = t.seq;
       if ((r.lease === undefined || r.lease === null) && t.lease && t.lease.holder === actor.name) r.lease = t.lease.n;
     }
     const before = t ? structuredClone(t) : null;
-    const res = decide(S, actor, r, now);
+    const res = decide(S, actor, r, now, ctx);
     if (!res.ok) return res;
     db.exec('BEGIN');
     try {
@@ -64,12 +70,15 @@ export function openStore(path = ':memory:', opts = {}) {
   const allEvents = () => db.prepare('SELECT body FROM events ORDER BY id').all().map((r) => JSON.parse(r.body));
   const eventCount = () => db.prepare('SELECT COUNT(*) c FROM events').get().c;
 
-  /* tokens: only hashes are stored; the secret is shown once, to whoever minted it. */
+  /* tokens: only hashes are stored; the secret is shown once, to whoever minted it. A name has one role, is
+   * never the human's name, and is never one the board keeps for itself. */
   const tokens = {
     mint(name, role, now = Date.now()) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) throw new Error('a name is letters, digits, - and _');
-      // 'service' (the board's own checker) and 'human' are never tokens; 'reporter' only records backup drills
-      if (!['seat', 'foreman', 'reporter'].includes(role)) throw new Error('role must be seat, foreman or reporter');
+      if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
+      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman or reporter');
+      if (humanNames().includes(name)) throw new Error(`${name} is the human's name`);
+      const other = db.prepare('SELECT role FROM tokens WHERE name = ? AND revoked IS NULL AND role != ?').get(name, role);
+      if (other) throw new Error(`${name} already holds a ${other.role} token; one name, one role`);
       const secret = newSecret('mst_');
       db.prepare('INSERT INTO tokens (hash, name, role, created) VALUES (?, ?, ?, ?)').run(sha256(secret), name, role, now);
       return secret;
@@ -77,7 +86,7 @@ export function openStore(path = ':memory:', opts = {}) {
     verify(secret) {
       if (typeof secret !== 'string' || !secret) return null;
       const row = db.prepare('SELECT name, role, revoked FROM tokens WHERE hash = ?').get(sha256(secret));
-      return row && !row.revoked ? { name: row.name, role: row.role } : null;
+      return row && !row.revoked && TOKEN_ROLES.includes(row.role) ? { name: row.name, role: row.role } : null;
     },
     revoke(name, now = Date.now()) {
       return db.prepare('UPDATE tokens SET revoked = ? WHERE name = ? AND revoked IS NULL').run(now, name).changes;
@@ -85,21 +94,32 @@ export function openStore(path = ':memory:', opts = {}) {
     list: () => db.prepare('SELECT name, role, created, revoked FROM tokens ORDER BY name').all(),
     names: (role) => db.prepare('SELECT DISTINCT name FROM tokens WHERE role = ? AND revoked IS NULL').all(role).map((r) => r.name),
     dump: () => db.prepare('SELECT hash, name, role, created, revoked FROM tokens ORDER BY created, hash').all(),
+    /* load: for restore. A backup can only bring back the three token roles; anything else is refused whole. */
     load(rows) {
+      for (const r of rows) {
+        if (!r || !TOKEN_ROLES.includes(r.role) || !validName(r.name) || !/^[0-9a-f]{64}$/.test(String(r.hash)) || !Number.isFinite(r.created)) {
+          throw new Error('the backup holds a token line that is not a seat, foreman or reporter token');
+        }
+      }
       const ins = db.prepare('INSERT OR IGNORE INTO tokens (hash, name, role, created, revoked) VALUES (?, ?, ?, ?, ?)');
-      for (const r of rows) ins.run(r.hash, r.name, r.role, r.created, r.revoked ?? null);
+      for (const r of rows) ins.run(r.hash, r.name, r.role, r.created, Number.isFinite(r.revoked) ? r.revoked : null);
     },
   };
 
   /* the human signs in with a one-time code that becomes a session; neither is ever a seat token. */
   const human = {
     signinCode(name, now = Date.now(), ttlMs = 15 * 60 * 1000) {
+      if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
+      if (db.prepare('SELECT 1 FROM tokens WHERE name = ?').get(name)) throw new Error(`${name} is a token's name; the human needs his own`);
+      const names = humanNames();
+      if (!names.includes(name)) meta.set('humans', JSON.stringify([...names, name]));
       const code = newSecret('once_');
       db.prepare('INSERT INTO sessions (hash, name, kind, created, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(code), name, 'code', now, now + ttlMs);
       return code;
     },
     redeem(code, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000) {
-      const row = db.prepare('SELECT name, expires, used FROM sessions WHERE hash = ? AND kind = ?').get(sha256(String(code || '')), 'code');
+      if (typeof code !== 'string' || !code) return null;
+      const row = db.prepare('SELECT name, expires, used FROM sessions WHERE hash = ? AND kind = ?').get(sha256(code), 'code');
       if (!row || row.used || now > row.expires) return null;
       db.prepare('UPDATE sessions SET used = ? WHERE hash = ?').run(now, sha256(code));
       const session = newSecret('ses_');
@@ -112,14 +132,16 @@ export function openStore(path = ':memory:', opts = {}) {
       return row && now <= row.expires ? { name: row.name, role: 'human' } : null;
     },
     signOutAll: (name) => db.prepare('DELETE FROM sessions WHERE name = ?').run(name).changes,
+    names: humanNames,
   };
 
   const seats = {
     touch(name, info = {}, now = Date.now()) {
+      const s = (v) => (typeof v === 'string' && v.length <= 60 && v.isWellFormed() && v.trim() ? v : null);
       db.prepare(`INSERT INTO seats (name, vendor, box, last_seen) VALUES (?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen,
           vendor = COALESCE(excluded.vendor, seats.vendor), box = COALESCE(excluded.box, seats.box)`)
-        .run(name, info.vendor ?? null, info.box ?? null, now);
+        .run(name, s(info.vendor), s(info.box), now);
     },
     list: () => db.prepare('SELECT name, vendor, box, last_seen FROM seats ORDER BY name').all(),
   };
@@ -135,6 +157,8 @@ export function openStore(path = ':memory:', opts = {}) {
       for (const id of ids) st.run(now, id);
     },
     ack: (seat, upTo, now = Date.now()) => db.prepare('UPDATE inbox SET acked = ? WHERE seat = ? AND id <= ? AND acked IS NULL').run(now, seat, upTo).changes,
+    /* how often each seat was told something since a time: the wake census */
+    countsSince: (since) => new Map(db.prepare('SELECT seat, COUNT(*) c FROM inbox WHERE at >= ? GROUP BY seat').all(since).map((r) => [r.seat, r.c])),
   };
 
   const drills = {
@@ -148,27 +172,23 @@ export function openStore(path = ':memory:', opts = {}) {
     dump: () => db.prepare('SELECT at, kind, pass, detail FROM drills ORDER BY id').all(),
     load(rows) {
       const ins = db.prepare('INSERT INTO drills (at, kind, pass, detail) VALUES (?, ?, ?, ?)');
-      for (const r of rows) ins.run(r.at, r.kind, r.pass, r.detail);
+      for (const r of rows) if (r && Number.isFinite(r.at) && typeof r.kind === 'string' && typeof r.detail === 'string') ins.run(r.at, r.kind.slice(0, 20), r.pass ? 1 : 0, r.detail.slice(0, 4000));
     },
   };
 
-  const meta = {
-    get: (k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value ?? null,
-    set: (k, v) => db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(k, String(v)),
-  };
-
-  /* appendRaw: used only by restore, to load a verified log into an empty database. */
+  /* appendRaw: used only by restore, to load a verified log into an empty database, all or nothing. */
   function appendRaw(events) {
     if (eventCount() !== 0) throw new Error('restore needs an empty database');
     db.exec('BEGIN');
-    for (const e of events) { insertEvent.run(e.ticket || null, e.kind, e.at, JSON.stringify(e)); apply(S, e); }
-    db.exec('COMMIT');
+    try {
+      for (const e of events) insertEvent.run(e.ticket || null, e.kind, e.at, JSON.stringify(e));
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    for (const e of events) apply(S, e);
   }
 
   return { db, S, submit, eventsOf, allEvents, eventCount, appendRaw, tokens, human, seats, inbox, drills, meta, close: () => db.close() };
-}
-
-export function safeEqual(a, b) {
-  const x = Buffer.from(String(a)); const y = Buffer.from(String(b));
-  return x.length === y.length && timingSafeEqual(x, y);
 }

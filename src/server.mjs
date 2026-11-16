@@ -16,7 +16,7 @@ function cookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) { try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* not ours */ } }
   }
   return out;
 }
@@ -36,6 +36,8 @@ export function makeServer(cfg = {}, deps = {}) {
   const app = deps.app || makeApp(cfg, deps);
   const now = deps.now || (() => Date.now());
   const secure = String(cfg.publicUrl || '').startsWith('https:');
+  let publicOrigin = null;
+  try { publicOrigin = cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
 
   const send = (res, status, body, headers = {}) => {
     const isText = typeof body === 'string';
@@ -54,19 +56,29 @@ export function makeServer(cfg = {}, deps = {}) {
     return { actor: null, via: null };
   }
 
+  /* a browser's Origin must be the board's own: the configured public address when there is one, and
+   * otherwise exactly the scheme and host this request came to */
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
-    if (!origin) return false;
-    try { return new URL(origin).host === req.headers.host; } catch { return false; }
+    if (typeof origin !== 'string' || !origin) return false;
+    if (publicOrigin) return origin === publicOrigin;
+    return origin === `${secure ? 'https' : 'http'}://${req.headers.host}`;
   };
 
   async function onRequest(req, res) {
-    const url = new URL(req.url, 'http://x');
+    let url;
+    try { url = new URL(req.url, 'http://x'); } catch { return send(res, 400, { ok: false, code: 'bad_request', message: 'bad address' }); }
     const path = url.pathname;
-    if (path === '/healthz') return send(res, 200, { ok: true, tickets: app.S.tickets.size, events: app.store.eventCount() });
+    if (path === '/healthz') return send(res, 200, { ok: true });
 
-    if (path === '/signin' && req.method === 'GET') {
-      const got = app.store.human.redeem(url.searchParams.get('code'), now());
+    if (path === '/signin') {
+      // the link only shows a button; the code is spent by the POST the button makes, so a link preview
+      // or a server that fetches addresses it sees cannot use it up or sign in with it
+      if (req.method === 'GET') return send(res, 200, views.signinConfirm(url.searchParams.get('code') || ''));
+      if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET or POST' });
+      let code = '';
+      try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
+      const got = app.store.human.redeem(code, now());
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
       const maxAge = Math.floor((got.expires - now()) / 1000);
       return send(res, 303, '', { Location: '/', 'Set-Cookie': `${COOKIE}=${got.session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}` });
@@ -88,6 +100,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON-RPC here' }, { Allow: 'POST' });
       if (!actor || via !== 'token') return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'send a seat token as a Bearer token' } });
       const many = Array.isArray(body);
+      if (many && (body.length === 0 || body.length > 50)) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'a batch holds 1 to 50 requests' } });
       const answers = (many ? body : [body]).map((m) => mcpHandle(app, actor, m)).filter(Boolean);
       if (!answers.length) { res.writeHead(202); return res.end(); }
       return send(res, 200, many ? answers : answers[0]);
@@ -117,7 +130,9 @@ export function makeServer(cfg = {}, deps = {}) {
       return send(res, 200, views.tickets(list, now(), project === null ? '' : (project || 'no project'), actor));
     }
     if (path.startsWith('/t/')) {
-      const t = app.S.tickets.get(decodeURIComponent(path.slice(3)));
+      let id = '';
+      try { id = decodeURIComponent(path.slice(3)); } catch { id = ''; }
+      const t = app.S.tickets.get(id);
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
       return send(res, 200, views.ticket(app.full(t), app.store.eventsOf(t.id), now(), actor));
     }

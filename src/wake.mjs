@@ -1,7 +1,8 @@
 /* wake.mjs: who is told what when a ticket moves. Pure: events in, messages out.
  *
  * Rules: an event wakes only the seat it concerns, never everyone, and never the seat that caused it. Claims,
- * heartbeats, notes and links wake no one. The human is never "woken" here; he is paged (pages()).
+ * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
+ * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
 import { openBlockers } from './state.mjs';
 
@@ -23,15 +24,27 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       if (e.fields && 'worker' in e.fields && e.fields.worker && e.fields.worker !== (before && before.worker)) {
         tell(e.fields.worker, 'assigned', `${label(t)} is assigned to you.`);
       }
-      if (e.fields && 'reviewer' in e.fields && e.fields.reviewer && t.state === 'claimed_done') {
+      if (e.fields && 'reviewer' in e.fields && e.fields.reviewer && t.state === 'claimed_done' && t.check && t.check.kind === 'review') {
         tell(e.fields.reviewer, 'review', `${label(t)} is ready for your review.`);
       }
       break;
+    case 'reassign':
+      tell(e.to, 'assigned', `${label(t)} is assigned to you${e.from ? ' (it was ' + e.from + "'s)" : ''}. Claim it when you start.`);
+      if (e.from && e.from !== e.to) tell(e.from, 'reassigned', `${label(t)} was reassigned to ${e.to} by ${e.by}. It is no longer yours.`);
+      break;
     case 'request_approval': {
-      const g = e.approval.grantKind && [...S.grants.values()].find((x) => !x.ended && x.kind === e.approval.grantKind);
-      if (g) for (const f of foremen) tell(f, 'grant_call', `${label(t)} asks: "${e.approval.what}". It is a ${g.kind} call, yours under grant ${g.id}.`);
+      const a = e.approval;
+      if (a.to === 'foreman') {
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: ${e.by} asks "${a.what}". Answer it, decide it under a grant, or promote it to the human.`);
+      } else {
+        const g = a.grantKind && [...S.grants.values()].find((x) => !x.ended && x.kind === a.grantKind && (x.ends === null || x.ends === undefined || e.at < x.ends));
+        if (g) for (const f of foremen) tell(f, 'grant_call', `${label(t)} asks "${a.what}". It is a ${g.kind} call, yours under grant ${g.id}.`);
+      }
       break;
     }
+    case 'answer':
+      tell(t.worker, 'answered', `${label(t)}: ${e.by} answered your ask: "${e.note}". It is yours to do.`);
+      break;
     case 'decide_approval': {
       const what = before && before.approval ? before.approval.what : '';
       const note = e.note ? ` Note: "${e.note}"` : '';
@@ -41,24 +54,21 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     }
     case 'overturn': {
       const d = t.decisions.find((x) => x.approval === e.approval);
-      const text = `${label(t)}: ${e.by} overturned the decision on "${d ? d.what : e.approval}"${d ? ` (was "${d.choice}")` : ''}.${e.note ? ` Note: "${e.note}"` : ''}`;
+      const was = d ? (d.answered ? ' (the foreman had answered it)' : ` (was "${d.choice}")`) : '';
+      const text = `${label(t)}: ${e.by} overturned the decision on "${d ? d.what : e.approval}"${was}.${e.note ? ` Note: "${e.note}"` : ''} Stop and read the ticket.`;
       tell(t.worker, 'overturned', text);
       for (const f of foremen) tell(f, 'overturned', text);
       break;
     }
-    case 'approval_expire': {
-      const what = before && before.approval ? before.approval.what : '';
-      const text = `${label(t)}: the approval "${what}" expired with no decision. Ask again or go on without it.`;
-      tell(t.worker, 'expired', text);
-      for (const f of foremen) tell(f, 'expired', text);
+    case 'approval_expire':
+      tell(t.worker, 'expired', `${label(t)}: your ask expired with no decision. The ticket is blocked; ask again or wait. Silence is not a yes.`);
       break;
-    }
     case 'done':
       if (t.check && t.check.kind === 'review' && t.reviewer) tell(t.reviewer, 'review', `${label(t)} is ready for your review.`);
       break;
     case 'check_result':
       if (!e.pass) {
-        tell(t.worker, 'check_failed', `${label(t)}: its check failed${e.evidence ? ': ' + String(e.evidence).slice(0, 400) : '.'} It is yours again.`);
+        tell(t.worker, 'check_failed', `${label(t)}: its check failed${e.evidence ? ': ' + e.evidence.slice(0, 400) : '.'} It is yours again.`);
       } else {
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
@@ -68,13 +78,16 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         }
       }
       break;
-    case 'takeover':
-      tell(e.from, 'taken_over', `${label(t)}: your lease ran out and ${e.by} took it over.`);
+    case 'reopen': {
+      const text = `${label(t)}: ${e.by} reopened it (it was ${e.from.replace('_', ' ')}).${e.note ? ` Note: "${e.note}"` : ''}`;
+      tell(t.worker, 'reopened', text);
+      for (const f of foremen) tell(f, 'reopened', text);
       break;
+    }
     case 'cancel':
     case 'fail':
       tell(before && before.worker, e.kind === 'cancel' ? 'canceled' : 'failed',
-        `${label(t)} was ${e.kind === 'cancel' ? 'canceled' : 'marked failed'} by ${e.by}${e.reason ? ': ' + e.reason : '.'}`);
+        `${label(t)} was ${e.kind === 'cancel' ? 'canceled' : 'marked failed'} by ${e.by}: ${e.reason}`);
       break;
     default:
       break;
@@ -82,11 +95,13 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   return out;
 }
 
-/* wantsPage(event, after): does this event put something in front of the human? What the page then says is
- * built in app.mjs from what is waiting at send time. */
+/* wantsPage(event, after): does this event put something in front of the human? Only what has reached him:
+ * an ask sent or promoted to him, or a ticket whose check is his. A seat's ask to the foreman pages no one. */
 export function wantsPage(e, after) {
   if (!after) return false;
-  return e.kind === 'request_approval' || (e.kind === 'done' && !!after.check && after.check.kind === 'human');
+  if (e.kind === 'request_approval') return e.approval.to === 'human';
+  if (e.kind === 'promote') return true;
+  return e.kind === 'done' && !!after.check && after.check.kind === 'human';
 }
 
 /* pageText(pending) -> {title, message}: several waiting items become one notification. It is given project
@@ -120,5 +135,6 @@ export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat) {
 export function wakeText(items, boardUrl) {
   const lines = items.map((i) => '- ' + i.text);
   const head = items.length === 1 ? '[muster] ' + items[0].text : `[muster] ${items.length} things for you:\n` + lines.join('\n');
-  return head + (boardUrl ? `\nBoard: ${boardUrl}` : '') + '\nNo reply needed; the ticket shows what you do next.';
+  return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
+    + (boardUrl ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${items[0].ticket || ''})` : '') + '. No reply needed.';
 }

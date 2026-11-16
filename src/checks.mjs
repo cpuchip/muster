@@ -8,7 +8,7 @@
  */
 import { readFileSync } from 'node:fs';
 
-const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*$/;
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_.\/-]{1,200}$/;
 
@@ -22,7 +22,7 @@ export function makeVerifier(cfg = {}, { fetch: f = fetch } = {}) {
     return h;
   };
   const get = async (path) => {
-    const res = await f(api + path, { headers: headers() });
+    const res = await f(api + path, { headers: headers(), signal: AbortSignal.timeout(15 * 1000) });
     return { status: res.status, body: res.ok ? await res.json() : null };
   };
 

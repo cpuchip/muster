@@ -2,7 +2,9 @@
 /* muster: the operator's command.
  *
  *   muster serve                         run the board
- *   muster token mint <name> [--role seat|foreman|reporter]   print a new token, once
+ *   muster token mint <name> [--role seat|foreman|reporter] [--out <file>]
+ *                                        print a new token, once; with --out, write it to a new file that only
+ *                                        its owner can read, and print nothing
  *   muster token revoke <name> | muster token list
  *   muster signin <name> [--page]        a one-time sign-in link for the human; --page sends it to his phone
  *                                        through ntfy and prints nothing
@@ -13,7 +15,7 @@
  * Configuration: a JSON file named by MUSTER_CONFIG (or ./muster.config.json), overridden by MUSTER_DB,
  * MUSTER_BIND, MUSTER_PORT and MUSTER_PUBLIC_URL. See README.md.
  */
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import { openStore } from '../src/store.mjs';
@@ -60,17 +62,22 @@ async function main() {
     const store = openStore(db);
     const r = restoreBackup(readFileSync(sub, 'utf8'), store);
     store.close();
+    if (!r.ok) for (const f of [db, db + '-wal', db + '-shm']) rmSync(f, { force: true }); // a failed restore leaves nothing behind
     console.log(JSON.stringify(r));
     process.exit(r.ok ? 0 : 1);
   }
   const cfg = config();
-  const store = openStore(cfg.db, { leaseMs: (cfg.leaseMinutes || 60) * 60 * 1000 });
+  const store = openStore(cfg.db);
   try {
     if (cmd === 'token' && sub === 'mint') {
-      const name = args[2]; if (!name) die('token mint <name> [--role seat|foreman|reporter]');
-      const role = flag('role') || 'seat';
-      console.log(store.tokens.mint(name, role === true ? 'seat' : role));
-      console.error(`minted a ${role === true ? 'seat' : role} token for ${name}; it is shown once`);
+      const name = args[2]; if (!name || name.startsWith('--')) die('token mint <name> [--role seat|foreman|reporter] [--out <file>]');
+      const r = flag('role'); const role = r && r !== true ? r : 'seat';
+      const out = flag('out');
+      if (out === true) die('--out needs a file name');
+      if (out && existsSync(out)) die(`${out} exists; a token is written to a new file`);
+      const secret = store.tokens.mint(name, role);
+      if (out) { writeFileSync(out, secret + String.fromCharCode(10), { mode: 0o600, flag: 'wx' }); console.error(`minted a ${role} token for ${name} into ${out}; nothing is printed`); }
+      else { console.log(secret); console.error(`minted a ${role} token for ${name}; it is shown once`); }
     } else if (cmd === 'token' && sub === 'revoke') {
       console.log(JSON.stringify({ revoked: store.tokens.revoke(args[2] || die('token revoke <name>')) }));
     } else if (cmd === 'token' && sub === 'list') {
