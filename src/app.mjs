@@ -5,7 +5,8 @@
  * verify commit and ci checks, deliver queued wakes and pages (each target at most once per gap), and write the
  * nightly backup.
  */
-import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { openStore } from './store.mjs';
 import { isStale, openBlockers, deadBlockers, leadOf, OPEN } from './state.mjs';
@@ -27,6 +28,7 @@ const VERBS = {
   'check-result': 'check_result', fail: 'fail', cancel: 'cancel',
 };
 /* a setting that is not a positive number falls back to its default, so a typo cannot make a lease that never ends */
+const sha256Of = (buf) => createHash('sha256').update(buf).digest('hex');
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);
 
 export function makeApp(cfg = {}, deps = {}) {
@@ -442,7 +444,8 @@ export function makeApp(cfg = {}, deps = {}) {
       const have = new Set(readdirSync(filesDir));
       let wrote = 0; let lost = 0;
       for (const f of filesOf(store.allEvents())) {
-        if (have.has(f.sha256)) continue;
+        // a kept copy is trusted by its bytes, not its name: one that no longer hashes to its name is written again
+        if (have.has(f.sha256) && sha256Of(readFileSync(join(filesDir, f.sha256))) === f.sha256) continue;
         const bytes = store.blobs.get(f.sha256);
         if (!bytes) { lost += 1; continue; }
         writeFileSync(join(filesDir, f.sha256 + '.tmp'), bytes); renameSync(join(filesDir, f.sha256 + '.tmp'), join(filesDir, f.sha256)); wrote += 1;

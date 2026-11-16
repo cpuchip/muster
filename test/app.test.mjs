@@ -982,6 +982,12 @@ test('attached files are backed up, checked and restored with the record; losing
   assert.equal(gone.ok, false); assert.match(gone.reason, /1 of its 2 attached files are missing and 0 do not match their hash: copy\.txt|1 of its 2 attached files are missing and 0 do not match their hash: a\.txt/);
   const wrong = verifyBackup(text, { files: (sha) => (sha === t.files[1].sha256 ? Buffer.from('not it') : read(sha)) });
   assert.equal(wrong.ok, false); assert.match(wrong.reason, /0 of its 2 attached files are missing and 1 do not match their hash: b\.bin/);
+  // a kept copy whose bytes have rotted is written again by the next backup, not trusted for its name
+  writeFileSync(join(dir, 'files', t.files[1].sha256), 'rotted');
+  assert.equal(verifyBackup(text, { files: read }).ok, false);
+  app.writeBackup();
+  assert.ok(readFileSync(join(dir, 'files', t.files[1].sha256)).equals(two));
+  assert.equal(verifyBackup(text, { files: read }).ok, true);
   // a restore puts the bytes back; without the files it refuses unless the loss is said aloud
   const refuse = restoreBackup(text, openStore(':memory:'));
   assert.equal(refuse.ok, false); assert.match(refuse.reason, /names 2 attached files; give the directory/);
