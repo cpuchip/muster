@@ -82,6 +82,8 @@ test('the whole loop: open, claim, ask, page, decide, wake, done, review, checke
   assert.equal(sent.ntfy[0].body, 'alpha'); // the project only: no seat, no ticket text
   assert.ok(!JSON.stringify(sent.ntfy[0]).includes('ann') && !JSON.stringify(sent.ntfy[0]).includes('publish'));
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).waiting.length, 1);
+  assert.equal(ok(app.api(as('lead'), 'GET', '/api/exceptions')).waiting.length, 1);
+  assert.equal(app.api(as('ann'), 'GET', '/api/exceptions').status, 403); // not a seat's view
   clock.t += 10 * MIN;
   ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes', note: 'go, but watch the logs' }));
   await app.tick();
@@ -114,6 +116,8 @@ test('wakes: one message per seat per gap, carrying everything; nothing is sent 
   await app.tick();
   assert.equal(sent.dm.length, 2);
   assert.equal(sent.dm.filter((m) => m.to === 'lead').length, 0);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'mine', worker: 'lead' })); // assigned to the one who opened it
+  assert.equal(ok(app.api(as('lead'), 'GET', '/api/inbox')).items.length, 0);
   const inbox = ok(app.api(as('ann'), 'GET', '/api/inbox')).items;
   assert.equal(inbox.length, 3);
   ok(app.api(as('ann'), 'POST', '/api/inbox/ack', { upTo: inbox.at(-1).id }));
@@ -203,6 +207,7 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   ok(app.api(H, 'POST', '/api/grants', { kind: 'releases', scope: 'x' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha', check: { kind: 'human' } }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'a note that is in the log and not in the state' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/block', { reason: 'waiting' }));
   let ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.ok(ex.backup.problems.includes('no backup has been written yet'));
@@ -214,6 +219,12 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   assert.equal(v.ok, true, v.reason);
   assert.equal(v.events, app.store.eventCount());
   assert.equal(verifyBackup(text.replace('"waiting"', '"waitinG"')).ok, false); // one byte changed
+  // a note's text is in the log but not in the folded state: only the log hash can see this change
+  const noteChanged = verifyBackup(text.replace('in the log and not', 'in the log and NOT'));
+  assert.equal(noteChanged.ok, false);
+  assert.match(noteChanged.reason, /event log does not match/);
+  // a trailer whose count is wrong is named as such
+  assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   assert.equal(verifyBackup(text.split('\n').slice(0, -2).join('\n')).ok, false); // cut off
   const lines = text.split('\n'); lines.splice(2, 1);
   assert.equal(verifyBackup(lines.join('\n')).ok, false); // an event missing
@@ -245,4 +256,17 @@ test('a store reopened from disk folds to the same state', () => {
   assert.equal(stateHash(b.S), h);
   assert.equal(b.S.tickets.get('T1').worker, 'ann');
   b.close();
+});
+
+test('a ticket whose check is the human pages him when the worker says done, and only he can pass it', async () => {
+  const { app, as, sent } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'look at it', project: 'alpha', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 0);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1);
+  assert.equal(app.api(as('lead'), 'POST', '/api/tickets/T1/check-result', { pass: true }).status, 403);
+  assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true })).ticket.state, 'checked_done');
 });

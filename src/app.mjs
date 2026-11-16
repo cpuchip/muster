@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync } from 'n
 import { join } from 'node:path';
 import { openStore } from './store.mjs';
 import { isStale, openBlockers, OPEN } from './state.mjs';
-import { wakes, pages, pageText, due, wakeText } from './wake.mjs';
+import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
 import { exportBackup } from './backup.mjs';
@@ -47,7 +47,7 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!r.ok) return r;
     for (const e of r.events) {
       for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) store.inbox.push(w.seat, w, t);
-      if (pages(e, r.ticket).length) pageWanted = true;
+      if (wantsPage(e, r.ticket)) pageWanted = true;
     }
     return r;
   }

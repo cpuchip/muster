@@ -82,17 +82,15 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   return out;
 }
 
-/* pages(event, after): what the human's phone is told. Counts and project names only: no seat names, no ticket
- * text, because a notification is stored on someone's server. */
-export function pages(e, after) {
-  const t = after;
-  if (!t) return [];
-  if (e.kind === 'request_approval') return [{ kind: 'approval', project: t.project || 'no project' }];
-  if (e.kind === 'done' && t.check && t.check.kind === 'human') return [{ kind: 'approval', project: t.project || 'no project' }];
-  return [];
+/* wantsPage(event, after): does this event put something in front of the human? What the page then says is
+ * built in app.mjs from what is waiting at send time. */
+export function wantsPage(e, after) {
+  if (!after) return false;
+  return e.kind === 'request_approval' || (e.kind === 'done' && !!after.check && after.check.kind === 'human');
 }
 
-/* pageText(pending) -> {title, message}: several waiting items become one notification. */
+/* pageText(pending) -> {title, message}: several waiting items become one notification. It is given project
+ * names and nothing else: no seat names, no ticket text, because a notification is stored on someone's server. */
 export function pageText(pending) {
   const n = pending.length;
   const projects = [...new Set(pending.map((p) => p.project))];

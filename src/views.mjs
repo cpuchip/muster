@@ -21,6 +21,7 @@ const CSS = `
 @media (prefers-color-scheme:dark){:root{--bg:#101513;--surface:#18201d;--ink:#e3eae7;--muted:#98a8a1;--line:#2a3531;--accent:#74c7a9;--accent-ink:#0d1a15;--soft:#1c3129;
 --wait:#e6bf73;--wait-bg:#3a2e17;--bad:#f0a29b;--bad-bg:#3d1f1c;--ok:#86d3a3;--ok-bg:#1b3225;color-scheme:dark}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--sans);padding:0 max(16px,env(safe-area-inset-right,0px)) 56px max(16px,env(safe-area-inset-left,0px))}
 main,header.top{max-width:720px;margin:0 auto}
 header.top{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:18px 0 10px}
@@ -40,7 +41,7 @@ a{color:var(--accent)}
 .stack{display:flex;flex-direction:column;gap:10px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;min-width:0}
 .ask{border-color:var(--wait)}
-.meta{font-size:.84rem;color:var(--muted);display:flex;flex-wrap:wrap;gap:2px 10px}
+.meta{font-size:.84rem;color:var(--muted);display:flex;flex-wrap:wrap;gap:2px 10px;align-items:center}
 .opts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}
 button{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:9px 14px;min-height:44px;cursor:pointer}
 button.rec{border-color:var(--accent)}
