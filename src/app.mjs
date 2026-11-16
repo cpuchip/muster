@@ -120,7 +120,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean); // ['api', ...]
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
-    if (actor.role === 'reporter' && !(seg[1] === 'drills' && method === 'POST')) return bad(403, 'role', 'a reporter token only records drills');
+    const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
+    if (actor.role === 'reporter' && !reporterMay) return bad(403, 'role', 'a reporter token only fetches backups and records drills');
     if (actor.role === 'seat' || actor.role === 'foreman') store.seats.touch(actor.name, {}, now());
     const result = (r) => (r.ok ? { status: 200, body: { ok: true, ticket: r.ticket ? full(r.ticket) : null, events: r.events.map((e) => e.kind) } }
       : { status: r.code === 'no_ticket' ? 404 : (r.code === 'role' || r.code === 'own_work') ? 403 : 409, body: r });
@@ -180,6 +181,12 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[1] === 'exceptions' && method === 'GET') {
       if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'the exceptions view is the human\'s and the foreman\'s');
       return { status: 200, body: { ok: true, ...exceptions() } };
+    }
+
+    if (seg[1] === 'backup' && method === 'GET') {
+      // the whole record, for the machine that keeps the second copy: a reporter token or the human, never a seat
+      if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'backups are fetched with a reporter token');
+      return { status: 200, text: exportBackup(store, now()).text };
     }
 
     if (seg[1] === 'drills' && method === 'POST') {

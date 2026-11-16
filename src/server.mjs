@@ -99,6 +99,7 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
       const r = app.api(actor, req.method, path + url.search, body);
+      if (r.text !== undefined) { res.writeHead(r.status, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(r.text); }
       return send(res, r.status, r.body);
     }
 

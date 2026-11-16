@@ -236,6 +236,11 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   assert.equal(restoreBackup(text, fresh).ok === true, false); // not into a database that already holds events
   ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.deepEqual(ex.backup.problems, ['no restore drill has ever passed']);
+  const pulled = app.api(as('drill'), 'GET', '/api/backup');
+  assert.equal(pulled.status, 200);
+  assert.equal(verifyBackup(pulled.text).state_sha256, v.state_sha256); // what the second machine pulls is the same record
+  assert.equal(app.api(as('ann'), 'GET', '/api/backup').status, 403);
+  assert.equal(app.api(as('lead'), 'GET', '/api/backup').status, 403);
   ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: true, detail: { state_sha256: v.state_sha256 } }));
   assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).backup.problems, []);
   clock.t += 9 * 24 * 60 * MIN;

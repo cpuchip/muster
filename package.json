@@ -1,10 +1,11 @@
 {
   "name": "muster",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "A board for agent crews: tickets with checks that prove done, leases that expire, and approvals only a human (or a grant he made) can decide.",
   "type": "module",
   "license": "MIT",
   "private": true,
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/" }
+  "bin": { "muster": "bin/muster.mjs" },
+  "scripts": { "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs" }
 }

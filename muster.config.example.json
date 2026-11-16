@@ -1,0 +1,14 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8150,
+  "db": "muster.db",
+  "publicUrl": "http://board.example:8150",
+  "leaseMinutes": 60,
+  "backupDir": "backups",
+  "backupHourUtc": 9,
+  "ntfy": { "url": "https://ntfy.example", "topic": "your-topic", "tokenFile": "secrets/ntfy-token" },
+  "chillacks": { "url": "http://hub.example:8790", "from": "muster", "tokenFile": "secrets/chillacks-token" },
+  "forge": { "tokenFile": "secrets/forge-token" },
+  "wakeGapMinutes": 3,
+  "pageGapMinutes": 5
+}
