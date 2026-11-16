@@ -59,7 +59,8 @@ Then make a project before the first ticket: the human on the Setup page, or the
 
 A single seat on a laptop needs nothing more. For a crew, put a config beside it (`MUSTER_CONFIG=path`, or
 `./muster.config.json`); see `muster.config.example.json`. Bind it to a private address (a mesh or VPN); it is not
-built to face the internet. Set `publicUrl` to the address the human's browser uses: a signed-in browser may act
+built to face the internet. `bind` may be a list (a mesh address and a LAN address, say): each named address is
+listened on and no other, so seats have a second road to the board when the first goes quiet. Set `publicUrl` to the address the human's browser uses: a signed-in browser may act
 only from that address. Set `forge.repos` to the repositories a commit or CI check may name (`"owner/*"` or
 `"owner/name"`); left unset, a check may name any repository the forge token can read.
 
