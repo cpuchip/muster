@@ -43,7 +43,7 @@ test('claim: a queued ticket is claimed once; the second claimant is refused', (
 });
 
 test('race: two claims read the same seq; exactly one wins, the other gets stale_seq', () => {
-  const { S } = setup();
+  const { S } = setup({ kind: 'review' }, { reviewer: 'cat' });
   const r1 = decide(S, A, { kind: 'claim', ticket: 'T1', seq: 1 }, 0);
   const r2 = decide(S, B, { kind: 'claim', ticket: 'T1', seq: 1 }, 0);
   ok(r1); ok(r2); // both decided against the same view
@@ -205,4 +205,37 @@ test('replay rebuilds the same store from the log', () => {
   assert.deepEqual([...R.grants.values()], [...S.grants.values()]);
   assert.equal(R.nextTicket, S.nextTicket);
   assert.equal(R.nextApproval, S.nextApproval);
+});
+
+test('blockers: a ticket waits on its blockedBy tickets until each is checked_done', () => {
+  const { go, S } = setup({ kind: 'review' }, { reviewer: 'cat' });
+  no(go(F, { kind: 'open', title: 'second', blockedBy: ['T9'] }), 'bad_blocker');
+  ok(go(F, { kind: 'open', title: 'second', blockedBy: ['T1'], check: { kind: 'human' } }));
+  no(go(F, { kind: 'set', ticket: 'T2', seq: 1, fields: { blockedBy: ['T2'] } }), 'bad_blocker');
+  no(go(B, { kind: 'claim', ticket: 'T2', seq: 1 }), 'blocked_by');
+  ok(go(A, { kind: 'claim', ticket: 'T1', seq: 1 }));
+  ok(go(A, { kind: 'done', ticket: 'T1', seq: 2, lease: S.tickets.get('T1').lease.n }));
+  no(go(B, { kind: 'claim', ticket: 'T2', seq: 1 }), 'blocked_by');
+  ok(go({ name: 'cat', role: 'seat' }, { kind: 'check_result', ticket: 'T1', seq: 3, pass: true }));
+  ok(go(B, { kind: 'claim', ticket: 'T2', seq: 1 }));
+});
+
+test('a reviewer cannot claim the ticket it reviews', () => {
+  const { go } = setup({ kind: 'review' }, { reviewer: 'bob' });
+  no(go(B, { kind: 'claim', ticket: 'T1', seq: 1 }), 'reviewer_is_worker');
+});
+
+test('overturn: only the human, only a recorded decision, only once; the decision keeps what was asked', () => {
+  const { go, t } = setup();
+  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'green-gate releases' }));
+  ok(go(A, { kind: 'claim', ticket: 'T1', seq: 1 }));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', seq: 2, lease: t().lease.n, what: 'tag 1.0?', options: ['yes', 'no'], grantKind: 'releases' }));
+  ok(go(F, { kind: 'decide_approval', ticket: 'T1', seq: 3, approval: 'A1', choice: 'yes', grant: 'G1', note: 'gates green' }));
+  assert.equal(t().decisions[0].what, 'tag 1.0?');
+  assert.equal(t().decisions[0].note, 'gates green');
+  no(go(F, { kind: 'overturn', ticket: 'T1', seq: 4, approval: 'A1' }), 'role');
+  no(go(H, { kind: 'overturn', ticket: 'T1', seq: 4, approval: 'A9' }), 'no_decision');
+  ok(go(H, { kind: 'overturn', ticket: 'T1', seq: 4, approval: 'A1', note: 'not yet' }));
+  assert.equal(t().decisions[0].overturned, true);
+  no(go(H, { kind: 'overturn', ticket: 'T1', seq: 5, approval: 'A1' }), 'already');
 });

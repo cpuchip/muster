@@ -1,0 +1,44 @@
+/* notify.mjs: the two ways muster reaches out. Both are optional; with neither configured, wakes wait in each
+ * seat's inbox and the human looks at the board.
+ *
+ *   ntfy      pages the human's phone (any ntfy server; the token is read from a file, never stored or logged)
+ *   chillacks wakes a seat with a direct message from the board's own hub identity
+ */
+import { readFileSync } from 'node:fs';
+
+function secretFrom(file) {
+  if (!file) return '';
+  try { return readFileSync(file, 'utf8').trim(); } catch { return ''; }
+}
+
+/* ntfy headers must be latin-1; anything else is dropped rather than sent mangled. */
+const header = (s) => String(s).replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
+
+export function makeNtfy(cfg, { fetch: f = fetch } = {}) {
+  if (!cfg || !cfg.url || !cfg.topic) return null;
+  return async function page({ title, message, priority = 3, tags = '', click = '' }) {
+    const token = cfg.token || secretFrom(cfg.tokenFile);
+    const headers = { Title: header(title), Priority: String(priority) };
+    if (tags) headers.Tags = header(tags);
+    if (click) headers.Click = header(click);
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const res = await f(cfg.url.replace(/\/+$/, '') + '/' + encodeURIComponent(cfg.topic), { method: 'POST', headers, body: message });
+    if (!res.ok) throw new Error('ntfy ' + res.status);
+    return true;
+  };
+}
+
+export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
+  if (!cfg || !cfg.url || !cfg.from) return null;
+  return async function dm(to, text) {
+    const token = cfg.token || secretFrom(cfg.tokenFile);
+    if (!token) throw new Error('chillacks: no token');
+    const res = await f(cfg.url.replace(/\/+$/, '') + '/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-chillacks-token': token },
+      body: JSON.stringify({ from: cfg.from, to, channel: null, text }),
+    });
+    if (!res.ok) throw new Error('chillacks ' + res.status);
+    return true;
+  };
+}

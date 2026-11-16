@@ -12,7 +12,7 @@ export const STATES = ['queued', 'claimed', 'needs_human', 'blocked', 'claimed_d
 export const OPEN = new Set(['queued', 'claimed', 'needs_human', 'blocked', 'claimed_done']);
 export const CHECK_KINDS = new Set(['commit', 'ci', 'review', 'human']);
 export const DEFAULT_LEASE_MS = 60 * 60 * 1000;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'check', 'worker']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'check', 'worker', 'blockedBy', 'parent']);
 
 export function newStore({ leaseMs = DEFAULT_LEASE_MS } = {}) {
   return { tickets: new Map(), grants: new Map(), nextTicket: 1, nextApproval: 1, leaseMs };
@@ -22,6 +22,20 @@ const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
 
 function canSteer(actor) { return actor.role === 'foreman' || actor.role === 'human'; }
+
+/* blockedBy lists tickets that must be checked_done before this one can be claimed. */
+function badBlockers(S, list, self) {
+  if (!Array.isArray(list)) return 'blockedBy must be a list of ticket ids';
+  for (const id of list) {
+    if (id === self) return 'a ticket cannot block itself';
+    if (!S.tickets.has(id)) return `no ticket ${id}`;
+  }
+  return null;
+}
+
+export function openBlockers(S, t) {
+  return (t.blockedBy || []).filter((id) => { const b = S.tickets.get(id); return !b || b.state !== 'checked_done'; });
+}
 
 function validCheck(c) {
   if (!c || typeof c !== 'object' || !CHECK_KINDS.has(c.kind)) return false;
@@ -38,6 +52,7 @@ export function isStale(t, now) {
 /* decide(store, actor, req, now) -> {ok, events} | {ok:false, code, message}. It never changes the store. */
 export function decide(S, actor, req, now) {
   if (!actor || !actor.name || !actor.role) return refuse('no_actor', 'every request names its actor and role');
+  if (!['seat', 'foreman', 'human', 'service'].includes(actor.role)) return refuse('role', `a ${actor.role} does not work tickets`);
   if (req.kind === 'grant_create' || req.kind === 'grant_end') return decideGrant(S, actor, req, now);
   if (req.kind === 'open') {
     if (!canSteer(actor)) return refuse('role', 'only the foreman or the human opens tickets');
@@ -47,9 +62,11 @@ export function decide(S, actor, req, now) {
       return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
     }
     const id = 'T' + S.nextTicket;
+    if (req.blockedBy) { const bad = badBlockers(S, req.blockedBy, id); if (bad) return refuse('bad_blocker', bad); }
     return accept([{ kind: 'open', ticket: id, seq: 0, by: actor.name, role: actor.role, at: now,
       fields: { title: req.title, why: req.why || '', project: req.project || '', labels: req.labels || [],
-        owner: req.owner || actor.name, reviewer: req.reviewer || null, check: req.check || null, worker: req.worker || null } }]);
+        owner: req.owner || actor.name, reviewer: req.reviewer || null, check: req.check || null, worker: req.worker || null,
+        blockedBy: req.blockedBy || [], parent: req.parent || null } }]);
   }
   const t = S.tickets.get(req.ticket);
   if (!t) return refuse('no_ticket', `no ticket ${req.ticket}`);
@@ -65,6 +82,9 @@ export function decide(S, actor, req, now) {
       if (actor.role === 'service') return refuse('role', 'a service does not claim work');
       if (t.state === 'queued') {
         if (t.worker && t.worker !== actor.name && actor.role === 'seat') return refuse('assigned', `${t.id} is assigned to ${t.worker}`);
+        const waiting = openBlockers(S, t);
+        if (waiting.length) return refuse('blocked_by', `${t.id} waits on ${waiting.join(', ')}`);
+        if (t.reviewer && t.reviewer === actor.name) return refuse('reviewer_is_worker', `${actor.name} is ${t.id}'s reviewer and cannot also work it`);
         return accept([ev('claim', { lease: { holder: actor.name, n: (t.lease ? t.lease.n : 0) + 1, expires: now + S.leaseMs } })]);
       }
       if (isStale(t, now) && t.lease.holder !== actor.name) {
@@ -95,6 +115,7 @@ export function decide(S, actor, req, now) {
       const reviewer = 'reviewer' in fields ? fields.reviewer : t.reviewer;
       const worker = 'worker' in fields ? fields.worker : t.worker;
       if (reviewer && worker && reviewer === worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
+      if ('blockedBy' in fields) { const bad = badBlockers(S, fields.blockedBy, t.id); if (bad) return refuse('bad_blocker', bad); }
       return accept([ev('set', { fields })]);
     }
     case 'request_approval': {
@@ -156,6 +177,14 @@ export function decide(S, actor, req, now) {
       return accept([ev('check_result', { pass: req.pass, evidence: req.evidence || null,
         lease: req.pass ? null : { holder: t.worker, n: (t.lease ? t.lease.n : 0) + 1, expires: now + S.leaseMs } })]);
     }
+    case 'overturn': {
+      // the human overturns a call the foreman made under a grant: recorded, and the worker and foreman are told
+      if (actor.role !== 'human') return refuse('role', 'only the human overturns a decision');
+      const d = t.decisions.find((x) => x.approval === req.approval);
+      if (!d) return refuse('no_decision', `no decision ${req.approval} on ${t.id}`);
+      if (d.overturned) return refuse('already', `${req.approval} is already overturned`);
+      return accept([ev('overturn', { approval: req.approval, note: String(req.note || '') })]);
+    }
     case 'fail':
     case 'cancel': {
       if (!canSteer(actor)) return refuse('role', 'only the foreman or the human fails or cancels a ticket');
@@ -207,7 +236,8 @@ export function apply(S, e) {
       break;
     }
     case 'decide_approval':
-      t.decisions.push({ approval: e.approval, choice: e.choice, by: e.by, under: e.under, at: e.at });
+      t.decisions.push({ approval: e.approval, what: t.approval ? t.approval.what : '', choice: e.choice, note: e.note || '',
+        by: e.by, under: e.under, at: e.at });
       t.approval = null;
       t.state = e.ends ? 'canceled' : 'claimed';
       if (!e.ends) t.lease = { holder: t.worker, n: (t.lease ? t.lease.n : 0) + 1, expires: e.at + S.leaseMs };
@@ -223,6 +253,11 @@ export function apply(S, e) {
       t.lastCheck = { pass: e.pass, by: e.by, evidence: e.evidence, at: e.at };
       if (e.pass) { t.state = 'checked_done'; t.lease = null; } else { t.state = 'claimed'; t.lease = e.lease; }
       break;
+    case 'overturn': {
+      const d = t.decisions.find((x) => x.approval === e.approval);
+      if (d) { d.overturned = true; d.overturnNote = e.note; }
+      break;
+    }
     case 'fail': t.state = 'failed'; t.lease = null; break;
     case 'cancel': t.state = 'canceled'; t.lease = null; break;
     default: throw new Error(`apply: unknown event ${e.kind}`);
