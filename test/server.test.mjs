@@ -373,6 +373,14 @@ test('http: a seat uploads a deliverable of real size; it is streamed to disk, s
     assert.deepEqual([whole.status, whole.headers.get('content-type'), whole.headers.get('accept-ranges'), whole.headers.get('content-length')], [200, 'video/mp4', 'bytes', String(clip.length)]);
     assert.match(whole.headers.get('content-disposition'), /^inline; filename="final cut\.mp4"$/);
     assert.ok(Buffer.from(await whole.arrayBuffer()).equals(clip));
+    // asked for as a download: the same bytes and type, offered to keep; a piece of it still works
+    const keep = await call(f + '?download=1', { cookie });
+    assert.deepEqual([keep.status, keep.headers.get('content-type'), keep.headers.get('content-length')], [200, 'video/mp4', String(clip.length)]);
+    assert.match(keep.headers.get('content-disposition'), /^attachment; filename="final cut\.mp4"$/);
+    assert.ok(Buffer.from(await keep.arrayBuffer()).equals(clip));
+    const keepPiece = await fetch(base + f + '?download=1', { headers: { Cookie: cookie, Range: 'bytes=10-19' } });
+    assert.equal(keepPiece.status, 206); assert.ok(Buffer.from(await keepPiece.arrayBuffer()).equals(clip.subarray(10, 20)));
+    assert.match((await call(f + '?download=0', { cookie })).headers.get('content-disposition'), /^inline/);
     // and in pieces, which is how a phone seeks
     const piece = async (range) => { const x = await fetch(base + f, { headers: { Cookie: cookie, Range: range } }); return { status: x.status, cr: x.headers.get('content-range'), body: Buffer.from(await x.arrayBuffer()) }; };
     let pc = await piece('bytes=100-199');
@@ -398,7 +406,8 @@ test('http: a seat uploads a deliverable of real size; it is streamed to disk, s
     const html = await home.text();
     assert.match(html, new RegExp(`<div class="stack shown" aria-label="Files on this card"><figure class="media"><video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}" aria-label="final cut\\.mp4"></video>`));
     assert.match(html, new RegExp(`<img src="/api/tickets/${t.id}/files/${small.sha256}" alt="shot\\.png"`));
-    assert.match(html, /final cut\.mp4 · 700 KB · from ann/);
+    assert.match(html, new RegExp(`final cut\\.mp4 · 700 KB · from ann · <a class="tap" href="/api/tickets/${t.id}/files/${sha}\\?download=1" download>Download</a>`));
+    assert.match(html, new RegExp(`<a class="tap" href="/api/tickets/${t.id}/files/${small.sha256}\\?download=1" download>Download</a>`));
     assert.match(await (await call('/t/' + t.id, { cookie })).text(), new RegExp(`<video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}"`));
     // the nightly copy holds it; a verify reads it from disk a piece at a time; a rotted copy is caught; a restore brings it back
     assert.equal(s.app.writeBackup().ok, true);
@@ -421,5 +430,8 @@ test('http: a seat uploads a deliverable of real size; it is streamed to disk, s
     // the board says how much its files take
     const x = s.app.exceptions();
     assert.deepEqual([x.files.count, x.files.bytes, x.files.most], [3, clip.length + png.length + 25, 1024 * 1024]);
+    // a file the seat named for a reader, with no ending, is kept under a name a phone can open
+    const named = (await (await raw(`/api/tickets/${t.id}/upload?name=${encodeURIComponent('take A (v10)')}`, Buffer.from('not really a film'), { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' })).json()).file;
+    assert.equal((await call(`/api/tickets/${t.id}/files/${named.sha256}?download=1`, { cookie })).headers.get('content-disposition'), 'attachment; filename="take A _v10_.mp4"');
   } finally { await s.close(); }
 });

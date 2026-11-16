@@ -16,6 +16,9 @@ const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
 // what a browser may show in place: plain pictures, and video and sound it can play. Never anything that can run.
 const SHOWN = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm)|audio\/(mpeg|mp4|wav|x-wav|ogg|webm))$/;
+/* the name endings each shown type goes by; the first is the one added to a name that has none of them */
+const ENDS = { 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'], 'image/gif': ['.gif'], 'image/webp': ['.webp'], 'video/mp4': ['.mp4', '.m4v'], 'video/webm': ['.webm'],
+  'audio/mpeg': ['.mp3'], 'audio/mp4': ['.m4a', '.mp4'], 'audio/wav': ['.wav'], 'audio/x-wav': ['.wav'], 'audio/ogg': ['.ogg', '.oga'], 'audio/webm': ['.webm', '.weba'] };
 
 function cookies(req) {
   const out = {};
@@ -73,12 +76,16 @@ export function makeServer(cfg = {}, deps = {}) {
   /* A file is served as itself only if it is a plain picture, video or sound; anything else is a download,
    * never a page. A piece of it may be asked for (Range), which is how a phone seeks in a video. A file on
    * disk is streamed, never read whole. */
-  function sendFile(req, res, r) {
+  function sendFile(req, res, r, save = false) {
     const shown = SHOWN.test(r.type);
     const size = r.size;
+    // a seat may name a file for a reader ("final cut"); a kept copy needs the ending a phone opens it by
+    let name = String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_');
+    const ends = ENDS[r.type];
+    if (shown && ends && !ends.some((e) => name.toLowerCase().endsWith(e))) name += ends[0];
     const head = { 'Content-Type': shown ? r.type : 'application/octet-stream', 'Cache-Control': 'private, max-age=3600', 'Accept-Ranges': 'bytes',
       'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
-      'Content-Disposition': `${shown ? 'inline' : 'attachment'}; filename="${String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_')}"` };
+      'Content-Disposition': `${shown && !save ? 'inline' : 'attachment'}; filename="${name}"` };
     let from = 0; let to = size - 1; let status = 200;
     const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
     if (req.headers.range !== undefined) {
@@ -190,7 +197,8 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
       const r = app.api(actor, req.method, path + url.search, body);
-      if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r);
+      // ?download=1 on a file he can already see: the same bytes, offered to keep instead of shown in place
+      if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r, url.searchParams.get('download') === '1');
       if (r.text !== undefined) { res.writeHead(r.status, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(r.text); }
       return send(res, r.status, r.body);
     }
@@ -255,7 +263,8 @@ export function makeServer(cfg = {}, deps = {}) {
     },
     close() {
       if (timer) clearInterval(timer);
-      const shut = (s) => new Promise((r) => s.close(() => r()));
+      // a connection someone left open (a body nobody read) must not hold a shutdown: stop listening, then drop them
+      const shut = (s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections(); });
       return Promise.all([server, ...more].map(shut)).then(() => { app.store.close(); });
     },
   };

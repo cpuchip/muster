@@ -211,7 +211,7 @@ const where = (t, a, now) => `<div class="meta">${pLink(t.project)}${sLink(a ? a
  * anything else as a link that downloads it */
 function media(t, f) {
   const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
-  const cap = `<p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${esc(f.by)}</p>`;
+  const cap = `<p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${esc(f.by)} · <a class="tap" href="${url}?download=1" download>Download</a></p>`;
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type)) return `<figure class="media"><a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy"></a>${cap}</figure>`;
   if (/^video\/(mp4|webm)$/.test(f.type)) return `<figure class="media"><video controls playsinline preload="metadata" src="${url}" aria-label="${esc(f.name)}"></video>${cap}</figure>`;
   if (/^audio\/(mpeg|mp4|wav|x-wav|ogg|webm)$/.test(f.type)) return `<figure class="media"><audio controls preload="none" src="${url}" aria-label="${esc(f.name)}"></audio>${cap}</figure>`;
