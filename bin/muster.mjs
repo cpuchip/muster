@@ -11,8 +11,10 @@
  *                                        through ntfy and prints nothing
  *   muster stats [--days N]              the numbers a trial is judged by, counted from the event log
  *   muster backup [dir]                  write a backup now
- *   muster verify <file>                 check a backup file is whole (no database needed)
- *   muster restore <file> --db <new.db>  rebuild a database from a backup
+ *   muster verify <file> [--files <dir>] check a backup file is whole (no database needed); with --files, also
+ *                                        that every attached file it names is in <dir> with the right bytes
+ *   muster restore <file> --db <new.db> [--files <dir> | --without-files]
+ *                                        rebuild a database from a backup, with its attached files
  *
  * Configuration: a JSON file named by MUSTER_CONFIG (or ./muster.config.json), overridden by MUSTER_DB,
  * MUSTER_BIND, MUSTER_PORT and MUSTER_PUBLIC_URL. See README.md.
@@ -39,6 +41,8 @@ function config() {
 const args = process.argv.slice(2);
 const flag = (name) => { const i = args.indexOf('--' + name); return i >= 0 ? (args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : true) : null; };
 const die = (msg) => { console.error('muster: ' + msg); process.exit(2); };
+/* attached files are kept one per sha256 in a directory; a name that is not a sha256 is never read */
+const fileReader = (dir) => (sha) => { if (!/^[0-9a-f]{64}$/.test(String(sha))) return null; try { return readFileSync(join(dir, sha)); } catch { return null; } };
 
 async function main() {
   const [cmd, sub] = args;
@@ -53,7 +57,8 @@ async function main() {
   }
   if (cmd === 'verify') {
     if (!sub) die('verify <file>');
-    const v = verifyBackup(readFileSync(sub, 'utf8'));
+    const dir = flag('files');
+    const v = verifyBackup(readFileSync(sub, 'utf8'), dir && dir !== true ? { files: fileReader(dir) } : {});
     const { parsed, ...out } = v;
     console.log(JSON.stringify(out));
     process.exit(v.ok ? 0 : 1);
@@ -65,7 +70,7 @@ async function main() {
     const text = readFileSync(sub, 'utf8'); // read first: a missing file must not leave an empty database behind
     let r = { ok: false, reason: 'restore did not run' };
     let store = null;
-    try { store = openStore(db); r = restoreBackup(text, store); } catch (err) { r = { ok: false, reason: err.message }; } finally {
+    try { store = openStore(db); const dir = flag('files'); r = restoreBackup(text, store, { files: dir && dir !== true ? fileReader(dir) : undefined, withoutFiles: !!flag('without-files') }); } catch (err) { r = { ok: false, reason: err.message }; } finally {
       if (store) store.close();
       if (!r.ok) for (const f of [db, db + '-wal', db + '-shm']) rmSync(f, { force: true }); // a failed restore leaves nothing behind
     }

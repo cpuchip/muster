@@ -104,8 +104,8 @@ before this board existed and was used once.
 config maps to its seat (`"boxes": {"desk": "ann"}`). With no name it goes to the foreman, who sorts it. It becomes
 a ticket in the project its receiver leads (or in `Intake`), the receiver is woken with where to fetch each file,
 and when it has been dealt with it comes back to the short list as something to see. Seats attach files too
-(`POST /api/tickets/T1/attach`). File bytes live in the database beside the event log; a backup of the log carries
-each file's name, size and hash, not its bytes.
+(`POST /api/tickets/T1/attach`). File bytes live in the database beside the event log and are backed up with it: each file
+once, by its sha256, in `files/` beside the nightly backups.
 
 One page, exceptions first, made for a phone: up to three asks at a time, his projects first (set `projects` in the
 config to rank them), each with the recommendation and the case against; when a seat last wrote and when he last
@@ -160,7 +160,11 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   a board that is down cannot say so itself.
 - The human's page shows a problem, and his phone is paged once, if a backup fails, if there has been no backup in
   26 hours, or if there has been no passing drill in 8 days (or none at all two days after the first backup).
-- To recover: `muster restore <file> --db new.db`, then serve from `new.db`. Seat tokens keep working. A restore
+- Attached files are part of the backup. The board writes each one once, by its sha256, into `backupDir/files`;
+  the drill pulls the ones the second machine lacks and `muster verify <file> --files <dir>` proves every file a
+  backup names is there with the right bytes.
+- To recover: `muster restore <file> --db new.db --files <dir>`, then serve from `new.db`. A backup that names
+  files is not restored without them unless you say `--without-files`. Seat tokens keep working. A restore
   lands whole or not at all, and brings back seat, foreman and reporter tokens only; a file holding any other kind
   is refused.
 

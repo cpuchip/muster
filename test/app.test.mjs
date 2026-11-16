@@ -961,3 +961,49 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   // and a rules-2 file whose fingerprint was taken the new way is still caught
   assert.match(verifyBackup(now.text.replace('"rules":3', '"rules":2')).reason, /replayed state does not match/);
 });
+
+test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-fb-'));
+  const { app, as, sent } = rig({ backupDir: dir, backupHourUtc: 0 });
+  const one = Buffer.from('the first file'); const two = Buffer.alloc(70000, 3);
+  const t = ok(app.api(H, 'POST', '/api/intake', { text: 'two files', to: 'ann', files: [{ name: 'a.txt', type: 'text/plain', data: one.toString('base64') }, { name: 'b.bin', data: two.toString('base64') }] })).ticket;
+  ok(app.api(H, 'POST', '/api/intake', { text: 'the same file again', to: 'bob', files: [{ name: 'copy.txt', type: 'text/plain', data: one.toString('base64') }] }));
+  await app.tick();
+  const kept = readdirSync(join(dir, 'files')).sort();
+  assert.deepEqual(kept, t.files.map((f) => f.sha256).sort()); // two files kept for three attachments: one per sha256
+  assert.ok(readFileSync(join(dir, 'files', t.files[1].sha256)).equals(two));
+  const text = readFileSync(join(dir, readdirSync(dir).find((f) => f.endsWith('.jsonl'))), 'utf8');
+  const read = (sha) => { try { return readFileSync(join(dir, 'files', sha)); } catch { return null; } };
+  assert.deepEqual(verifyBackup(text).files, { referenced: 2, checked: false }); // the log alone says what it could not check
+  const v = verifyBackup(text, { files: read });
+  assert.equal(v.ok, true, v.reason); assert.deepEqual(v.files, { referenced: 2, checked: true });
+  // a missing file, and a file with the wrong bytes, each fail the check by name
+  const gone = verifyBackup(text, { files: (sha) => (sha === t.files[0].sha256 ? null : read(sha)) });
+  assert.equal(gone.ok, false); assert.match(gone.reason, /1 of its 2 attached files are missing and 0 do not match their hash: copy\.txt|1 of its 2 attached files are missing and 0 do not match their hash: a\.txt/);
+  const wrong = verifyBackup(text, { files: (sha) => (sha === t.files[1].sha256 ? Buffer.from('not it') : read(sha)) });
+  assert.equal(wrong.ok, false); assert.match(wrong.reason, /0 of its 2 attached files are missing and 1 do not match their hash: b\.bin/);
+  // a restore puts the bytes back; without the files it refuses unless the loss is said aloud
+  const refuse = restoreBackup(text, openStore(':memory:'));
+  assert.equal(refuse.ok, false); assert.match(refuse.reason, /names 2 attached files; give the directory/);
+  assert.equal(restoreBackup(text, openStore(':memory:'), { files: () => null }).ok, false);
+  const fresh = openStore(':memory:');
+  assert.equal(restoreBackup(text, fresh, { files: read }).ok, true);
+  assert.ok(fresh.blobs.get(t.files[1].sha256).equals(two)); assert.ok(fresh.blobs.get(t.files[0].sha256).equals(one));
+  const bare = openStore(':memory:');
+  assert.equal(restoreBackup(text, bare, { withoutFiles: true }).ok, true);
+  assert.equal(bare.blobs.get(t.files[0].sha256), null); assert.equal(bare.S.tickets.get(t.id).files.length, 2);
+  // the second machine pulls the list and each file with a reporter token; a seat cannot
+  const list = ok(app.api(as('drill'), 'GET', '/api/backup/files')).files;
+  assert.deepEqual(list.map((f) => f.sha256).sort(), kept);
+  assert.ok(app.api(as('drill'), 'GET', '/api/backup/files/' + t.files[1].sha256).bytes.equals(two));
+  refused(app.api(as('drill'), 'GET', '/api/backup/files/' + '0'.repeat(64)), 404, 'no_file');
+  refused(app.api(as('ann'), 'GET', '/api/backup/files'), 403); refused(app.api(as('lead'), 'GET', '/api/backup/files/' + t.files[0].sha256), 403);
+  // a file named in the log but gone from the board is a problem he hears about
+  app.store.db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(t.files[1].sha256);
+  ok(app.api(H, 'POST', '/api/intake', { text: 'a third', to: 'ann', files: [{ name: 'c.txt', data: Buffer.from('third').toString('base64') }] }));
+  readdirSync(join(dir, 'files')).forEach((f) => { if (f === t.files[1].sha256) writeFileSync(join(dir, 'files', f + '.moved'), ''); });
+  const { unlinkSync } = await import('node:fs'); unlinkSync(join(dir, 'files', t.files[1].sha256));
+  app.writeBackup();
+  await app.deliver();
+  assert.ok(sent.ntfy.some((n) => /1 attached file is named in the log but missing from the board/.test(n.headers.Title + ' ' + n.body)));
+});

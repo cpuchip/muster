@@ -63,8 +63,32 @@ export function parseBackup(text) {
   return out;
 }
 
-/* verify(text) -> {ok, reason?, events, log_sha256, state_sha256}. It never throws, whatever the file holds. */
-export function verifyBackup(text) {
+/* The files a backup names: every attach event's file, once each. The log carries each file's name, size and
+ * sha256; the bytes are kept beside the backups, one file per sha256, so a file is stored once however many
+ * nightly backups name it. */
+export function filesOf(events) {
+  const seen = new Map();
+  for (const e of events) if (e && e.kind === 'attach' && e.file && typeof e.file.sha256 === 'string') seen.set(e.file.sha256, { sha256: e.file.sha256, size: e.file.size, name: e.file.name });
+  return [...seen.values()];
+}
+
+/* checkFiles(events, read) -> {referenced, missing, bad}: read(sha256) gives the bytes kept for it, or null. */
+export function checkFiles(events, read) {
+  const out = { referenced: 0, missing: [], bad: [] };
+  for (const f of filesOf(events)) {
+    out.referenced += 1;
+    let buf = null;
+    try { buf = read(f.sha256); } catch { buf = null; }
+    if (!buf) out.missing.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
+    else if (createHash('sha256').update(buf).digest('hex') !== f.sha256) out.bad.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
+  }
+  return out;
+}
+
+/* verify(text, {files}) -> {ok, reason?, events, log_sha256, state_sha256, files?}. It never throws, whatever the
+ * file holds. With `files` (a function from sha256 to bytes) it also proves every file the backup names is there
+ * and is the file that was attached; without it the result says the files were not checked. */
+export function verifyBackup(text, opts = {}) {
   if (typeof text !== 'string' || text.length > MAX_BACKUP) return { ok: false, reason: 'not a backup file' };
   let b;
   try { b = parseBackup(text); } catch (err) { return { ok: false, reason: 'not valid JSON lines: ' + err.message }; }
@@ -79,16 +103,29 @@ export function verifyBackup(text) {
     try { S = replay(b.events); } catch (err) { return { ok: false, reason: 'the log does not replay: ' + err.message }; }
     const sh = stateHash(S, b.header.rules);
     if (sh !== b.trailer.state_sha256) return { ok: false, reason: 'the replayed state does not match its hash' };
-    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, parsed: b };
+    const named = filesOf(b.events).length;
+    if (typeof opts.files !== 'function') return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: named, checked: false }, parsed: b };
+    const fc = checkFiles(b.events, opts.files);
+    if (fc.missing.length || fc.bad.length) {
+      return { ok: false, reason: `the log is whole, but ${fc.missing.length} of its ${fc.referenced} attached files are missing and ${fc.bad.length} do not match their hash: ${[...fc.missing, ...fc.bad].slice(0, 5).join(', ')}`, files: { ...fc, checked: true } };
+    }
+    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: fc.referenced, checked: true }, parsed: b };
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
 }
 
-/* restore(text, store): verify, then load into an EMPTY store as one unit: everything lands, or nothing does. */
-export function restoreBackup(text, store) {
-  const v = verifyBackup(text);
+/* restore(text, store, {files, withoutFiles}): verify, then load into an EMPTY store as one unit: everything
+ * lands, or nothing does. If the backup names attached files, their bytes must be given (`files`, a function from
+ * sha256 to bytes) and are checked first; losing them silently is not a restore. `withoutFiles: true` says the
+ * loss is known and accepted. */
+export function restoreBackup(text, store, opts = {}) {
+  const v = verifyBackup(text, typeof opts.files === 'function' ? { files: opts.files } : {});
   if (!v.ok) return v;
+  if (v.files.referenced && !v.files.checked && opts.withoutFiles !== true) {
+    return { ok: false, reason: `this backup names ${v.files.referenced} attached files; give the directory that holds them (--files), or say --without-files to restore the record alone` };
+  }
   if (store.eventCount() !== 0) return { ok: false, reason: 'restore needs an empty database; this one already holds events' };
   try { store.restoreAll(v.parsed); } catch (err) { return { ok: false, reason: err.message }; }
+  if (v.files.checked) for (const f of filesOf(v.parsed.events)) store.blobs.put(opts.files(f.sha256));
   if (stateHash(store.S, v.parsed.header.rules) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
   const { parsed, ...rest } = v;
   return rest;

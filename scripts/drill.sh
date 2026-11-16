@@ -5,7 +5,8 @@
 #   MUSTER_BACKUPS=~/muster-backups bash scripts/drill.sh
 #
 # It pulls the whole record from the board with a reporter token, keeps it as today's file, proves the file is
-# whole by replaying it (muster verify: every fingerprint must match), tells the board whether that passed, and
+# whole by replaying it (muster verify: every fingerprint must match, and every attached file it names must be
+# here with the right bytes), tells the board whether that passed, and
 # prunes old copies (14 daily, then one per week for 8 weeks). A copy that was never replayed is not a backup.
 #
 # The token never appears on a command line (where any user of the box could read it in the process list): curl
@@ -45,7 +46,16 @@ if ! auth | curl -fsS -m 120 -H @- "$MUSTER_URL/api/backup" -o "$file.tmp"; then
 fi
 mv "$file.tmp" "$file"; chmod 600 "$file"
 
-if out="$(node --disable-warning=ExperimentalWarning "$here/bin/muster.mjs" verify "$file")"; then
+# the attached files: kept once each by sha256, so only the ones this machine lacks are fetched
+mkdir -p "$dir/files"; chmod 700 "$dir/files"
+if list="$(auth | curl -fsS -m 60 -H @- "$MUSTER_URL/api/backup/files")"; then
+  for sha in $(printf '%s' "$list" | grep -o '"sha256":"[0-9a-f]\{64\}"' | cut -d'"' -f4); do
+    [ -s "$dir/files/$sha" ] && continue
+    auth | curl -fsS -m 300 -H @- "$MUSTER_URL/api/backup/files/$sha" -o "$dir/files/$sha.tmp" && mv "$dir/files/$sha.tmp" "$dir/files/$sha" || rm -f "$dir/files/$sha.tmp"
+  done
+fi
+
+if out="$(node --disable-warning=ExperimentalWarning "$here/bin/muster.mjs" verify "$file" --files "$dir/files")"; then
   report true "$out"
 else
   case "$out" in '{'*) report false "$out" ;; *) report false '{"error":"verify failed"}' ;; esac
