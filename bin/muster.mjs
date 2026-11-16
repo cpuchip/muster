@@ -45,7 +45,7 @@ async function main() {
     const cfg = config();
     const s = makeServer(cfg, { log: (m) => console.error(new Date().toISOString() + ' ' + m) });
     const a = await s.listen();
-    console.error(`muster listening on ${a.address}:${a.port} (db ${cfg.db})`);
+    console.error(`muster listening on ${a.addresses.map((x) => x.address + ':' + x.port).join(' and ')} (db ${cfg.db})`);
     const stop = () => s.close().then(() => process.exit(0));
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
     return;

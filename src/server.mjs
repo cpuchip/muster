@@ -147,22 +147,34 @@ export function makeServer(cfg = {}, deps = {}) {
     return send(res, 404, views.signedOut('No such page.'));
   }
 
-  const server = createServer((req, res) => {
+  const handler = (req, res) => {
     onRequest(req, res).catch((err) => {
       (deps.log || console.error)('request failed: ' + (err && err.stack || err));
       if (!res.headersSent) send(res, 500, { ok: false, code: 'server', message: 'the board hit an error' });
     });
-  });
+  };
+  const server = createServer(handler);
+  const more = []; // one listener per extra address, all serving the same board
   let timer = null;
+  const open = (srv, port, host) => new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(port, host, () => { srv.off('error', reject); resolve(srv.address()); }); });
   return {
     app, server,
-    listen(port = cfg.port ?? 8150, host = cfg.bind || '127.0.0.1') {
-      return new Promise((resolve) => server.listen(port, host, () => {
-        timer = setInterval(() => app.tick().catch((e) => (deps.log || console.error)('tick failed: ' + e.message)), (cfg.tickSeconds || 20) * 1000);
-        timer.unref();
-        resolve(server.address());
-      }));
+    /* `bind` is one address or a list of them (say, a mesh address and a LAN address): each named address is
+     * listened on and no other, so the board is reachable by more than one road without opening every interface. */
+    async listen(port = cfg.port ?? 8150, host = cfg.bind || '127.0.0.1') {
+      const hosts = (Array.isArray(host) ? host : [host]).filter((h) => typeof h === 'string' && h);
+      if (!hosts.length) throw new Error('bind names no address');
+      const first = await open(server, port, hosts[0]);
+      const addresses = [first];
+      for (const h of hosts.slice(1)) { const s = createServer(handler); more.push(s); addresses.push(await open(s, first.port, h)); }
+      timer = setInterval(() => app.tick().catch((e) => (deps.log || console.error)('tick failed: ' + e.message)), (cfg.tickSeconds || 20) * 1000);
+      timer.unref();
+      return { ...first, addresses };
     },
-    close() { if (timer) clearInterval(timer); return new Promise((r) => server.close(() => { app.store.close(); r(); })); },
+    close() {
+      if (timer) clearInterval(timer);
+      const shut = (s) => new Promise((r) => s.close(() => r()));
+      return Promise.all([server, ...more].map(shut)).then(() => { app.store.close(); });
+    },
   };
 }

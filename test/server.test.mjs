@@ -211,3 +211,18 @@ test('mcp: initialize, list tools, call them as the token\'s seat; no token, no 
     assert.deepEqual(logs.filter((m) => /request failed/.test(m)), []);
   } finally { await s.close(); }
 });
+
+test('http: the board can listen on more than one named address, and only on those', async () => {
+  const s = makeServer({ bind: ['127.0.0.1', '127.0.0.2'] }, { log: () => {} });
+  const a = await s.listen(0);
+  try {
+    assert.deepEqual(a.addresses.map((x) => x.address), ['127.0.0.1', '127.0.0.2']);
+    assert.equal(a.addresses[0].port, a.addresses[1].port);
+    for (const h of ['127.0.0.1', '127.0.0.2']) assert.deepEqual(await (await fetch(`http://${h}:${a.port}/healthz`)).json(), { ok: true });
+    await assert.rejects(fetch(`http://127.0.0.3:${a.port}/healthz`)); // an address that was not named does not answer
+    const tok = s.app.store.tokens.mint('lead', 'foreman');
+    assert.equal((await fetch(`http://127.0.0.2:${a.port}/api/me`, { headers: { Authorization: 'Bearer ' + tok } })).status, 200); // one board behind both
+    assert.equal((await fetch(`http://127.0.0.1:${a.port}/api/me`, { headers: { Authorization: 'Bearer ' + tok } })).status, 200);
+  } finally { await s.close(); }
+  await assert.rejects(makeServer({ bind: [] }, { log: () => {} }).listen(0), /names no address/);
+});
