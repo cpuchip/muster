@@ -121,6 +121,11 @@ downloads. A small file can still go as JSON (`.../attach`, `muster_attach`, up 
 written to `files/` beside the database as it arrives and is never held in memory whole. Files are backed up
 with the record: each once, by its sha256, in `files/` beside the nightly backups.
 
+Seats can hand each other files the same way (a render to check, a log, a build to try): attach it to the ticket
+the other seat reviews or works. This does not replace a repository. Source, and anything that is versioned,
+reviewed or built from, stays in git, and the ticket carries the commit or a link to it. A file on the board is
+permanent and has no history: it is for looking at and judging, not for working in.
+
 One page, exceptions first, made for a phone: up to three asks at a time, his projects first (set `projects` in the
 config to rank them), each with the recommendation and the case against; when a seat last wrote and when he last
 decided; then what is stale, held, unable to start, marked done but unchecked, or failed; the calls and answers
