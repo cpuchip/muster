@@ -86,6 +86,8 @@ ul.rows .sub{flex-basis:100%;font-size:14px;color:var(--muted);padding-bottom:8p
 .pill.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}.pill.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
 .calm{background:var(--ok-bg);color:var(--ok);border-radius:12px;padding:12px 16px}
 .warn{background:var(--bad-bg);color:var(--bad);border-radius:12px;padding:12px 16px}
+figure.media{margin:0;display:grid;gap:4px}figure.media img,figure.media video{max-width:100%;max-height:70vh;border-radius:8px;border:1px solid var(--line);background:#000;display:block}
+figure.media img{background:none}figure.media audio{width:100%}figure.media p{margin:0}
 .talk{border-left:3px solid var(--line);padding-left:12px;display:grid;gap:4px;overflow-wrap:anywhere}.talk p{margin:0}
 .opts button.follow{border:0;background:none;padding:8px 0;text-align:left;text-decoration:underline}
 .strip{background:var(--ok-bg);border-radius:12px;padding:8px 16px;overflow-wrap:anywhere}
@@ -205,6 +207,23 @@ ${links ? `<details><summary>${t.links.length} link${t.links.length === 1 ? '' :
 }
 
 const where = (t, a, now) => `<div class="meta">${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+/* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
+ * anything else as a link that downloads it */
+function media(t, f) {
+  const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
+  const cap = `<p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${esc(f.by)}</p>`;
+  if (/^image\/(png|jpeg|gif|webp)$/.test(f.type)) return `<figure class="media"><a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy"></a>${cap}</figure>`;
+  if (/^video\/(mp4|webm)$/.test(f.type)) return `<figure class="media"><video controls playsinline preload="metadata" src="${url}" aria-label="${esc(f.name)}"></video>${cap}</figure>`;
+  if (/^audio\/(mpeg|mp4|wav|x-wav|ogg|webm)$/.test(f.type)) return `<figure class="media"><audio controls preload="none" src="${url}" aria-label="${esc(f.name)}"></audio>${cap}</figure>`;
+  return `<p><a class="tap" href="${url}">${esc(f.name)}</a> <span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></p>`;
+}
+/* the files on a card: what the seat is showing him, newest last; a long list keeps its older ones a tap away */
+function shown(t) {
+  const fs = t.files || [];
+  if (!fs.length) return '';
+  const last = fs.slice(-4).map((f) => media(t, f)).join('');
+  return `<div class="stack shown" aria-label="Files on this card">${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
+}
 /* what was said on a card since it came to him, and the way to say more without answering */
 function talk(t, now) {
   const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${esc(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text)}</p>`).join('');
@@ -225,7 +244,7 @@ ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
 ${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</div>` : ''}
-${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
+${shown(t)}${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
 
@@ -240,7 +259,7 @@ ${where(t, null, now)}<h3>${esc(t.title)}</h3>
 ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${esc(d.skipped)}</div>` : ''}
-${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
+${shown(t)}${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
 <textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t)}</div>
 ${sendBar}${context(t)}</article>`;
 }
@@ -356,12 +375,7 @@ export function intake(names, who) {
 }
 
 const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
-const filesBlock = (t) => ((t.files || []).length ? `<section class="stack"><h2>Files</h2>${t.files.map((f) => {
-  const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
-  return /^image\/(png|jpeg|gif|webp)$/.test(f.type)
-    ? `<a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy" style="max-width:100%;border-radius:8px;border:1px solid var(--line)"></a><p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${f.by === (t.viewer || '') ? 'you' : esc(f.by)}</p>`
-    : `<p><a class="tap" href="${url}">${esc(f.name)}</a> <span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></p>`;
-}).join('')}</section>` : '');
+const filesBlock = (t) => ((t.files || []).length ? `<section class="stack"><h2>Files</h2>${t.files.map((f) => media(t, f)).join('')}</section>` : '');
 
 export function tickets(list, now, filter, who) {
   const open = list.filter((t) => !['checked_done', 'failed', 'canceled'].includes(t.state));

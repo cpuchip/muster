@@ -46,13 +46,16 @@ if ! auth | curl -fsS -m 120 -H @- "$MUSTER_URL/api/backup" -o "$file.tmp"; then
 fi
 mv "$file.tmp" "$file"; chmod 600 "$file"
 
-# the attached files: kept once each by sha256, so only the ones this machine lacks are fetched
+# the attached files: kept once each by sha256, so only the ones this machine lacks are fetched. They are never
+# pruned here (any kept backup may name them), so put MUSTER_BACKUPS on a disk with room: the verify line this
+# script reports says how many files a backup names and how many bytes they are.
 mkdir -p "$dir/files"; chmod 700 "$dir/files"
 if list="$(auth | curl -fsS -m 60 -H @- "$MUSTER_URL/api/backup/files")"; then
   for sha in $(printf '%s' "$list" | grep -o '"sha256":"[0-9a-f]\{64\}"' | cut -d'"' -f4); do
     # a kept copy is trusted by its bytes, not its name: one that no longer hashes to its name is fetched again
     if [ -s "$dir/files/$sha" ] && [ "$(sha256sum < "$dir/files/$sha" | cut -d' ' -f1)" = "$sha" ]; then continue; fi
-    auth | curl -fsS -m 300 -H @- "$MUSTER_URL/api/backup/files/$sha" -o "$dir/files/$sha.tmp" && mv "$dir/files/$sha.tmp" "$dir/files/$sha" || rm -f "$dir/files/$sha.tmp"
+    # a file may be a video of a gigabyte: two hours, and a stalled transfer gives up after a minute of nothing
+    auth | curl -fsS -m 7200 --speed-limit 1024 --speed-time 60 -H @- "$MUSTER_URL/api/backup/files/$sha" -o "$dir/files/$sha.tmp" && mv "$dir/files/$sha.tmp" "$dir/files/$sha" || rm -f "$dir/files/$sha.tmp"
   done
 fi
 

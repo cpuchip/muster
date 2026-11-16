@@ -273,9 +273,11 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human attaches a file');
       const f = req.file;
       if (!f || typeof f !== 'object' || Array.isArray(f) || !text(f.name, LIMITS.fileName, true) || !text(f.type, 80, true) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type)
-        || !Number.isInteger(f.size) || f.size < 1 || f.size > LIMITS.file || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
-        return refuse('bad_request', 'a file has a name, a type, a size up to 8 MB and a sha256');
+        || !Number.isInteger(f.size) || f.size < 1 || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
+        return refuse('bad_request', 'a file has a name, a type, a size and a sha256');
       }
+      const most = ctx.maxFileBytes || LIMITS.file;
+      if (f.size > most) return refuse('too_large', `a file is at most ${Math.floor(most / (1024 * 1024))} MB on this board; this one is ${Math.ceil(f.size / (1024 * 1024))} MB`);
       if ((t.files || []).length >= LIMITS.files) return refuse('bad_request', `${t.id} already holds ${LIMITS.files} files`);
       return accept([ev('attach', { file: { sha256: f.sha256, name: f.name, type: f.type.toLowerCase(), size: f.size, by: actor.name, at: now } })]);
     }

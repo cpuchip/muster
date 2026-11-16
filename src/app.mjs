@@ -5,11 +5,10 @@
  * verify commit and ci checks, deliver queued wakes and pages (each target at most once per gap), and write the
  * nightly backup.
  */
-import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { openStore } from './store.mjs';
-import { isStale, openBlockers, deadBlockers, leadOf, OPEN } from './state.mjs';
+import { openStore, sha256OfFile } from './store.mjs';
+import { isStale, openBlockers, deadBlockers, leadOf, OPEN, decide } from './state.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
@@ -28,13 +27,12 @@ const VERBS = {
   'check-result': 'check_result', fail: 'fail', cancel: 'cancel',
 };
 /* a setting that is not a positive number falls back to its default, so a typo cannot make a lease that never ends */
-const sha256Of = (buf) => createHash('sha256').update(buf).digest('hex');
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);
 
 export function makeApp(cfg = {}, deps = {}) {
   const now = deps.now || (() => Date.now());
   const log = deps.log || (() => {});
-  const store = openStore(cfg.db || ':memory:', { leaseMs: num(cfg.leaseMinutes, 60) * MIN, triageMs: num(cfg.triageHours, 4) * HOUR, leadTriageMs: num(cfg.leadTriageHours, 1) * HOUR });
+  const store = openStore(cfg.db || ':memory:', { filesDir: cfg.filesDir, leaseMs: num(cfg.leaseMinutes, 60) * MIN, triageMs: num(cfg.triageHours, 4) * HOUR, leadTriageMs: num(cfg.leadTriageHours, 1) * HOUR });
   const S = store.S;
   const ntfy = makeNtfy(cfg.ntfy, deps);
   const dm = makeChillacks(cfg.chillacks, deps);
@@ -56,7 +54,10 @@ export function makeApp(cfg = {}, deps = {}) {
   const foremen = () => store.tokens.names('foreman');
   const council = typeof cfg.councilProject === 'string' && cfg.councilProject ? cfg.councilProject : null;
   const maxHoldMs = Math.min(Math.max(num(cfg.maxHoldHours, 12), 1), 72) * HOUR;
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs });
+  // how large one attached file may be, and how much all of them together may take on the disk
+  const maxFileBytes = Math.round(Math.min(Math.max(num(cfg.maxFileMb, 512), 1), 16384) * 1024 * 1024);
+  const maxFilesBytes = Math.round(Math.max(num(cfg.maxFilesGb, 20), 0.001) * 1024 * 1024 * 1024);
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
@@ -155,6 +156,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (!lastBackup) problems.push('no backup has been written yet');
       else if (!lastBackup.pass) problems.push('the last backup failed');
       else if (at - lastBackup.at > 26 * HOUR) problems.push('no backup in the last 26 hours');
+      if (store.blobs.usage().bytes > 0.8 * maxFilesBytes) problems.push('attached files have used over four fifths of the disk they are allowed');
       if (!lastRestore) problems.push('no restore drill has ever passed');
       else if (!lastRestore.pass) problems.push('the last restore drill failed');
       else if (at - lastRestore.at > 8 * DAY) problems.push('no restore drill in the last 8 days');
@@ -197,6 +199,7 @@ export function makeApp(cfg = {}, deps = {}) {
       failed: all.filter((t) => t.state === 'failed' && at - t.updated < 7 * DAY).map((t) => brief(t, at)),
       reviews: { passed: reviewsPassed, failed: reviewsFailed, selfChecked },
       backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir },
+      files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),
       seats: [...new Set([...seen.keys(), ...all.map((t) => t.worker).filter(Boolean)])].sort().map((name) => {
         const s = seen.get(name);
@@ -239,6 +242,30 @@ export function makeApp(cfg = {}, deps = {}) {
     const type = typeof f.type === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type) ? f.type : 'application/octet-stream';
     return { ok: true, file: { name: f.name.slice(0, 120) || 'file', type, size: buf.length, sha256: store.blobs.put(buf, now()) } };
   }
+  /* A large file arrives as the raw body of one request. mayUpload says, before a byte is read, whether this
+   * caller may put a file of this size on this ticket (the same rule an attach is decided by, the board's size
+   * limits, and what an own-scope token may see). attachUpload records it once the server has it on disk. */
+  const cleanType = (type) => (typeof type === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(type.split(';')[0].trim()) ? type.split(';')[0].trim().toLowerCase() : 'application/octet-stream');
+  const cleanName = (name) => (typeof name === 'string' && name.isWellFormed() ? name.replace(/[\u0000-\u001f\\/]/g, '_').trim().slice(0, 120) : '') || 'file';
+  function mayUpload(actor, id, size) {
+    const no = (status, code, message) => ({ ok: false, status, body: { ok: false, code, message } });
+    if (!actor) return no(401, 'no_auth', 'send a seat token as a Bearer token, or sign in');
+    if (actor.role === 'reporter') return no(403, 'role', 'a reporter token only fetches backups and reports drills');
+    const t = S.tickets.get(id);
+    const own = actor.scope === 'own';
+    if (!t || (own && !(t.worker === actor.name || t.reviewer === actor.name || t.owner === actor.name || t.workedBy.includes(actor.name)))) return no(404, 'no_ticket', 'no such ticket');
+    if (!Number.isInteger(size) || size < 1) return no(411, 'bad_request', 'send the file as the body, with its Content-Length');
+    const r = decide(S, actor, { kind: 'attach', ticket: t.id, seq: t.seq, file: { name: 'x', type: 'application/octet-stream', size, sha256: '0'.repeat(64) } }, now(), ctx());
+    if (!r.ok) return no(r.code === 'too_large' ? 413 : r.code === 'role' ? 403 : r.code === 'bad_request' ? 400 : 409, r.code, r.message);
+    const used = store.blobs.usage().bytes;
+    if (used + size > maxFilesBytes) return no(507, 'disk_full', `attached files may take ${(maxFilesBytes / 1073741824).toFixed(1)} GB on this board and ${(used / 1073741824).toFixed(1)} GB is used; this file does not fit. Tell the foreman.`);
+    return { ok: true };
+  }
+  function attachUpload(actor, id, { name, type, size, sha256: sha }) {
+    const r = act(actor, { kind: 'attach', ticket: id, file: { name: cleanName(name), type: cleanType(type), size, sha256: sha } });
+    return r.ok ? { status: 200, body: { ok: true, ticket: full(r.ticket), events: r.events.map((e) => e.kind), file: { name: cleanName(name), type: cleanType(type), size, sha256: sha } } }
+      : { status: r.code === 'too_large' ? 413 : r.code === 'role' ? 403 : r.code === 'no_ticket' ? 404 : r.code === 'bad_request' ? 400 : 409, body: r };
+  }
   /* who may be named on an intake: every seat and foreman with a token, and any box the config maps to its seat */
   function intakeNames() {
     const seats = store.tokens.list().filter((r) => !r.revoked && r.role !== 'reporter').map((r) => r.name);
@@ -261,9 +288,9 @@ export function makeApp(cfg = {}, deps = {}) {
       const named = filesOf(store.allEvents());
       if (seg.length === 3) return { status: 200, body: { ok: true, files: named.map((f) => ({ sha256: f.sha256, size: f.size })) } };
       const f = named.find((x) => x.sha256 === seg[3]);
-      const bytes = f ? store.blobs.get(f.sha256) : null;
-      if (!bytes) return bad(404, 'no_file', 'no such file');
-      return { status: 200, bytes, type: 'application/octet-stream', name: f.sha256 };
+      const w = f ? store.blobs.where(f.sha256) : null;
+      if (!w) return bad(404, 'no_file', 'no such file');
+      return { status: 200, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: 'application/octet-stream', name: f.sha256 };
     }
     if (actor.role === 'reporter' && !reporterMay) return bad(403, 'role', 'a reporter token only fetches backups and records drills');
     if (actor.role === 'seat' || actor.role === 'foreman') store.seats.touch(actor.name, {}, now());
@@ -298,9 +325,9 @@ export function makeApp(cfg = {}, deps = {}) {
       if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id) } };
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
         const f = (t.files || []).find((x) => x.sha256 === seg[4]);
-        const bytes = f ? store.blobs.get(f.sha256) : null;
-        if (!bytes) return bad(404, 'no_file', 'no such file on this ticket');
-        return { status: 200, bytes, type: f.type, name: f.name };
+        const w = f ? store.blobs.where(f.sha256) : null;
+        if (!w) return bad(404, 'no_file', 'no such file on this ticket');
+        return { status: 200, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: f.type, name: f.name };
       }
       if (seg.length === 4 && seg[3] === 'attach' && method === 'POST') {
         const p = putFile(body);
@@ -463,10 +490,11 @@ export function makeApp(cfg = {}, deps = {}) {
       let wrote = 0; let lost = 0;
       for (const f of filesOf(store.allEvents())) {
         // a kept copy is trusted by its bytes, not its name: one that no longer hashes to its name is written again
-        if (have.has(f.sha256) && sha256Of(readFileSync(join(filesDir, f.sha256))) === f.sha256) continue;
-        const bytes = store.blobs.get(f.sha256);
-        if (!bytes) { lost += 1; continue; }
-        writeFileSync(join(filesDir, f.sha256 + '.tmp'), bytes); renameSync(join(filesDir, f.sha256 + '.tmp'), join(filesDir, f.sha256)); wrote += 1;
+        if (have.has(f.sha256) && sha256OfFile(join(filesDir, f.sha256)) === f.sha256) continue;
+        const w = store.blobs.where(f.sha256);
+        if (!w) { lost += 1; continue; }
+        if (w.path) copyFileSync(w.path, join(filesDir, f.sha256 + '.tmp')); else writeFileSync(join(filesDir, f.sha256 + '.tmp'), w.bytes);
+        renameSync(join(filesDir, f.sha256 + '.tmp'), join(filesDir, f.sha256)); wrote += 1;
       }
       if (lost) problem('files', `${lost} attached file${lost === 1 ? ' is' : 's are'} named in the log but missing from the board`);
       store.drills.record('backup', true, { file: `muster-${day}.jsonl`, ...trailer, files: filesOf(store.allEvents()).length, filesWritten: wrote, filesLost: lost }, at);
@@ -526,5 +554,5 @@ export function makeApp(cfg = {}, deps = {}) {
     } finally { ticking = false; }
   }
 
-  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, cfg };
+  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, cfg };
 }

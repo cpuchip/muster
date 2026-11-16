@@ -8,6 +8,7 @@
  * restore brings back only the three token roles (never a human session, never the board's own actor).
  */
 import { createHash } from 'node:crypto';
+import { sha256OfFile } from './store.mjs';
 import { replay, RULES, OLDEST_RULES } from './state.mjs';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
@@ -72,15 +73,22 @@ export function filesOf(events) {
   return [...seen.values()];
 }
 
-/* checkFiles(events, read) -> {referenced, missing, bad}: read(sha256) gives the bytes kept for it, or null. */
+/* a kept file is given either as its bytes or as {path}; a path is hashed a piece at a time */
+const hashOf = (got) => (Buffer.isBuffer(got) ? createHash('sha256').update(got).digest('hex') : sha256OfFile(got.path));
+
+/* checkFiles(events, read) -> {referenced, bytes, missing, bad}: read(sha256) gives the bytes kept for it, or
+ * {path} to where they are kept, or null. */
 export function checkFiles(events, read) {
-  const out = { referenced: 0, missing: [], bad: [] };
+  const out = { referenced: 0, bytes: 0, missing: [], bad: [] };
   for (const f of filesOf(events)) {
     out.referenced += 1;
-    let buf = null;
-    try { buf = read(f.sha256); } catch { buf = null; }
-    if (!buf) out.missing.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
-    else if (createHash('sha256').update(buf).digest('hex') !== f.sha256) out.bad.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
+    let got = null;
+    try { got = read(f.sha256); } catch { got = null; }
+    if (!got) { out.missing.push(f.name + ' (' + f.sha256.slice(0, 12) + ')'); continue; }
+    let sha = null;
+    try { sha = hashOf(got); } catch { sha = null; }
+    if (sha !== f.sha256) out.bad.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
+    else out.bytes += f.size;
   }
   return out;
 }
@@ -109,7 +117,7 @@ export function verifyBackup(text, opts = {}) {
     if (fc.missing.length || fc.bad.length) {
       return { ok: false, reason: `the log is whole, but ${fc.missing.length} of its ${fc.referenced} attached files are missing and ${fc.bad.length} do not match their hash: ${[...fc.missing, ...fc.bad].slice(0, 5).join(', ')}`, files: { ...fc, checked: true } };
     }
-    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: fc.referenced, checked: true }, parsed: b };
+    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: fc.referenced, bytes: fc.bytes, checked: true }, parsed: b };
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
 }
 
@@ -125,7 +133,7 @@ export function restoreBackup(text, store, opts = {}) {
   }
   if (store.eventCount() !== 0) return { ok: false, reason: 'restore needs an empty database; this one already holds events' };
   try { store.restoreAll(v.parsed); } catch (err) { return { ok: false, reason: err.message }; }
-  if (v.files.checked) for (const f of filesOf(v.parsed.events)) store.blobs.put(opts.files(f.sha256));
+  if (v.files.checked) for (const f of filesOf(v.parsed.events)) { const got = opts.files(f.sha256); if (Buffer.isBuffer(got)) store.blobs.put(got); else store.blobs.copyIn(got.path, f.sha256); }
   if (stateHash(store.S, v.parsed.header.rules) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
   const { parsed, ...rest } = v;
   return rest;

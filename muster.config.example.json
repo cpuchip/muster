@@ -6,6 +6,8 @@
   "projects": ["first-ranked-project", "second"],
   "leaseMinutes": 60,
   "maxHoldHours": 12,
+  "maxFileMb": 512,
+  "maxFilesGb": 20,
   "councilProject": "second",
   "leadTriageHours": 1,
   "triageHours": 4,

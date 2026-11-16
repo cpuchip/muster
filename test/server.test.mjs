@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeServer } from '../src/server.mjs';
+import { request } from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { verifyBackup, restoreBackup } from '../src/backup.mjs';
+import { openStore } from '../src/store.mjs';
 
 const PUBLIC = 'http://board.example';
 const ASK = { what: 'go?', options: ['Yes', 'No'], recommend: 'Yes', against: 'it is <b>late</b>' };
@@ -314,5 +321,105 @@ test('http: a follow-up from a card decides nothing, reaches the seat, and the e
     // he can still answer afterwards, and the card is gone
     assert.equal(s.app.api(H, 'POST', `/api/tickets/${a.id}/decide`, { approval: after.approval.id, choice: 'Yes' }).status, 200);
     assert.doesNotMatch(await (await call('/', { cookie })).text(), new RegExp(`data-follow="/api/tickets/${a.id}/note"`));
+  } finally { await s.close(); }
+});
+
+test('http: a seat uploads a deliverable of real size; it is streamed to disk, served in pieces, shown on the card, limited, and backed up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-up-'));
+  const live = join(dir, 'live');
+  const { s, base, tok, call, signIn } = await boot({ publicUrl: PUBLIC, maxFileMb: 1, maxFilesGb: 0.0015, backupDir: join(dir, 'bk'), filesDir: live });
+  try {
+    const { cookie } = await signIn();
+    const cat = s.app.store.tokens.mint('cat', 'seat'); const drill = s.app.store.tokens.mint('drill', 'reporter');
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'the cut', project: 'alpha', worker: 'ann', check: { kind: 'human' } } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    const clip = Buffer.alloc(700 * 1024); for (let i = 0; i < clip.length; i++) clip[i] = (i * 31 + 7) & 255;
+    const sha = createHash('sha256').update(clip).digest('hex');
+    const raw = (path, buf, headers) => fetch(base + path, { method: 'POST', headers, body: buf });
+    const up = `/api/tickets/${t.id}/upload?name=${encodeURIComponent('final cut.mp4')}`;
+    // who may not: nobody, a reporter, a seat that does not work the ticket, a browser from another page; and nothing is kept
+    assert.equal((await raw(up, clip, { 'Content-Type': 'video/mp4' })).status, 401);
+    assert.equal((await raw(up, clip, { Authorization: 'Bearer ' + drill, 'Content-Type': 'video/mp4' })).status, 403);
+    const no = await raw(up, clip, { Authorization: 'Bearer ' + cat, 'Content-Type': 'video/mp4' });
+    assert.equal(no.status, 403); assert.equal((await no.json()).code, 'role');
+    assert.equal((await raw(up, clip, { Cookie: cookie, 'Content-Type': 'video/mp4' })).status, 403);
+    assert.equal((await raw(`/api/tickets/T999/upload?name=x`, clip, { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' })).status, 404);
+    assert.equal(existsSync(live) ? readdirSync(live).length : 0, 0);
+    // larger than the board allows: refused before it is read, with the sizes said
+    const big = await raw(up, Buffer.alloc(1024 * 1024 + 1, 1), { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' });
+    assert.equal(big.status, 413); assert.match((await big.json()).message, /at most 1 MB on this board; this one is 2 MB/);
+    // the worker sends it: one request, the raw bytes
+    const r = await raw(up, clip, { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' });
+    assert.equal(r.status, 200);
+    const got = await r.json();
+    assert.deepEqual(got.file, { name: 'final cut.mp4', type: 'video/mp4', size: clip.length, sha256: sha });
+    assert.deepEqual(got.ticket.files.map((f) => [f.name, f.type, f.size, f.sha256, f.by]), [['final cut.mp4', 'video/mp4', clip.length, sha, 'ann']]);
+    assert.deepEqual(readdirSync(live), [sha]); // on disk under its hash, nothing left over
+    assert.ok(readFileSync(join(live, sha)).equals(clip));
+    assert.equal(s.app.store.db.prepare('SELECT count(*) c FROM blobs').get().c, 0); // not in the database
+    // all files together have a limit too
+    const full = await raw(up, Buffer.alloc(900 * 1024, 2), { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' });
+    assert.equal(full.status, 507); assert.equal((await full.json()).code, 'disk_full');
+    // an upload that breaks off leaves nothing behind
+    await new Promise((resolve) => {
+      const q = request(base + up, { method: 'POST', headers: { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4', 'Content-Length': 5000 } });
+      q.on('error', () => {}); q.write(Buffer.alloc(1000, 3)); setTimeout(() => { q.destroy(); setTimeout(resolve, 150); }, 80);
+    });
+    assert.deepEqual(readdirSync(live), [sha]);
+    assert.equal(s.app.S.tickets.get(t.id).files.length, 1);
+    // served whole, as a video a browser will play in place
+    const f = `/api/tickets/${t.id}/files/${sha}`;
+    const whole = await call(f, { cookie });
+    assert.deepEqual([whole.status, whole.headers.get('content-type'), whole.headers.get('accept-ranges'), whole.headers.get('content-length')], [200, 'video/mp4', 'bytes', String(clip.length)]);
+    assert.match(whole.headers.get('content-disposition'), /^inline; filename="final cut\.mp4"$/);
+    assert.ok(Buffer.from(await whole.arrayBuffer()).equals(clip));
+    // and in pieces, which is how a phone seeks
+    const piece = async (range) => { const x = await fetch(base + f, { headers: { Cookie: cookie, Range: range } }); return { status: x.status, cr: x.headers.get('content-range'), body: Buffer.from(await x.arrayBuffer()) }; };
+    let pc = await piece('bytes=100-199');
+    assert.deepEqual([pc.status, pc.cr], [206, `bytes 100-199/${clip.length}`]); assert.ok(pc.body.equals(clip.subarray(100, 200)));
+    pc = await piece('bytes=-50'); assert.equal(pc.status, 206); assert.ok(pc.body.equals(clip.subarray(clip.length - 50)));
+    pc = await piece(`bytes=${clip.length - 100}-`); assert.equal(pc.cr, `bytes ${clip.length - 100}-${clip.length - 1}/${clip.length}`); assert.equal(pc.body.length, 100);
+    pc = await piece('bytes=0-99999999'); assert.equal(pc.status, 206); assert.equal(pc.body.length, clip.length);
+    for (const badRange of ['bytes=99999999-', 'bytes=abc', 'bytes=-', 'bytes=5-2']) { pc = await piece(badRange); assert.deepEqual([pc.status, pc.cr], [416, `bytes */${clip.length}`], badRange); }
+    // a small file sent the older way sits in the database and is served in pieces just the same
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    const small = (await (await call(`/api/tickets/${t.id}/attach`, { method: 'POST', token: tok.ann, body: { name: 'shot.png', type: 'image/png', data: png.toString('base64') } })).json()).ticket.files[1];
+    const sp = await fetch(`${base}/api/tickets/${t.id}/files/${small.sha256}`, { headers: { Cookie: cookie, Range: 'bytes=1-3' } });
+    assert.equal(sp.status, 206); assert.ok(Buffer.from(await sp.arrayBuffer()).equals(png.subarray(1, 4)));
+    // what claims to be a page is only ever a download, from a browser on the board's own page
+    const page = await raw(`/api/tickets/${t.id}/upload?name=evil.html`, Buffer.from('<script>alert(1)</script>'), { Cookie: cookie, Origin: PUBLIC, 'Content-Type': 'text/html' });
+    assert.equal(page.status, 200);
+    const ev = await call(`/api/tickets/${t.id}/files/${(await page.json()).file.sha256}`, { cookie });
+    assert.equal(ev.headers.get('content-type'), 'application/octet-stream'); assert.match(ev.headers.get('content-disposition'), /^attachment/); assert.match(ev.headers.get('content-security-policy'), /sandbox/);
+    // the worker says it is done: his card for it plays the video and shows the picture, and the page allows media from the board only
+    assert.equal((await call(`/api/tickets/${t.id}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'the final cut is attached' } })).status, 200);
+    const home = await call('/', { cookie });
+    assert.match(home.headers.get('content-security-policy'), /media-src 'self'/);
+    const html = await home.text();
+    assert.match(html, new RegExp(`<div class="stack shown" aria-label="Files on this card"><figure class="media"><video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}" aria-label="final cut\\.mp4"></video>`));
+    assert.match(html, new RegExp(`<img src="/api/tickets/${t.id}/files/${small.sha256}" alt="shot\\.png"`));
+    assert.match(html, /final cut\.mp4 · 700 KB · from ann/);
+    assert.match(await (await call('/t/' + t.id, { cookie })).text(), new RegExp(`<video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}"`));
+    // the nightly copy holds it; a verify reads it from disk a piece at a time; a rotted copy is caught; a restore brings it back
+    assert.equal(s.app.writeBackup().ok, true);
+    const kept = join(dir, 'bk', 'files');
+    assert.ok(readFileSync(join(kept, sha)).equals(clip));
+    const text = readFileSync(join(dir, 'bk', readdirSync(join(dir, 'bk')).find((x) => x.endsWith('.jsonl'))), 'utf8');
+    const read = (h) => (existsSync(join(kept, h)) ? { path: join(kept, h) } : null);
+    const v = verifyBackup(text, { files: read });
+    assert.equal(v.ok, true, v.reason); assert.deepEqual(v.files, { referenced: 3, bytes: clip.length + png.length + 25, checked: true });
+    const fresh = openStore(':memory:');
+    assert.equal(restoreBackup(text, fresh, { files: read }).ok, true);
+    assert.equal(fresh.blobs.where(sha).size, clip.length); assert.ok(fresh.blobs.get(sha).equals(clip));
+    writeFileSync(join(kept, sha), 'rotted');
+    assert.match(verifyBackup(text, { files: read }).reason, /1 do not match their hash: final cut\.mp4/);
+    assert.equal(s.app.writeBackup().ok, true); // the next nightly copy heals it
+    assert.ok(readFileSync(join(kept, sha)).equals(clip));
+    // the second machine pulls it with its reporter token
+    const pulled = await call(`/api/backup/files/${sha}`, { token: drill });
+    assert.equal(pulled.status, 200); assert.ok(Buffer.from(await pulled.arrayBuffer()).equals(clip));
+    // the board says how much its files take
+    const x = s.app.exceptions();
+    assert.deepEqual([x.files.count, x.files.bytes, x.files.most], [3, clip.length + png.length + 25, 1024 * 1024]);
   } finally { await s.close(); }
 });

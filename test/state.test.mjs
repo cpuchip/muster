@@ -670,7 +670,7 @@ test('a human check is a judgment or an acknowledgement, and its answers can be 
 });
 
 test('a file is attached by those who write on a ticket, and what the event records is checked', () => {
-  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  const { go, t, S } = setup({ kind: 'review' }, {}, { lead: 'lee' });
   const file = { name: 'shot.png', type: 'image/png', size: 2048, sha256: 'ab'.repeat(32) };
   ok(go(H, { kind: 'attach', ticket: 'T1', file }));
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
@@ -679,9 +679,13 @@ test('a file is attached by those who write on a ticket, and what the event reco
   no(go(C, { kind: 'attach', ticket: 'T1', file }), 'role');
   no(go(SVC, { kind: 'attach', ticket: 'T1', file }), 'role');
   for (const bad of [null, [], { ...file, name: '' }, { ...file, name: 'x'.repeat(121) }, { ...file, type: 'not a type' }, { ...file, size: 0 }, { ...file, size: 1.5 },
-    { ...file, size: 8 * 1024 * 1024 + 1 }, { ...file, sha256: 'xyz' }, { ...file, sha256: 'AB'.repeat(32) }, { ...file, name: { a: 1 } }]) {
+    { ...file, sha256: 'xyz' }, { ...file, sha256: 'AB'.repeat(32) }, { ...file, name: { a: 1 } }]) {
     no(go(A, { kind: 'attach', ticket: 'T1', file: bad }), 'bad_request');
   }
+  // how large a file may be is the board's setting: 8 MB when it names none, and whatever it names when it does
+  no(go(A, { kind: 'attach', ticket: 'T1', file: { ...file, size: 8 * 1024 * 1024 + 1 } }), 'too_large');
+  no(decide(S, A, { kind: 'attach', ticket: 'T1', seq: t().seq, lease: t().lease.n, file: { ...file, size: 3 * 1024 * 1024 + 1 } }, 5, { maxFileBytes: 3 * 1024 * 1024 }), 'too_large');
+  ok(decide(S, A, { kind: 'attach', ticket: 'T1', seq: t().seq, lease: t().lease.n, file: { ...file, size: 600 * 1024 * 1024 } }, 5, { maxFileBytes: 1024 * 1024 * 1024 }));
   assert.deepEqual(t().files.map((f) => [f.name, f.type, f.by]), [['shot.png', 'image/png', 'boss'], ['log.txt', 'text/plain', 'ann'], ['shot.png', 'image/png', 'bob'], ['shot.png', 'image/png', 'lee']]);
   assert.deepEqual(Object.keys(t().files[0]), ['sha256', 'name', 'type', 'size', 'by', 'at']); // rebuilt, nothing extra kept
   for (let i = 0; i < 16; i++) ok(go(A, { kind: 'attach', ticket: 'T1', file }));

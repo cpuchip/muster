@@ -5,6 +5,8 @@
  * site can act with his session. Pages are for the human; seats use /api and /mcp.
  */
 import { createServer } from 'node:http';
+import { createReadStream, createWriteStream, unlink } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
@@ -12,6 +14,8 @@ import { handle as mcpHandle } from './mcp.mjs';
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
+// what a browser may show in place: plain pictures, and video and sound it can play. Never anything that can run.
+const SHOWN = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm)|audio\/(mpeg|mp4|wav|x-wav|ogg|webm))$/;
 
 function cookies(req) {
   const out = {};
@@ -44,7 +48,7 @@ export function makeServer(cfg = {}, deps = {}) {
     const isText = typeof body === 'string';
     res.writeHead(status, { 'Content-Type': isText ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
+      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
       ...headers });
     res.end(isText ? body : JSON.stringify(body));
   };
@@ -66,6 +70,74 @@ export function makeServer(cfg = {}, deps = {}) {
     return origin === `${secure ? 'https' : 'http'}://${req.headers.host}`;
   };
 
+  /* A file is served as itself only if it is a plain picture, video or sound; anything else is a download,
+   * never a page. A piece of it may be asked for (Range), which is how a phone seeks in a video. A file on
+   * disk is streamed, never read whole. */
+  function sendFile(req, res, r) {
+    const shown = SHOWN.test(r.type);
+    const size = r.size;
+    const head = { 'Content-Type': shown ? r.type : 'application/octet-stream', 'Cache-Control': 'private, max-age=3600', 'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Disposition': `${shown ? 'inline' : 'attachment'}; filename="${String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_')}"` };
+    let from = 0; let to = size - 1; let status = 200;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+    if (req.headers.range !== undefined) {
+      if (!range || (range[1] === '' && range[2] === '')) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+      if (range[1] === '') { from = Math.max(0, size - Number(range[2])); } else { from = Number(range[1]); if (range[2] !== '') to = Math.min(Number(range[2]), size - 1); }
+      if (from > to || from >= size) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+      status = 206; head['Content-Range'] = `bytes ${from}-${to}/${size}`;
+    }
+    res.writeHead(status, { ...head, 'Content-Length': to - from + 1 });
+    if (r.bytes !== undefined) return res.end(r.bytes.subarray(from, to + 1));
+    const s = createReadStream(r.file, { start: from, end: to });
+    s.on('error', () => res.destroy());
+    res.on('close', () => s.destroy());
+    return s.pipe(res);
+  }
+
+  /* A large file: the raw body of one POST, its type in Content-Type and its name in ?name=. Whether the caller
+   * may put it there is settled before a byte is read; then it is written to disk as it arrives, hashed on the
+   * way, and recorded on the ticket under its sha256. Nothing of it is kept if anything goes wrong. */
+  function upload(req, res, actor, via, id, url) {
+    // A refusal is answered before the body is read. A client that asked first (Expect: 100-continue, which curl
+    // does for anything large) never sends the body at all. One that did not has the rest of what it is sending
+    // read and thrown away, so it hears the answer and not a dropped line; past 64 MB the line is closed.
+    const asked = /100-continue/i.test(String(req.headers.expect || ''));
+    const drop = (status, body) => {
+      const huge = !asked && Number(req.headers['content-length'] || 0) > 64 * 1024 * 1024;
+      if (asked || huge) { send(res, status, body, { Connection: 'close' }); if (huge) res.once('finish', () => req.destroy()); return; }
+      req.resume(); send(res, status, body);
+    };
+    if (via === 'cookie' && !sameOrigin(req)) return drop(403, { ok: false, code: 'cross_origin', message: 'a signed-in browser may only act from the board\'s own pages' });
+    const declared = /^\d+$/.test(String(req.headers['content-length'] || '')) ? Number(req.headers['content-length']) : NaN;
+    const may = app.mayUpload(actor, id, declared);
+    if (!may.ok) return drop(may.status, may.body);
+    if (asked) res.writeContinue();
+    const tmp = app.store.blobs.tmp();
+    const out = createWriteStream(tmp, { mode: 0o600 });
+    const hash = createHash('sha256');
+    let got = 0; let failed = false;
+    const fail = (status, code, message) => { if (failed) return; failed = true; out.destroy(); unlink(tmp, () => {}); if (!res.headersSent) drop(status, { ok: false, code, message }); };
+    req.on('data', (c) => { got += c.length; if (got > declared) return fail(400, 'bad_request', 'more arrived than the Content-Length said'); hash.update(c); if (!out.write(c)) { req.pause(); out.once('drain', () => req.resume()); } });
+    req.on('error', () => fail(400, 'bad_request', 'the upload broke off'));
+    req.on('aborted', () => fail(400, 'bad_request', 'the upload broke off'));
+    out.on('error', (err) => fail(507, 'disk', 'the board could not write the file: ' + err.code));
+    req.on('end', () => {
+      if (failed) return;
+      out.end(() => {
+        if (failed) return;
+        if (got !== declared) return fail(400, 'bad_request', 'the upload broke off');
+        try {
+          const sha = hash.digest('hex');
+          app.store.blobs.adopt(tmp, sha);
+          const r = app.attachUpload(actor, id, { name: url.searchParams.get('name') || 'file', type: String(req.headers['content-type'] || ''), size: got, sha256: sha });
+          send(res, r.status, r.body);
+        } catch (err) { fail(500, 'server', 'the board hit an error keeping the file'); (deps.log || console.error)('upload failed: ' + (err && err.stack || err)); }
+      });
+    });
+    return undefined;
+  }
+
   async function onRequest(req, res) {
     let url;
     try { url = new URL(req.url, 'http://x'); } catch { return send(res, 400, { ok: false, code: 'bad_request', message: 'bad address' }); }
@@ -86,6 +158,9 @@ export function makeServer(cfg = {}, deps = {}) {
     }
 
     const { actor, via } = whoIs(req);
+    const up = /^\/api\/tickets\/([^/]+)\/upload$/.exec(path);
+    if (up && req.method === 'POST') return upload(req, res, actor, via, decodeURIComponent(up[1]), url);
+    if (req.headers.expect !== undefined) res.writeContinue(); // every other route takes its small body as it comes
     const changing = req.method !== 'GET' && req.method !== 'HEAD';
     let body = {};
     if (changing) {
@@ -115,14 +190,7 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
       const r = app.api(actor, req.method, path + url.search, body);
-      if (r.bytes !== undefined) {
-        // a file is served as itself only if it is a plain image; anything else is a download, never a page
-        const img = /^image\/(png|jpeg|gif|webp)$/.test(r.type);
-        res.writeHead(200, { 'Content-Type': img ? r.type : 'application/octet-stream', 'Content-Length': r.bytes.length, 'Cache-Control': 'private, max-age=3600',
-          'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
-          'Content-Disposition': `${img ? 'inline' : 'attachment'}; filename="${String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_')}"` });
-        return res.end(r.bytes);
-      }
+      if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r);
       if (r.text !== undefined) { res.writeHead(r.status, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(r.text); }
       return send(res, r.status, r.body);
     }
@@ -165,7 +233,9 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!res.headersSent) send(res, 500, { ok: false, code: 'server', message: 'the board hit an error' });
     });
   };
-  const server = createServer(handler);
+  // a client that asks before sending a body is answered by the same handler, which says go on or refuses
+  const listenTo = (srv) => { srv.on('checkContinue', handler); return srv; };
+  const server = listenTo(createServer(handler));
   const more = []; // one listener per extra address, all serving the same board
   let timer = null;
   const open = (srv, port, host) => new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(port, host, () => { srv.off('error', reject); resolve(srv.address()); }); });
@@ -178,7 +248,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!hosts.length) throw new Error('bind names no address');
       const first = await open(server, port, hosts[0]);
       const addresses = [first];
-      for (const h of hosts.slice(1)) { const s = createServer(handler); more.push(s); addresses.push(await open(s, first.port, h)); }
+      for (const h of hosts.slice(1)) { const s = listenTo(createServer(handler)); more.push(s); addresses.push(await open(s, first.port, h)); }
       timer = setInterval(() => app.tick().catch((e) => (deps.log || console.error)('tick failed: ' + e.message)), (cfg.tickSeconds || 20) * 1000);
       timer.unref();
       return { ...first, addresses };

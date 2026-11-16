@@ -976,7 +976,7 @@ test('attached files are backed up, checked and restored with the record; losing
   const read = (sha) => { try { return readFileSync(join(dir, 'files', sha)); } catch { return null; } };
   assert.deepEqual(verifyBackup(text).files, { referenced: 2, checked: false }); // the log alone says what it could not check
   const v = verifyBackup(text, { files: read });
-  assert.equal(v.ok, true, v.reason); assert.deepEqual(v.files, { referenced: 2, checked: true });
+  assert.equal(v.ok, true, v.reason); assert.deepEqual(v.files, { referenced: 2, bytes: one.length + two.length, checked: true });
   // a missing file, and a file with the wrong bytes, each fail the check by name
   const gone = verifyBackup(text, { files: (sha) => (sha === t.files[0].sha256 ? null : read(sha)) });
   assert.equal(gone.ok, false); assert.match(gone.reason, /1 of its 2 attached files are missing and 0 do not match their hash: copy\.txt|1 of its 2 attached files are missing and 0 do not match their hash: a\.txt/);

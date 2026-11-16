@@ -113,8 +113,13 @@ before this board existed and was used once.
 config maps to its seat (`"boxes": {"desk": "ann"}`). With no name it goes to the foreman, who sorts it. It becomes
 a ticket in the project its receiver leads (or in `Intake`), the receiver is woken with where to fetch each file,
 and when it has been dealt with it comes back to the short list as something to see. Seats attach files too
-(`POST /api/tickets/T1/attach`). File bytes live in the database beside the event log and are backed up with it: each file
-once, by its sha256, in `files/` beside the nightly backups.
+(`POST /api/tickets/T1/attach`). Deliverables go on the ticket: `bash scripts/attach.sh T12 out/final-cut.mp4` sends a file of any size the
+board allows (`maxFileMb`, 512 unless set; all files together at most `maxFilesGb`, 20 unless set) as the body of
+one request, `POST /api/tickets/:id/upload?name=...`. A picture shows and a video or a sound plays on the
+ticket page and on the human's card for that ticket, and a phone can seek in it; anything else is a link that
+downloads. A small file can still go as JSON (`.../attach`, `muster_attach`, up to 8 MB). A large file is
+written to `files/` beside the database as it arrives and is never held in memory whole. Files are backed up
+with the record: each once, by its sha256, in `files/` beside the nightly backups.
 
 One page, exceptions first, made for a phone: up to three asks at a time, his projects first (set `projects` in the
 config to rank them), each with the recommendation and the case against; when a seat last wrote and when he last

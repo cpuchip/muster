@@ -19,7 +19,7 @@
  * Configuration: a JSON file named by MUSTER_CONFIG (or ./muster.config.json), overridden by MUSTER_DB,
  * MUSTER_BIND, MUSTER_PORT and MUSTER_PUBLIC_URL. See README.md.
  */
-import { readFileSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { statSync, readFileSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import { openStore } from '../src/store.mjs';
@@ -42,7 +42,7 @@ const args = process.argv.slice(2);
 const flag = (name) => { const i = args.indexOf('--' + name); return i >= 0 ? (args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : true) : null; };
 const die = (msg) => { console.error('muster: ' + msg); process.exit(2); };
 /* attached files are kept one per sha256 in a directory; a name that is not a sha256 is never read */
-const fileReader = (dir) => (sha) => { if (!/^[0-9a-f]{64}$/.test(String(sha))) return null; try { return readFileSync(join(dir, sha)); } catch { return null; } };
+const fileReader = (dir) => (sha) => { if (!/^[0-9a-f]{64}$/.test(String(sha))) return null; const p = join(dir, sha); try { return statSync(p).isFile() ? { path: p } : null; } catch { return null; } };
 
 async function main() {
   const [cmd, sub] = args;

@@ -9,6 +9,9 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, readFileSync, renameSync, unlinkSync, copyFileSync, openSync, readSync, closeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { newStore, decide, apply, validName } from './state.mjs';
 
 const SCHEMA = `
@@ -25,6 +28,12 @@ CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, 
 `;
 
 export const TOKEN_ROLES = ['seat', 'foreman', 'reporter'];
+/* the sha256 of a file on disk, read a piece at a time so a large file is never held whole */
+export function sha256OfFile(path) {
+  const h = createHash('sha256'); const buf = Buffer.allocUnsafe(1024 * 1024); const fd = openSync(path, 'r');
+  try { for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (!n) break; h.update(buf.subarray(0, n)); } } finally { closeSync(fd); }
+  return h.digest('hex');
+}
 export const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const newSecret = (prefix) => prefix + randomBytes(24).toString('base64url');
 
@@ -210,15 +219,43 @@ export function openStore(path = ':memory:', opts = {}) {
     for (const e of events) apply(S, e);
   }
 
-  /* the bytes of attached files, kept by their sha256. They sit in the database beside the log, not in it: a
-   * backup of the log carries each file's name, size and hash, and the bytes travel with the database file. */
+  /* the bytes of attached files, kept by their sha256, beside the log and not in it. A small file handed in as
+   * JSON sits in the database. A large one (a video, a build) is streamed to a directory beside the database,
+   * one file per sha256, so it is never held in memory whole: the server writes it to tmp() as it arrives and
+   * adopt() gives it its name once its hash is known. */
+  const SHA = /^[0-9a-f]{64}$/;
+  let filesDir = typeof opts.filesDir === 'string' && opts.filesDir ? opts.filesDir : (path === ':memory:' ? null : join(dirname(path), 'files'));
+  const dir = () => { if (!filesDir) filesDir = mkdtempSync(join(tmpdir(), 'muster-files-')); mkdirSync(filesDir, { recursive: true }); return filesDir; };
   const blobs = {
     put(buf, now = Date.now()) {
       const sha = createHash('sha256').update(buf).digest('hex');
       db.prepare('INSERT OR IGNORE INTO blobs (sha256, bytes, at) VALUES (?, ?, ?)').run(sha, buf, now);
       return sha;
     },
-    get(sha) { const r = db.prepare('SELECT bytes FROM blobs WHERE sha256 = ?').get(String(sha)); return r ? Buffer.from(r.bytes) : null; },
+    /* where(sha) -> {path, size} for a file on disk, {bytes, size} for one in the database, or null */
+    where(sha) {
+      if (!SHA.test(String(sha))) return null;
+      if (filesDir) { const p = join(filesDir, sha); try { const st = statSync(p); if (st.isFile()) return { path: p, size: st.size }; } catch { /* not on disk */ } }
+      const r = db.prepare('SELECT bytes FROM blobs WHERE sha256 = ?').get(sha);
+      return r ? { bytes: Buffer.from(r.bytes), size: r.bytes.length } : null;
+    },
+    /* get(sha): the bytes whole. For small files; a large one is read through where().path */
+    get(sha) { const w = blobs.where(sha); return !w ? null : w.bytes ? w.bytes : readFileSync(w.path); },
+    tmp() { return join(dir(), '.incoming-' + randomBytes(8).toString('hex')); },
+    adopt(tmpPath, sha) {
+      if (!SHA.test(String(sha))) throw new Error('not a sha256');
+      const to = join(dir(), sha);
+      if (existsSync(to)) unlinkSync(tmpPath); else renameSync(tmpPath, to);
+      return to;
+    },
+    /* copyIn(path, sha): keep a copy of a file that lives elsewhere (a restore) */
+    copyIn(from, sha) { const t = blobs.tmp(); copyFileSync(from, t); return blobs.adopt(t, sha); },
+    usage() {
+      const inDb = db.prepare('SELECT count(*) c, coalesce(sum(length(bytes)), 0) n FROM blobs').get();
+      let count = inDb.c; let bytes = inDb.n;
+      if (filesDir && existsSync(filesDir)) for (const f of readdirSync(filesDir)) { if (SHA.test(f)) { count += 1; bytes += statSync(join(filesDir, f)).size; } }
+      return { count, bytes };
+    },
   };
 
   return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, close: () => db.close() };
