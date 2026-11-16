@@ -113,10 +113,13 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;color:var(--muted)}label.hush input{width:20px;height:20px;flex:none}
 .fresh{position:fixed;left:0;right:0;bottom:0;padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:5;font-size:14px}
 .fresh button{min-height:44px;flex:none}
+.ta{position:relative;display:block}.ta textarea{display:block;resize:none}
+.grip{position:absolute;right:1px;bottom:1px;width:36px;height:36px;touch-action:none;cursor:ns-resize;border-radius:0 0 8px 0;background:linear-gradient(135deg,transparent 0 58%,var(--muted) 58% 62%,transparent 62% 70%,var(--muted) 70% 74%,transparent 74% 82%,var(--muted) 82% 86%,transparent 86%)}
 `;
 
 const JS = `
-async function post(path, body, keep){const hush=document.getElementById('hush');if(hush&&hush.checked)body=Object.assign({},body||{},{quiet:true});
+function hushOn(card){const h=document.getElementById('hush');if(h&&h.checked)return true;const c=card&&card.querySelector('input.hushbox');return !!(c&&c.checked)}
+async function post(path, body, keep, card){if(hushOn(card))body=Object.assign({},body||{},{quiet:true});
 const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));return j}
 function say(card,msg){const e=card.querySelector('.err');if(e){e.textContent=msg;e.hidden=!msg}}
@@ -126,21 +129,28 @@ const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pi
 const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'" in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
-try{await post(card.dataset.path,body,keep);location.reload()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+try{await post(card.dataset.path,body,keep,card);location.reload()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.fresh!==undefined){fresh(true);return}
+if(b.dataset.attach){const pickFile=document.createElement('input');pickFile.type='file';pickFile.multiple=true;pickFile.onchange=async()=>{const fs=[...pickFile.files];if(!fs.length)return;
+b.disabled=true;const label=b.dataset.label||b.textContent;b.dataset.label=label;let n=0;
+try{for(const f of fs){n+=1;b.textContent='Sending '+n+' of '+fs.length+'...';
+const r=await fetch(b.dataset.attach+'?name='+encodeURIComponent(f.name)+(hushOn(card)?'&quiet=1':''),{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f});
+let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(f.name+': '+(j.message||('refused ('+r.status+')')))}
+b.textContent='Added '+fs.length+(fs.length===1?' file':' files')+'. Add another';b.disabled=false;fresh(false)}
+catch(e){line(b,e.message+(n>1?' ('+(n-1)+' sent before it)':''));b.disabled=false;b.textContent=label}};pickFile.click();return}
 if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
 if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
-b.disabled=true;try{await post(b.dataset.follow,{text:text});location.reload()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
+b.disabled=true;try{await post(b.dataset.follow,{text:text},false,card);location.reload()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
 if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
-try{await post(card.dataset.path,body);location.reload()}catch(e){say(card,e.message);b.disabled=false}return}
+try{await post(card.dataset.path,body,false,card);location.reload()}catch(e){say(card,e.message);b.disabled=false}return}
 if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));location.reload()}catch(e){line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
@@ -154,7 +164,15 @@ const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.lengt
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
 const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
-function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
+function grow(a){const most=Math.round(innerHeight*0.7);if(a.dataset.sized){if(a.scrollHeight>a.clientHeight+2)a.style.height=Math.min(a.scrollHeight+2,most)+'px';return}
+a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,most)+'px'}
+function dress(){document.querySelectorAll('textarea:not([data-g])').forEach((a)=>{a.dataset.g='1';const w=document.createElement('div');w.className='ta';a.parentNode.insertBefore(w,a);w.appendChild(a);
+const g=document.createElement('span');g.className='grip';g.setAttribute('aria-hidden','true');w.appendChild(g)})}
+dress();let drag=null;
+document.addEventListener('pointerdown',(ev)=>{const g=ev.target.closest&&ev.target.closest('.grip');if(!g)return;const a=g.parentNode.querySelector('textarea');
+drag={a:a,y:ev.clientY,h:a.getBoundingClientRect().height};try{g.setPointerCapture(ev.pointerId)}catch(e){}ev.preventDefault()});
+document.addEventListener('pointermove',(ev)=>{if(!drag)return;drag.a.style.height=Math.max(48,Math.round(drag.h+ev.clientY-drag.y))+'px';drag.a.dataset.sized='1'});
+document.addEventListener('pointerup',()=>{drag=null});document.addEventListener('pointercancel',()=>{drag=null});
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 const main=document.querySelector('main');let stale=false,busy=false;
 function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
@@ -169,7 +187,7 @@ b=document.createElement('div');b.className='fresh';b.setAttribute('role','statu
 b.innerHTML='<span>Something changed on the board. It shows when you are done here.</span><button type="button" data-fresh>Show it now</button>';document.body.appendChild(b)}
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
-if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
+if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';dress();
 [...main.querySelectorAll('details')].forEach((x,i)=>{if(open[i])x.open=true});stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
@@ -178,10 +196,13 @@ setInterval(()=>{if(stale)fresh(false)},4000)}
 function layout(title, active, body, who) {
   const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
+  // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
+  const hush = who && !body.includes('id="hush"') && /<form|data-post=/.test(body)
+    ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${CSS}</style></head><body>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
-<main>${body}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
+<main>${hush}${body}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
 
 /* every project, seat and ticket is a link to its own page */
@@ -261,7 +282,9 @@ function talk(t, now) {
   const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text)}</p>`).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
-const followBtn = (t) => `<button type="button" class="quiet follow" data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`;
+const followBtn = (t) => `<button type="button" class="quiet follow" data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
+  + `<button type="button" class="quiet follow" data-attach="/api/tickets/${esc(t.id)}/upload">Add a picture or file</button>`
+  + `<label class="hush"><input type="checkbox" class="hushbox"> No wake-up: do not wake ${esc(t.worker || 'the seat')} for this</label>`;
 const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
 
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
@@ -404,7 +427,7 @@ export function intake(names, who) {
 <label for="i-files">Pictures or files (up to ten, 8 MB each)</label><input id="i-files" type="file" name="files" multiple style="font:inherit;width:100%;min-height:44px">
 <label for="i-to">For (optional)</label><select id="i-to" name="to"><option value="">Nobody named</option>${groups}</select>
 <label for="i-project">Project (optional)</label><select id="i-project" name="project"><option value="">Where its receiver works, or Intake</option>${projects}</select>
-<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake the seat for this</label>
+<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake the seat for this</label>
 <button type="submit" class="go">Send</button></form>
 <p class="small muted">It becomes a ticket you can follow. When it has been dealt with it comes back to your short list as something to see, with what was done.</p>`;
   return layout('Hand something in', '/new', body, who);
@@ -485,11 +508,12 @@ ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastC
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
 ${filesBlock(t)}
+${closed ? '' : `<div class="opts"><button type="button" class="quiet follow" data-attach="${path}/upload">Add a picture or file</button></div>`}
 ${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
 <div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 ${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the foreman are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
-<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake any seat for what I do on this page</label>
+<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>
 ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${t.id} ${t.title}`, '', body, who);

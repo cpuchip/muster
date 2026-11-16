@@ -153,7 +153,13 @@ come for `wakeSettleSeconds` (45 unless set; 0 sends at once) or when its oldest
 **Quiet writes.** Any write may carry `"quiet": true` (the MCP steering tools take `quiet` too): no seat is woken
 and nobody is paged for it, and the event itself records `quiet: true`, so the ticket's history says no one was
 told. It is for backfills and bulk moves. Only the human, the foreman, or the lead of the ticket's project may
-write quietly. The human has a Quiet box on each ticket page and on the New page.
+write quietly. The human has a "No wake-up" box on every card (for that card's answer, follow-up or file) and
+one on any page with a form or a one-tap action on it. An upload is quiet with `&quiet=1`.
+
+**Adding a file from a page.** Every card and every open ticket's page has "Add a picture or file": it sends each
+picked file as a raw upload (so the size limit is the board's, not 8 MB), leaves what he was typing alone, and
+the seat that holds the work is told where to fetch it. Every text box has a corner he can drag with a finger
+and also grows as he writes.
 
 **Live pages.** A page the human has open is told when the board changes (server-sent events on `/events`) and
 shows the change in place. It never redraws under him: while he is typing, has ticked something, or has a video

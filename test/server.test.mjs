@@ -250,7 +250,7 @@ test('http: the New page, a file handed in from the browser, and how a file is s
     assert.match(page, /<form class="card" data-intake>/); assert.match(page, /<input id="i-files" type="file" name="files" multiple/);
     assert.match(page, /<select id="i-to" name="to"><option value="">Nobody named<\/option><optgroup label="Box not on record"><option value="ann">ann<\/option><option value="lead">lead<\/option><\/optgroup><\/select>/);
     assert.match(page, /<select id="i-project" name="project"><option value="">Where its receiver works, or Intake<\/option><option value="alpha">alpha<\/option><\/select>/);
-    assert.match(page, /<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake the seat for this<\/label>/);
+    assert.match(page, /<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake the seat for this<\/label>/);
     assert.match(page, /<a href="\/new" class="on" aria-current="page">New<\/a>/);
     const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
     const html = Buffer.from('<script>alert(1)</script>');
@@ -463,7 +463,7 @@ test('http: a page is told when the board changes; written text keeps its layout
     assert.match(page, /says:<\/span> Two things:<br><br>• the <b>first<\/b><br>• the <code>second<\/code> &lt;i&gt;<br>and a last line<\/p>/);
     assert.match(page, new RegExp(`<main data-n="${n0 + 3}">`));
     const tp = await (await call('/t/' + t.id, { cookie })).text();
-    assert.match(tp, /<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake any seat for what I do on this page<\/label>/);
+    assert.match(tp, /<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page<\/label>/);
     // a quiet note from him, sent the way the page sends it with the box ticked
     assert.equal((await call(`/api/tickets/${t.id}/note`, { method: 'POST', cookie, origin: PUBLIC, body: { text: 'only for\nthe record', quiet: true } })).status, 200);
     assert.match(await (await call('/t/' + t.id, { cookie })).text(), /you · quiet: no one was told<\/span><br>only for<br>the record<\/li>/);
@@ -486,5 +486,34 @@ test('http: three things to do show whole on his page and the rest wait folded u
     assert.ok(folded !== undefined, 'the fold is there');
     assert.deepEqual([1, 2, 3, 4, 5].map((i) => whole.includes('<h3>do thing ' + i + '</h3>')), [true, true, true, false, false]);
     assert.deepEqual([4, 5].map((i) => folded.includes('<h3>do thing ' + i + '</h3>')), [true, true]);
+  } finally { await s.close(); }
+});
+
+test('http: every card has a No wake-up box and a way to add a file; a file added quietly wakes nobody', async () => {
+  const { s, base, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'a card', project: 'alpha', worker: 'ann', check: { kind: 'human' } } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${t.id}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'see it' } })).status, 200);
+    const home = await (await call('/', { cookie })).text();
+    assert.match(home, new RegExp(`<button type="button" class="quiet follow" data-attach="/api/tickets/${t.id}/upload">Add a picture or file</button><label class="hush"><input type="checkbox" class="hushbox"> No wake-up: do not wake ann for this</label>`));
+    assert.doesNotMatch(home, /id="hush"/); // the short list has a box on each card, not one for the page
+    const tp = await (await call('/t/' + t.id, { cookie })).text();
+    assert.match(tp, new RegExp(`<div class="opts"><button type="button" class="quiet follow" data-attach="/api/tickets/${t.id}/upload">Add a picture or file</button></div>`));
+    assert.equal((tp.match(/id="hush"/g) || []).length, 1);
+    // a page with something to do on it carries the box; a page that only lists does not
+    assert.match(await (await call('/grants', { cookie })).text(), /<main data-n="\d+"><label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page<\/label>/);
+    assert.doesNotMatch(await (await call('/crew', { cookie })).text(), /id="hush"/);
+    // he adds a file from the card the way the page does: the raw file, from the board's own page
+    const before = s.app.store.inbox.pending('ann').length;
+    const up = (name, q) => fetch(`${base}/api/tickets/${t.id}/upload?name=${encodeURIComponent(name)}${q}`, { method: 'POST', headers: { Cookie: cookie, Origin: PUBLIC, 'Content-Type': 'image/png' }, body: Buffer.from('89504e470d0a1a0a' + name.length.toString(16).padStart(2, '0'), 'hex') });
+    assert.equal((await up('quiet.png', '&quiet=1')).status, 200);
+    assert.equal(s.app.store.inbox.pending('ann').length, before); // quietly: the seat is not told
+    assert.equal(s.app.store.eventsOf(t.id).at(-1).quiet, true);
+    assert.equal((await up('aloud.png', '')).status, 200);
+    assert.equal(s.app.store.inbox.pending('ann').length, before + 1); // aloud: the seat is told where to fetch it
+    assert.equal(s.app.store.eventsOf(t.id).at(-1).quiet, undefined);
+    assert.deepEqual(s.app.S.tickets.get(t.id).files.map((f) => [f.name, f.by]), [['quiet.png', 'boss'], ['aloud.png', 'boss']]);
   } finally { await s.close(); }
 });

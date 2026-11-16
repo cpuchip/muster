@@ -275,8 +275,10 @@ export function makeApp(cfg = {}, deps = {}) {
     if (used + size > maxFilesBytes) return no(507, 'disk_full', `attached files may take ${(maxFilesBytes / 1073741824).toFixed(1)} GB on this board and ${(used / 1073741824).toFixed(1)} GB is used; this file does not fit. Tell the foreman.`);
     return { ok: true };
   }
-  function attachUpload(actor, id, { name, type, size, sha256: sha }) {
-    const r = act(actor, { kind: 'attach', ticket: id, file: { name: cleanName(name), type: cleanType(type), size, sha256: sha } });
+  function attachUpload(actor, id, { name, type, size, sha256: sha }, quiet = false) {
+    let r;
+    quietNow = quiet === true; // an upload does not pass through api(), so it says for itself whether it is quiet
+    try { r = act(actor, { kind: 'attach', ticket: id, file: { name: cleanName(name), type: cleanType(type), size, sha256: sha } }); } finally { quietNow = false; }
     return r.ok ? { status: 200, body: { ok: true, ticket: full(r.ticket), events: r.events.map((e) => e.kind), file: { name: cleanName(name), type: cleanType(type), size, sha256: sha } } }
       : { status: r.code === 'too_large' ? 413 : r.code === 'role' ? 403 : r.code === 'no_ticket' ? 404 : r.code === 'bad_request' ? 400 : 409, body: r };
   }

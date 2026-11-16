@@ -154,7 +154,7 @@ export function makeServer(cfg = {}, deps = {}) {
         try {
           const sha = hash.digest('hex');
           app.store.blobs.adopt(tmp, sha);
-          const r = app.attachUpload(actor, id, { name: url.searchParams.get('name') || 'file', type: String(req.headers['content-type'] || ''), size: got, sha256: sha });
+          const r = app.attachUpload(actor, id, { name: url.searchParams.get('name') || 'file', type: String(req.headers['content-type'] || ''), size: got, sha256: sha }, url.searchParams.get('quiet') === '1');
           send(res, r.status, r.body);
         } catch (err) { fail(500, 'server', 'the board hit an error keeping the file'); (deps.log || console.error)('upload failed: ' + (err && err.stack || err)); }
       });
