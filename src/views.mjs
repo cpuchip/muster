@@ -329,7 +329,7 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
-${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.map((t) => askCard(t, now)).join('')}</section>` : ''}
+${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the foreman, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}

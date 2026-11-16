@@ -470,3 +470,21 @@ test('http: a page is told when the board changes; written text keeps its layout
     assert.equal(s.app.store.inbox.pending('ann').filter((i) => i.kind === 'said').length, 0);
   } finally { await s.close(); }
 });
+
+test('http: three things to do show whole on his page and the rest wait folded under one line', async () => {
+  const { s, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    for (let i = 1; i <= 5; i++) {
+      const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'job ' + i, project: 'alpha', worker: 'lead' } })).json()).ticket;
+      assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.lead, body: {} })).status, 200);
+      assert.equal((await call(`/api/tickets/${t.id}/ask`, { method: 'POST', token: tok.lead, body: { action: true, what: 'do thing ' + i } })).status, 200);
+    }
+    const page = await (await call('/', { cookie })).text();
+    assert.match(page, /<h2>Yours to do, when you can \(5\)<\/h2>/);
+    const [whole, folded] = page.split('<details class="more"><summary>2 more to do</summary>');
+    assert.ok(folded !== undefined, 'the fold is there');
+    assert.deepEqual([1, 2, 3, 4, 5].map((i) => whole.includes('<h3>do thing ' + i + '</h3>')), [true, true, true, false, false]);
+    assert.deepEqual([4, 5].map((i) => folded.includes('<h3>do thing ' + i + '</h3>')), [true, true]);
+  } finally { await s.close(); }
+});
