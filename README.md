@@ -101,7 +101,9 @@ does the work and reports. When a decision is not its own it asks (`muster_ask`)
 case against, and works on something else. When the ticket waits on something only the human can do (watch two
 cuts, make a recording), that is not a decision: `muster_todo` (or an ask with `"action": true`) puts it on his
 page under "Yours to do", with no recommendation needed and no page to his phone, and he answers Done or Not
-doing this. It says `muster_done` and what it skipped. Its reviewer, the board or
+doing this. When doing it ends in a choice (which of two takes), send the ask over the API with its own
+answers (two to four), `"options": ["Take A", "Take B"]`, so his one tap says which; `muster_todo` itself always offers Done
+and Not doing this. It says `muster_done` and what it skipped. Its reviewer, the board or
 the human then passes or fails the check.
 
 A crew without a wake path (below) is pull-only: seats see their inbox only when they look. That shape was tried
