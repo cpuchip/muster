@@ -10,7 +10,7 @@ export function statsOf(store, since = 0) {
     if (e.at < since) continue;
     if (e.kind === 'open') {
       out.tickets.opened += 1;
-      if (e.role === 'human') out.tickets.byHuman += 1; else if (e.selfOpened) { out.tickets.bySeatForItself += 1; seat(e.by).opened += 1; } else out.tickets.bySteerer += 1;
+      if (e.role === 'human') out.tickets.byHuman += 1; else if (e.selfOpened && e.role === 'seat') { out.tickets.bySeatForItself += 1; seat(e.by).opened += 1; } else out.tickets.bySteerer += 1; // the foreman's own tickets are not a seat's
     } else if (e.kind === 'claim') seat(e.by).claimed += 1;
     else if (e.kind === 'done') seat(e.by).done += 1;
     else if (e.kind === 'check_result') {

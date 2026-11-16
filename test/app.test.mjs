@@ -176,6 +176,8 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   assert.ok(x.pulse.lastSeatWrite > 0 && x.pulse.lastHumanAct > 0); assert.equal(x.pulse.quiet, false);
   // the numbers a trial is judged by come from the log
   const st = ok(app.api(H, 'GET', '/api/stats?days=1'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'work the foreman does itself', worker: 'lead', check: { kind: 'human' } }));
+  assert.equal(ok(app.api(H, 'GET', '/api/stats?days=1')).tickets.bySeatForItself, 0); // the foreman's own ticket is not counted as a seat's
   assert.deepEqual([st.tickets.opened, st.tickets.bySteerer, st.closed.peer, st.asks.made, st.asks.reachedHuman, st.asks.decidedByHuman, st.reviews.passed], [1, 1, 1, 1, 1, 1, 1]);
   assert.deepEqual(st.bySeat.ann, { opened: 0, claimed: 1, done: 1 });
   clock.t += 4 * DAY;
@@ -721,6 +723,7 @@ test('with no foreman on the board, a seat\'s ask goes straight to the human and
   assert.equal(app.S.tickets.get('T1').closedSelf, true);
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).reviews.selfChecked, 1);
   assert.equal(ok(app.api(H, 'GET', '/api/stats')).closed.onItsOwnCheck, 1);
+  assert.equal(ok(app.api(H, 'GET', '/api/stats')).tickets.bySeatForItself, 1); // the number the trial watches: a seat opening its own work
 });
 
 test('the API refuses what it does not know, plainly', () => {
