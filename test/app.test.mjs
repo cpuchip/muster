@@ -1013,3 +1013,59 @@ test('attached files are backed up, checked and restored with the record; losing
   await app.deliver();
   assert.ok(sent.ntfy.some((n) => /1 attached file is named in the log but missing from the board/.test(n.headers.Title + ' ' + n.body)));
 });
+
+test('council tickets: any project lead may note or link there, and nowhere else; nothing else opens up', () => {
+  const { app, as } = rig({ councilProject: 'gamma' });
+  const council = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'what got in your way', project: 'gamma', check: { kind: 'human' } })).ticket;
+  const other = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'not council', project: 'alpha', check: { kind: 'human' } })).ticket;
+  // bob leads beta: he may write on the council ticket, with no seq sent
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${council.id}/note`, { text: 'my read' }));
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${council.id}/link`, { url: 'http://x.example/a', label: 'evidence' }));
+  // ann leads nothing: still refused, there and elsewhere
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${council.id}/note`, { text: 'me too' }), 403, 'role');
+  // a lead on another project's ticket: refused as before
+  refused(app.api(as('bob'), 'POST', `/api/tickets/${other.id}/note`, { text: 'stepping past its lead' }), 403, 'role');
+  // and a note is all it is: no claim past an assignment, no check, no attach, no decision
+  refused(app.api(as('bob'), 'POST', `/api/tickets/${council.id}/attach`, { name: 'a.txt', type: 'text/plain', data: Buffer.from('x').toString('base64') }), 403, 'role');
+  refused(app.api(as('bob'), 'POST', `/api/tickets/${council.id}/set`, { fields: { title: 'mine now' } }), 403, 'role');
+  // an own-scope token never sees the ticket at all, lead or not
+  ok(app.api(H, 'POST', '/api/projects', { name: 'walled', lead: 'sol' }));
+  const sol = app.store.tokens.verify(app.store.tokens.mint('sol', 'seat', 1, { scope: 'own' }));
+  refused(app.api(sol, 'POST', `/api/tickets/${council.id}/note`, { text: 'from behind the wall' }), 404, 'no_ticket');
+  // with no council project named, the rule is off
+  const plain = rig();
+  const t = ok(plain.app.api(plain.as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'gamma', check: { kind: 'human' } })).ticket;
+  refused(plain.app.api(plain.as('bob'), 'POST', `/api/tickets/${t.id}/note`, { text: 'no' }), 403, 'role');
+});
+
+test('a long wait: the worker holds its claim for hours, within the limit, and later renewals never shorten it', () => {
+  const { app, as, clock } = rig({ maxHoldHours: 6 });
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a two hour build', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  const start = clock.t;
+  assert.equal(app.S.tickets.get(t.id).lease.expires, start + 60 * MIN);
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/heartbeat`, { hours: 7 }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/heartbeat`, { hours: 0 }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/heartbeat`, { hours: 1.5 }), 400, 'bad_request');
+  refused(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/heartbeat`, { hours: 3 }), 409, 'not_holder');
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/heartbeat`, { hours: 3 }));
+  assert.equal(app.S.tickets.get(t.id).lease.expires, start + 180 * MIN);
+  // ten minutes on: an ordinary heartbeat, the sweep of all her tickets, and a note each leave the hold alone
+  clock.t += 10 * MIN;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/heartbeat`, {}));
+  ok(app.api(as('ann'), 'POST', '/api/heartbeat', {}));
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/note`, { text: 'still building' }));
+  assert.equal(app.S.tickets.get(t.id).lease.expires, start + 180 * MIN);
+  assert.equal(app.exceptions().stale.length, 0);
+  // two hours on it is still held; past the hold with no word it shows as stale, as any claim does
+  clock.t += 120 * MIN;
+  assert.equal(app.exceptions().stale.length, 0);
+  clock.t += 60 * MIN;
+  assert.deepEqual(app.exceptions().stale.map((x) => x.id), [t.id]);
+  // near the end of a hold an ordinary heartbeat extends as usual, and a new hold may be shorter than the last
+  const u = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${u.id}/claim`, {}));
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${u.id}/heartbeat`, { hours: 5 }));
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${u.id}/heartbeat`, { hours: 1 }));
+  assert.equal(app.S.tickets.get(u.id).lease.expires, clock.t + 60 * MIN);
+});

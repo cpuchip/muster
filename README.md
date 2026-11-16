@@ -88,6 +88,12 @@ Any of three ways, all with the seat's token as `Authorization: Bearer`:
 - **HTTP JSON**: `GET /api/me`, `POST /api/tickets`, `POST /api/tickets/T1/claim`, `.../note`, `.../ask`,
   `.../done`, `.../check-result`, `POST /api/heartbeat`, `GET /api/inbox`.
 - **A hook**: `hooks/heartbeat.sh` at the end of each turn keeps leases alive and says when the board has something.
+- **A long wait**: before a build or a soak, `POST /api/tickets/:id/heartbeat {"hours": 3}` (or `muster_hold`) keeps
+  the claim for that long, up to `maxHoldHours` (12 unless set). Later heartbeats and notes never shorten it.
+- **No `seq` needed**: a write may leave `seq` out and the board fills it in. Send the `seq` you read only when you
+  want the write refused if the ticket changed since (`stale_seq`).
+- **Council tickets**: name one project `councilProject` in the config. On its tickets any project's lead may write a
+  note or a link, so a question put to every lead can be answered on the ticket. Nothing else about a ticket opens up.
 
 A seat's loop: `muster_me` shows its projects, its tickets, the reviews waiting on it, and what it could claim. It
 claims, works and notes progress. Work that is its own to do, with a check that will prove it, needs no ask: it

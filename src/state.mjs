@@ -43,6 +43,8 @@ const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewe
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
 
+const HOUR_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
   return { tickets: new Map(), grants: new Map(), projects: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
 }
@@ -207,6 +209,8 @@ export function decide(S, actor, req, now, ctx = {}) {
   const clock = req.kind === 'approval_expire' || (req.kind === 'promote' && actor.role === 'service');
   if (!clock && req.seq !== t.seq) return refuse('stale_seq', `ticket ${t.id} is at seq ${t.seq}; read it again`);
   const ev = (kind, extra = {}) => ({ kind, ticket: t.id, seq: t.seq, ...stamp, ...extra });
+  // an ordinary renewal never shortens a longer hold the worker already asked for
+  const keep = (until) => Math.max(until, t.lease && t.lease.holder === actor.name ? t.lease.expires || 0 : 0);
   const lead = leadOf(S, t.project);
   const isLead = actor.role === 'seat' && lead === actor.name;
   const steers = steersAll || isLead;
@@ -232,13 +236,21 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'heartbeat': {
       if (t.state !== 'claimed' || !isWorker) return refuse('not_holder', 'only the worker of a claimed ticket renews its lease');
       if (!leaseOk()) return fenced();
-      return accept([ev('heartbeat', { expires: now + S.leaseMs })]);
+      // a long wait (a build, a soak): the worker says how many hours, up to the board's limit
+      if (req.hours !== undefined && req.hours !== null) {
+        const max = Math.round((ctx.maxHoldMs || DEFAULT_MAX_HOLD_MS) / HOUR_MS);
+        if (!Number.isInteger(req.hours) || req.hours < 1 || req.hours > max) return refuse('bad_request', `hours is a whole number from 1 to ${max}`);
+        return accept([ev('heartbeat', { expires: now + req.hours * HOUR_MS, hours: req.hours })]);
+      }
+      return accept([ev('heartbeat', { expires: keep(now + S.leaseMs) })]);
     }
     case 'note':
     case 'link': {
       if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
-      if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human writes on a ticket');
+      // the council project is where the leads settle the board's own business: any project's lead writes there
+      const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
+      if (!steers && !isWorker && t.reviewer !== actor.name && !council) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human writes on a ticket');
       if (isWorker && t.state === 'claimed' && !leaseOk()) return fenced();
       let extra;
       if (req.kind === 'note') {
@@ -250,7 +262,7 @@ export function decide(S, actor, req, now, ctx = {}) {
         extra = { url: req.url, label: req.label || '' };
       }
       const out = [ev(req.kind, extra)];
-      if (isWorker && t.state === 'claimed') out.push({ ...ev('heartbeat', { expires: now + S.leaseMs }), seq: t.seq + 1 });
+      if (isWorker && t.state === 'claimed') out.push({ ...ev('heartbeat', { expires: keep(now + S.leaseMs) }), seq: t.seq + 1 });
       return accept(out);
     }
     case 'attach': {

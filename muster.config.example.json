@@ -5,6 +5,8 @@
   "publicUrl": "http://board.example:8150",
   "projects": ["first-ranked-project", "second"],
   "leaseMinutes": 60,
+  "maxHoldHours": 12,
+  "councilProject": "second",
   "leadTriageHours": 1,
   "triageHours": 4,
   "asksAtOnce": 3,

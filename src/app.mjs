@@ -54,7 +54,9 @@ export function makeApp(cfg = {}, deps = {}) {
   let ticking = false;
 
   const foremen = () => store.tokens.names('foreman');
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos });
+  const council = typeof cfg.councilProject === 'string' && cfg.councilProject ? cfg.councilProject : null;
+  const maxHoldMs = Math.min(Math.max(num(cfg.maxHoldHours, 12), 1), 72) * HOUR;
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,

@@ -12,7 +12,8 @@ export const TOOLS = [
     { title: str, why: str, project: str, worker: str, reviewer: str, check: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str } }, ['title']),
   tool('muster_claim', 'Claim a queued ticket. Starts your lease. A ticket that already has a worker is never taken; the foreman reassigns it.', { id: str }, ['id']),
   tool('muster_heartbeat', 'Renew the lease on every ticket you hold. Call it at the end of a turn.', { vendor: str, box: str }),
-  tool('muster_note', 'Add a progress note to a ticket you work or review.', { id: str, text: str }, ['id', 'text']),
+  tool('muster_note', 'Add a progress note to a ticket you work, review or lead; a project lead may also note on a council-project ticket.', { id: str, text: str }, ['id', 'text']),
+  tool('muster_hold', 'Before a long wait (a build, a soak): keep your claim on one ticket for this many hours without it going stale.', { id: str, hours: { type: 'integer' } }, ['id', 'hours']),
   tool('muster_link', 'Attach a link (a commit, a PR, a page) to a ticket.', { id: str, url: str, label: str }, ['id', 'url']),
   tool('muster_ask', 'Ask for a decision on your ticket. It goes to your project\'s lead first, then the foreman, then the human; each answers it or passes it up. It must fit a phone: what up to 200 characters, 2 to 4 short options. Give your recommendation and the strongest reason against it. The ticket waits, without going stale; silence is never a yes.',
     { id: str, what: str, why: str, options: { type: 'array', items: str }, recommend: str, against: str, grantKind: str, expiresInMinutes: { type: 'number' } }, ['id', 'what', 'options']),
@@ -48,6 +49,7 @@ function call(app, actor, name, a) {
     case 'muster_claim': return P('claim');
     case 'muster_heartbeat': return app.api(actor, 'POST', '/api/heartbeat', { vendor: a.vendor, box: a.box });
     case 'muster_note': return P('note', { text: a.text });
+    case 'muster_hold': return P('heartbeat', { hours: a.hours });
     case 'muster_link': return P('link', { url: a.url, label: a.label });
     case 'muster_ask': return P('ask', { what: a.what, why: a.why, options: a.options, recommend: a.recommend, against: a.against, grantKind: a.grantKind, expiresInMinutes: a.expiresInMinutes });
     case 'muster_block': return P('block', { reason: a.reason });
