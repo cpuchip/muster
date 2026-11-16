@@ -9,7 +9,7 @@
 # prunes old copies (14 daily, then one per week for 8 weeks). A copy that was never replayed is not a backup.
 #
 # The token never appears on a command line (where any user of the box could read it in the process list): curl
-# reads it from a config handed over on a file descriptor.
+# reads the header from its standard input.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 : "${MUSTER_URL:?set MUSTER_URL}" "${MUSTER_TOKEN_FILE:?set MUSTER_TOKEN_FILE}"
@@ -19,15 +19,14 @@ mkdir -p "$dir"; chmod 700 "$dir"
 day="$(date -u +%Y-%m-%d)"
 file="$dir/muster-$day.jsonl"
 
-auth() { printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\r\n' < "$MUSTER_TOKEN_FILE")"; }
+auth() { printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$MUSTER_TOKEN_FILE")"; }
 
 report() { # pass(true|false) detail-json
-  printf '{"kind":"restore","pass":%s,"detail":%s}' "$1" "$2" \
-    | curl -fsS -m 20 -K <(auth) -X POST "$MUSTER_URL/api/drills" -H 'Content-Type: application/json' --data-binary @- >/dev/null \
-    || echo "drill: could not report to the board" >&2
+  auth | curl -fsS -m 20 -H @- -X POST "$MUSTER_URL/api/drills" -H 'Content-Type: application/json' \
+    -d "{\"kind\":\"restore\",\"pass\":$1,\"detail\":$2}" >/dev/null || echo "drill: could not report to the board" >&2
 }
 
-if ! curl -fsS -m 120 -K <(auth) "$MUSTER_URL/api/backup" -o "$file.tmp"; then
+if ! auth | curl -fsS -m 120 -H @- "$MUSTER_URL/api/backup" -o "$file.tmp"; then
   report false '{"error":"could not fetch the backup"}'; rm -f "$file.tmp"; exit 1
 fi
 mv "$file.tmp" "$file"; chmod 600 "$file"
