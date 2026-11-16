@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { newStore, submit, decide, replay, isStale, apply, deadBlockers } from '../src/state.mjs';
+import { newStore, submit, decide, replay, isStale, apply, deadBlockers, leadOf, RULES } from '../src/state.mjs';
 
 const H = { name: 'boss', role: 'human' };
-const F = { name: 'lead', role: 'foreman' };
+const F = { name: 'fore', role: 'foreman' };
+const L = { name: 'lee', role: 'seat' }; // the lead of project alpha, when the test gives it one
 const A = { name: 'ann', role: 'seat' };
 const B = { name: 'bob', role: 'seat' };
 const C = { name: 'cat', role: 'seat' };
@@ -12,9 +13,9 @@ const MIN = 60 * 1000;
 const T0 = 1_000_000_000_000;
 const ASK = { what: 'ship it?', options: ['yes', 'no'], recommend: 'yes', against: 'it is Friday' };
 
-/* a store with one ticket; go() fills in seq and lease the way the server does, unless the test gives them */
-function setup(check = { kind: 'review' }, extra = {}, ctx = { hasForeman: true }) {
-  const S = newStore();
+/* a store with project alpha (and beta); go() fills in seq and lease the way the server does, unless given */
+function world({ lead = null, ctx = { hasForeman: true }, leaseMs } = {}) {
+  const S = newStore(leaseMs ? { leaseMs } : {});
   const log = [];
   const go = (actor, req, now = T0, c = ctx) => {
     const r = { ...req };
@@ -27,41 +28,85 @@ function setup(check = { kind: 'review' }, extra = {}, ctx = { hasForeman: true 
     if (res.ok) log.push(...res.events);
     return res;
   };
-  const o = go(F, { kind: 'open', title: 'fix the thing', why: 'he said so', check, reviewer: 'bob', ...extra });
+  assert.ok(go(H, { kind: 'project_set', name: 'alpha', lead }).ok);
+  assert.ok(go(H, { kind: 'project_set', name: 'beta' }).ok);
+  return { S, go, log, t: (id = 'T1') => S.tickets.get(id) };
+}
+/* a world with one ticket in alpha, opened by the foreman */
+function setup(check = { kind: 'review' }, extra = {}, opts = {}) {
+  const w = world(opts);
+  const o = w.go(F, { kind: 'open', title: 'fix the thing', why: 'he said so', project: 'alpha', check, reviewer: 'bob', ...extra });
   assert.ok(o.ok, o.message);
-  return { S, go, log, t: () => S.tickets.get('T1') };
+  return w;
 }
 const ok = (r) => { assert.ok(r.ok, r.message); return r; };
 const no = (r, code) => { assert.equal(r.ok, false, 'expected a refusal'); if (code) assert.equal(r.code, code, r.message); };
 
-test('open: the foreman or the human opens for anyone; a check must be well formed', () => {
-  const S = newStore();
-  no(submit(S, F, { kind: 'open', title: 'x', check: { kind: 'shell', cmd: 'rm -rf /' } }, T0), 'bad_request');
-  no(submit(S, F, { kind: 'open', title: 'x', check: { kind: 'commit', repo: 'r' } }, T0), 'bad_request');
-  no(submit(S, F, { kind: 'open', title: 'x', check: { kind: 'commit', repo: '../..', branch: 'main', commit: 'abc1234' } }, T0), 'bad_request');
-  no(submit(S, F, { kind: 'open', title: 'x', check: { kind: 'commit', repo: 'o/r', branch: 'a..b', commit: 'abc1234' } }, T0), 'bad_request');
-  no(submit(S, F, { kind: 'open', title: 'x', check: { kind: 'review' }, reviewer: 'ann', worker: 'ann' }, T0), 'reviewer_is_worker');
-  no(submit(S, F, { kind: 'open', title: 'x', worker: 'board' }, T0), 'bad_request'); // a reserved name
-  no(submit(S, SVC, { kind: 'open', title: 'x' }, T0), 'role');
-  ok(submit(S, H, { kind: 'open', title: 'x', check: { kind: 'commit', repo: 'o/r.js', branch: 'release/1.x', commit: 'abc1234' } }, T0));
+test('projects: the foreman or the human makes them; a ticket must belong to one that exists', () => {
+  const { S, go } = world();
+  no(go(A, { kind: 'project_set', name: 'gamma' }), 'role');
+  no(go(SVC, { kind: 'project_set', name: 'gamma' }), 'role');
+  no(go(F, { kind: 'project_set', name: '' }), 'bad_request');
+  no(go(F, { kind: 'project_set', name: 'x'.repeat(61) }), 'bad_request');
+  no(go(F, { kind: 'project_set', name: '<b>' }), 'bad_request');
+  no(go(F, { kind: 'project_set', name: 'gamma', lead: 'board' }), 'bad_request');
+  no(go(F, { kind: 'project_set', name: 'gamma', lead: { a: 1 } }), 'bad_request');
+  ok(go(F, { kind: 'project_set', name: 'gamma', lead: 'lee' }));
+  assert.equal(leadOf(S, 'gamma'), 'lee');
+  ok(go(H, { kind: 'project_set', name: 'gamma', lead: null })); // the same call changes the lead
+  assert.equal(leadOf(S, 'gamma'), null);
+  const r = go(F, { kind: 'open', title: 'x' });
+  no(r, 'bad_request'); assert.match(r.message, /alpha, beta, gamma/); // the refusal lists what exists
+  no(go(F, { kind: 'open', title: 'x', project: 'nope' }), 'bad_request');
+  no(go(F, { kind: 'open', title: 'x', project: ['alpha'] }), 'bad_request');
+  ok(go(F, { kind: 'open', title: 'x', project: 'alpha' }));
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { project: 'nope' } }), 'bad_request');
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { project: 'beta' } }));
+});
+
+test('open: a check must be well formed and name a repository the board checks', () => {
+  const { S, go } = world();
+  const open = (extra, c) => go(F, { kind: 'open', title: 'x', project: 'alpha', ...extra }, T0, c);
+  no(open({ check: { kind: 'shell', cmd: 'rm -rf /' } }), 'bad_request');
+  no(open({ check: { kind: 'commit', repo: 'r' } }), 'bad_request');
+  no(open({ check: { kind: 'commit', repo: '../..', branch: 'main', commit: 'abc1234' } }), 'bad_request');
+  no(open({ check: { kind: 'commit', repo: 'o/r', branch: 'a..b', commit: 'abc1234' } }), 'bad_request');
+  no(open({ check: { kind: 'review' }, reviewer: 'ann', worker: 'ann' }), 'reviewer_is_worker');
+  no(open({ worker: 'board' }), 'bad_request'); // a reserved name
+  no(go(SVC, { kind: 'open', title: 'x', project: 'alpha' }), 'role');
+  const mine = { hasForeman: true, repos: ['Acme/*', 'other/tool'] };
+  const r = open({ check: { kind: 'commit', repo: 'torvalds/linux', branch: 'master', commit: 'abc1234' } }, mine);
+  no(r, 'bad_request'); assert.match(r.message, /not a repository this board checks/);
+  no(open({ check: { kind: 'ci', repo: 'other/tools', workflow: 'ci', commit: 'abc1234' } }, mine), 'bad_request');
+  no(open({ check: { kind: 'commit', repo: 'acmeevil/x', branch: 'main', commit: 'abc1234' } }, mine), 'bad_request');
+  ok(open({ check: { kind: 'commit', repo: 'acme/x.js', branch: 'release/1.x', commit: 'abc1234' } }, mine));
+  ok(open({ check: { kind: 'ci', repo: 'Other/Tool', workflow: 'ci', commit: 'abc1234' } }, mine));
   assert.equal(S.tickets.get('T1').state, 'queued');
   assert.deepEqual(Object.keys(S.tickets.get('T1').check), ['kind', 'repo', 'branch', 'commit']); // rebuilt, nothing extra kept
 });
 
-test('open: a seat opens only for itself, with a check the board verifies or none', () => {
-  const S = newStore();
-  no(submit(S, A, { kind: 'open', title: 'x', worker: 'bob' }, T0), 'role');
-  no(submit(S, A, { kind: 'open', title: 'x', reviewer: 'bob' }, T0), 'role');
-  no(submit(S, A, { kind: 'open', title: 'x', check: { kind: 'review' } }, T0), 'role');
-  no(submit(S, A, { kind: 'open', title: 'x', check: { kind: 'human' } }, T0), 'role');
-  ok(submit(S, A, { kind: 'open', title: 'my own', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }, T0));
+test('open: a seat opens only for itself, with a check the board verifies or none; a lead opens for its crew', () => {
+  const { S, go } = world({ lead: 'lee' });
+  const open = (who, extra) => go(who, { kind: 'open', title: 'x', project: 'alpha', ...extra });
+  no(open(A, { worker: 'bob' }), 'role');
+  no(open(A, { reviewer: 'bob' }), 'role');
+  no(open(A, { check: { kind: 'review' } }), 'role');
+  no(open(A, { check: { kind: 'human' } }), 'role');
+  ok(open(A, { check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
   const t = S.tickets.get('T1');
-  assert.equal(t.worker, 'ann'); assert.equal(t.owner, 'ann'); assert.equal(t.selfOpened, true);
+  assert.equal(t.worker, 'ann'); assert.equal(t.owner, 'ann'); assert.equal(t.selfOpened, true); assert.equal(t.checkBy, 'ann');
+  ok(open(L, { worker: 'ann', reviewer: 'bob', check: { kind: 'review' } })); // the lead assigns and names a reviewer in its own project
+  assert.equal(S.tickets.get('T2').reviewerBy, 'lee');
+  no(go(L, { kind: 'open', title: 'x', project: 'beta', worker: 'ann' }), 'role'); // not in a project it does not lead
+  no(open(L, { worker: 'lee', reviewer: 'bob', check: { kind: 'review' } }), 'own_reviewer'); // nor its own work with a reviewer it picked
+  no(open(F, { worker: 'fore', reviewer: 'bob', check: { kind: 'review' } }), 'own_reviewer'); // the foreman meets the same bar
+  ok(open(H, { worker: 'fore', reviewer: 'bob', check: { kind: 'review' } })); // the human may name it
 });
 
 test('nothing a caller sends can sit in the log as a trap: every field is a short, well-formed string', () => {
   const { go, t } = setup();
   let deep = 'x'; for (let i = 0; i < 3000; i++) deep = [deep];
+  let deeper = 'x'; for (let i = 0; i < 30000; i++) deeper = [deeper];
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   for (const bad of [deep, { toString: 0 }, 5, null, 'x'.repeat(201), '\ud800', '']) {
     no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, what: bad }), 'bad_request');
@@ -71,6 +116,7 @@ test('nothing a caller sends can sit in the log as a trap: every field is a shor
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, options: ['yes', 'yes'] }), 'bad_request');
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, recommend: 'maybe' }), 'bad_request');
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, why: 'y'.repeat(601) }), 'bad_request');
+  no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, grantKind: deep }), 'bad_request');
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, expiresAt: Infinity }), 'bad_request');
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, expiresAt: 1 }), 'bad_request'); // already past
   no(go(A, { kind: 'request_approval', ticket: 'T1', ...ASK, expiresAt: T0 + MIN }), 'bad_request'); // under five minutes
@@ -78,14 +124,17 @@ test('nothing a caller sends can sit in the log as a trap: every field is a shor
   no(go(A, { kind: 'note', ticket: 'T1', text: '' }), 'bad_request');
   no(go(A, { kind: 'link', ticket: 'T1', url: 'javascript:alert(1)' }), 'bad_request');
   no(go(A, { kind: 'done', ticket: 'T1', evidence: { a: 1 } }), 'bad_request');
-  no(go(F, { kind: 'set', ticket: 'T1', fields: { project: 5 } }), 'bad_request');
-  no(go(F, { kind: 'set', ticket: 'T1', fields: { project: 'ok\udc00' } }), 'bad_request');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { title: 5 } }), 'bad_request');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { why: 'ok\udc00' } }), 'bad_request');
   no(go(F, { kind: 'set', ticket: 'T1', fields: { state: 'checked_done' } }), 'bad_request');
   no(go(F, { kind: 'set', ticket: 'T1', fields: { labels: [1] } }), 'bad_request');
   no(go(F, { kind: 'set', ticket: 'T1', fields: [] }), 'bad_request');
-  no(submit(newStore(), F, { kind: 'open', title: 7 }, T0), 'bad_request');
+  // an id that is not a string is refused without being turned into one (a very deep array used to overflow here)
+  assert.doesNotThrow(() => no(go(H, { kind: 'decide_approval', ticket: 'T1', approval: deeper, choice: 'yes' }), 'no_approval'));
+  assert.doesNotThrow(() => no(go(H, { kind: 'overturn', ticket: 'T1', approval: deeper }), 'no_decision'));
+  no(go(F, { kind: 'open', title: 7, project: 'alpha' }), 'bad_request');
   no(submit(newStore(), F, 'open', T0), 'bad_request');
-  no(submit(newStore(), F, { kind: 'open', title: 'x' }, NaN), 'bad_request');
+  no(go(F, { kind: 'open', title: 'x', project: 'alpha' }, NaN), 'bad_request');
   assert.equal(t().seq, 2); // none of it landed
   assert.doesNotThrow(() => structuredClone(t()));
 });
@@ -102,19 +151,29 @@ test('claim: a queued ticket is claimed once; nobody takes a ticket that has a w
 
 test('race: two claims decided on the same view; the second is refused when it is appended', () => {
   const { S } = setup({ kind: 'review' }, { reviewer: 'cat' });
-  const r1 = decide(S, A, { kind: 'claim', ticket: 'T1', seq: 1 }, T0);
-  const r2 = decide(S, B, { kind: 'claim', ticket: 'T1', seq: 1 }, T0);
+  const seq = S.tickets.get('T1').seq;
+  const r1 = decide(S, A, { kind: 'claim', ticket: 'T1', seq }, T0);
+  const r2 = decide(S, B, { kind: 'claim', ticket: 'T1', seq }, T0);
   ok(r1); ok(r2);
   for (const e of r1.events) apply(S, e);
-  no(decide(S, B, { kind: 'claim', ticket: 'T1', seq: 1 }, T0), 'stale_seq');
-  no(decide(S, B, { kind: 'claim', ticket: 'T1', seq: 2 }, T0), 'not_claimable');
+  no(decide(S, B, { kind: 'claim', ticket: 'T1', seq }, T0), 'stale_seq');
+  no(decide(S, B, { kind: 'claim', ticket: 'T1', seq: seq + 1 }, T0), 'not_claimable');
 });
 
-test('a seat may not claim a ticket assigned to another, nor the ticket it reviews', () => {
+test('a seat may not claim a ticket assigned to another, the ticket it reviews, or one whose reviewer it named', () => {
   const { go } = setup({ kind: 'review' }, { worker: 'ann', reviewer: 'bob' });
   no(go(C, { kind: 'claim', ticket: 'T1' }), 'assigned');
   const r = setup({ kind: 'review' }, { reviewer: 'bob' });
   no(r.go(B, { kind: 'claim', ticket: 'T1' }), 'reviewer_is_worker');
+  // set first, work second: the foreman named the reviewer, so it cannot be the one to work the ticket
+  no(r.go(F, { kind: 'claim', ticket: 'T1' }), 'own_reviewer');
+  ok(r.go(F, { kind: 'reassign', ticket: 'T1', to: 'fore' })); // assigning it to itself does not get around that
+  no(r.go(F, { kind: 'claim', ticket: 'T1' }), 'own_reviewer');
+  ok(r.go(H, { kind: 'set', ticket: 'T1', fields: { reviewer: 'cat' } })); // named by someone else: now it may
+  ok(r.go(F, { kind: 'claim', ticket: 'T1' }));
+  // and it cannot assign itself a ticket and then pick who reviews it
+  const s = setup(null, { reviewer: null, worker: 'fore' });
+  no(s.go(F, { kind: 'set', ticket: 'T1', fields: { reviewer: 'bob', check: { kind: 'review' } } }), 'own_reviewer');
 });
 
 test('lease: a heartbeat renews it; when it runs out the ticket is stale, and only reassigning moves it', () => {
@@ -125,10 +184,15 @@ test('lease: a heartbeat renews it; when it runs out the ticket is stale, and on
   assert.equal(isStale(t(), T0 + 89 * MIN), false);
   assert.equal(isStale(t(), T0 + 90 * MIN), true);
   no(go(A, { kind: 'heartbeat', ticket: 'T1', lease: n1 + 5 }), 'fenced');
+  no(go(A, { kind: 'done', ticket: 'T1', lease: n1 + 5 }), 'fenced'); // an old lease cannot finish the work either
+  no(go(A, { kind: 'block', ticket: 'T1', reason: 'r', lease: n1 + 5 }), 'fenced');
+  no(go(B, { kind: 'heartbeat', ticket: 'T1' }), 'not_holder');
   no(go(B, { kind: 'reassign', ticket: 'T1', to: 'bob' }), 'role');
   no(go(F, { kind: 'reassign', ticket: 'T1', to: 'cat' }), 'reviewer_is_worker');
+  no(go(F, { kind: 'reassign', ticket: 'T1', to: 'board' }), 'bad_request');
   ok(go(F, { kind: 'reassign', ticket: 'T1', to: 'bob' }, T0 + 91 * MIN));
   assert.equal(t().state, 'queued'); assert.equal(t().worker, 'bob');
+  no(go(F, { kind: 'reassign', ticket: 'T1', to: 'bob' }), 'bad_request'); // already theirs
   no(go(A, { kind: 'heartbeat', ticket: 'T1' }, T0 + 92 * MIN), 'not_holder'); // the old worker is out
   no(go(A, { kind: 'note', ticket: 'T1', text: 'still here' }, T0 + 92 * MIN), 'role');
   no(go(A, { kind: 'claim', ticket: 'T1' }, T0 + 92 * MIN), 'assigned');
@@ -138,67 +202,108 @@ test('lease: a heartbeat renews it; when it runs out the ticket is stale, and on
   ok(go(B, { kind: 'note', ticket: 'T1', text: 'picked up' }, T0 + 94 * MIN));
   assert.deepEqual(t().workedBy, ['ann', 'bob']);
   no(go(F, { kind: 'set', ticket: 'T1', fields: { reviewer: 'ann' } }), 'reviewer_is_worker'); // ann worked it once: never its reviewer
+  // reassigning is for work that is queued, claimed or blocked, not for work waiting on a check or a decision
+  ok(go(B, { kind: 'done', ticket: 'T1' }, T0 + 95 * MIN));
+  no(go(F, { kind: 'reassign', ticket: 'T1', to: 'ann' }, T0 + 96 * MIN), 'wrong_state');
 });
 
-test('set cannot move work that has started; that is what reassign is for', () => {
-  const { go } = setup({ kind: 'review' }, { reviewer: 'cat' });
-  ok(go(F, { kind: 'set', ticket: 'T1', fields: { worker: 'bob' } })); // queued: fine
+test('set cannot move work that has started; a lead steers its own project and no further', () => {
+  const { go } = setup({ kind: 'review' }, { reviewer: 'cat' }, { lead: 'lee' });
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { title: 'mine now' } }), 'role');
+  ok(go(L, { kind: 'set', ticket: 'T1', fields: { worker: 'bob', title: 'sharper title' } })); // queued: fine
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { project: 'beta' } }), 'role');
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { owner: 'lee' } }), 'role');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: {} }), 'bad_request');
   ok(go(B, { kind: 'claim', ticket: 'T1' }));
   no(go(F, { kind: 'set', ticket: 'T1', fields: { worker: 'ann' } }), 'wrong_state');
+  ok(go(L, { kind: 'reassign', ticket: 'T1', to: 'ann' })); // the lead moves work inside its project
+  ok(go(F, { kind: 'open', title: 'elsewhere', project: 'beta' }));
+  no(go(L, { kind: 'reassign', ticket: 'T2', to: 'ann' }), 'role'); // and not outside it
+  no(go(L, { kind: 'cancel', ticket: 'T2', reason: 'x' }), 'role');
 });
 
-test('asks: a seat\'s ask goes to the foreman first; he answers, decides under a grant, or promotes it', () => {
-  const { go, t } = setup();
-  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'green-gate releases' }));
+test('asks climb one step at a time: the lead, then the foreman, then the human', () => {
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'may I rename the file?', options: ['yes', 'no'] }));
-  assert.equal(t().state, 'needs_foreman');
+  assert.equal(t().state, 'needs_lead');
   assert.equal(isStale(t(), T0 + 1000 * MIN), false); // waiting is never stale
-  no(go(A, { kind: 'answer', ticket: 'T1', note: 'sure' }), 'role');
-  no(go(A, { kind: 'promote', ticket: 'T1', recommend: 'yes', against: 'x' }), 'role');
-  no(go(F, { kind: 'answer', ticket: 'T1', note: '' }), 'bad_request');
-  ok(go(F, { kind: 'answer', ticket: 'T1', note: 'yours to do: it is inside your ticket' }));
+  no(go(A, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'sure' }), 'role');
+  no(go(F, { kind: 'answer', ticket: 'T1', approval: 'A9', note: 'yours' }), 'no_approval');
+  no(go(L, { kind: 'answer', ticket: 'T1', note: 'yours' }), 'no_approval'); // an answer names the ask it answers
+  no(go(L, { kind: 'answer', ticket: 'T1', approval: 'A1', note: '' }), 'bad_request');
+  no(go(L, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes' }), 'role'); // a lead answers; it does not decide
+  ok(go(L, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours to do: it is inside your ticket' }));
   assert.equal(t().state, 'claimed');
-  assert.equal(t().decisions[0].answered, true);
+  assert.equal(t().decisions[0].answered, true); assert.equal(t().decisions[0].by, 'lee');
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'publish under his name?', options: ['yes', 'no'] }));
-  no(go(F, { kind: 'promote', ticket: 'T1' }), 'bad_request'); // no recommendation
-  no(go(F, { kind: 'promote', ticket: 'T1', recommend: 'yes' }), 'bad_request'); // no case against
-  no(go(F, { kind: 'promote', ticket: 'T1', recommend: 'perhaps', against: 'x' }), 'bad_request');
-  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 60 * MIN), 'not_due');
-  ok(go(F, { kind: 'promote', ticket: 'T1', recommend: 'yes', against: 'it cannot be unpublished' }));
+  no(go(A, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'role');
+  no(go(C, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'role');
+  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1' }), 'no_approval'); // the old ask's id
+  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 59 * MIN), 'not_due');
+  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2' })); // to the foreman, no recommendation needed yet
+  assert.equal(t().state, 'needs_foreman'); assert.equal(t().approval.to, 'foreman');
+  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'x' }), 'role'); // past the lead now
+  no(go(L, { kind: 'answer', ticket: 'T1', approval: 'A2', note: 'yours' }), 'role');
+  no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'bad_request'); // to the human: no recommendation
+  no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes' }), 'bad_request'); // no case against
+  no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'perhaps', against: 'x' }), 'bad_request');
+  ok(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'it cannot be unpublished' }));
   assert.equal(t().state, 'needs_human');
   assert.equal(t().approval.against, 'it cannot be unpublished');
+  no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'x' }), 'wrong_state');
+  no(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes' }), 'no_approval'); // a decision names the ask it decides
   ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes', note: 'go' }));
   assert.equal(t().state, 'claimed');
 });
 
-test('an ask the foreman leaves untriaged reaches the human by itself after four hours', () => {
-  const { go, t } = setup();
+test('who hears an ask first depends on who asks and who exists', () => {
+  const state = (opts, who, extra = {}) => {
+    const { go, t } = setup({ kind: 'review' }, { reviewer: 'cat' }, opts);
+    ok(go(who === L ? L : A, { kind: 'claim', ticket: 'T1' }));
+    const r = go(who, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'], ...extra });
+    return r.ok ? t().state : r.code;
+  };
+  const both = { recommend: 'y', against: 'it costs a day' };
+  assert.equal(state({ lead: 'lee' }, A), 'needs_lead');
+  assert.equal(state({ lead: 'lee' }, L), 'needs_foreman'); // the lead's own ask skips itself
+  assert.equal(state({}, A), 'needs_foreman'); // no lead
+  assert.equal(state({ ctx: { hasForeman: false } }, A), 'bad_request'); // straight to the human needs both sides
+  assert.equal(state({ ctx: { hasForeman: false } }, A, { recommend: 'y' }), 'bad_request');
+  assert.equal(state({ ctx: { hasForeman: false } }, A, both), 'needs_human');
+  assert.equal(state({ lead: 'lee', ctx: { hasForeman: false } }, A), 'needs_lead');
+  assert.equal(state({}, F), 'bad_request'); // the foreman's ask goes to the human
+  assert.equal(state({}, F, both), 'needs_human');
+  assert.equal(state({}, B), 'role'); // a seat that is neither the worker nor a steerer does not ask
+  assert.equal(state({}, C), 'role'); // not even the reviewer
+  assert.equal(state({}, SVC), 'role');
+  // with no foreman, the lead's promotion goes to the human and must carry both sides
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee', ctx: { hasForeman: false } });
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
-  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 239 * MIN), 'not_due');
-  ok(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 240 * MIN));
-  assert.equal(t().state, 'needs_human'); assert.equal(t().approval.auto, true);
-});
-
-test('with no foreman, or from the foreman, an ask goes straight to the human and must carry both sides', () => {
-  const { go, t } = setup({ kind: 'review' }, {}, { hasForeman: false });
-  ok(go(A, { kind: 'claim', ticket: 'T1' }));
-  no(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }), 'bad_request');
-  no(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'], recommend: 'y' }), 'bad_request');
-  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'], recommend: 'y', against: 'it costs a day' }));
+  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1' }), 'bad_request');
+  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1', ...both }));
   assert.equal(t().state, 'needs_human');
-  const r = setup();
-  ok(r.go(A, { kind: 'claim', ticket: 'T1' }));
-  ok(r.go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }));
-  assert.equal(r.t().state, 'needs_human');
 });
 
-test('approvals: only the human decides; a seat, the board and an ungranted foreman cannot', () => {
-  const { go, t } = setup();
+test('an ask nobody triages climbs by itself: an hour with the lead, four with the foreman', () => {
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
+  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 59 * MIN), 'not_due');
+  ok(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 60 * MIN));
+  assert.equal(t().state, 'needs_foreman'); assert.equal(t().approval.auto, true);
+  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 60 * MIN + 239 * MIN), 'not_due'); // the foreman's four hours start when it arrives
+  ok(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 60 * MIN + 240 * MIN));
+  assert.equal(t().state, 'needs_human'); assert.equal(t().approval.auto, true);
+  no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 9000 * MIN), 'wrong_state');
+});
+
+test('approvals: only the human decides; a seat, a lead, the board and an ungranted foreman cannot', () => {
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }));
-  for (const who of [A, B, SVC]) no(go(who, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes' }), 'role');
+  for (const who of [A, B, L, SVC]) no(go(who, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes' }), 'role');
   no(go(F, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes' }), 'no_grant');
   no(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'maybe' }), 'bad_choice');
   no(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes', note: 9 }), 'bad_request');
@@ -223,52 +328,144 @@ test('grants: the foreman decides only under a live grant of the matching kind, 
   ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK, what: 'delete production?', grantKind: 'releases' }));
   no(go(F, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes', grant: 'G1' }), 'own_ask');
   ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'no' }));
+  no(go(F, { kind: 'grant_end', grant: 'G1' }), 'role');
   ok(go(H, { kind: 'grant_end', grant: 'G1' }));
   assert.equal(S.grants.get('G1').ended, true);
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'release?', options: ['yes', 'no'], grantKind: 'releases' }));
   no(go(F, { kind: 'decide_approval', ticket: 'T1', approval: 'A3', choice: 'yes', grant: 'G1' }), 'no_grant');
 });
 
-test('an expired ask blocks the ticket; silence is never leave to go on', () => {
+test('an expired ask holds the ticket: the worker cannot lift it, only ask again; the human can', () => {
   const { go, t } = setup();
   ok(go(A, { kind: 'claim', ticket: 'T1' }, T0));
-  ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK, expiresAt: T0 + 10 * MIN }, T0));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the old table?', options: ['yes', 'no'], expiresAt: T0 + 10 * MIN }, T0));
   no(go(SVC, { kind: 'approval_expire', ticket: 'T1' }, T0 + 5 * MIN), 'not_expired');
   no(go(F, { kind: 'approval_expire', ticket: 'T1' }, T0 + 11 * MIN), 'role');
   ok(go(SVC, { kind: 'approval_expire', ticket: 'T1' }, T0 + 11 * MIN));
-  assert.equal(t().state, 'blocked');
+  assert.equal(t().state, 'blocked'); assert.equal(t().hold.kind, 'expired');
   assert.match(t().blocked, /expired with no decision/);
-  no(go(A, { kind: 'done', ticket: 'T1' }, T0 + 12 * MIN), 'not_holder'); // it cannot just carry on
   assert.equal(isStale(t(), T0 + 5000 * MIN), false);
+  // silence is never leave to go on, by any door
+  no(go(A, { kind: 'done', ticket: 'T1' }, T0 + 12 * MIN), 'not_holder');
+  no(go(A, { kind: 'unblock', ticket: 'T1' }, T0 + 12 * MIN), 'held');
+  no(go(F, { kind: 'unblock', ticket: 'T1' }, T0 + 12 * MIN), 'held');
+  no(go(F, { kind: 'reassign', ticket: 'T1', to: 'cat' }, T0 + 12 * MIN), 'held'); // nor by moving the ticket
+  no(go(C, { kind: 'request_approval', ticket: 'T1', what: 'x?', options: ['y', 'n'] }, T0 + 12 * MIN), 'wrong_state');
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the old table?', options: ['yes', 'no'] }, T0 + 13 * MIN)); // asking again is the way on
+  assert.equal(t().state, 'needs_foreman'); assert.equal(t().hold, null);
+  ok(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 13 * MIN + 240 * MIN));
+  ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'no' }, T0 + 300 * MIN));
+  assert.equal(t().state, 'claimed'); assert.equal(t().decisions.length, 1);
+  // and the human may lift an expired hold outright
+  const w = setup();
+  ok(w.go(A, { kind: 'claim', ticket: 'T1' }, T0));
+  ok(w.go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'], expiresAt: T0 + 10 * MIN }, T0));
+  ok(w.go(SVC, { kind: 'approval_expire', ticket: 'T1' }, T0 + 11 * MIN));
+  ok(w.go(H, { kind: 'unblock', ticket: 'T1' }, T0 + 12 * MIN));
+  assert.equal(w.t().state, 'claimed');
 });
 
-test('done needs a check; no one who worked a ticket reports its check, sets its check, or reviews it', () => {
+test('a stop binds the one it stops: a hold is lifted by whoever placed it, or someone above them', () => {
+  const held = (by) => {
+    const w = setup({ kind: 'review' }, {}, { lead: 'lee' });
+    ok(w.go(A, { kind: 'claim', ticket: 'T1' }));
+    ok(w.go(by, { kind: 'block', ticket: 'T1', reason: 'wait' }));
+    assert.equal(w.t().state, 'blocked');
+    return w;
+  };
+  const can = (w, who) => w.go(who, { kind: 'unblock', ticket: 'T1' });
+  let w = held(A); // the worker's own block
+  assert.equal(w.t().hold.kind, 'worker');
+  no(can(w, C), 'role'); no(can(w, B), 'role');
+  ok(can(w, A));
+  assert.equal(w.t().state, 'claimed'); assert.equal(w.t().hold, null); assert.ok(Number.isFinite(w.t().lease.expires));
+  w = held(L); assert.equal(w.t().hold.kind, 'lead');
+  no(can(w, A), 'held'); ok(can(w, L));
+  w = held(L); ok(can(w, F));
+  w = held(F); assert.equal(w.t().hold.kind, 'foreman');
+  no(can(w, A), 'held'); no(can(w, L), 'held'); ok(can(w, F));
+  w = held(H); assert.equal(w.t().hold.kind, 'human');
+  no(can(w, A), 'held'); no(can(w, L), 'held'); no(can(w, F), 'held');
+  no(w.go(F, { kind: 'cancel', ticket: 'T1', reason: 'around it' }), 'held'); // not by closing it either
+  no(w.go(F, { kind: 'reassign', ticket: 'T1', to: 'cat' }), 'held');
+  ok(can(w, H));
+  // who may block at all
+  w = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  ok(w.go(A, { kind: 'claim', ticket: 'T1' }));
+  no(w.go(C, { kind: 'block', ticket: 'T1', reason: 'x' }), 'role');
+  no(w.go(SVC, { kind: 'block', ticket: 'T1', reason: 'x' }), 'role');
+  no(w.go(A, { kind: 'block', ticket: 'T1' }), 'bad_request');
+  no(w.go(A, { kind: 'unblock', ticket: 'T1' }), 'wrong_state');
+});
+
+test('an overturned decision stops the work until he says go on', () => {
+  const { go, t } = setup();
+  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'tag 1.0?', options: ['yes', 'no'], grantKind: 'releases' }));
+  ok(go(F, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes', grant: 'G1', note: 'gates green' }));
+  assert.equal(t().decisions[0].what, 'tag 1.0?');
+  no(go(F, { kind: 'overturn', ticket: 'T1', approval: 'A1' }), 'role');
+  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A9' }), 'no_decision');
+  ok(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1', note: 'not yet' }));
+  assert.equal(t().state, 'blocked'); assert.equal(t().hold.kind, 'overturn'); assert.equal(t().decisions[0].overturned, true);
+  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }), 'already');
+  no(go(A, { kind: 'done', ticket: 'T1' }), 'not_holder'); // the worker cannot carry on past it
+  no(go(A, { kind: 'unblock', ticket: 'T1' }), 'held');
+  no(go(F, { kind: 'unblock', ticket: 'T1' }), 'held');
+  no(go(A, { kind: 'request_approval', ticket: 'T1', what: 'again?', options: ['y', 'n'] }), 'wrong_state'); // nor ask its way around him
+  ok(go(H, { kind: 'unblock', ticket: 'T1' }));
+  assert.equal(t().state, 'claimed');
+  // the same for an answer the foreman gave, and for work already marked done
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'fix the typo too?', options: ['y', 'n'] }));
+  ok(go(F, { kind: 'answer', ticket: 'T1', approval: 'A2', note: 'yours' }));
+  ok(go(A, { kind: 'done', ticket: 'T1' }));
+  ok(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A2' }));
+  assert.equal(t().state, 'blocked');
+  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'fine' }), 'wrong_state');
+  // on a closed ticket an overturn is a mark; reopening is how he brings it back
+  const w = setup();
+  ok(w.go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(w.go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
+  ok(w.go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }));
+  ok(w.go(A, { kind: 'done', ticket: 'T1' }));
+  ok(w.go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  ok(w.go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }));
+  assert.equal(w.t().state, 'checked_done');
+});
+
+test('done needs a check and, for a review, a reviewer; no one who worked a ticket reports, sets or reviews its check', () => {
   const { go, t } = setup(null, { reviewer: null });
   ok(go(F, { kind: 'claim', ticket: 'T1' })); // the foreman works this one itself
   no(go(F, { kind: 'done', ticket: 'T1' }), 'no_check');
   no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'own_work');
-  ok(go(H, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }));
+  ok(go(H, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }));
+  no(go(F, { kind: 'done', ticket: 'T1' }), 'no_reviewer'); // a review nobody can give is not a check
+  ok(go(H, { kind: 'set', ticket: 'T1', fields: { reviewer: 'bob' } }));
+  no(go(B, { kind: 'done', ticket: 'T1' }), 'not_holder');
   ok(go(F, { kind: 'done', ticket: 'T1' }));
   assert.equal(t().state, 'claimed_done');
   no(go(F, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'looks fine' }), 'own_work');
   // the swap: hand the ticket away, then become its reviewer
-  no(go(F, { kind: 'set', ticket: 'T1', fields: { reviewer: 'lead' } }), 'own_work');
-  no(go(H, { kind: 'set', ticket: 'T1', fields: { reviewer: 'lead' } }), 'reviewer_is_worker'); // even the human cannot make a worker the reviewer
-  const other = { name: 'lead2', role: 'foreman' };
-  no(go(other, { kind: 'set', ticket: 'T1', fields: { reviewer: 'lead' } }), 'reviewer_is_worker');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { reviewer: 'fore' } }), 'own_work');
+  no(go(H, { kind: 'set', ticket: 'T1', fields: { reviewer: 'fore' } }), 'reviewer_is_worker'); // even the human cannot make a worker the reviewer
+  const other = { name: 'fore2', role: 'foreman' };
+  no(go(other, { kind: 'set', ticket: 'T1', fields: { reviewer: 'fore' } }), 'reviewer_is_worker');
   ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ran it: green' }));
   assert.equal(t().state, 'checked_done');
 });
 
 test('only the human takes a ticket out of his own hands', () => {
-  const { go } = setup({ kind: 'human' }, { reviewer: null });
+  const { go } = setup({ kind: 'human' }, { reviewer: null }, { lead: 'lee' });
   no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { check: null } }), 'role');
   ok(go(H, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }));
 });
 
 test('a review is reported only by the assigned reviewer, with what it saw; a fail sends it back', () => {
   const { go, t } = setup({ kind: 'review' }, { reviewer: 'bob' });
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'wrong_state'); // not before it is done
   ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'commit abc', skipped: 'the slow test' }));
   for (const who of [C, F, SVC, H]) no(go(who, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
   no(go(A, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'own_work');
@@ -278,10 +475,10 @@ test('a review is reported only by the assigned reviewer, with what it saw; a fa
   assert.equal(t().state, 'claimed'); assert.equal(t().lastCheck.pass, false);
   ok(go(A, { kind: 'done', ticket: 'T1' }));
   ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'all green' }));
-  assert.equal(t().state, 'checked_done'); assert.equal(t().closedHow, 'peer');
+  assert.equal(t().state, 'checked_done'); assert.equal(t().closedHow, 'peer'); assert.equal(t().closedSelf, false);
 });
 
-test('commit and ci checks are reported only by the board; a human check only by the human', () => {
+test('commit and ci checks are reported only by the board; a human check only by the human; a self-chosen check is marked', () => {
   for (const [check, good, bad, how] of [
     [{ kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' }, SVC, H, 'forge'],
     [{ kind: 'ci', repo: 'o/r', workflow: 'ci', commit: 'abc1234' }, SVC, B, 'forge'],
@@ -293,48 +490,63 @@ test('commit and ci checks are reported only by the board; a human check only by
     no(go(bad, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
     ok(go(good, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }));
     assert.equal(t().state, 'checked_done'); assert.equal(t().closedHow, how);
+    assert.equal(t().closedSelf, false); // the foreman set this check; ann worked it
   }
+  // a check its own worker chose proves a push and no more, and the record says so
+  const { go, t } = world();
+  ok(go(A, { kind: 'open', title: 'my own', project: 'alpha', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'done', ticket: 'T1' }));
+  ok(go(SVC, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'on main' }));
+  assert.equal(t().closedHow, 'forge'); assert.equal(t().closedSelf, true);
 });
 
-test('the human can reopen anything closed and overturn a call; nobody else can', () => {
-  const { go, t } = setup({ kind: 'review' }, { reviewer: 'bob' });
-  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }));
+test('he can reopen anything closed, and then it is done when he says so, not when the old check passes again', () => {
+  const { go, t } = setup({ kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' }, { reviewer: null });
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
-  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'tag 1.0?', options: ['yes', 'no'], grantKind: 'releases' }));
-  ok(go(F, { kind: 'decide_approval', ticket: 'T1', approval: 'A1', choice: 'yes', grant: 'G1', note: 'gates green' }));
-  assert.equal(t().decisions[0].what, 'tag 1.0?');
-  no(go(F, { kind: 'overturn', ticket: 'T1', approval: 'A1' }), 'role');
-  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A9' }), 'no_decision');
-  ok(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1', note: 'not yet' }));
-  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }), 'already');
   ok(go(A, { kind: 'done', ticket: 'T1' }));
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  no(go(H, { kind: 'reopen', ticket: 'T1' }), 'wrong_state'); // not closed yet
+  ok(go(SVC, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'on main' }));
   no(go(F, { kind: 'reopen', ticket: 'T1' }), 'role');
+  no(go(A, { kind: 'reopen', ticket: 'T1' }), 'role');
   no(go(F, { kind: 'cancel', ticket: 'T1', reason: 'x' }), 'closed');
   ok(go(H, { kind: 'reopen', ticket: 'T1', note: 'it is not right on my phone' }));
-  assert.equal(t().state, 'queued'); assert.equal(t().worker, 'ann'); assert.equal(t().closedHow, null);
-  no(go(H, { kind: 'reopen', ticket: 'T1' }), 'wrong_state');
+  assert.equal(t().state, 'queued'); assert.equal(t().worker, 'ann'); assert.equal(t().reopened, 1);
+  assert.equal(t().lease, null); assert.equal(t().blocked, null); assert.equal(t().closedHow, null); assert.equal(t().approval, null);
+  assert.deepEqual(t().check, { kind: 'human' });
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } } }), 'role');
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'done', ticket: 'T1' }));
+  no(go(SVC, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'still on main' }), 'role'); // the forge cannot pass it this time
+  ok(go(H, { kind: 'check_result', ticket: 'T1', pass: true }));
+  assert.equal(t().closedHow, 'human');
+  // a canceled ticket that still carried an ask comes back clean
+  const w = setup();
+  ok(w.go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(w.go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
+  ok(w.go(F, { kind: 'cancel', ticket: 'T1', reason: 'not needed' }));
+  assert.equal(w.t().approval, null);
+  ok(w.go(H, { kind: 'reopen', ticket: 'T1' }));
+  assert.equal(w.t().state, 'queued'); assert.equal(w.t().approval, null);
 });
 
-test('block and unblock; fail and cancel are the foreman\'s or the human\'s and say why', () => {
+test('fail and cancel are a steerer\'s and say why; a ticket that waits on the human is closed only by him', () => {
   const { go, t } = setup();
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
-  no(go(A, { kind: 'block', ticket: 'T1' }), 'bad_request');
-  ok(go(A, { kind: 'block', ticket: 'T1', reason: 'waiting on CI' }));
-  assert.equal(t().state, 'blocked'); assert.equal(isStale(t(), T0 + 999 * MIN), false);
-  ok(go(A, { kind: 'unblock', ticket: 'T1' }));
-  assert.equal(t().state, 'claimed'); assert.ok(Number.isFinite(t().lease.expires));
   no(go(A, { kind: 'cancel', ticket: 'T1', reason: 'x' }), 'role');
   no(go(F, { kind: 'cancel', ticket: 'T1' }), 'bad_request');
-  ok(go(F, { kind: 'cancel', ticket: 'T1', reason: 'not needed' }));
+  ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }));
+  no(go(F, { kind: 'cancel', ticket: 'T1', reason: 'never mind' }), 'role'); // it is in his hands: it does not vanish from his page
+  no(go(F, { kind: 'fail', ticket: 'T1', reason: 'never mind' }), 'role');
+  ok(go(H, { kind: 'cancel', ticket: 'T1', reason: 'not needed' }));
   assert.equal(t().state, 'canceled'); assert.equal(t().closedWhy, 'not needed');
   no(go(H, { kind: 'fail', ticket: 'T1', reason: 'x' }), 'closed');
 });
 
 test('blockers: a ticket waits until each is checked; a dead blocker is reported, not hidden', () => {
   const { go, S } = setup({ kind: 'review' }, { reviewer: 'cat' });
-  no(go(F, { kind: 'open', title: 'second', blockedBy: ['T9'] }), 'bad_request');
-  ok(go(F, { kind: 'open', title: 'second', blockedBy: ['T1'], check: { kind: 'human' } }));
+  no(go(F, { kind: 'open', title: 'second', project: 'alpha', blockedBy: ['T9'] }), 'bad_request');
+  ok(go(F, { kind: 'open', title: 'second', project: 'alpha', blockedBy: ['T1'], check: { kind: 'human' } }));
   no(go(F, { kind: 'set', ticket: 'T2', fields: { blockedBy: ['T2'] } }), 'bad_request');
   no(go(B, { kind: 'claim', ticket: 'T2' }), 'blocked_by');
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
@@ -342,47 +554,93 @@ test('blockers: a ticket waits until each is checked; a dead blocker is reported
   no(go(B, { kind: 'claim', ticket: 'T2' }), 'blocked_by');
   ok(go(C, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
   ok(go(B, { kind: 'claim', ticket: 'T2' }));
-  ok(go(F, { kind: 'open', title: 'third', blockedBy: ['T2'] }));
+  ok(go(F, { kind: 'open', title: 'third', project: 'alpha', blockedBy: ['T2'] }));
   ok(go(F, { kind: 'cancel', ticket: 'T2', reason: 'dropped' }));
   assert.deepEqual(deadBlockers(S, S.tickets.get('T3')), ['T2']);
 });
 
-test('only the worker, reviewer, foreman or human writes notes; a worker note renews the lease', () => {
-  const { go, t } = setup();
+test('only the worker, reviewer, lead, foreman or human writes notes; a worker note renews the lease', () => {
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
   ok(go(A, { kind: 'claim', ticket: 'T1' }, T0));
   no(go(C, { kind: 'note', ticket: 'T1', text: 'hi' }), 'role');
+  no(go(SVC, { kind: 'note', ticket: 'T1', text: 'hi' }), 'role');
   const before = t().lease.expires;
   ok(go(A, { kind: 'note', ticket: 'T1', text: 'progress' }, T0 + 10 * MIN));
   assert.ok(t().lease.expires > before);
   ok(go(B, { kind: 'note', ticket: 'T1', text: 'reviewer here' }, T0 + 11 * MIN));
+  ok(go(L, { kind: 'note', ticket: 'T1', text: 'lead here' }, T0 + 11 * MIN));
   ok(go(A, { kind: 'link', ticket: 'T1', url: 'https://example.com/pr/1', label: 'the PR' }, T0 + 12 * MIN));
 });
 
-test('replay rebuilds the same store from the log, whatever the lease setting of the machine that replays it', () => {
-  const S = newStore({ leaseMs: 30 * MIN });
-  const log = [];
-  const go = (actor, req, now) => {
-    const r = { ...req }; const t = r.ticket ? S.tickets.get(r.ticket) : null;
-    if (t) { r.seq = t.seq; if (t.lease && t.lease.holder === actor.name) r.lease = t.lease.n; }
-    const res = ok(submit(S, actor, r, now, { hasForeman: true })); log.push(...res.events); return res;
-  };
-  go(F, { kind: 'open', title: 'x', check: { kind: 'review' }, reviewer: 'bob' }, T0);
-  go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }, T0);
-  go(A, { kind: 'claim', ticket: 'T1' }, T0);
-  go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }, T0);
-  go(F, { kind: 'answer', ticket: 'T1', note: 'yours' }, T0 + MIN);
-  go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }, T0 + 2 * MIN);
-  go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes' }, T0 + 3 * MIN);
-  go(A, { kind: 'block', ticket: 'T1', reason: 'r' }, T0 + 4 * MIN);
-  go(A, { kind: 'unblock', ticket: 'T1' }, T0 + 5 * MIN);
-  go(A, { kind: 'done', ticket: 'T1' }, T0 + 6 * MIN);
-  go(B, { kind: 'check_result', ticket: 'T1', pass: false, evidence: 'no' }, T0 + 7 * MIN);
-  go(A, { kind: 'heartbeat', ticket: 'T1' }, T0 + 8 * MIN); // the last lease comes from a heartbeat made under a 30-minute setting
+test('replay rebuilds the same store from the log, whatever the settings of the machine that replays it', () => {
+  const { S, go, log } = world({ lead: 'lee', leaseMs: 30 * MIN });
+  const at = (m) => T0 + m * MIN;
+  ok(go(F, { kind: 'open', title: 'x', project: 'alpha', check: { kind: 'review' }, reviewer: 'bob' }, T0));
+  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }, T0));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }, T0));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }, T0));
+  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1' }, at(1)));
+  ok(go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }, at(2)));
+  ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }, at(3)));
+  ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes' }, at(4)));
+  ok(go(L, { kind: 'block', ticket: 'T1', reason: 'r' }, at(5)));
+  ok(go(L, { kind: 'unblock', ticket: 'T1' }, at(6)));
+  ok(go(A, { kind: 'done', ticket: 'T1' }, at(7)));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: false, evidence: 'no' }, at(8)));
+  ok(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }, at(9)));
+  ok(go(H, { kind: 'unblock', ticket: 'T1' }, at(10)));
+  ok(go(A, { kind: 'heartbeat', ticket: 'T1' }, at(11))); // the last lease comes from a heartbeat made under a 30-minute setting
+  assert.equal(S.tickets.get('T1').lease.expires, at(11) + 30 * MIN);
   const roundTrip = JSON.parse(JSON.stringify(log)); // what a backup holds
-  for (const opts of [{ leaseMs: 30 * MIN }, {}, { leaseMs: 5 * MIN }]) {
+  assert.ok(roundTrip.every((e) => e.v === RULES));
+  for (const opts of [{ leaseMs: 30 * MIN }, {}, { leaseMs: 5 * MIN, triageMs: 1, leadTriageMs: 1 }]) {
     const R = replay(roundTrip, opts);
     assert.deepEqual(R.tickets.get('T1'), S.tickets.get('T1'));
     assert.deepEqual([...R.grants.values()], [...S.grants.values()]);
+    assert.deepEqual([...R.projects.values()], [...S.projects.values()]);
     assert.equal(R.nextTicket, S.nextTicket); assert.equal(R.nextApproval, S.nextApproval);
   }
+});
+
+test('a log written under other rules is refused whole, with a plain reason', () => {
+  const old = [{ kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: '' } },
+    { kind: 'takeover', ticket: 'T1', seq: 1, by: 'bob', role: 'seat', at: T0 }];
+  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2/);
+  assert.throws(() => replay([{ ...old[0], v: 1 }]), /rules 1/);
+  assert.throws(() => replay([null]), /other rules/);
+});
+
+test('requests that name no actor, no ticket or no known kind are refused, and so are the small overflows', () => {
+  const { S, go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  no(decide(S, null, { kind: 'claim', ticket: 'T1', seq: 1 }, T0), 'no_actor');
+  no(decide(S, { name: 'ann' }, { kind: 'claim', ticket: 'T1', seq: 1 }, T0), 'no_actor');
+  no(go({ name: 'drill', role: 'reporter' }, { kind: 'claim', ticket: 'T1' }), 'role'); // a reporter does not work tickets
+  no(go(A, { kind: 'claim' }), 'no_ticket');
+  no(go(A, { kind: 'claim', ticket: 'T99' }), 'no_ticket');
+  no(go(A, { kind: 'frobnicate', ticket: 'T1' }), 'bad_kind');
+  no(go(F, { kind: 'block', ticket: 'T1', reason: 'x' }), 'wrong_state'); // nothing to hold: nobody has started
+  no(go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'x' }), 'wrong_state'); // nothing is waiting
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { worker: 'bob' } }), 'reviewer_is_worker'); // bob is its reviewer and has not worked it
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  const old = t().lease.n + 3;
+  no(go(A, { kind: 'note', ticket: 'T1', text: 'x', lease: old }), 'fenced');
+  no(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'], lease: old }), 'fenced');
+  no(go(A, { kind: 'link', ticket: 'T1', url: 'https://example.com', label: 'x'.repeat(101) }), 'bad_request');
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
+  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1', against: 'x'.repeat(601) }), 'bad_request');
+  ok(go(L, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }));
+  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1', note: 'x'.repeat(1001) }), 'bad_request');
+  ok(go(A, { kind: 'done', ticket: 'T1' }));
+  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x'.repeat(1001) }), 'bad_request');
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: null } })); // a steerer may clear a check; then nothing can pass the ticket
+  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }), 'no_check');
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  no(go(A, { kind: 'note', ticket: 'T1', text: 'after the close' }), 'closed');
+  no(go(H, { kind: 'reopen', ticket: 'T1', note: 'x'.repeat(1001) }), 'bad_request');
+  no(go(H, { kind: 'grant_create', kindName: 'releases', scope: '' }), 'bad_request');
+  no(go(H, { kind: 'grant_end', grant: 'G9' }), 'no_grant');
+  ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }));
+  ok(go(H, { kind: 'grant_end', grant: 'G1' }));
+  no(go(H, { kind: 'grant_end', grant: 'G1' }), 'no_grant'); // ended once is ended
 });

@@ -11,6 +11,7 @@ async function boot(cfg = { publicUrl: PUBLIC }) {
   const a = await s.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${a.port}`;
   const tok = { lead: s.app.store.tokens.mint('lead', 'foreman'), ann: s.app.store.tokens.mint('ann', 'seat') };
+  assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'POST', '/api/projects', { name: 'alpha' }).status, 200);
   const call = (path, { method = 'GET', token, cookie, body, origin, type = 'application/json' } = {}) => fetch(base + path, {
     method, redirect: 'manual',
     headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(cookie ? { Cookie: cookie } : {}),
@@ -78,6 +79,9 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.ok(!html.includes('<script>alert(1)</script>')); // ticket text is escaped
     assert.match(home.headers.get('content-security-policy'), /default-src 'none'/);
     for (const p of ['/tickets', '/tickets?project=alpha', '/crew', '/grants', '/t/T1']) assert.equal((await call(p, { cookie })).status, 200, p);
+    const setup = await (await call('/grants', { cookie })).text();
+    assert.match(setup, /<form data-post="\/api\/projects"/); assert.match(setup, /<b>alpha<\/b>/); assert.match(setup, /no lead: asks go to the foreman/);
+    assert.match(html, /Last write by a seat: just now\. Your last decision here: just now\./); // the board says when it was last used
     assert.match(await (await call('/t/T1', { cookie })).text(), /first &lt;script&gt;/);
     assert.equal((await call('/t/T99', { cookie })).status, 404);
     assert.equal((await call('/t/%', { cookie })).status, 404); // a bad address is a 404, not a fault
@@ -103,6 +107,17 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.equal((await call('/api/tickets/T1/reopen', { method: 'POST', cookie, body: { note: 'not yet' }, origin: PUBLIC })).status, 200);
     assert.equal(s.app.S.tickets.get('T1').state, 'queued');
 
+    // a hold he places shows as his, with the one way to lift it
+    assert.equal((await call('/api/tickets/T1/claim', { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call('/api/tickets/T1/block', { method: 'POST', cookie, body: { reason: 'wait for the <i>audit</i>' }, origin: PUBLIC })).status, 200);
+    assert.equal((await call('/api/tickets/T1/unblock', { method: 'POST', token: tok.ann, body: {} })).status, 403);
+    assert.equal((await call('/api/tickets/T1/unblock', { method: 'POST', token: tok.lead, body: {} })).status, 403);
+    const heldPage = await (await call('/t/T1', { cookie })).text();
+    assert.match(heldPage, /<dt>Held<\/dt><dd>held by boss: wait for the &lt;i&gt;audit&lt;\/i&gt;<\/dd>/);
+    assert.match(heldPage, /data-kind="unblock" data-path="\/api\/tickets\/T1\/unblock"/);
+    assert.match(await (await call('/', { cookie })).text(), /held by boss/);
+    assert.equal((await call('/api/tickets/T1/unblock', { method: 'POST', cookie, body: {}, origin: PUBLIC })).status, 200);
+
     // sign out ends the session
     assert.equal((await call('/api/signout', { method: 'POST', cookie, body: {}, origin: PUBLIC })).status, 200);
     assert.equal((await call('/', { cookie })).status, 401);
@@ -113,7 +128,8 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
 test('http: with no public address configured, a browser acts only from the address it reached', async () => {
   const { s, base, tok, call, signIn } = await boot({});
   try {
-    await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'x' } });
+    assert.equal((await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'x' } })).status, 400); // no project, no ticket
+    assert.equal((await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'x', project: 'alpha' } })).status, 200);
     const { cookie } = await signIn();
     assert.equal((await call('/api/tickets/T1/cancel', { method: 'POST', cookie, body: { reason: 'r' }, origin: 'http://evil.example' })).status, 403);
     assert.equal((await call('/api/tickets/T1/cancel', { method: 'POST', cookie, body: { reason: 'r' }, origin: base })).status, 200);
@@ -121,30 +137,37 @@ test('http: with no public address configured, a browser acts only from the addr
 });
 
 test('mcp: initialize, list tools, call them as the token\'s seat; no token, no tools; junk is answered, never a fault', async () => {
-  const { s, tok, call, logs } = await boot();
+  const { s, tok, call, signIn, logs } = await boot();
   try {
     const rpc = async (token, msg) => { const r = await call('/mcp', { method: 'POST', token, body: msg }); return { status: r.status, body: r.status === 200 ? await r.json() : null }; };
     assert.equal((await rpc(null, { jsonrpc: '2.0', id: 1, method: 'initialize' })).status, 401);
+    const cookie = (await signIn()).cookie; // the human's browser session is not a way into the agents' tools
+    assert.equal((await call('/mcp', { method: 'POST', cookie, origin: PUBLIC, body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).status, 401);
     const init = await rpc(tok.ann, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
     assert.equal(init.body.result.serverInfo.name, 'muster');
     assert.equal(init.body.result.protocolVersion, '2025-03-26');
     assert.equal((await rpc(tok.ann, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
     const list = await rpc(tok.ann, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    for (const name of ['muster_claim', 'muster_ask', 'muster_promote', 'muster_answer', 'muster_reassign']) assert.ok(list.body.result.tools.some((t) => t.name === name), name);
+    for (const name of ['muster_claim', 'muster_ask', 'muster_promote', 'muster_answer', 'muster_reassign', 'muster_project']) assert.ok(list.body.result.tools.some((t) => t.name === name), name);
     const callTool = async (token, name, args) => {
       const r = await rpc(token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } });
       return { isError: r.body.result.isError, data: JSON.parse(r.body.result.content[0].text) };
     };
     assert.equal((await callTool(tok.ann, 'muster_open', { title: 'x', worker: 'lead' })).isError, true); // a seat opens only for itself
-    assert.equal((await callTool(tok.lead, 'muster_open', { title: 'ship', worker: 'ann', check: { kind: 'human' } })).data.ticket.id, 'T1');
+    assert.equal((await callTool(tok.lead, 'muster_open', { title: 'ship', worker: 'ann', check: { kind: 'human' } })).isError, true); // no project
+    assert.equal((await callTool(tok.ann, 'muster_project', { name: 'beta' })).isError, true); // not a seat's to make
+    assert.equal((await callTool(tok.lead, 'muster_project', { name: 'beta', lead: 'ann' })).data.project.lead, 'ann');
+    assert.deepEqual((await callTool(tok.ann, 'muster_me', {})).data.leads, ['beta']);
+    assert.equal((await callTool(tok.lead, 'muster_open', { title: 'ship', project: 'alpha', worker: 'ann', check: { kind: 'human' } })).data.ticket.id, 'T1');
     assert.deepEqual((await callTool(tok.ann, 'muster_me', {})).data.claimable.map((t) => t.id), ['T1']);
     assert.equal((await callTool(tok.ann, 'muster_claim', { id: 'T1' })).data.ticket.state, 'claimed');
     const asked = await callTool(tok.ann, 'muster_ask', { id: 'T1', what: 'go?', options: ['y', 'n'], expiresInMinutes: 30 });
     assert.equal(asked.data.ticket.state, 'needs_foreman');
     assert.ok(asked.data.ticket.approval.expires > Date.now());
     assert.equal((await callTool(tok.lead, 'muster_decide', { id: 'T1', approval: 'A1', choice: 'y', grant: 'G1' })).isError, true); // no grant
-    assert.equal((await callTool(tok.ann, 'muster_promote', { id: 'T1', recommend: 'y', against: 'x' })).isError, true); // not a seat's
-    assert.equal((await callTool(tok.lead, 'muster_promote', { id: 'T1', recommend: 'y', against: 'it is late' })).data.ticket.state, 'needs_human');
+    assert.equal((await callTool(tok.ann, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y', against: 'x' })).isError, true); // not a seat's
+    assert.equal((await callTool(tok.lead, 'muster_promote', { id: 'T1', recommend: 'y', against: 'it is late' })).data.code, 'no_approval'); // it names the ask
+    assert.equal((await callTool(tok.lead, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y', against: 'it is late' })).data.ticket.state, 'needs_human');
     assert.equal((await callTool(tok.ann, 'muster_claim', { id: { a: 1 } })).isError, true);
     assert.equal((await rpc(tok.ann, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'nope' } })).body.error.code, -32602);
     assert.equal((await rpc(tok.ann, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: { a: 1 }, arguments: [1] } })).body.error.code, -32602);

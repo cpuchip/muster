@@ -167,21 +167,35 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     last: (kind) => {
       const r = db.prepare('SELECT at, pass, detail FROM drills WHERE kind = ? ORDER BY id DESC LIMIT 1').get(kind);
-      return r ? { at: r.at, pass: !!r.pass, detail: JSON.parse(r.detail) } : null;
+      if (!r) return null;
+      let detail = {};
+      try { detail = JSON.parse(r.detail); } catch { detail = {}; }
+      return { at: r.at, pass: !!r.pass, detail };
     },
     dump: () => db.prepare('SELECT at, kind, pass, detail FROM drills ORDER BY id').all(),
     load(rows) {
       const ins = db.prepare('INSERT INTO drills (at, kind, pass, detail) VALUES (?, ?, ?, ?)');
-      for (const r of rows) if (r && Number.isFinite(r.at) && typeof r.kind === 'string' && typeof r.detail === 'string') ins.run(r.at, r.kind.slice(0, 20), r.pass ? 1 : 0, r.detail.slice(0, 4000));
+      for (const r of rows) {
+        if (!r || !Number.isFinite(r.at) || typeof r.kind !== 'string' || typeof r.detail !== 'string') continue;
+        let detail = '{}';
+        try { detail = JSON.stringify(JSON.parse(r.detail)).slice(0, 4000); JSON.parse(detail); } catch { detail = '{}'; }
+        ins.run(r.at, r.kind.slice(0, 20), r.pass ? 1 : 0, detail);
+      }
     },
   };
 
-  /* appendRaw: used only by restore, to load a verified log into an empty database, all or nothing. */
-  function appendRaw(events) {
+  /* restoreAll: used only by restore, to load a verified backup into an empty database as one unit: tokens,
+   * events and drills all land, or none do. */
+  function restoreAll({ events, tokens: tokenRows, drills: drillRows }) {
     if (eventCount() !== 0) throw new Error('restore needs an empty database');
+    for (const e of events) {
+      if (!e || typeof e.kind !== 'string' || !Number.isFinite(e.at)) throw new Error('the backup holds an event with no kind or time');
+    }
     db.exec('BEGIN');
     try {
-      for (const e of events) insertEvent.run(e.ticket || null, e.kind, e.at, JSON.stringify(e));
+      tokens.load(tokenRows);
+      for (const e of events) insertEvent.run(typeof e.ticket === 'string' ? e.ticket : null, e.kind, e.at, JSON.stringify(e));
+      drills.load(drillRows);
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -190,5 +204,5 @@ export function openStore(path = ':memory:', opts = {}) {
     for (const e of events) apply(S, e);
   }
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, appendRaw, tokens, human, seats, inbox, drills, meta, close: () => db.close() };
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, close: () => db.close() };
 }

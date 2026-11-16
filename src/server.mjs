@@ -122,7 +122,7 @@ export function makeServer(cfg = {}, deps = {}) {
     const x = app.exceptions();
     if (path === '/') return send(res, 200, views.home(x, actor));
     if (path === '/crew') return send(res, 200, views.crew(x, actor));
-    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor));
+    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
     if (path === '/tickets') {
       const project = url.searchParams.get('project');
       let list = [...app.S.tickets.values()].map((t) => app.brief(t));

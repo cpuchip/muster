@@ -9,23 +9,30 @@ import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/bac
 
 const H = { name: 'boss', role: 'human' };
 const MIN = 60 * 1000;
+const DAY = 24 * 60 * MIN;
 const ASK = { what: 'publish to the public site?', options: ['Yes', 'No'], recommend: 'Yes', against: 'it cannot be unpublished' };
 
-function rig(cfg = {}, { foreman = true } = {}) {
+/* a board with fakes for the hub, the pager and the forge. The foreman's token is named `lead` here; project
+ * beta has a project lead, the seat bob. A ticket opened with no project goes into alpha. */
+function rig(cfg = {}, { foreman = true, fresh = true } = {}) {
   const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
-  const sent = { dm: [], ntfy: [], forge: 0 };
+  const sent = { dm: [], ntfy: [], forge: 0, tries: [] };
   const forge = { answer: null };
-  const net = { delay: 0, ntfyDown: false };
+  const net = { delay: 0, ntfyDown: false, hubDown: false };
   const fetchFake = async (url, init = {}) => {
     if (net.delay) await new Promise((r) => setTimeout(r, net.delay));
-    if (url.includes('/send')) { sent.dm.push(JSON.parse(init.body)); return { ok: true, status: 200 }; }
+    if (url.includes('/send')) {
+      sent.tries.push(JSON.parse(init.body).to);
+      if (net.hubDown) return { ok: false, status: 400 };
+      sent.dm.push(JSON.parse(init.body)); return { ok: true, status: 200 };
+    }
     if (url.startsWith('https://ntfy.example')) {
       if (net.ntfyDown) return { ok: false, status: 503 };
       sent.ntfy.push({ url, headers: init.headers, body: init.body }); return { ok: true, status: 200 };
     }
     if (url.startsWith('https://forge.example')) {
       sent.forge += 1;
-      const a = forge.answer ? forge.answer(url) : { status: 404, body: null };
+      const a = forge.answer ? await forge.answer(url) : { status: 404, body: null };
       return { ok: a.status === 200, status: a.status, json: async () => a.body };
     }
     throw new Error('unexpected fetch ' + url);
@@ -38,9 +45,17 @@ function rig(cfg = {}, { foreman = true } = {}) {
     publicUrl: 'http://board.example:8150', ...cfg,
   }, { now: () => clock.t, fetch: fetchFake, log: (m) => logs.push(m) });
   const tok = {};
-  const who = [['ann', 'seat'], ['bob', 'seat'], ['drill', 'reporter']];
-  if (foreman) who.unshift(['lead', 'foreman']);
-  for (const [n, r] of who) tok[n] = app.store.tokens.mint(n, r, clock.t);
+  if (fresh) {
+    const who = [['ann', 'seat'], ['bob', 'seat'], ['cat', 'seat'], ['drill', 'reporter']];
+    if (foreman) who.unshift(['lead', 'foreman']);
+    for (const [n, r] of who) tok[n] = app.store.tokens.mint(n, r, clock.t);
+    for (const [name, lead] of [['alpha', null], ['beta', 'bob'], ['gamma', null], ['zeta', null], ['solo', null]]) {
+      assert.equal(app.api(H, 'POST', '/api/projects', { name, lead }).status, 200);
+    }
+  }
+  const api0 = app.api;
+  app.api = (actor, method, path, body) => api0(actor, method, path,
+    method === 'POST' && path === '/api/tickets' && body && !Array.isArray(body) && body.project === undefined ? { ...body, project: 'alpha' } : body);
   const as = (n) => app.store.tokens.verify(tok[n]);
   return { app, clock, sent, forge, net, as, tok, logs };
 }
@@ -76,11 +91,13 @@ test('tokens: only hashes are stored; one name, one role; reserved and human nam
   refused(app.api(null, 'GET', '/api/me'), 401);
 });
 
-test('the human signs in with a one-time code; a code works once and expires', () => {
+test('the human signs in with a one-time code; a code works once and expires; a session ends after 90 days', () => {
   const { app, clock } = rig();
   const code = app.store.human.signinCode('boss', clock.t);
   const s = app.store.human.redeem(code, clock.t + MIN);
   assert.deepEqual(app.store.human.verify(s.session, clock.t + 2 * MIN), { name: 'boss', role: 'human' });
+  assert.deepEqual(app.store.human.verify(s.session, clock.t + 89 * DAY), { name: 'boss', role: 'human' });
+  assert.equal(app.store.human.verify(s.session, clock.t + 91 * DAY), null);
   assert.equal(app.store.human.redeem(code, clock.t + 3 * MIN), null);
   const late = app.store.human.signinCode('boss', clock.t);
   assert.equal(app.store.human.redeem(late, clock.t + 16 * MIN), null);
@@ -89,18 +106,32 @@ test('the human signs in with a one-time code; a code works once and expires', (
   assert.equal(app.store.human.redeem({ toString: 1 }, clock.t), null);
 });
 
+test('projects: made by the foreman or the human; a ticket cannot be opened outside one', () => {
+  const { app, as } = rig();
+  refused(app.api(as('ann'), 'POST', '/api/projects', { name: 'mine' }), 403);
+  refused(app.api(as('lead'), 'POST', '/api/projects', { name: '' }), 400);
+  ok(app.api(as('lead'), 'POST', '/api/projects', { name: 'delta', lead: 'cat' }));
+  assert.deepEqual(ok(app.api(as('ann'), 'GET', '/api/projects')).projects.find((p) => p.name === 'delta'), { name: 'delta', lead: 'cat' });
+  const r = app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'nowhere' });
+  refused(r, 400); assert.match(r.body.message, /alpha, beta, gamma, zeta, solo, delta/);
+  assert.equal(ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'delta' })).ticket.lead, 'cat');
+  assert.deepEqual(ok(app.api(as('cat'), 'GET', '/api/me')).leads, ['delta']);
+  assert.ok(ok(app.api(as('cat'), 'GET', '/api/inbox')).items.some((i) => i.kind === 'lead' && /You lead the project "delta"/.test(i.text))); // a new lead is told
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).projects.find((p) => p.name === 'delta').lead, 'cat');
+});
+
 test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake, done, review, checked', async () => {
   const { app, as, sent, clock } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'ship the thing', project: 'alpha', check: { kind: 'review' }, reviewer: 'bob', worker: 'ann' }));
   await app.tick();
-  assert.equal(sent.dm.length, 1); // ann is told it is assigned
-  assert.equal(sent.dm[0].to, 'ann');
-  assert.equal(sent.dm[0].from, 'board-bot');
-  assert.match(sent.dm[0].text, /a nudge from the board, not a ruling/);
+  assert.equal(sent.dm.filter((m) => m.to === 'ann').length, 1); // ann is told it is assigned
+  const first = sent.dm.find((m) => m.to === 'ann');
+  assert.equal(first.from, 'board-bot');
+  assert.match(first.text, /a nudge from the board, not a ruling/);
   assert.deepEqual(ok(app.api(as('ann'), 'GET', '/api/me')).claimable.map((t) => t.id), ['T1']);
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   const asked = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: ASK.what, options: ASK.options }));
-  assert.equal(asked.ticket.state, 'needs_foreman'); // the foreman first, never straight to the human
+  assert.equal(asked.ticket.state, 'needs_foreman'); // alpha has no lead: the foreman first, never straight to the human
   clock.t += 4 * MIN;
   await app.tick();
   assert.equal(sent.ntfy.length, 0); // his phone stays quiet
@@ -110,8 +141,9 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).withForeman, 1);
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }), 403);
   refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }), 403, 'no_grant');
-  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { recommend: 'Yes' }), 400); // no case against
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { recommend: 'Yes', against: ASK.against }));
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1', recommend: 'Yes' }), 400); // no case against
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { recommend: 'Yes', against: ASK.against }), 409, 'no_approval'); // names no ask
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1', recommend: 'Yes', against: ASK.against }));
   await app.tick();
   assert.equal(sent.ntfy.length, 1);
   assert.equal(sent.ntfy[0].headers.Title, '1 decision is waiting for you');
@@ -122,6 +154,7 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   assert.equal(ex.waiting[0].approval.against, ASK.against);
   assert.equal(ok(app.api(as('lead'), 'GET', '/api/exceptions')).waiting.length, 1);
   refused(app.api(as('ann'), 'GET', '/api/exceptions'), 403); // not a seat's view
+  refused(app.api(as('ann'), 'GET', '/api/stats'), 403);
   clock.t += 10 * MIN;
   ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes', note: 'go, but watch the logs' }));
   await app.tick();
@@ -138,7 +171,53 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   assert.equal(closed.state, 'checked_done'); assert.equal(closed.closedHow, 'peer');
   const got = ok(app.api(as('ann'), 'GET', '/api/tickets/T1'));
   assert.deepEqual(got.events.map((e) => e.kind), ['open', 'claim', 'request_approval', 'promote', 'decide_approval', 'done', 'check_result']);
-  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).reviews.passed, 1);
+  const x = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.equal(x.reviews.passed, 1);
+  assert.ok(x.pulse.lastSeatWrite > 0 && x.pulse.lastHumanAct > 0); assert.equal(x.pulse.quiet, false);
+  // the numbers a trial is judged by come from the log
+  const st = ok(app.api(H, 'GET', '/api/stats?days=1'));
+  assert.deepEqual([st.tickets.opened, st.tickets.bySteerer, st.closed.peer, st.asks.made, st.asks.reachedHuman, st.asks.decidedByHuman, st.reviews.passed], [1, 1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(st.bySeat.ann, { opened: 0, claimed: 1, done: 1 });
+  clock.t += 4 * DAY;
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).pulse.quiet, true); // a board nobody writes to says so
+});
+
+test('a project\'s lead hears its crew first: it answers what is theirs to do and passes up the rest', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'beta work', project: 'beta', worker: 'ann', reviewer: 'cat', check: { kind: 'review' } })); // the lead assigns
+  refused(app.api(as('bob'), 'POST', '/api/tickets', { title: 'not mine', project: 'alpha', worker: 'ann' }), 403);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  assert.equal(ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'rename the file?', options: ['Yes', 'No'] })).ticket.state, 'needs_lead');
+  clock.t += 4 * MIN;
+  await app.tick();
+  assert.ok(sent.dm.some((m) => m.to === 'bob' && /ann asks "rename the file\?"/.test(m.text)));
+  assert.ok(!sent.dm.some((m) => m.to === 'lead')); // the foreman is not woken for a lane's own question
+  assert.equal(sent.ntfy.length, 0);
+  assert.deepEqual(ok(app.api(as('bob'), 'GET', '/api/me')).toTriage.map((t) => t.id), ['T1']);
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).withLead, 1);
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'sure' }), 403);
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours: it is inside the ticket' }));
+  const ex = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.equal(ex.calls.length, 1); assert.equal(ex.calls[0].by, 'bob'); assert.equal(ex.calls[0].answered, true); // he sees a lead's answers too
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'publish it?', options: ['Yes', 'No'] }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A2' }));
+  clock.t += 4 * MIN;
+  await app.tick();
+  assert.ok(sent.dm.some((m) => m.to === 'lead' && /an ask came up to you from bob: "publish it\?"/.test(m.text)));
+  // left alone for an hour, a lane's ask climbs to the foreman by itself
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A2', note: 'yours' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'and this?', options: ['Yes', 'No'] }));
+  clock.t += 61 * MIN;
+  await app.tick();
+  assert.equal(app.S.tickets.get('T1').state, 'needs_foreman');
+  const st = ok(app.api(H, 'GET', '/api/stats'));
+  assert.deepEqual([st.asks.made, st.asks.answeredByLead, st.asks.answeredByForeman, st.asks.autoPromoted, st.asks.reachedHuman], [3, 1, 1, 1, 0]);
+  // a stale ticket in a lane goes to its lead, not to the foreman
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'second', project: 'beta', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  clock.t += 61 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.ok(sent.dm.some((m) => m.to === 'bob' && /T2 \(beta\) "second" is stale/.test(m.text)));
+  assert.ok(!sent.dm.some((m) => m.to === 'lead' && /is stale/.test(m.text)));
 });
 
 test('wakes: one message per seat per gap, carrying everything; nothing is sent to the seat that acted', async () => {
@@ -146,15 +225,16 @@ test('wakes: one message per seat per gap, carrying everything; nothing is sent 
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'ann' }));
   await app.tick();
-  assert.equal(sent.dm.length, 1);
-  assert.match(sent.dm[0].text, /2 things for you/);
+  const toAnn = () => sent.dm.filter((m) => m.to === 'ann');
+  assert.equal(toAnn().length, 1);
+  assert.match(toAnn()[0].text, /2 things for you/);
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', worker: 'ann' }));
   clock.t += 1 * MIN;
   await app.tick();
-  assert.equal(sent.dm.length, 1); // inside the gap: held
+  assert.equal(toAnn().length, 1); // inside the gap: held
   clock.t += 3 * MIN;
   await app.tick();
-  assert.equal(sent.dm.length, 2);
+  assert.equal(toAnn().length, 2);
   assert.equal(sent.dm.filter((m) => m.to === 'lead').length, 0);
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'mine', worker: 'lead' })); // assigned to the one who opened it
   assert.equal(ok(app.api(as('lead'), 'GET', '/api/inbox')).items.length, 0);
@@ -165,23 +245,62 @@ test('wakes: one message per seat per gap, carrying everything; nothing is sent 
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).seats.find((s) => s.name === 'ann').wakes, 3); // the wake census
 });
 
+test('wakes: a failed check, a freed blocker, a cancel and an overturn each reach the seat they concern', async () => {
+  const { app, as, sent, clock } = rig();
+  const told = (to, re) => sent.dm.some((m) => m.to === to && re.test(m.text));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second', worker: 'cat', blockedBy: ['T1'] }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'third', worker: 'cat' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'ok?', options: ['y', 'n'] }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/overturn', { approval: 'A1', note: 'wait for me' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.ok(told('ann', /boss overturned the decision on "ok\?".*held until he says go on/));
+  assert.ok(told('lead', /boss overturned the decision/));
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/unblock'), 403, 'held'); // the stop holds over the API too
+  ok(app.api(H, 'POST', '/api/tickets/T1/unblock'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'test 4 fails' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.ok(told('ann', /boss lifted the hold/));
+  assert.ok(told('ann', /its check failed: test 4 fails/));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'not needed' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.ok(told('cat', /"second" can start: T1 is done and checked/));
+  assert.ok(told('cat', /"third" was canceled by lead: not needed/));
+});
+
 test('a slow hub cannot make ticks pile up and send a wake twice', async () => {
   const { app, as, sent, net } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
   net.delay = 30;
   await Promise.all([app.tick(), app.tick(), app.tick()]);
-  assert.equal(sent.dm.length, 1);
+  assert.equal(sent.dm.filter((m) => m.to === 'ann').length, 1);
+});
+
+test('a seat the hub will not take is tried five times, then left to its inbox', async () => {
+  const { app, as, sent, net, clock, logs } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  net.hubDown = true;
+  for (let i = 0; i < 9; i++) { await app.tick(); clock.t += 4 * MIN; }
+  assert.equal(sent.tries.filter((to) => to === 'ann').length, 5);
+  assert.ok(logs.some((m) => /gave up waking ann after 5 tries/.test(m)));
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.length, 1); // still there for the seat to pull
 });
 
 test('an event stays down even when telling people about it fails', () => {
   const { app, as, logs } = rig();
+  const n = app.store.eventCount();
   const push = app.store.inbox.push;
   app.store.inbox.push = () => { throw new Error('disk full'); };
   const r = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
   app.store.inbox.push = push;
   assert.equal(r.ticket.id, 'T1');
   assert.equal(app.S.tickets.get('T1').worker, 'ann');
-  assert.equal(app.store.eventCount(), 1);
+  assert.equal(app.store.eventCount(), n + 1);
   assert.ok(logs.some((m) => /wakes failed after open/.test(m)));
 });
 
@@ -220,7 +339,7 @@ test('pages: an ask decided before the gap passes is not paged again', async () 
 
 test('an ask still with the foreman never pages him, even while another ask waits on him', async () => {
   const { app, as, sent, clock } = rig();
-  for (const p of ['alpha', 'beta']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 't-' + p, project: p, worker: 'ann' }));
+  for (const p of ['alpha', 'gamma']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 't-' + p, project: p, worker: 'ann' }));
   for (const id of ['T1', 'T2']) ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
   await app.tick();
@@ -231,8 +350,33 @@ test('an ask still with the foreman never pages him, even while another ask wait
   assert.equal(sent.ntfy.length, 1); // the old ask is not paged again on the strength of one that is not his yet
 });
 
-test('grants through the API: the foreman calls under a grant, never its own ask; the human sees each call and answer and can overturn', async () => {
-  const { app, as, sent } = rig();
+test('a page that is owed survives a restart, and a ticket handed to him for checking pages him', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-pg-'));
+  const db = join(dir, 'm.db');
+  const one = rig({ db });
+  ok(one.app.api(one.as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha', worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+  ok(one.app.api(one.as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(one.app.api(one.as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
+  one.app.store.close(); // the board stops before it ever ticks
+  const two = rig({ db }, { fresh: false });
+  assert.equal(two.app.S.tickets.get('T1').state, 'needs_human');
+  await two.app.tick();
+  assert.equal(two.sent.ntfy.length, 1);
+  assert.equal(two.sent.ntfy[0].headers.Title, '1 decision is waiting for you');
+  // a done ticket whose check becomes "the human" has reached him too
+  ok(two.app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  const ann = two.app.store.tokens.names('seat').includes('ann') ? { name: 'ann', role: 'seat' } : null;
+  ok(two.app.api(ann, 'POST', '/api/tickets/T1/done'));
+  two.clock.t += 6 * MIN; await two.app.tick();
+  assert.equal(two.sent.ntfy.length, 1);
+  ok(two.app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human' } } }));
+  two.clock.t += 6 * MIN; await two.app.tick();
+  assert.equal(two.sent.ntfy.length, 2);
+  two.app.store.close();
+});
+
+test('grants through the API: the foreman calls under a grant, never its own ask; the human sees each call and answer for a week and can overturn', async () => {
+  const { app, as, sent, clock } = rig();
   refused(app.api(as('lead'), 'POST', '/api/grants', { kind: 'releases', scope: 'green-gate releases' }), 403);
   refused(app.api(H, 'POST', '/api/grants', { kind: { a: 1 }, scope: 'x' }), 400);
   ok(app.api(H, 'POST', '/api/grants', { kind: 'releases', scope: 'green-gate releases' }));
@@ -241,17 +385,24 @@ test('grants through the API: the foreman calls under a grant, never its own ask
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'tag it?', options: ['Tag', 'Hold'], grantKind: 'releases' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Tag', grant: 'G1', note: 'gates green' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'may I also fix the typo?', options: ['Yes', 'No'] }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { note: 'yours: it is inside the ticket' }));
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }), 409, 'no_approval'); // the ask he read is not the ask that is open
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A2', note: 'yours: it is inside the ticket' }));
   await app.tick();
   assert.ok(sent.dm.some((m) => m.to === 'ann' && /lead answered your ask/.test(m.text)));
   // the foreman asks something itself, calls it a release, and tries to decide it
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'drop the old tags?', grantKind: 'releases' }));
   refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A3', choice: 'Yes', grant: 'G1' }), 403, 'own_ask');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'never mind' }), 403); // nor make it vanish from his page
   const ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.equal(ex.calls.length, 2);
   assert.deepEqual(ex.calls.map((c) => c.under || 'answered').sort(), ['G1', 'answered']);
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A3', choice: 'No' }));
   ok(app.api(H, 'POST', '/api/tickets/T1/overturn', { approval: 'A1', note: 'hold it a day' }));
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).calls.find((c) => c.approval === 'A1').overturned, true);
+  clock.t += 6 * DAY;
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).calls.length, 2);
+  clock.t += 2 * DAY;
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).calls.length, 0); // listed for a week, then off the page (still in the log)
 });
 
 test('the board verifies commit and ci checks itself, never from a seat, and does not hammer the forge', async () => {
@@ -280,10 +431,25 @@ test('the board verifies commit and ci checks itself, never from a seat, and doe
   assert.match(app.S.tickets.get('T2').lastCheck.evidence, /ended failure/);
 });
 
-test('the clock: an expired ask blocks and tells only its worker; an untriaged ask reaches him after four hours', async () => {
+test('a forge answer counts only for the check that was asked about; a board may name only its own repositories', async () => {
+  const { app, as, forge } = rig({ forge: { api: 'https://forge.example', token: 'ft', repos: ['o/*'] } });
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', check: { kind: 'commit', repo: 'torvalds/linux', branch: 'master', commit: 'abc1234' } }), 400);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'land it', worker: 'ann', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  let asked = 0;
+  forge.answer = async () => { // while the forge is being asked about one commit, the check is pointed at another
+    if (asked++ === 0) ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'commit', repo: 'o/other', branch: 'main', commit: 'def5678' } } }));
+    return asked === 1 ? { status: 200, body: { status: 'ahead' } } : { status: 200, body: { status: 'behind' } };
+  };
+  await app.tick();
+  const t = app.S.tickets.get('T1');
+  assert.equal(t.state, 'claimed_done'); assert.equal(t.check.repo, 'o/other'); assert.equal(t.lastCheck, null); // the old answer did not close it
+});
+
+test('the clock: an expired ask holds the ticket and tells only its worker; an untriaged ask reaches him after four hours', async () => {
   const { app, as, sent, clock } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha' }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'b', project: 'beta' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'b', project: 'gamma' }));
   for (const id of ['T1', 'T2']) ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'ok?', options: ['y', 'n'], expiresInMinutes: 30 }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { what: 'and this?', options: ['y', 'n'] }));
@@ -294,13 +460,14 @@ test('the clock: an expired ask blocks and tells only its worker; an untriaged a
   const told = sent.dm.filter((m) => /expired with no decision/.test(m.text));
   assert.deepEqual(told.map((m) => m.to), ['ann']);
   assert.equal(sent.ntfy.length, 0);
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/unblock'), 403, 'held');
   assert.equal(app.S.tickets.get('T2').state, 'needs_foreman');
   clock.t += 3 * 60 * MIN + 30 * MIN;
   await app.tick();
   assert.equal(app.S.tickets.get('T2').state, 'needs_human'); // the foreman sat on it: it is his now
   assert.equal(app.S.tickets.get('T2').approval.auto, true);
   assert.equal(sent.ntfy.length, 1);
-  assert.equal(sent.ntfy[0].body, 'beta');
+  assert.equal(sent.ntfy[0].body, 'gamma');
 });
 
 test('the clock: a stale lease reaches the foreman once; reassigning tells both seats; nobody takes a ticket', async () => {
@@ -328,18 +495,27 @@ test('the clock: a stale lease reaches the foreman once; reassigning tells both 
   assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).stale.length, 0);
 });
 
-test('he can reopen a closed ticket, and the worker and the foreman are told', async () => {
-  const { app, as, sent, clock } = rig();
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', worker: 'ann', check: { kind: 'human' } }));
+test('he can reopen a closed ticket; the worker and the foreman are told, and it is done when he says so', async () => {
+  const { app, as, sent, clock, forge } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', worker: 'ann', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
-  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true }));
+  forge.answer = () => ({ status: 200, body: { status: 'ahead' } });
+  await app.tick();
+  assert.equal(app.S.tickets.get('T1').state, 'checked_done');
   refused(app.api(as('lead'), 'POST', '/api/tickets/T1/reopen', { note: 'x' }), 403);
   const r = ok(app.api(H, 'POST', '/api/tickets/T1/reopen', { note: 'it is wrong on my phone' })).ticket;
-  assert.equal(r.state, 'queued'); assert.equal(r.reopened, 1);
+  assert.equal(r.state, 'queued'); assert.equal(r.reopened, 1); assert.deepEqual(r.check, { kind: 'human' });
   clock.t += 5 * MIN;
   await app.tick();
   for (const who of ['ann', 'lead']) assert.ok(sent.dm.some((m) => m.to === who && /boss reopened it \(it was checked done\)/.test(m.text)), who);
+  // nothing changed on the forge, and the worker says done again: the old check cannot pass it a second time
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  clock.t += 5 * MIN;
+  await app.tick();
+  assert.equal(app.S.tickets.get('T1').state, 'claimed_done');
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).waitingTotal, 1); // it waits on him
 });
 
 test('a seat opens a ticket in its own sphere; hostile values are refused whole and nothing is wedged', () => {
@@ -349,19 +525,29 @@ test('a seat opens a ticket in its own sphere; hostile values are refused whole 
   refused(app.api(as('ann'), 'POST', '/api/tickets', { title: 'for bob', worker: 'bob' }), 403);
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   let deep = 'x'; for (let i = 0; i < 5000; i++) deep = [deep];
+  let deeper = 'x'; for (let i = 0; i < 30000; i++) deeper = [deeper];
   for (const body of [{ ...ASK, what: deep }, { ...ASK, options: ['Yes', { toString: 1 }] }, { ...ASK, recommend: deep }, { ...ASK, grantKind: deep }, { ...ASK, why: 7 }]) {
     refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', body), 400, 'bad_request');
   }
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: deep }), 400);
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: deep }), 400);
+  refused(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: deeper, choice: 'Yes' }), 409, 'no_approval'); // refused, not a fault
   refused(app.api(as('lead'), 'POST', '/api/tickets', { title: { toString: 1 } }), 400);
   refused(app.api(as('lead'), 'POST', '/api/tickets', []), 400);
-  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { project: ['a'] } }), 400);
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { labels: 'a' } }), 400);
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, expiresInMinutes: 1e999 }), 400);
   // the ticket still moves, and the whole record still exports and verifies
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'still fine' }));
   assert.equal(verifyBackup(exportBackup(app.store).text).ok, true);
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'abc' }));
+});
+
+test('a setting that is not a number falls back to its default, so a typo cannot make a lease that never ends', () => {
+  const { app, as, clock } = rig({ leaseMinutes: 'abc', triageHours: -1 });
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a' }));
+  const t = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim')).ticket;
+  assert.equal(t.lease.expires, clock.t + 60 * MIN);
+  assert.equal(app.S.triageMs, 4 * 60 * MIN);
 });
 
 test('backup: the nightly file verifies, a damaged one does not, and a restore rebuilds the same state', async () => {
@@ -375,10 +561,14 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/unblock'));
   let ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.ok(ex.backup.problems.includes('no backup has been written yet'));
+  for (let d = 1; d <= 20; d++) writeFileSync(join(dir, `muster-2029-12-${String(d).padStart(2, '0')}.jsonl`), 'old');
+  writeFileSync(join(dir, 'notes.txt'), 'not a backup');
   await app.tick();
-  const files = readdirSync(dir);
-  assert.deepEqual(files, ['muster-2030-01-01.jsonl']);
-  const text = readFileSync(join(dir, files[0]), 'utf8');
+  const files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
+  assert.equal(files.length, 14); // today's and the thirteen newest before it; the rest are pruned
+  assert.equal(files.at(-1), 'muster-2030-01-01.jsonl'); assert.equal(files[0], 'muster-2029-12-08.jsonl');
+  assert.ok(readdirSync(dir).includes('notes.txt')); // and nothing else is touched
+  const text = readFileSync(join(dir, files.at(-1)), 'utf8');
   const v = verifyBackup(text); // no settings given: a good backup verifies on any machine
   assert.equal(v.ok, true, v.reason);
   assert.equal(v.events, app.store.eventCount());
@@ -387,10 +577,11 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const noteChanged = verifyBackup(text.replace('in the log and not', 'in the log and NOT'));
   assert.equal(noteChanged.ok, false);
   assert.match(noteChanged.reason, /event log does not match/);
-  // a token line is in neither the log nor the state: its own hash sees a change to it
-  const tokenChanged = verifyBackup(text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"'));
-  assert.equal(tokenChanged.ok, false);
-  assert.match(tokenChanged.reason, /token and drill lines/);
+  // a token line is in neither the log nor the state: its own hash sees a change to it, whatever the header claims
+  const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
+  assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
+  assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
+  assert.match(verifyBackup(text.replace('"rules":2', '"rules":1')).reason, /written under rules 1; this muster reads rules 2/);
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -398,11 +589,12 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   assert.equal(verifyBackup(text.split('\n').slice(0, -2).join('\n')).ok, false); // cut off
   const lines = text.split('\n'); lines.splice(2, 1);
   assert.equal(verifyBackup(lines.join('\n')).ok, false); // an event missing
-  for (const junk of ['', 'null\n', '[]\n', '{"muster_backup":2}\n{"trailer":7}\n', 7]) assert.equal(verifyBackup(junk).ok, false); // never a throw
+  for (const junk of ['', 'null\n', '[]\n', '{"muster_backup":3,"rules":2}\n{"trailer":7}\n', 7]) assert.equal(verifyBackup(junk).ok, false); // never a throw
   const fresh = openStore(':memory:');
   const r = restoreBackup(text, fresh);
   assert.equal(r.ok, true, r.reason);
   assert.equal(stateHash(fresh.S), stateHash(app.S));
+  assert.equal(fresh.S.projects.get('beta').lead, 'bob'); // projects and their leads come back too
   assert.deepEqual(fresh.tokens.verify(tok.ann), { name: 'ann', role: 'seat' }); // seats keep working after a restore
   assert.equal(restoreBackup(text, fresh).ok === true, false); // not into a database that already holds events
   ex = ok(app.api(H, 'GET', '/api/exceptions'));
@@ -414,21 +606,20 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   refused(app.api(as('lead'), 'GET', '/api/backup'), 403);
   ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: true, detail: { state_sha256: v.state_sha256 } }));
   assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).backup.problems, []);
-  clock.t += 9 * 24 * 60 * MIN;
+  clock.t += 9 * DAY;
   assert.ok(ok(app.api(H, 'GET', '/api/exceptions')).backup.problems.includes('no restore drill in the last 8 days'));
-  writeFileSync(join(dir, 'muster-2029-01-01.jsonl'), 'old');
   assert.equal(exportBackup(app.store).trailer.events, app.store.eventCount());
 });
 
-test('a backup cannot smuggle in a token the board never mints: the restore is refused and writes nothing', () => {
+test('a backup cannot smuggle in a token the board never mints, and a restore is all or nothing', () => {
   const { app, as } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a' }));
   const good = exportBackup(app.store);
+  const parsed = verifyBackup(good.text).parsed;
   for (const row of [{ hash: sha256('mst_evil'), name: 'boss', role: 'human', created: 1, revoked: null },
     { hash: sha256('mst_evil'), name: 'board', role: 'service', created: 1, revoked: null },
     { hash: 'short', name: 'x', role: 'seat', created: 1, revoked: null }]) {
     // the forger rewrites the fingerprint too, so only the role check stands in the way
-    const parsed = verifyBackup(good.text).parsed;
     const fake = { ...app.store, tokens: { ...app.store.tokens, dump: () => [...parsed.tokens, row] } };
     const forged = exportBackup(fake).text;
     assert.equal(verifyBackup(forged).ok, true);
@@ -437,9 +628,14 @@ test('a backup cannot smuggle in a token the board never mints: the restore is r
     assert.equal(r.ok, false);
     assert.match(r.reason, /not a seat, foreman or reporter token/);
     assert.equal(fresh.eventCount(), 0);
-    assert.equal(fresh.tokens.list().length, 0);
+    assert.equal(fresh.tokens.list().length, 0); // the good token lines in the same file did not land either
     assert.equal(fresh.tokens.verify('mst_evil'), null);
   }
+  // a drill line whose detail is not JSON is dropped to an empty one, and the board still reads its drills
+  const odd = { ...app.store, drills: { ...app.store.drills, dump: () => [{ at: 5, kind: 'restore', pass: 1, detail: '{not json' }] } };
+  const fresh = openStore(':memory:');
+  assert.equal(restoreBackup(exportBackup(odd).text, fresh).ok, true);
+  assert.deepEqual(fresh.drills.last('restore'), { at: 5, pass: true, detail: {} });
 });
 
 test('a backup that fails is tried again hourly, not every tick, and his decisions still reach his phone', async () => {
@@ -463,17 +659,36 @@ test('a backup that fails is tried again hourly, not every tick, and his decisio
   assert.equal(sent.ntfy.length, 2); // one page per problem per day
 });
 
+test('backups that nobody drills, and a drill that fails, each page him once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-dr-'));
+  const { app, as, sent, clock } = rig({ backupDir: dir, backupHourUtc: 0 });
+  const titles = () => sent.ntfy.map((n) => n.headers.Title);
+  await app.tick();
+  clock.t += DAY; await app.tick();
+  assert.deepEqual(titles(), []); // one day in: a drill that has not run yet is on the page, not on his phone
+  clock.t += 2 * DAY; await app.tick();
+  assert.deepEqual(titles(), ['Backups need a look: no restore drill has ever passed']);
+  clock.t += 10 * MIN; await app.tick();
+  assert.equal(titles().length, 1);
+  ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: false, detail: { reason: 'the event log does not match its hash' } }));
+  clock.t += 10 * MIN; await app.tick();
+  assert.deepEqual(titles().slice(1), ['A backup restore drill failed']);
+  assert.ok(ok(app.api(H, 'GET', '/api/exceptions')).backup.problems.includes('the last restore drill failed'));
+});
+
 test('a store reopened from disk folds to the same state', () => {
   const dir = mkdtempSync(join(tmpdir(), 'muster-db-'));
   const path = join(dir, 'm.db');
   const a = openStore(path, { leaseMs: 5 * MIN });
-  a.submit({ name: 'lead', role: 'foreman' }, { kind: 'open', title: 'x', check: { kind: 'human' } }, 1);
+  a.submit(H, { kind: 'project_set', name: 'alpha', lead: 'ann' }, 1);
+  a.submit({ name: 'lead', role: 'foreman' }, { kind: 'open', title: 'x', project: 'alpha', check: { kind: 'human' } }, 1);
   a.submit({ name: 'ann', role: 'seat' }, { kind: 'claim', ticket: 'T1' }, 2);
   const h = stateHash(a.S);
   a.close();
   const b = openStore(path); // opened with another lease setting: the same state all the same
   assert.equal(stateHash(b.S), h);
   assert.equal(b.S.tickets.get('T1').worker, 'ann');
+  assert.equal(b.S.projects.get('alpha').lead, 'ann');
   b.close();
 });
 
@@ -493,10 +708,53 @@ test('a ticket whose check is the human pages him when the worker says done, and
 
 test('with no foreman on the board, a seat\'s ask goes straight to the human and must carry both sides', async () => {
   const { app, as, sent } = rig({}, { foreman: false });
-  ok(app.api(as('ann'), 'POST', '/api/tickets', { title: 'solo work', project: 'solo' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets', { title: 'solo work', project: 'solo', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'ok?', options: ['y', 'n'] }), 400);
   assert.equal(ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)).ticket.state, 'needs_human');
   await app.tick();
   assert.equal(sent.ntfy.length, 1);
+  // and a ticket closed on a check its own worker chose says so
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
+  ok(app.api({ name: 'board', role: 'service' }, 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'on main' }));
+  assert.equal(app.S.tickets.get('T1').closedSelf, true);
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).reviews.selfChecked, 1);
+  assert.equal(ok(app.api(H, 'GET', '/api/stats')).closed.onItsOwnCheck, 1);
+});
+
+test('the API refuses what it does not know, plainly', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  refused(app.api(as('ann'), 'GET', '/api/tickets/T99'), 404, 'no_ticket');
+  refused(app.api(as('ann'), 'GET', '/api/nope'), 404, 'not_found');
+  refused(app.api(H, 'POST', '/api/heartbeat', {}), 403, 'role'); // seats heartbeat; he does not
+  assert.ok(!ok(app.api(H, 'GET', '/api/exceptions')).seats.some((s) => s.name === 'boss'));
+  refused(app.api(as('drill'), 'POST', '/api/drills', { kind: 'backup', pass: true }), 400);
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, expiresInMinutes: 50000 }), 400); // more than thirty days
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, expiresInMinutes: 'soon' }), 400);
+});
+
+test('an ask passed up from a lead to the foreman does not page him again for an older ask', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1);
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'b', project: 'beta', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/ask', { what: 'ok?', options: ['y', 'n'] }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/promote', { approval: 'A2' }));
+  assert.equal(app.S.tickets.get('T2').state, 'needs_foreman');
+  clock.t += 6 * MIN;
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1); // it has not reached him, so his phone stays quiet
+});
+
+test('the state fingerprint covers projects and their leads', () => {
+  const S = (lead) => ({ tickets: new Map(), grants: new Map(), projects: new Map([['alpha', { name: 'alpha', lead }]]) });
+  assert.notEqual(stateHash(S('ann')), stateHash(S('bob')));
+  assert.equal(stateHash(S('ann')), stateHash(S('ann')));
 });

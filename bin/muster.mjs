@@ -8,6 +8,7 @@
  *   muster token revoke <name> | muster token list
  *   muster signin <name> [--page]        a one-time sign-in link for the human; --page sends it to his phone
  *                                        through ntfy and prints nothing
+ *   muster stats [--days N]              the numbers a trial is judged by, counted from the event log
  *   muster backup [dir]                  write a backup now
  *   muster verify <file>                 check a backup file is whole (no database needed)
  *   muster restore <file> --db <new.db>  rebuild a database from a backup
@@ -21,6 +22,7 @@ import { makeServer } from '../src/server.mjs';
 import { openStore } from '../src/store.mjs';
 import { exportBackup, verifyBackup, restoreBackup } from '../src/backup.mjs';
 import { makeNtfy } from '../src/notify.mjs';
+import { statsOf } from '../src/stats.mjs';
 
 function config() {
   const file = process.env.MUSTER_CONFIG || (existsSync('muster.config.json') ? 'muster.config.json' : null);
@@ -59,10 +61,13 @@ async function main() {
     const db = flag('db');
     if (!sub || !db || db === true) die('restore <file> --db <new.db>');
     if (existsSync(db)) die(`${db} exists; restore writes a new database`);
-    const store = openStore(db);
-    const r = restoreBackup(readFileSync(sub, 'utf8'), store);
-    store.close();
-    if (!r.ok) for (const f of [db, db + '-wal', db + '-shm']) rmSync(f, { force: true }); // a failed restore leaves nothing behind
+    const text = readFileSync(sub, 'utf8'); // read first: a missing file must not leave an empty database behind
+    let r = { ok: false, reason: 'restore did not run' };
+    let store = null;
+    try { store = openStore(db); r = restoreBackup(text, store); } catch (err) { r = { ok: false, reason: err.message }; } finally {
+      if (store) store.close();
+      if (!r.ok) for (const f of [db, db + '-wal', db + '-shm']) rmSync(f, { force: true }); // a failed restore leaves nothing behind
+    }
     console.log(JSON.stringify(r));
     process.exit(r.ok ? 0 : 1);
   }
@@ -94,6 +99,9 @@ async function main() {
       } else {
         console.log(link);
       }
+    } else if (cmd === 'stats') {
+      const d = Number(flag('days'));
+      console.log(JSON.stringify(statsOf(store, Date.now() - (Number.isFinite(d) && d > 0 ? d : 7) * 24 * 60 * 60 * 1000), null, 1));
     } else if (cmd === 'backup') {
       const dir = sub || cfg.backupDir || die('backup <dir>');
       mkdirSync(dir, { recursive: true });
@@ -102,7 +110,7 @@ async function main() {
       writeFileSync(file, text);
       console.log(JSON.stringify({ file, ...trailer }));
     } else {
-      die('commands: serve | token mint|revoke|list | signin | backup | verify | restore');
+      die('commands: serve | token mint|revoke|list | signin | stats | backup | verify | restore');
     }
   } finally {
     store.close();

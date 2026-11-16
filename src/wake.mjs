@@ -4,7 +4,7 @@
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
-import { openBlockers } from './state.mjs';
+import { openBlockers, leadOf } from './state.mjs';
 
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
 
@@ -12,10 +12,15 @@ const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.tit
 export function wakes(e, before, after, S, { foremen = [] } = {}) {
   const out = [];
   const tell = (seat, kind, text) => {
-    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind)) out.push({ seat, ticket: e.ticket, kind, text });
+    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind)) out.push({ seat, ticket: e.ticket || null, kind, text });
   };
+  if (e.kind === 'project_set') {
+    if (e.project.lead) tell(e.project.lead, 'lead', `You lead the project "${e.project.name}": its seats' asks come to you first, and you assign and review its work.`);
+    return out;
+  }
   const t = after;
   if (!t) return out;
+  const lead = leadOf(S, t.project);
   switch (e.kind) {
     case 'open':
       if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you.`);
@@ -34,14 +39,21 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       break;
     case 'request_approval': {
       const a = e.approval;
-      if (a.to === 'foreman') {
-        for (const f of foremen) tell(f, 'triage', `${label(t)}: ${e.by} asks "${a.what}". Answer it, decide it under a grant, or promote it to the human.`);
-      } else {
+      const text = `${label(t)}: ${e.by} asks "${a.what}". Answer it if it is theirs to do, or promote it.`;
+      if (a.to === 'lead') tell(lead, 'triage', text);
+      else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + ' You may also decide it under a grant.');
+      else {
         const g = a.grantKind && [...S.grants.values()].find((x) => !x.ended && x.kind === a.grantKind && (x.ends === null || x.ends === undefined || e.at < x.ends));
         if (g) for (const f of foremen) tell(f, 'grant_call', `${label(t)} asks "${a.what}". It is a ${g.kind} call, yours under grant ${g.id}.`);
       }
       break;
     }
+    case 'promote':
+      if (e.to === 'foreman') {
+        const what = t.approval ? t.approval.what : '';
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}". Answer it, decide it under a grant, or promote it to the human.`);
+      }
+      break;
     case 'answer':
       tell(t.worker, 'answered', `${label(t)}: ${e.by} answered your ask: "${e.note}". It is yours to do.`);
       break;
@@ -54,14 +66,21 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     }
     case 'overturn': {
       const d = t.decisions.find((x) => x.approval === e.approval);
-      const was = d ? (d.answered ? ' (the foreman had answered it)' : ` (was "${d.choice}")`) : '';
-      const text = `${label(t)}: ${e.by} overturned the decision on "${d ? d.what : e.approval}"${was}.${e.note ? ` Note: "${e.note}"` : ''} Stop and read the ticket.`;
+      const was = d ? (d.answered ? ' (it had been answered as the seat\'s own to do)' : ` (was "${d.choice}")`) : '';
+      const text = `${label(t)}: ${e.by} overturned the decision on "${d ? d.what : e.approval}"${was}.${e.note ? ` Note: "${e.note}"` : ''}${e.stop ? ' The ticket is held until he says go on.' : ''} Stop and read the ticket.`;
       tell(t.worker, 'overturned', text);
+      tell(lead, 'overturned', text);
       for (const f of foremen) tell(f, 'overturned', text);
       break;
     }
     case 'approval_expire':
-      tell(t.worker, 'expired', `${label(t)}: your ask expired with no decision. The ticket is blocked; ask again or wait. Silence is not a yes.`);
+      tell(t.worker, 'expired', `${label(t)}: your ask expired with no decision. The ticket is held; ask again. Silence is not a yes.`);
+      break;
+    case 'block':
+      if (e.hold && e.hold.kind !== 'worker') tell(t.worker, 'held', `${label(t)} was put on hold by ${e.by}: ${e.reason}. Only they, or someone above them, lift it.`);
+      break;
+    case 'unblock':
+      tell(t.worker, 'released', `${label(t)}: ${e.by} lifted the hold. It is yours again.`);
       break;
     case 'done':
       if (t.check && t.check.kind === 'review' && t.reviewer) tell(t.reviewer, 'review', `${label(t)} is ready for your review.`);
@@ -73,14 +92,17 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
             const text = `${label(o)} can start: ${t.id} is done and checked.`;
-            if (o.worker) tell(o.worker, 'unblocked', text); else for (const f of foremen) tell(f, 'unblocked', text);
+            if (o.worker) tell(o.worker, 'unblocked', text);
+            else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text);
+            else for (const f of foremen) tell(f, 'unblocked', text);
           }
         }
       }
       break;
     case 'reopen': {
-      const text = `${label(t)}: ${e.by} reopened it (it was ${e.from.replace('_', ' ')}).${e.note ? ` Note: "${e.note}"` : ''}`;
+      const text = `${label(t)}: ${e.by} reopened it (it was ${e.from.replace('_', ' ')}).${e.note ? ` Note: "${e.note}"` : ''} It is done this time when he says so.`;
       tell(t.worker, 'reopened', text);
+      tell(lead, 'reopened', text);
       for (const f of foremen) tell(f, 'reopened', text);
       break;
     }
@@ -96,11 +118,13 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
 }
 
 /* wantsPage(event, after): does this event put something in front of the human? Only what has reached him:
- * an ask sent or promoted to him, or a ticket whose check is his. A seat's ask to the foreman pages no one. */
+ * an ask sent or promoted to him, or a ticket whose check is his. An ask still with a lead or the foreman pages
+ * no one. */
 export function wantsPage(e, after) {
   if (!after) return false;
   if (e.kind === 'request_approval') return e.approval.to === 'human';
-  if (e.kind === 'promote') return true;
+  if (e.kind === 'promote') return e.to === 'human';
+  if (e.kind === 'set') return after.state === 'claimed_done' && !!e.fields && !!e.fields.check && e.fields.check.kind === 'human';
   return e.kind === 'done' && !!after.check && after.check.kind === 'human';
 }
 
@@ -136,5 +160,5 @@ export function wakeText(items, boardUrl) {
   const lines = items.map((i) => '- ' + i.text);
   const head = items.length === 1 ? '[muster] ' + items[0].text : `[muster] ${items.length} things for you:\n` + lines.join('\n');
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
-    + (boardUrl ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${items[0].ticket || ''})` : '') + '. No reply needed.';
+    + (boardUrl && items[0].ticket ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${items[0].ticket})` : '') + '. No reply needed.';
 }

@@ -8,7 +8,7 @@
  * restore brings back only the three token roles (never a human session, never the board's own actor).
  */
 import { createHash } from 'node:crypto';
-import { replay } from './state.mjs';
+import { replay, RULES } from './state.mjs';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const MAX_BACKUP = 512 * 1024 * 1024;
@@ -23,7 +23,7 @@ export function canonical(v) {
   return JSON.stringify(v === undefined ? null : v);
 }
 
-export const stateHash = (S) => hash(canonical({ tickets: S.tickets, grants: S.grants }));
+export const stateHash = (S) => hash(canonical({ tickets: S.tickets, grants: S.grants, projects: S.projects }));
 export const logHash = (events) => { const h = createHash('sha256'); for (const e of events) h.update(JSON.stringify(e) + '\n'); return h.digest('hex'); };
 export const sideHash = (tokens, drills) => hash(canonical({ tokens, drills }));
 
@@ -31,7 +31,7 @@ export function exportBackup(store, now = Date.now()) {
   const events = store.allEvents();
   const tokens = store.tokens.dump();
   const drills = store.drills.dump();
-  const lines = [JSON.stringify({ muster_backup: 2, at: now })];
+  const lines = [JSON.stringify({ muster_backup: 3, rules: RULES, at: now })];
   for (const e of events) lines.push(JSON.stringify({ e }));
   for (const t of tokens) lines.push(JSON.stringify({ token: t }));
   for (const d of drills) lines.push(JSON.stringify({ drill: d }));
@@ -61,11 +61,12 @@ export function verifyBackup(text) {
   let b;
   try { b = parseBackup(text); } catch (err) { return { ok: false, reason: 'not valid JSON lines: ' + err.message }; }
   if (!b.header || !b.trailer || typeof b.trailer !== 'object') return { ok: false, reason: 'missing header or trailer (a cut-off file?)' };
+  if (b.header.rules !== RULES) return { ok: false, reason: `this backup was written under rules ${b.header.rules === undefined ? '1' : b.header.rules}; this muster reads rules ${RULES}` };
   if (b.events.length !== b.trailer.events) return { ok: false, reason: `trailer says ${b.trailer.events} events, file holds ${b.events.length}` };
   try {
     const lh = logHash(b.events);
     if (lh !== b.trailer.log_sha256) return { ok: false, reason: 'the event log does not match its hash' };
-    if (b.header.muster_backup >= 2 && sideHash(b.tokens, b.drills) !== b.trailer.side_sha256) return { ok: false, reason: 'the token and drill lines do not match their hash' };
+    if (sideHash(b.tokens, b.drills) !== b.trailer.side_sha256) return { ok: false, reason: 'the token and drill lines do not match their hash' };
     let S;
     try { S = replay(b.events); } catch (err) { return { ok: false, reason: 'the log does not replay: ' + err.message }; }
     const sh = stateHash(S);
@@ -74,14 +75,12 @@ export function verifyBackup(text) {
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
 }
 
-/* restore(text, store): verify, then load into an EMPTY store. Tokens are checked before anything is written. */
+/* restore(text, store): verify, then load into an EMPTY store as one unit: everything lands, or nothing does. */
 export function restoreBackup(text, store) {
   const v = verifyBackup(text);
   if (!v.ok) return v;
   if (store.eventCount() !== 0) return { ok: false, reason: 'restore needs an empty database; this one already holds events' };
-  try { store.tokens.load(v.parsed.tokens); } catch (err) { return { ok: false, reason: err.message }; }
-  store.appendRaw(v.parsed.events);
-  store.drills.load(v.parsed.drills);
+  try { store.restoreAll(v.parsed); } catch (err) { return { ok: false, reason: err.message }; }
   if (stateHash(store.S) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
   const { parsed, ...rest } = v;
   return rest;

@@ -26,8 +26,22 @@ report() { # pass(true|false) detail-json
     -d "{\"kind\":\"restore\",\"pass\":$1,\"detail\":$2}" >/dev/null || echo "drill: could not report to the board" >&2
 }
 
+# A board that is down cannot say so itself. If the record cannot be fetched, this machine pages the human
+# directly (optional: MUSTER_NTFY_URL is the full topic address, MUSTER_NTFY_TOKEN_FILE its token).
+page() {
+  [ -n "${MUSTER_NTFY_URL:-}" ] || return 0
+  if [ -r "${MUSTER_NTFY_TOKEN_FILE:-}" ]; then
+    printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$MUSTER_NTFY_TOKEN_FILE")" \
+      | curl -fsS -m 15 -H @- -H "Title: $1" -H 'Priority: 4' -H 'Tags: warning' -d "$2" "$MUSTER_NTFY_URL" >/dev/null
+  else
+    curl -fsS -m 15 -H "Title: $1" -H 'Priority: 4' -H 'Tags: warning' -d "$2" "$MUSTER_NTFY_URL" >/dev/null
+  fi || echo "drill: could not page" >&2
+}
+
 if ! auth | curl -fsS -m 120 -H @- "$MUSTER_URL/api/backup" -o "$file.tmp"; then
-  report false '{"error":"could not fetch the backup"}'; rm -f "$file.tmp"; exit 1
+  report false '{"error":"could not fetch the backup"}'; rm -f "$file.tmp"
+  page 'The agent board cannot be reached' 'The backup machine could not fetch the record today. The board may be down.'
+  exit 1
 fi
 mv "$file.tmp" "$file"; chmod 600 "$file"
 

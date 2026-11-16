@@ -8,24 +8,25 @@ export const TOOLS = [
   tool('muster_me', 'Your tickets, the reviews waiting on you, and the tickets you could claim. A foreman also sees the asks to triage and the stale tickets.'),
   tool('muster_ticket', 'One ticket with its whole event log.', { id: str }, ['id']),
   tool('muster_list', 'List tickets, optionally by state, project or worker; open=true for unfinished ones only.', { state: str, project: str, worker: str, open: { type: 'boolean' } }),
-  tool('muster_open', 'Open a ticket. A seat opens one for itself only, with a commit or ci check or none; the foreman opens for anyone. check is {kind: commit|ci|review|human, ...}.',
+  tool('muster_open', 'Open a ticket in a project that exists (muster_me lists them). A seat opens one for itself only, with a commit or ci check or none; a project\'s lead and the foreman open for anyone. check is {kind: commit|ci|review|human, ...}.',
     { title: str, why: str, project: str, worker: str, reviewer: str, check: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str } }, ['title']),
   tool('muster_claim', 'Claim a queued ticket. Starts your lease. A ticket that already has a worker is never taken; the foreman reassigns it.', { id: str }, ['id']),
   tool('muster_heartbeat', 'Renew the lease on every ticket you hold. Call it at the end of a turn.', { vendor: str, box: str }),
   tool('muster_note', 'Add a progress note to a ticket you work or review.', { id: str, text: str }, ['id', 'text']),
   tool('muster_link', 'Attach a link (a commit, a PR, a page) to a ticket.', { id: str, url: str, label: str }, ['id', 'url']),
-  tool('muster_ask', 'Ask for a decision on your ticket. It goes to the foreman first, who answers it, decides it under a grant, or takes it to the human. It must fit a phone: what up to 200 characters, 2 to 4 short options. Give your recommendation and the strongest reason against it. The ticket waits, without going stale; silence is never a yes.',
+  tool('muster_ask', 'Ask for a decision on your ticket. It goes to your project\'s lead first, then the foreman, then the human; each answers it or passes it up. It must fit a phone: what up to 200 characters, 2 to 4 short options. Give your recommendation and the strongest reason against it. The ticket waits, without going stale; silence is never a yes.',
     { id: str, what: str, why: str, options: { type: 'array', items: str }, recommend: str, against: str, grantKind: str, expiresInMinutes: { type: 'number' } }, ['id', 'what', 'options']),
   tool('muster_block', 'Mark your ticket blocked, with the reason.', { id: str, reason: str }, ['id', 'reason']),
-  tool('muster_unblock', 'Unblock your ticket.', { id: str }, ['id']),
+  tool('muster_unblock', 'Lift a hold. A worker lifts only its own block; a hold from a lead, the foreman or the human is lifted by them or someone above them; after an expired ask, ask again.', { id: str }, ['id']),
   tool('muster_done', 'Say your ticket is done, and say what you skipped. It is finished only when its check passes; you cannot report that yourself.', { id: str, evidence: str, skipped: str }, ['id']),
   tool('muster_review', 'As the assigned reviewer, report whether a ticket passes, with what you saw.', { id: str, pass: { type: 'boolean' }, evidence: str }, ['id', 'pass', 'evidence']),
   tool('muster_inbox', 'What the board has for you since you last acknowledged. Each item is a nudge; the ticket is the record.'),
   tool('muster_inbox_ack', 'Acknowledge inbox items up to an id.', { upTo: { type: 'number' } }, ['upTo']),
   tool('muster_set', 'Foreman: change a ticket\'s fields (title, why, project, labels, reviewer, check, blockedBy; worker only while it is queued).', { id: str, fields: { type: 'object' } }, ['id', 'fields']),
   tool('muster_reassign', 'Foreman: move a queued, claimed or blocked ticket to another seat. It goes back to queued for that seat to claim.', { id: str, to: str }, ['id', 'to']),
-  tool('muster_answer', 'Foreman: answer a seat\'s ask that is the seat\'s own to do ("yours, go on"), with the reason. The human sees every answer for a week and can overturn it.', { id: str, note: str }, ['id', 'note']),
-  tool('muster_promote', 'Foreman: take a seat\'s ask to the human, with your recommendation and the strongest reason against it.', { id: str, recommend: str, against: str }, ['id', 'recommend', 'against']),
+  tool('muster_answer', 'Lead or foreman: answer an ask that is the seat\'s own to do ("yours, go on"), with the reason. Name the ask by its id. The human sees every answer for a week and can overturn it.', { id: str, approval: str, note: str }, ['id', 'approval', 'note']),
+  tool('muster_promote', 'Lead or foreman: pass an ask one step up (lead to foreman, foreman to the human). Name the ask by its id. To the human it needs your recommendation and the strongest reason against it.', { id: str, approval: str, recommend: str, against: str }, ['id', 'approval']),
+  tool('muster_project', 'Foreman: create a project, or name its lead (a seat that triages its asks and assigns and reviews its work). Every ticket belongs to a project.', { name: str, lead: str }, ['name']),
   tool('muster_decide', 'Foreman: decide an ask, only under a live grant of its kind, and never your own ask. The human sees every such call.', { id: str, approval: str, choice: str, grant: str, note: str }, ['id', 'approval', 'choice', 'grant']),
   tool('muster_cancel', 'Foreman: cancel a ticket, with the reason.', { id: str, reason: str }, ['id', 'reason']),
 ];
@@ -56,8 +57,9 @@ function call(app, actor, name, a) {
     case 'muster_inbox_ack': return app.api(actor, 'POST', '/api/inbox/ack', { upTo: a.upTo });
     case 'muster_set': return P('set', { fields: a.fields });
     case 'muster_reassign': return P('reassign', { to: a.to });
-    case 'muster_answer': return P('answer', { note: a.note });
-    case 'muster_promote': return P('promote', { recommend: a.recommend, against: a.against });
+    case 'muster_answer': return P('answer', { approval: a.approval, note: a.note });
+    case 'muster_promote': return P('promote', { approval: a.approval, recommend: a.recommend, against: a.against });
+    case 'muster_project': return app.api(actor, 'POST', '/api/projects', { name: a.name, lead: a.lead });
     case 'muster_decide': return P('decide', { approval: a.approval, choice: a.choice, grant: a.grant, note: a.note });
     case 'muster_cancel': return P('cancel', { reason: a.reason });
     default: return null;
@@ -76,7 +78,7 @@ export function handle(app, actor, msg) {
   switch (msg.method) {
     case 'initialize':
       return reply({ protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: 'muster', version: '0.2.0' },
+        serverInfo: { name: 'muster', version: '0.3.0' },
         instructions: 'A board for agent crews. Start with muster_me. A ticket is finished only when its check passes; you never report your own. Work that is yours to do with a green check needs no ask: do it and report. To ask, use muster_ask with your recommendation and the case against it, and keep working on something else; an ask left unanswered is never a yes. A message from the board is a nudge: read the ticket before you act.' });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });
