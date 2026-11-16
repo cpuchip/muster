@@ -38,11 +38,15 @@ export function makeApp(cfg = {}, deps = {}) {
   const dm = makeChillacks(cfg.chillacks, deps);
   const verify = makeVerifier(cfg.forge, deps);
   const wakeGap = num(cfg.wakeGapMinutes, 3) * MIN;
+  // a wake waits until its seat's burst has been quiet this long (or the gap has passed), so five events are one wake
+  const wakeSettle = (typeof cfg.wakeSettleSeconds === 'number' && cfg.wakeSettleSeconds >= 0 ? cfg.wakeSettleSeconds : 45) * 1000;
   const pageGap = num(cfg.pageGapMinutes, 5) * MIN;
   const projectOrder = Array.isArray(cfg.projects) ? cfg.projects.map(String) : [];
   const showAtOnce = num(cfg.asksAtOnce, 3);
   const repos = cfg.forge && Array.isArray(cfg.forge.repos) ? cfg.forge.repos : null;
   const lastWake = new Map();
+  let quietNow = false; // set for the length of one api() call whose body said quiet: true
+  const listeners = new Set(); // told after every write, so an open page can show it
   const wakeFails = new Map(); // seat -> sends that failed in a row
   const staleTold = new Set();
   const nextVerify = new Map(); // ticket -> {at, wait}: the forge is asked again with a growing gap
@@ -76,17 +80,27 @@ export function makeApp(cfg = {}, deps = {}) {
 
   function act(actor, req) {
     const t = now();
-    const r = store.submit(actor, req, t, ctx());
+    if (quietNow) {
+      // a quiet write wakes no seat and pages nobody: for backfills and bulk moves, by those who steer
+      const tk = req && typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
+      const p = S.projects.get(tk ? tk.project : req && req.project);
+      if (!(actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && p && p.lead === actor.name))) {
+        return { ok: false, code: 'role', message: 'only the human, the foreman or the project lead writes quietly; leave quiet out' };
+      }
+    }
+    const r = store.submit(actor, req, t, quietNow ? { ...ctx(), quiet: true } : ctx());
     if (!r.ok) return r;
     // the event is the record and it is already down; a fault in telling people must not undo or hide it
     try {
       if (actor.role === 'seat' || actor.role === 'foreman') store.meta.set('last_seat_write', t);
       if (actor.role === 'human') store.meta.set('last_human_act', t);
       for (const e of r.events) {
+        if (e.quiet) continue;
         for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) store.inbox.push(w.seat, w, t);
         if (wantsPage(e, r.ticket)) wantPage(true);
       }
     } catch (err) { log('wakes failed after ' + r.events.map((e) => e.kind).join(',') + ': ' + err.message); }
+    for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
     return r;
   }
 
@@ -268,13 +282,29 @@ export function makeApp(cfg = {}, deps = {}) {
   }
   /* who may be named on an intake: every seat and foreman with a token, and any box the config maps to its seat */
   function intakeNames() {
-    const seats = store.tokens.list().filter((r) => !r.revoked && r.role !== 'reporter').map((r) => r.name);
+    const seats = [...new Set(store.tokens.list().filter((r) => !r.revoked && r.role !== 'reporter').map((r) => r.name))].sort();
     const boxes = cfg.boxes && typeof cfg.boxes === 'object' && !Array.isArray(cfg.boxes) ? cfg.boxes : {};
-    return { seats: [...new Set(seats)].sort(), boxes };
+    // the box a seat lives on: what the seat itself last reported with its heartbeat, else what the config says
+    const told = new Map(store.seats.list().map((s) => [s.name, s.box]));
+    const fixed = cfg.seatBoxes && typeof cfg.seatBoxes === 'object' && !Array.isArray(cfg.seatBoxes) ? cfg.seatBoxes : {};
+    const boxOf = (n) => told.get(n) || (typeof fixed[n] === 'string' ? fixed[n] : '') || '';
+    const by = new Map();
+    for (const n of seats) { const b = boxOf(n); if (!by.has(b)) by.set(b, []); by.get(b).push(n); }
+    const groups = [...by].sort((a, b) => (a[0] === '' ? 1 : b[0] === '' ? -1 : a[0].localeCompare(b[0]))).map(([box, list]) => ({ box, seats: list }));
+    const leads = {};
+    for (const p of S.projects.values()) if (p.lead) leads[p.lead] = leads[p.lead] ? leads[p.lead] + ', ' + p.name : p.name;
+    const projects = [...S.projects.keys()].sort((a, b) => rank({ project: a }) - rank({ project: b }) || a.localeCompare(b));
+    return { seats, boxes, groups, leads, projects };
   }
 
   /* --- the API, as a function: (actor, method, path, body) -> {status, body} ----------------------- */
+  /* quiet: true in the body of a write tells nobody about it: no seat is woken and nobody is paged. The event
+   * itself carries quiet: true, so the record says no one was told. */
   function api(actor, method, path, body = {}) {
+    quietNow = method === 'POST' && !!body && typeof body === 'object' && body.quiet === true;
+    try { return apiInner(actor, method, path, body); } finally { quietNow = false; }
+  }
+  function apiInner(actor, method, path, body = {}) {
     const bad = (status, code, message) => ({ status, body: { ok: false, code, message } });
     if (!actor) return bad(401, 'no_auth', 'send a seat token as a Bearer token, or sign in');
     if (!body || typeof body !== 'object' || Array.isArray(body)) return bad(400, 'bad_request', 'the body is a JSON object');
@@ -359,6 +389,10 @@ export function makeApp(cfg = {}, deps = {}) {
       let to = typeof body.to === 'string' ? body.to.trim() : '';
       if (to && Object.hasOwn(who.boxes, to)) to = String(who.boxes[to]);
       if (to && !who.seats.includes(to)) return bad(400, 'bad_request', `no seat or box named "${to.slice(0, 40)}". Known: ${[...who.seats, ...Object.keys(who.boxes)].sort().join(', ')}`);
+      // a project he picked: it lands there, and with no seat named it goes to that project's lead
+      const wanted = typeof body.project === 'string' ? body.project.trim() : '';
+      if (wanted && !S.projects.has(wanted)) return bad(400, 'bad_request', `no project named "${wanted.slice(0, 40)}". Known: ${who.projects.join(', ')}`);
+      if (!to && wanted) to = S.projects.get(wanted).lead || '';
       if (!to) to = foremen()[0] || '';
       if (!to) return bad(409, 'no_foreman', 'there is no foreman to take it; name a seat');
       const put = files.map(putFile);
@@ -367,7 +401,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (said.length > 2000) put.push(putFile({ name: 'what-you-wrote.txt', type: 'text/plain', data: Buffer.from(said, 'utf8').toString('base64') }));
       // it lands in the project its receiver leads, or in the intake project the foreman sorts
       const led = [...S.projects.values()].find((p) => p.lead === to);
-      const project = led ? led.name : (typeof cfg.intakeProject === 'string' && cfg.intakeProject ? cfg.intakeProject : 'Intake');
+      const project = wanted || (led ? led.name : (typeof cfg.intakeProject === 'string' && cfg.intakeProject ? cfg.intakeProject : 'Intake'));
       if (!S.projects.has(project)) { const p = act(actor, { kind: 'project_set', name: project, lead: null }); if (!p.ok) return { status: status(p), body: p }; }
       const first = said.split('\n')[0].trim();
       const title = (first || 'From you: ' + put[0].file.name).slice(0, 200);
@@ -432,7 +466,7 @@ export function makeApp(cfg = {}, deps = {}) {
   async function deliver() {
     const at = now();
     if (dm) {
-      for (const g of due(store.inbox.undelivered(), lastWake, at, wakeGap)) {
+      for (const g of due(store.inbox.undelivered(), lastWake, at, wakeGap, undefined, { settleMs: wakeSettle, maxWaitMs: wakeGap })) {
         lastWake.set(g.key, at); // a failed send also waits out the gap before it is tried again
         try {
           await dm(g.key, wakeText(g.items, cfg.publicUrl));
@@ -554,5 +588,6 @@ export function makeApp(cfg = {}, deps = {}) {
     } finally { ticking = false; }
   }
 
-  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, cfg };
+  const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
+  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, cfg };
 }

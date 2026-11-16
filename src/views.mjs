@@ -9,6 +9,13 @@
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
+/* text people wrote, shown as they laid it out: line breaks and blank lines stay, a line that starts "- " or
+ * "* " gets a bullet, **bold** and `code` are read. Nothing else is markup, and everything is escaped first. */
+export const rich = (s) => esc(String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim())
+  .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+  .replace(/^[ \t]*[-*][ \t]+(?=\S)/gm, '\u2022 ')
+  .replace(/\n/g, '<br>');
 
 export function ago(at, now) {
   if (!at) return 'never';
@@ -102,10 +109,15 @@ ol.log{list-style:none;margin:0;padding:0}
 ol.log li{padding:8px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 ol.log li:first-child{border-top:0}
 details.more>summary{min-height:44px;display:flex;align-items:center}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em;background:var(--line);border-radius:4px;padding:0 4px}
+label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;color:var(--muted)}label.hush input{width:20px;height:20px;flex:none}
+.fresh{position:fixed;left:0;right:0;bottom:0;padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:5;font-size:14px}
+.fresh button{min-height:44px;flex:none}
 `;
 
 const JS = `
-async function post(path, body, keep){const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+async function post(path, body, keep){const hush=document.getElementById('hush');if(hush&&hush.checked)body=Object.assign({},body||{},{quiet:true});
+const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));return j}
 function say(card,msg){const e=card.querySelector('.err');if(e){e.textContent=msg;e.hidden=!msg}}
 function pick(card,b){const kind=card.dataset.kind,note=(card.querySelector('textarea')||{}).value||'';say(card,'');
@@ -119,6 +131,7 @@ card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
+if(b.dataset.fresh!==undefined){fresh(true);return}
 if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
@@ -130,17 +143,36 @@ const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.appro
 try{await post(card.dataset.path,body);location.reload()}catch(e){say(card,e.message);b.disabled=false}return}
 if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));location.reload()}catch(e){line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
-document.querySelectorAll('form[data-post]').forEach((f)=>f.addEventListener('submit',async(ev)=>{ev.preventDefault();const b={};
+document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}}));
-const nf=document.querySelector('form[data-intake]');if(nf)nf.addEventListener('submit',async(ev)=>{ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
+try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}});
+document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
-const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to'),files:files});location.href='/t/'+j.ticket.id}
+const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
+function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
+document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
+const main=document.querySelector('main');let stale=false,busy=false;
+function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
+if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
+if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
+if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
+if([...document.querySelectorAll('video,audio')].some((m)=>m.currentTime>0&&!m.ended))return false;
+if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden])'))return false;
+return !document.fullscreenElement}
+function bar(on){let b=document.querySelector('.fresh');if(!on){if(b)b.remove();return}if(b)return;
+b=document.createElement('div');b.className='fresh';b.setAttribute('role','status');
+b.innerHTML='<span>Something changed on the board. It shows when you are done here.</span><button type="button" data-fresh>Show it now</button>';document.body.appendChild(b)}
+async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
+try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
+if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
+[...main.querySelectorAll('details')].forEach((x,i)=>{if(open[i])x.open=true});stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
+if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
+setInterval(()=>{if(stale)fresh(false)},4000)}
 `;
 
 function layout(title, active, body, who) {
@@ -226,7 +258,7 @@ function shown(t) {
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
 function talk(t, now) {
-  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${esc(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text)}</p>`).join('');
+  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text)}</p>`).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
 const followBtn = (t) => `<button type="button" class="quiet follow" data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`;
@@ -238,12 +270,12 @@ function askCard(t, now) {
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
-  const why = a.why && a.why.length > 300 ? `<p>${esc(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${esc(a.why.slice(300))}</p></details>` : a.why ? `<p>${esc(a.why)}</p>` : '';
+  const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${rich(a.why.slice(300))}</p></details>` : a.why ? `<p>${rich(a.why)}</p>` : '';
   return `<article class="card yours" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
 ${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
-${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</div>` : ''}
+${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against)}</div>` : ''}
 ${shown(t)}${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
@@ -256,9 +288,9 @@ function checkCard(t, now) {
   const no = (t.check && t.check.no) || (ack ? 'Not what I asked' : 'Send it back');
   return `<article class="card yours" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
 ${where(t, null, now)}<h3>${esc(t.title)}</h3>
-${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${esc(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
+${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
-${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${esc(d.skipped)}</div>` : ''}
+${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped)}</div>` : ''}
 ${shown(t)}${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
 <textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t)}</div>
 ${sendBar}${context(t)}</article>`;
@@ -363,12 +395,16 @@ ${section('Closed lately', rows(v.closed, now))}
 
 /* intake: he hands something in. Text, pictures or files; for a seat or a box, or for nobody named. */
 export function intake(names, who) {
-  const all = [...names.seats, ...Object.keys(names.boxes)].sort();
-  const body = `<div class="stack"><h1>Hand something in</h1><p class="muted small">Write it, or add pictures or files, or both. Name a seat or a box to send it straight there. Leave that empty and it comes to the foreman, who sorts it.</p></div>
+  const tag = (n) => (names.leads && names.leads[n] ? ' \u00b7 leads ' + names.leads[n] : '');
+  const opt = (n) => `<option value="${esc(n)}">${esc(n + tag(n))}</option>`;
+  const groups = (names.groups || []).map((g) => `<optgroup label="${esc(g.box || 'Box not on record')}">${g.seats.map(opt).join('')}</optgroup>`).join('');
+  const projects = (names.projects || []).map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  const body = `<div class="stack"><h1>Hand something in</h1><p class="muted small">Write it, or add pictures or files, or both. Pick a seat to send it straight there. Leave that alone and it goes to the lead of the project you pick, or to the foreman, who sorts it.</p></div>
 <form class="card" data-intake><label for="i-text">What is it?</label><textarea id="i-text" name="text" rows="5" maxlength="20000" placeholder="An idea, a bug, a thing to look at..."></textarea>
 <label for="i-files">Pictures or files (up to ten, 8 MB each)</label><input id="i-files" type="file" name="files" multiple style="font:inherit;width:100%;min-height:44px">
-<label for="i-to">For (optional)</label><input id="i-to" type="text" name="to" list="i-names" maxlength="64" autocomplete="off" autocapitalize="none" placeholder="empty: the foreman">
-<datalist id="i-names">${all.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+<label for="i-to">For (optional)</label><select id="i-to" name="to"><option value="">Nobody named</option>${groups}</select>
+<label for="i-project">Project (optional)</label><select id="i-project" name="project"><option value="">Where its receiver works, or Intake</option>${projects}</select>
+<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake the seat for this</label>
 <button type="submit" class="go">Send</button></form>
 <p class="small muted">It becomes a ticket you can follow. When it has been dealt with it comes back to your short list as something to see, with what was done.</p>`;
   return layout('Hand something in', '/new', body, who);
@@ -423,7 +459,7 @@ export function ticket(t, events, now, who) {
       check_result: `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
-    return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}</span><br>${esc(d)}</li>`;
+    return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}${e.quiet ? ' \u00b7 quiet: no one was told' : ''}</span><br>${rich(d)}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
@@ -438,13 +474,13 @@ ${['queued', 'claimed', 'blocked'].includes(t.state) ? act('Give it to another s
 ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take the check into your own hands', `<div class="card"><p class="small muted">It will be done when you say so, not when ${t.check.kind === 'review' ? esc(t.reviewer || 'a reviewer') + ' passes it' : 'the forge sees the commit'}.</p><button type="button" class="go" data-post="${path}/set" data-body='{"fields":{"check":{"kind":"human"}}}'>Make it mine to check</button></div>`) : ''}
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
-  const body = `<div class="stack"><p class="meta">${pLink(t.project)}<span class="mono">${esc(t.id)}</span>${pillFor(t, now)}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${esc(t.why)}</p>` : ''}</div>
+  const body = `<div class="stack"><p class="meta">${pLink(t.project)}<span class="mono">${esc(t.id)}</span>${pillFor(t, now)}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
 ${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</section>` : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
 ${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the foreman')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
 <section class="card"><dl class="kv"><dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
-${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${esc(t.lastCheck.evidence || '')}</dd>` : ''}
+${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
@@ -453,6 +489,7 @@ ${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" d
 <div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 ${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the foreman are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
+<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake any seat for what I do on this page</label>
 ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${t.id} ${t.title}`, '', body, who);

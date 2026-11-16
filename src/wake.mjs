@@ -164,8 +164,10 @@ export function pageText(pending) {
 }
 
 /* due(items, lastSent, now, gapMs): group undelivered items by target and return the targets whose gap has
- * passed, so a target gets at most one message per gap, carrying everything since its last. */
-export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat) {
+ * passed, so a target gets at most one message per gap, carrying everything since its last. With settleMs a
+ * target is also left alone while things are still arriving for it: its message goes when nothing new has come
+ * for settleMs, or when its oldest item has waited maxWaitMs, whichever is first. A burst is one wake. */
+export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat, { settleMs = 0, maxWaitMs = gapMs } = {}) {
   const groups = new Map();
   for (const i of items) {
     const k = keyOf(i);
@@ -175,7 +177,9 @@ export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat) {
   const out = [];
   for (const [k, list] of groups) {
     const last = lastSent.get(k);
-    if (last === undefined || now - last >= gapMs) out.push({ key: k, items: list });
+    const ats = list.map((i) => i.at || 0);
+    const settled = !settleMs || now - Math.max(...ats) >= settleMs || now - Math.min(...ats) >= maxWaitMs;
+    if ((last === undefined || now - last >= gapMs) && settled) out.push({ key: k, items: list });
   }
   return out;
 }

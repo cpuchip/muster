@@ -42,7 +42,7 @@ function rig(cfg = {}, { foreman = true, fresh = true } = {}) {
     ntfy: { url: 'https://ntfy.example', topic: 'top', token: 'tk' },
     chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' },
     forge: { api: 'https://forge.example', token: 'ft' },
-    publicUrl: 'http://board.example:8150', ...cfg,
+    publicUrl: 'http://board.example:8150', wakeSettleSeconds: 0, ...cfg,
   }, { now: () => clock.t, fetch: fetchFake, log: (m) => logs.push(m) });
   const tok = {};
   if (fresh) {
@@ -1143,4 +1143,90 @@ test('the nudge about something for him to do never offers a grant, and says wha
   clock.t += 10 * MIN; // past the gap between two nudges to one seat
   await app.tick(); await app.deliver();
   assert.match(sent.dm.filter((m) => m.to === 'lead').map((m) => m.text).join(' '), /You may also decide it under a grant/);
+});
+
+test('a burst is one wake: a seat is left alone while things keep arriving for it, but never longer than the gap', async () => {
+  const { app, as, sent, clock } = rig({ wakeSettleSeconds: 45 });
+  const to = (n) => sent.dm.filter((m) => m.to === n);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  clock.t += 20 * 1000; await app.tick();
+  assert.equal(to('ann').length, 0); // 20 s after the first: more may be coming
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'ann' }));
+  clock.t += 20 * 1000; await app.tick();
+  assert.equal(to('ann').length, 0);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', worker: 'ann' }));
+  clock.t += 44 * 1000; await app.tick();
+  assert.equal(to('ann').length, 0); // the third came 44 s ago
+  clock.t += 2 * 1000; await app.tick();
+  assert.equal(to('ann').length, 1); // quiet for 45 s: all three in one message
+  assert.match(to('ann')[0].text, /3 things for you/);
+  // a stream that never settles is still told once its oldest item has waited out the gap (3 minutes)
+  for (let i = 0; i < 7; i++) { ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'drip ' + i, worker: 'cat' })); clock.t += 30 * 1000; await app.tick(); }
+  assert.equal(to('cat').length, 1);
+  assert.match(to('cat')[0].text, /6 things for you/);
+});
+
+test('a quiet write tells nobody: no wake, no page, and the event says so; only those who steer may', async () => {
+  const { app, as, sent, clock } = rig();
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'backfilled', worker: 'ann', check: { kind: 'human' }, quiet: true })).ticket;
+  await app.tick();
+  const told = () => sent.dm.filter((m) => m.to === 'ann' || m.to === 'cat').map((m) => m.to); // the rig itself tells bob he leads beta
+  assert.deepEqual(told(), []);
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.length, 0);
+  assert.equal(app.store.eventsOf(t.id)[0].quiet, true);
+  // the same ticket opened aloud does wake its worker: the control
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'said aloud', worker: 'ann' }));
+  await app.tick();
+  assert.deepEqual(told(), ['ann']);
+  // a worker is not one who steers
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, { quiet: true }), 403, 'role');
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  assert.equal(app.store.eventsOf(t.id).at(-1).quiet, undefined);
+  // the human says something quietly: on the record, not sent to the seat; a quiet reassign tells neither seat
+  ok(app.api(H, 'POST', `/api/tickets/${t.id}/note`, { text: 'for the record only', quiet: true }));
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/reassign`, { to: 'cat', quiet: true }));
+  clock.t += 10 * MIN; await app.tick();
+  assert.deepEqual(told(), ['ann']);
+  assert.deepEqual(app.store.eventsOf(t.id).slice(-2).map((e) => [e.kind, e.quiet]), [['note', true], ['reassign', true]]);
+  // said aloud, the same note reaches the seat that now holds the work
+  ok(app.api(H, 'POST', `/api/tickets/${t.id}/note`, { text: 'and this one is said' }));
+  clock.t += 10 * MIN; await app.tick();
+  assert.deepEqual(told(), ['ann', 'cat']);
+  // the lead of a project may write quietly on its tickets, and on no other project's
+  const b = ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'in beta', project: 'beta', worker: 'cat', quiet: true })).ticket;
+  assert.equal(app.store.eventsOf(b.id)[0].quiet, true);
+  refused(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/note`, { text: 'x', quiet: true }), 403, 'role');
+  // quiet does not page him either: an ask promoted to him quietly waits on his page without a buzz
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  const ask = ok(app.api(as('cat'), 'POST', `/api/tickets/${t.id}/ask`, ASK)).ticket.approval;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/promote`, { approval: ask.id, recommend: 'Yes', against: 'it cannot be unpublished', quiet: true }));
+  clock.t += 10 * MIN; await app.tick();
+  assert.equal(sent.ntfy.length, 0);
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((w) => w.id), [t.id]);
+  // a backup that holds quiet events verifies and restores: the mark rides in the log, not in the state
+  const text = exportBackup(app.store).text;
+  assert.equal(verifyBackup(text).ok, true);
+});
+
+test('intake: he may pick a project, and with no seat named it goes to that project s lead; names come grouped by box', () => {
+  const { app, as } = rig({ seatBoxes: { ann: 'boxone', cat: 'boxtwo', bob: 'boxone' } });
+  ok(app.api(as('bob'), 'POST', '/api/heartbeat', { box: 'boxtwo' })); // what a seat says about itself wins over the config
+  const who = ok(app.api(H, 'GET', '/api/intake'));
+  assert.deepEqual(who.groups, [{ box: 'boxone', seats: ['ann'] }, { box: 'boxtwo', seats: ['bob', 'cat'] }, { box: '', seats: ['lead'] }]);
+  assert.deepEqual(who.leads, { bob: 'beta' });
+  assert.deepEqual(who.projects, ['alpha', 'beta', 'gamma', 'solo', 'zeta']);
+  const one = ok(app.api(H, 'POST', '/api/intake', { text: 'for beta', project: 'beta' }));
+  assert.deepEqual([one.to, one.ticket.project, one.ticket.worker], ['bob', 'beta', 'bob']);
+  const two = ok(app.api(H, 'POST', '/api/intake', { text: 'ann, in gamma', project: 'gamma', to: 'ann' }));
+  assert.deepEqual([two.to, two.ticket.project, two.ticket.worker], ['ann', 'gamma', 'ann']);
+  const three = ok(app.api(H, 'POST', '/api/intake', { text: 'gamma has no lead' , project: 'gamma' }));
+  assert.deepEqual([three.to, three.ticket.project], ['lead', 'gamma']);
+  refused(app.api(H, 'POST', '/api/intake', { text: 'x', project: 'nope' }), 400, 'bad_request');
+  // with neither named it is as before: the foreman, in Intake
+  const four = ok(app.api(H, 'POST', '/api/intake', { text: 'plain' }));
+  assert.deepEqual([four.to, four.ticket.project], ['lead', 'Intake']);
+  // handed in quietly: the seat finds it when it looks, and is not woken
+  const q = ok(app.api(H, 'POST', '/api/intake', { text: 'quietly', to: 'ann', quiet: true }));
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.ticket === q.ticket.id).length, 0);
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.ticket === two.ticket.id).length, 1);
 });

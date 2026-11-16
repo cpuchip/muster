@@ -248,7 +248,10 @@ test('http: the New page, a file handed in from the browser, and how a file is s
     assert.equal((await call('/new')).status, 401);
     const page = await (await call('/new', { cookie })).text();
     assert.match(page, /<form class="card" data-intake>/); assert.match(page, /<input id="i-files" type="file" name="files" multiple/);
-    assert.match(page, /<option value="ann"><option value="lead">/); assert.match(page, /<a href="\/new" class="on" aria-current="page">New<\/a>/);
+    assert.match(page, /<select id="i-to" name="to"><option value="">Nobody named<\/option><optgroup label="Box not on record"><option value="ann">ann<\/option><option value="lead">lead<\/option><\/optgroup><\/select>/);
+    assert.match(page, /<select id="i-project" name="project"><option value="">Where its receiver works, or Intake<\/option><option value="alpha">alpha<\/option><\/select>/);
+    assert.match(page, /<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake the seat for this<\/label>/);
+    assert.match(page, /<a href="\/new" class="on" aria-current="page">New<\/a>/);
     const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
     const html = Buffer.from('<script>alert(1)</script>');
     const big = Buffer.alloc(400 * 1024, 7); // larger than an ordinary request may be
@@ -433,5 +436,37 @@ test('http: a seat uploads a deliverable of real size; it is streamed to disk, s
     // a file the seat named for a reader, with no ending, is kept under a name a phone can open
     const named = (await (await raw(`/api/tickets/${t.id}/upload?name=${encodeURIComponent('take A (v10)')}`, Buffer.from('not really a film'), { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'video/mp4' })).json()).file;
     assert.equal((await call(`/api/tickets/${t.id}/files/${named.sha256}?download=1`, { cookie })).headers.get('content-disposition'), 'attachment; filename="take A _v10_.mp4"');
+  } finally { await s.close(); }
+});
+
+test('http: a page is told when the board changes; written text keeps its layout; a quiet note is marked', async () => {
+  const { s, base, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    assert.equal((await call('/events')).status, 401);
+    assert.equal((await call('/events', { token: tok.ann })).status, 403);
+    const home = await (await call('/', { cookie })).text();
+    const n0 = Number(/<main data-n="(\d+)">/.exec(home)[1]);
+    assert.equal(n0, s.app.store.eventCount());
+    const ac = new AbortController();
+    const r = await fetch(base + '/events', { headers: { Cookie: cookie }, signal: ac.signal });
+    assert.equal(r.status, 200); assert.match(r.headers.get('content-type'), /^text\/event-stream/);
+    const reader = r.body.getReader(); const dec = new TextDecoder();
+    const next = async () => dec.decode((await reader.read()).value);
+    assert.equal(await next(), `retry: 3000\ndata: ${n0}\n\n`);
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'layout', project: 'alpha', worker: 'ann', check: { kind: 'human' } } })).json()).ticket;
+    assert.equal(await next(), `data: ${n0 + 1}\n\n`); // the open line hears of the write
+    ac.abort();
+    assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${t.id}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'Two things:\n\n- the **first**\n* the `second` <i>\nand a last line' } })).status, 200);
+    const page = await (await call('/', { cookie })).text();
+    assert.match(page, /says:<\/span> Two things:<br><br>• the <b>first<\/b><br>• the <code>second<\/code> &lt;i&gt;<br>and a last line<\/p>/);
+    assert.match(page, new RegExp(`<main data-n="${n0 + 3}">`));
+    const tp = await (await call('/t/' + t.id, { cookie })).text();
+    assert.match(tp, /<label class="hush"><input type="checkbox" id="hush"> Quiet: do not wake any seat for what I do on this page<\/label>/);
+    // a quiet note from him, sent the way the page sends it with the box ticked
+    assert.equal((await call(`/api/tickets/${t.id}/note`, { method: 'POST', cookie, origin: PUBLIC, body: { text: 'only for\nthe record', quiet: true } })).status, 200);
+    assert.match(await (await call('/t/' + t.id, { cookie })).text(), /you · quiet: no one was told<\/span><br>only for<br>the record<\/li>/);
+    assert.equal(s.app.store.inbox.pending('ann').filter((i) => i.kind === 'said').length, 0);
   } finally { await s.close(); }
 });

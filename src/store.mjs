@@ -63,6 +63,7 @@ export function openStore(path = ':memory:', opts = {}) {
     const before = t ? structuredClone(t) : null;
     const res = decide(S, actor, r, now, ctx);
     if (!res.ok) return res;
+    if (ctx.quiet) for (const e of res.events) e.quiet = true; // the record says no one was told
     db.exec('BEGIN');
     try {
       for (const e of res.events) insertEvent.run(e.ticket || null, e.kind, e.at, JSON.stringify(e));

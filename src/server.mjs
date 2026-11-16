@@ -53,8 +53,25 @@ export function makeServer(cfg = {}, deps = {}) {
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
       ...(isText ? { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
       ...headers });
-    res.end(isText ? body : JSON.stringify(body));
+    // a page carries how many events the board held when it was drawn, so its live line knows when it is behind
+    res.end(isText ? body.replace('<main>', `<main data-n="${app.store.eventCount()}">`) : JSON.stringify(body));
   };
+
+  /* live pages: one open line for each page he has open. Each is told the board's event count when it opens
+   * and again whenever anything is written; the page compares that with the count it was drawn at and fetches
+   * itself again. Server-sent events: one way, plain HTTP, and the browser reconnects by itself. */
+  const streams = new Set();
+  if (app.onChange) app.onChange(() => { const n = app.store.eventCount(); for (const r of streams) r.write(`data: ${n}\n\n`); });
+  function events(req, res) {
+    if (streams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+    res.write(`retry: 3000\ndata: ${app.store.eventCount()}\n\n`);
+    streams.add(res);
+    const beat = setInterval(() => res.write(': still here\n\n'), 25000);
+    beat.unref();
+    res.on('close', () => { clearInterval(beat); streams.delete(res); });
+    return undefined;
+  }
 
   function whoIs(req) {
     const auth = String(req.headers.authorization || '');
@@ -206,6 +223,7 @@ export function makeServer(cfg = {}, deps = {}) {
     // pages: the human's
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
     if (!actor || actor.role !== 'human') return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : ''));
+    if (path === '/events') return events(req, res);
     const x = app.exceptions();
     if (path === '/') return send(res, 200, views.home(x, actor));
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));

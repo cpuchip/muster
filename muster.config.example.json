@@ -18,5 +18,7 @@
   "chillacks": { "url": "http://hub.example:8790", "from": "muster", "tokenFile": "secrets/chillacks-token" },
   "forge": { "tokenFile": "secrets/forge-token", "repos": ["your-org/*"] },
   "wakeGapMinutes": 3,
+  "wakeSettleSeconds": 45,
+  "seatBoxes": { "ann": "desk" },
   "pageGapMinutes": 5
 }

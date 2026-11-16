@@ -4,12 +4,14 @@
 const str = { type: 'string' };
 const tool = (name, description, properties = {}, required = []) => ({ name, description, inputSchema: { type: 'object', properties, required } });
 
+const quiet = { type: 'boolean', description: 'true: no seat is woken and nobody is paged for this write (a backfill, a bulk move). The event records it. Only the foreman or the lead of the project may.' };
+
 export const TOOLS = [
   tool('muster_me', 'Your tickets, the reviews waiting on you, and the tickets you could claim. A foreman also sees the asks to triage and the stale tickets.'),
   tool('muster_ticket', 'One ticket with its whole event log.', { id: str }, ['id']),
   tool('muster_list', 'List tickets, optionally by state, project or worker; open=true for unfinished ones only.', { state: str, project: str, worker: str, open: { type: 'boolean' } }),
   tool('muster_open', 'Open a ticket in a project that exists (muster_me lists them). A seat opens one for itself only, with a commit or ci check or none; a project\'s lead and the foreman open for anyone. check is {kind: commit|ci|review|human, ...}; a human check may be {kind: human, mode: ack} when he only needs to see it, and may word its two answers with yes and no.',
-    { title: str, why: str, project: str, worker: str, reviewer: str, check: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str } }, ['title']),
+    { title: str, why: str, project: str, worker: str, reviewer: str, check: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str }, quiet }, ['title']),
   tool('muster_claim', 'Claim a queued ticket. Starts your lease. A ticket that already has a worker is never taken; the foreman reassigns it.', { id: str }, ['id']),
   tool('muster_heartbeat', 'Renew the lease on every ticket you hold. Call it at the end of a turn.', { vendor: str, box: str }),
   tool('muster_note', 'Add a progress note to a ticket you work, review or lead; a project lead may also note on a council-project ticket.', { id: str, text: str }, ['id', 'text']),
@@ -26,18 +28,18 @@ export const TOOLS = [
   tool('muster_attach', 'Attach a file (a screenshot, a log) to a ticket you work, review or steer. data is the file in base64, up to 8 MB; for anything larger (a video, a build) run scripts/attach.sh <ticket> <file>, which streams it. A picture shows and a video or sound plays on the card the human reads. Files the human attached are fetched over HTTP: GET /api/tickets/<id>/files/<sha256>.', { id: str, name: str, type: str, data: str }, ['id', 'name', 'data']),
   tool('muster_inbox', 'What the board has for you since you last acknowledged. Each item is a nudge; the ticket is the record.'),
   tool('muster_inbox_ack', 'Acknowledge inbox items up to an id.', { upTo: { type: 'number' } }, ['upTo']),
-  tool('muster_set', 'Foreman: change a ticket\'s fields (title, why, project, labels, reviewer, check, blockedBy; worker only while it is queued).', { id: str, fields: { type: 'object' } }, ['id', 'fields']),
-  tool('muster_reassign', 'Foreman: move a queued, claimed or blocked ticket to another seat. It goes back to queued for that seat to claim.', { id: str, to: str }, ['id', 'to']),
+  tool('muster_set', 'Foreman: change a ticket\'s fields (title, why, project, labels, reviewer, check, blockedBy; worker only while it is queued).', { id: str, fields: { type: 'object' }, quiet }, ['id', 'fields']),
+  tool('muster_reassign', 'Foreman: move a queued, claimed or blocked ticket to another seat. It goes back to queued for that seat to claim.', { id: str, to: str, quiet }, ['id', 'to']),
   tool('muster_answer', 'Lead or foreman: answer an ask that is the seat\'s own to do ("yours, go on"), with the reason. Name the ask by its id. The human sees every answer for a week and can overturn it.', { id: str, approval: str, note: str }, ['id', 'approval', 'note']),
   tool('muster_promote', 'Lead or foreman: pass an ask one step up (lead to foreman, foreman to the human). Name the ask by its id. To the human it needs your recommendation and the strongest reason against it.', { id: str, approval: str, recommend: str, against: str }, ['id', 'approval']),
   tool('muster_project', 'Foreman: create a project, or name its lead (a seat that triages its asks and assigns and reviews its work). Every ticket belongs to a project.', { name: str, lead: str }, ['name']),
   tool('muster_decide', 'Foreman: decide an ask, only under a live grant of its kind, and never your own ask. The human sees every such call.', { id: str, approval: str, choice: str, grant: str, note: str }, ['id', 'approval', 'choice', 'grant']),
-  tool('muster_cancel', 'Foreman: cancel a ticket, with the reason.', { id: str, reason: str }, ['id', 'reason']),
+  tool('muster_cancel', 'Foreman: cancel a ticket, with the reason.', { id: str, reason: str, quiet }, ['id', 'reason']),
 ];
 
 function call(app, actor, name, a) {
   const id = typeof a.id === 'string' ? a.id : '';
-  const P = (verb, body = {}) => app.api(actor, 'POST', `/api/tickets/${encodeURIComponent(id)}/${verb}`, body);
+  const P = (verb, body = {}) => app.api(actor, 'POST', `/api/tickets/${encodeURIComponent(id)}/${verb}`, a.quiet === true ? { ...body, quiet: true } : body);
   switch (name) {
     case 'muster_me': return app.api(actor, 'GET', '/api/me');
     case 'muster_ticket': return app.api(actor, 'GET', `/api/tickets/${encodeURIComponent(id)}`);
