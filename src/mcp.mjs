@@ -20,6 +20,7 @@ export const TOOLS = [
   tool('muster_unblock', 'Lift a hold. A worker lifts only its own block; a hold from a lead, the foreman or the human is lifted by them or someone above them; after an expired ask, ask again.', { id: str }, ['id']),
   tool('muster_done', 'Say your ticket is done, and say what you skipped. It is finished only when its check passes; you cannot report that yourself.', { id: str, evidence: str, skipped: str }, ['id']),
   tool('muster_review', 'As the assigned reviewer, report whether a ticket passes, with what you saw.', { id: str, pass: { type: 'boolean' }, evidence: str }, ['id', 'pass', 'evidence']),
+  tool('muster_attach', 'Attach a file (a screenshot, a log) to a ticket you work, review or steer. data is the file in base64, up to 8 MB. Files the human attached are fetched over HTTP: GET /api/tickets/<id>/files/<sha256>.', { id: str, name: str, type: str, data: str }, ['id', 'name', 'data']),
   tool('muster_inbox', 'What the board has for you since you last acknowledged. Each item is a nudge; the ticket is the record.'),
   tool('muster_inbox_ack', 'Acknowledge inbox items up to an id.', { upTo: { type: 'number' } }, ['upTo']),
   tool('muster_set', 'Foreman: change a ticket\'s fields (title, why, project, labels, reviewer, check, blockedBy; worker only while it is queued).', { id: str, fields: { type: 'object' } }, ['id', 'fields']),
@@ -53,6 +54,7 @@ function call(app, actor, name, a) {
     case 'muster_unblock': return P('unblock');
     case 'muster_done': return P('done', { evidence: a.evidence, skipped: a.skipped });
     case 'muster_review': return P('check-result', { pass: a.pass, evidence: a.evidence });
+    case 'muster_attach': return P('attach', { name: a.name, type: a.type, data: a.data });
     case 'muster_inbox': return app.api(actor, 'GET', '/api/inbox');
     case 'muster_inbox_ack': return app.api(actor, 'POST', '/api/inbox/ack', { upTo: a.upTo });
     case 'muster_set': return P('set', { fields: a.fields });

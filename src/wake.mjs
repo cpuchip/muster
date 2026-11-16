@@ -25,6 +25,13 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     case 'open':
       if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
       break;
+    case 'attach':
+      // a file from the human reaches the seat that holds the work, with where to fetch it
+      if (e.role === 'human') {
+        const text = `${label(t)}: ${e.by} attached "${e.file.name}" (${e.file.type}, ${e.file.size} bytes). Fetch it: GET /api/tickets/${t.id}/files/${e.file.sha256}`;
+        if (t.worker) tell(t.worker, 'file:' + e.file.sha256.slice(0, 8), text); else if (lead) tell(lead, 'file:' + e.file.sha256.slice(0, 8), text); else for (const f of foremen) tell(f, 'file:' + e.file.sha256.slice(0, 8), text);
+      }
+      break;
     case 'note':
       // skip-level: a note from the human is said to the seat that holds the work, in his words
       if (e.role === 'human') {

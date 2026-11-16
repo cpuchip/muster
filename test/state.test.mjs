@@ -605,9 +605,13 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
 test('a log written under other rules is refused whole, with a plain reason', () => {
   const old = [{ kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: '' } },
     { kind: 'takeover', ticket: 'T1', seq: 1, by: 'bob', role: 'seat', at: T0 }];
-  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2/);
+  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 3/);
   assert.throws(() => replay([{ ...old[0], v: 1 }]), /rules 1/);
   assert.throws(() => replay([null]), /other rules/);
+  assert.throws(() => replay([{ ...old[0], v: 4, fields: { title: 'x', project: 'p' } }]), /rules 4/); // newer than this code knows
+  // rules 2 events (before a ticket kept files) still fold
+  const two = replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 2, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 2, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }]);
+  assert.deepEqual(two.tickets.get('T1').files, []);
 });
 
 test('requests that name no actor, no ticket or no known kind are refused, and so are the small overflows', () => {
@@ -663,4 +667,23 @@ test('a human check is a judgment or an acknowledgement, and its answers can be 
   no(go(F, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
   no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');
   ok(go(H, { kind: 'check_result', ticket: 'T1', pass: true }));
+});
+
+test('a file is attached by those who write on a ticket, and what the event records is checked', () => {
+  const { go, t } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  const file = { name: 'shot.png', type: 'image/png', size: 2048, sha256: 'ab'.repeat(32) };
+  ok(go(H, { kind: 'attach', ticket: 'T1', file }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'attach', ticket: 'T1', file: { ...file, name: 'log.txt', type: 'Text/Plain' } }));
+  ok(go(B, { kind: 'attach', ticket: 'T1', file })); ok(go(L, { kind: 'attach', ticket: 'T1', file }));
+  no(go(C, { kind: 'attach', ticket: 'T1', file }), 'role');
+  no(go(SVC, { kind: 'attach', ticket: 'T1', file }), 'role');
+  for (const bad of [null, [], { ...file, name: '' }, { ...file, name: 'x'.repeat(121) }, { ...file, type: 'not a type' }, { ...file, size: 0 }, { ...file, size: 1.5 },
+    { ...file, size: 8 * 1024 * 1024 + 1 }, { ...file, sha256: 'xyz' }, { ...file, sha256: 'AB'.repeat(32) }, { ...file, name: { a: 1 } }]) {
+    no(go(A, { kind: 'attach', ticket: 'T1', file: bad }), 'bad_request');
+  }
+  assert.deepEqual(t().files.map((f) => [f.name, f.type, f.by]), [['shot.png', 'image/png', 'boss'], ['log.txt', 'text/plain', 'ann'], ['shot.png', 'image/png', 'bob'], ['shot.png', 'image/png', 'lee']]);
+  assert.deepEqual(Object.keys(t().files[0]), ['sha256', 'name', 'type', 'size', 'by', 'at']); // rebuilt, nothing extra kept
+  for (let i = 0; i < 16; i++) ok(go(A, { kind: 'attach', ticket: 'T1', file }));
+  no(go(A, { kind: 'attach', ticket: 'T1', file }), 'bad_request'); // twenty is the most a ticket holds
 });

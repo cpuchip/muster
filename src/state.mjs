@@ -14,7 +14,9 @@
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 2;
+export const RULES = 3; // 3: a ticket keeps its files (attach)
+/* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
+export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
 export const OPEN = new Set(['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done']);
 export const CLOSED = new Set(['checked_done', 'failed', 'canceled']);
@@ -26,7 +28,7 @@ export const DEFAULT_LEAD_TRIAGE_MS = 60 * 60 * 1000;
 export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 /* An ask must fit a phone screen. */
 export const LIMITS = { title: 200, why: 2000, project: 60, label: 40, labels: 10, note: 4000, url: 500, linkLabel: 100,
-  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 500, evidence: 1000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20 };
+  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 500, evidence: 1000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120 };
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/;
@@ -251,6 +253,19 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (isWorker && t.state === 'claimed') out.push({ ...ev('heartbeat', { expires: now + S.leaseMs }), seq: t.seq + 1 });
       return accept(out);
     }
+    case 'attach': {
+      // a file put on a ticket: the bytes live beside the log; the event records what they were
+      if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
+      if (actor.role === 'service') return refuse('role', 'the board does not attach files');
+      if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human attaches a file');
+      const f = req.file;
+      if (!f || typeof f !== 'object' || Array.isArray(f) || !text(f.name, LIMITS.fileName, true) || !text(f.type, 80, true) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type)
+        || !Number.isInteger(f.size) || f.size < 1 || f.size > LIMITS.file || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
+        return refuse('bad_request', 'a file has a name, a type, a size up to 8 MB and a sha256');
+      }
+      if ((t.files || []).length >= LIMITS.files) return refuse('bad_request', `${t.id} already holds ${LIMITS.files} files`);
+      return accept([ev('attach', { file: { sha256: f.sha256, name: f.name, type: f.type.toLowerCase(), size: f.size, by: actor.name, at: now } })]);
+    }
     case 'set': {
       if (!steers) return refuse('role', 'only the lead, the foreman or the human changes a ticket\'s fields');
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
@@ -448,14 +463,14 @@ function decideGrant(S, actor, req, now, stamp) {
 /* apply(store, event): fold one event into the store. It reads only the event and the store's tickets, grants
  * and projects, never a setting, so live state and replayed state are the same. */
 export function apply(S, e) {
-  if (!e || e.v !== RULES) throw new Error(`this log was written under other rules (${e && e.v === undefined ? 'unversioned' : 'rules ' + (e && e.v)}); this muster reads rules ${RULES}`);
+  if (!e || !(e.v >= OLDEST_RULES && e.v <= RULES)) throw new Error(`this log was written under other rules (${e && e.v === undefined ? 'unversioned' : 'rules ' + (e && e.v)}); this muster reads rules ${OLDEST_RULES} to ${RULES}`);
   if (e.kind === 'grant_create') { S.grants.set(e.grant.id, { ...e.grant, ended: false, at: e.at }); return; }
   if (e.kind === 'grant_end') { const g = S.grants.get(e.grantId); if (g) g.ended = true; return; }
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
       checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
-      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null });
+      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [] });
     const n = Number(e.ticket.slice(1));
     if (n >= S.nextTicket) S.nextTicket = n + 1;
     return;
@@ -472,6 +487,7 @@ export function apply(S, e) {
       break;
     case 'heartbeat': t.lease = { ...t.lease, expires: e.expires }; break;
     case 'note': break;
+    case 'attach': t.files = [...(t.files || []), e.file].slice(-LIMITS.files); break;
     case 'link': t.links = [...t.links, { url: e.url, label: e.label, by: e.by, at: e.at }].slice(-30); break;
     case 'set':
       Object.assign(t, e.fields);

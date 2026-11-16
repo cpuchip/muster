@@ -233,3 +233,42 @@ test('http: the board can listen on more than one named address, and only on tho
   } finally { await s.close(); }
   await assert.rejects(makeServer({ bind: [] }, { log: () => {} }).listen(0), /names no address/);
 });
+
+test('http: the New page, a file handed in from the browser, and how a file is served back', async () => {
+  const { s, tok, call, signIn, logs } = await boot();
+  try {
+    const { cookie } = await signIn();
+    assert.equal((await call('/new')).status, 401);
+    const page = await (await call('/new', { cookie })).text();
+    assert.match(page, /<form class="card" data-intake>/); assert.match(page, /<input id="i-files" type="file" name="files" multiple/);
+    assert.match(page, /<option value="ann"><option value="lead">/); assert.match(page, /<a href="\/new" class="on" aria-current="page">New<\/a>/);
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    const html = Buffer.from('<script>alert(1)</script>');
+    const big = Buffer.alloc(400 * 1024, 7); // larger than an ordinary request may be
+    const body = { text: 'Three files <b>for ann</b>', to: 'ann', files: [{ name: 'one.png', type: 'image/png', data: png.toString('base64') },
+      { name: 'evil".html', type: 'text/html', data: html.toString('base64') }, { name: 'big.bin', data: big.toString('base64') }] };
+    assert.equal((await call('/api/intake', { method: 'POST', cookie, body })).status, 403); // no Origin: not from the board's own page
+    assert.equal((await call('/api/intake', { method: 'POST', token: tok.ann, body })).status, 403); // a seat does not use intake
+    const r = await call('/api/intake', { method: 'POST', cookie, origin: PUBLIC, body });
+    assert.equal(r.status, 200);
+    const t = (await r.json()).ticket;
+    assert.deepEqual([t.worker, t.files.length, t.project], ['ann', 3, 'Intake']);
+    assert.equal((await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'x', project: 'alpha', why: 'y'.repeat(300000) } })).status, 413); // the large body is for files only
+    const tp = await (await call('/t/' + t.id, { cookie })).text();
+    assert.match(tp, new RegExp(`<img src="/api/tickets/${t.id}/files/${t.files[0].sha256}" alt="one\\.png"`));
+    assert.match(tp, /evil&quot;\.html<\/a>/); assert.match(tp, /Three files &lt;b&gt;for ann&lt;\/b&gt;/);
+    assert.match((await call('/', { cookie })).headers.get('content-security-policy'), /img-src 'self'/);
+    // a picture is served as a picture; anything else as a download that cannot run, whatever it claims to be
+    const img = await call(`/api/tickets/${t.id}/files/${t.files[0].sha256}`, { cookie });
+    assert.equal(img.headers.get('content-type'), 'image/png'); assert.ok(Buffer.from(await img.arrayBuffer()).equals(png));
+    const bad = await call(`/api/tickets/${t.id}/files/${t.files[1].sha256}`, { cookie });
+    assert.equal(bad.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(bad.headers.get('content-disposition'), 'attachment; filename="evil_.html"');
+    assert.match(bad.headers.get('content-security-policy'), /sandbox/); assert.equal(bad.headers.get('x-content-type-options'), 'nosniff');
+    // the seat it was for fetches the same bytes with its token; a seat with no token gets nothing
+    const mine = await call(`/api/tickets/${t.id}/files/${t.files[2].sha256}`, { token: tok.ann });
+    assert.ok(Buffer.from(await mine.arrayBuffer()).equals(big));
+    assert.equal((await call(`/api/tickets/${t.id}/files/${t.files[2].sha256}`)).status, 401);
+    assert.deepEqual(logs.filter((m) => /request failed/.test(m)), []);
+  } finally { await s.close(); }
+});

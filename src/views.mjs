@@ -128,10 +128,16 @@ new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button');btn.disabled=true;
 try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}}));
+const nf=document.querySelector('form[data-intake]');if(nf)nf.addEventListener('submit',async(ev)=>{ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
+try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
+const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
+files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
+const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to'),files:files});location.href='/t/'+j.ticket.id}
+catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 `;
 
 function layout(title, active, body, who) {
-  const nav = [['/', 'Short list'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${CSS}</style></head><body>
@@ -323,6 +329,27 @@ ${section('Closed lately', rows(v.closed, now))}
   return layout(v.name, '/crew', body, who);
 }
 
+/* intake: he hands something in. Text, pictures or files; for a seat or a box, or for nobody named. */
+export function intake(names, who) {
+  const all = [...names.seats, ...Object.keys(names.boxes)].sort();
+  const body = `<div class="stack"><h1>Hand something in</h1><p class="muted small">Write it, or add pictures or files, or both. Name a seat or a box to send it straight there. Leave that empty and it comes to the foreman, who sorts it.</p></div>
+<form class="card" data-intake><label for="i-text">What is it?</label><textarea id="i-text" name="text" rows="5" maxlength="20000" placeholder="An idea, a bug, a thing to look at..."></textarea>
+<label for="i-files">Pictures or files (up to ten, 8 MB each)</label><input id="i-files" type="file" name="files" multiple style="font:inherit;width:100%;min-height:44px">
+<label for="i-to">For (optional)</label><input id="i-to" type="text" name="to" list="i-names" maxlength="64" autocomplete="off" autocapitalize="none" placeholder="empty: the foreman">
+<datalist id="i-names">${all.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+<button type="submit" class="go">Send</button></form>
+<p class="small muted">It becomes a ticket you can follow. When it has been dealt with it comes back to your short list as something to see, with what was done.</p>`;
+  return layout('Hand something in', '/new', body, who);
+}
+
+const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
+const filesBlock = (t) => ((t.files || []).length ? `<section class="stack"><h2>Files</h2>${t.files.map((f) => {
+  const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
+  return /^image\/(png|jpeg|gif|webp)$/.test(f.type)
+    ? `<a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy" style="max-width:100%;border-radius:8px;border:1px solid var(--line)"></a><p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${f.by === (t.viewer || '') ? 'you' : esc(f.by)}</p>`
+    : `<p><a class="tap" href="${url}">${esc(f.name)}</a> <span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></p>`;
+}).join('')}</section>` : '');
+
 export function tickets(list, now, filter, who) {
   const open = list.filter((t) => !['checked_done', 'failed', 'canceled'].includes(t.state));
   const closed = list.filter((t) => ['checked_done', 'failed', 'canceled'].includes(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 50);
@@ -394,6 +421,7 @@ ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : '
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
+${filesBlock(t)}
 ${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
 <div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 ${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>

@@ -100,6 +100,13 @@ before this board existed and was used once.
 
 ## How the human uses it
 
+**Handing something in.** The New page takes text, pictures or files and an optional name: a seat, or a box the
+config maps to its seat (`"boxes": {"desk": "ann"}`). With no name it goes to the foreman, who sorts it. It becomes
+a ticket in the project its receiver leads (or in `Intake`), the receiver is woken with where to fetch each file,
+and when it has been dealt with it comes back to the short list as something to see. Seats attach files too
+(`POST /api/tickets/T1/attach`). File bytes live in the database beside the event log; a backup of the log carries
+each file's name, size and hash, not its bytes.
+
 One page, exceptions first, made for a phone: up to three asks at a time, his projects first (set `projects` in the
 config to rank them), each with the recommendation and the case against; when a seat last wrote and when he last
 decided; then what is stale, held, unable to start, marked done but unchecked, or failed; the calls and answers

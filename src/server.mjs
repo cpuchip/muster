@@ -10,6 +10,7 @@ import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 
 const MAX_BODY = 256 * 1024;
+const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
 
 function cookies(req) {
@@ -21,12 +22,12 @@ function cookies(req) {
   return out;
 }
 
-function readBody(req) {
+function readBody(req, MAX = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0; let chunks = [];
     // past the limit the rest is read and thrown away, so the caller gets a 413 and not a dropped socket;
     // far past it, the socket is dropped
-    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { chunks = null; if (size > 32 * MAX_BODY) req.destroy(); } else if (chunks) chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > MAX) { chunks = null; if (size > 32 * MAX) req.destroy(); } else if (chunks) chunks.push(c); });
     req.on('end', () => (chunks ? resolve(Buffer.concat(chunks).toString('utf8')) : reject(Object.assign(new Error('body too large'), { status: 413 }))));
     req.on('error', reject);
   });
@@ -43,7 +44,7 @@ export function makeServer(cfg = {}, deps = {}) {
     const isText = typeof body === 'string';
     res.writeHead(status, { 'Content-Type': isText ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
+      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
       ...headers });
     res.end(isText ? body : JSON.stringify(body));
   };
@@ -90,7 +91,9 @@ export function makeServer(cfg = {}, deps = {}) {
     if (changing) {
       if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return send(res, 415, { ok: false, code: 'json_only', message: 'send JSON' });
       if (via === 'cookie' && !sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'a signed-in browser may only act from the board\'s own pages' });
-      try { const raw = await readBody(req); body = raw ? JSON.parse(raw) : {}; } catch (err) {
+      // only the two routes that carry files take a large body
+      const big = path === '/api/intake' || /^\/api\/tickets\/[^/]+\/attach$/.test(path);
+      try { const raw = await readBody(req, big ? MAX_UPLOAD : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
         return send(res, err.status || 400, { ok: false, code: 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
       }
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
@@ -112,6 +115,14 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
       const r = app.api(actor, req.method, path + url.search, body);
+      if (r.bytes !== undefined) {
+        // a file is served as itself only if it is a plain image; anything else is a download, never a page
+        const img = /^image\/(png|jpeg|gif|webp)$/.test(r.type);
+        res.writeHead(200, { 'Content-Type': img ? r.type : 'application/octet-stream', 'Content-Length': r.bytes.length, 'Cache-Control': 'private, max-age=3600',
+          'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Content-Disposition': `${img ? 'inline' : 'attachment'}; filename="${String(r.name).replace(/[^A-Za-z0-9._ -]/g, '_')}"` });
+        return res.end(r.bytes);
+      }
       if (r.text !== undefined) { res.writeHead(r.status, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(r.text); }
       return send(res, r.status, r.body);
     }
@@ -121,6 +132,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (!actor || actor.role !== 'human') return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : ''));
     const x = app.exceptions();
     if (path === '/') return send(res, 200, views.home(x, actor));
+    if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
     if (path === '/crew') return send(res, 200, views.crew(x, actor));
     if (path === '/p') return send(res, 200, views.projects(x, actor));
     if (path.startsWith('/p/') || path.startsWith('/s/')) {

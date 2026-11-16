@@ -91,7 +91,7 @@ export function makeApp(cfg = {}, deps = {}) {
     stale: isStale(t, at), lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened });
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -210,6 +210,22 @@ export function makeApp(cfg = {}, deps = {}) {
       closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)) };
   }
 
+  /* a file as it arrives: {name, type, data} with the bytes in base64. Stored by hash; returns what the event needs. */
+  function putFile(f) {
+    const no = { ok: false, message: 'a file is sent as {name, type, data}, the data in base64, up to 8 MB' };
+    if (!f || typeof f !== 'object' || Array.isArray(f) || typeof f.data !== 'string' || typeof f.name !== 'string' || f.data.length > 12 * 1024 * 1024) return no;
+    const buf = Buffer.from(f.data, 'base64');
+    if (!buf.length || buf.length > 8 * 1024 * 1024) return no;
+    const type = typeof f.type === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type) ? f.type : 'application/octet-stream';
+    return { ok: true, file: { name: f.name.slice(0, 120) || 'file', type, size: buf.length, sha256: store.blobs.put(buf, now()) } };
+  }
+  /* who may be named on an intake: every seat and foreman with a token, and any box the config maps to its seat */
+  function intakeNames() {
+    const seats = store.tokens.list().filter((r) => !r.revoked && r.role !== 'reporter').map((r) => r.name);
+    const boxes = cfg.boxes && typeof cfg.boxes === 'object' && !Array.isArray(cfg.boxes) ? cfg.boxes : {};
+    return { seats: [...new Set(seats)].sort(), boxes };
+  }
+
   /* --- the API, as a function: (actor, method, path, body) -> {status, body} ----------------------- */
   function api(actor, method, path, body = {}) {
     const bad = (status, code, message) => ({ status, body: { ok: false, code, message } });
@@ -250,6 +266,17 @@ export function makeApp(cfg = {}, deps = {}) {
       const t = S.tickets.get(seg[2]);
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
       if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id) } };
+      if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
+        const f = (t.files || []).find((x) => x.sha256 === seg[4]);
+        const bytes = f ? store.blobs.get(f.sha256) : null;
+        if (!bytes) return bad(404, 'no_file', 'no such file on this ticket');
+        return { status: 200, bytes, type: f.type, name: f.name };
+      }
+      if (seg.length === 4 && seg[3] === 'attach' && method === 'POST') {
+        const p = putFile(body);
+        if (!p.ok) return bad(400, 'bad_request', p.message);
+        return result(act(actor, { kind: 'attach', ticket: t.id, file: p.file }));
+      }
       if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
         const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
         if (req.kind === 'request_approval' && body.expiresInMinutes !== undefined && body.expiresInMinutes !== null) {
@@ -260,6 +287,37 @@ export function makeApp(cfg = {}, deps = {}) {
         return result(act(actor, req));
       }
       return bad(404, 'not_found', 'no such ticket action');
+    }
+
+    if (seg[1] === 'intake') {
+      // the human hands something in: text, images or files, for a named seat or box, or for nobody named
+      if (actor.role !== 'human') return bad(403, 'role', 'intake is how the human hands something in; a seat opens a ticket');
+      const who = intakeNames();
+      if (method === 'GET') return { status: 200, body: { ok: true, ...who } };
+      if (method !== 'POST') return bad(404, 'not_found', 'no such path');
+      const said = typeof body.text === 'string' && body.text.isWellFormed() ? body.text.trim() : '';
+      const files = Array.isArray(body.files) ? body.files : [];
+      if (!said && !files.length) return bad(400, 'bad_request', 'say something or add a file');
+      if (files.length > 10) return bad(400, 'bad_request', 'at most ten files at a time');
+      let to = typeof body.to === 'string' ? body.to.trim() : '';
+      if (to && Object.hasOwn(who.boxes, to)) to = String(who.boxes[to]);
+      if (to && !who.seats.includes(to)) return bad(400, 'bad_request', `no seat or box named "${to.slice(0, 40)}". Known: ${[...who.seats, ...Object.keys(who.boxes)].sort().join(', ')}`);
+      if (!to) to = foremen()[0] || '';
+      if (!to) return bad(409, 'no_foreman', 'there is no foreman to take it; name a seat');
+      const put = files.map(putFile);
+      const badFile = put.find((x) => !x.ok);
+      if (badFile) return bad(400, 'bad_request', badFile.message);
+      if (said.length > 2000) put.push(putFile({ name: 'what-you-wrote.txt', type: 'text/plain', data: Buffer.from(said, 'utf8').toString('base64') }));
+      // it lands in the project its receiver leads, or in the intake project the foreman sorts
+      const led = [...S.projects.values()].find((p) => p.lead === to);
+      const project = led ? led.name : (typeof cfg.intakeProject === 'string' && cfg.intakeProject ? cfg.intakeProject : 'Intake');
+      if (!S.projects.has(project)) { const p = act(actor, { kind: 'project_set', name: project, lead: null }); if (!p.ok) return { status: status(p), body: p }; }
+      const first = said.split('\n')[0].trim();
+      const title = (first || 'From you: ' + put[0].file.name).slice(0, 200);
+      const r = act(actor, { kind: 'open', title, why: said.slice(0, 2000), project, worker: to, labels: ['intake'], check: { kind: 'human', mode: 'ack' } });
+      if (!r.ok) return { status: status(r), body: r };
+      for (const p of put) act(actor, { kind: 'attach', ticket: r.ticket.id, file: p.file });
+      return { status: 200, body: { ok: true, ticket: full(S.tickets.get(r.ticket.id)), to } };
     }
 
     if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().filter((t) => !own || mine(t)).map((t) => full(t)) } };
@@ -425,5 +483,5 @@ export function makeApp(cfg = {}, deps = {}) {
     } finally { ticking = false; }
   }
 
-  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, readyFor, full, brief, waiting, cfg };
+  return { store, S, act, api, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, waiting, cfg };
 }

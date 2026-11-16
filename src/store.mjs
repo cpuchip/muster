@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, seat TEX
 CREATE INDEX IF NOT EXISTS inbox_seat ON inbox(seat, acked, id);
 CREATE TABLE IF NOT EXISTS drills (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, pass INTEGER NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL);
 `;
 
 export const TOKEN_ROLES = ['seat', 'foreman', 'reporter'];
@@ -209,5 +210,16 @@ export function openStore(path = ':memory:', opts = {}) {
     for (const e of events) apply(S, e);
   }
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, close: () => db.close() };
+  /* the bytes of attached files, kept by their sha256. They sit in the database beside the log, not in it: a
+   * backup of the log carries each file's name, size and hash, and the bytes travel with the database file. */
+  const blobs = {
+    put(buf, now = Date.now()) {
+      const sha = createHash('sha256').update(buf).digest('hex');
+      db.prepare('INSERT OR IGNORE INTO blobs (sha256, bytes, at) VALUES (?, ?, ?)').run(sha, buf, now);
+      return sha;
+    },
+    get(sha) { const r = db.prepare('SELECT bytes FROM blobs WHERE sha256 = ?').get(String(sha)); return r ? Buffer.from(r.bytes) : null; },
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, close: () => db.close() };
 }

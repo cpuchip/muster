@@ -595,7 +595,8 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
   assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
   assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
-  assert.match(verifyBackup(text.replace('"rules":2', '"rules":1')).reason, /written under rules 1; this muster reads rules 2/);
+  assert.match(verifyBackup(text.replace('"rules":3', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 3/);
+  assert.match(verifyBackup(text.replace('"rules":3', '"rules":4')).reason, /written under rules 4; .*Update this copy/); // an older copy says so plainly
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -603,7 +604,7 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   assert.equal(verifyBackup(text.split('\n').slice(0, -2).join('\n')).ok, false); // cut off
   const lines = text.split('\n'); lines.splice(2, 1);
   assert.equal(verifyBackup(lines.join('\n')).ok, false); // an event missing
-  for (const junk of ['', 'null\n', '[]\n', '{"muster_backup":3,"rules":2}\n{"trailer":7}\n', 7]) assert.equal(verifyBackup(junk).ok, false); // never a throw
+  for (const junk of ['', 'null\n', '[]\n', '{"muster_backup":3,"rules":3}\n{"trailer":7}\n', 7]) assert.equal(verifyBackup(junk).ok, false); // never a throw
   const fresh = openStore(':memory:');
   const r = restoreBackup(text, fresh);
   assert.equal(r.ok, true, r.reason);
@@ -883,4 +884,56 @@ test('an acknowledgement waits on his page, after what needs deciding, and does 
   assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T1']); // and comes first
   ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
   assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true })).ticket.state, 'checked_done');
+});
+
+test('intake: he hands in text and files for a seat, a box or nobody named, and the receiver is told where to fetch them', async () => {
+  const { app, as, sent, clock } = rig({ boxes: { desk: 'cat' } });
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const b64 = (buf) => buf.toString('base64');
+  refused(app.api(as('ann'), 'POST', '/api/intake', { text: 'x' }), 403); // a seat opens a ticket instead
+  refused(app.api(H, 'POST', '/api/intake', {}), 400);
+  refused(app.api(H, 'POST', '/api/intake', { text: '   ' }), 400);
+  const unknown = app.api(H, 'POST', '/api/intake', { text: 'x', to: 'nobody' });
+  refused(unknown, 400); assert.match(unknown.body.message, /Known: ann, bob, cat, desk, lead/); // reporters are not offered
+  refused(app.api(H, 'POST', '/api/intake', { text: 'x', files: [{ name: 'a.bin', type: 'x/y', data: '' }] }), 400);
+  refused(app.api(H, 'POST', '/api/intake', { text: 'x', files: Array.from({ length: 11 }, () => ({ name: 'a', data: 'eA==' })) }), 400);
+  assert.equal(app.store.eventCount(), 5); // nothing landed from any of those (five projects only)
+  // nobody named: the foreman, in the intake project, which is made on first use
+  const one = ok(app.api(H, 'POST', '/api/intake', { text: 'The clock on the home screen is wrong\nIt shows UTC.', files: [{ name: 'shot one.png', type: 'image/png', data: b64(png) }] }));
+  assert.deepEqual([one.to, one.ticket.worker, one.ticket.project, one.ticket.title, one.ticket.labels, one.ticket.check], ['lead', 'lead', 'Intake', 'The clock on the home screen is wrong', ['intake'], { kind: 'human', mode: 'ack' }]);
+  assert.deepEqual(one.ticket.files.map((f) => [f.name, f.type, f.size, f.by]), [['shot one.png', 'image/png', 16, 'boss']]);
+  // a seat that leads a project gets it in that project; a box name reaches its seat
+  const two = ok(app.api(H, 'POST', '/api/intake', { text: 'look at this log', to: 'bob', files: [{ name: 'run.log', data: b64(Buffer.from('line one\n')) }] }));
+  assert.deepEqual([two.ticket.worker, two.ticket.project, two.ticket.files[0].type], ['bob', 'beta', 'application/octet-stream']);
+  const three = ok(app.api(H, 'POST', '/api/intake', { to: 'desk', files: [{ name: 'photo.jpg', type: 'image/jpeg', data: b64(png) }] }));
+  assert.deepEqual([three.ticket.worker, three.ticket.title], ['cat', 'From you: photo.jpg']);
+  // long text is kept whole as a file
+  const long = ok(app.api(H, 'POST', '/api/intake', { text: 'A long one\n' + 'x'.repeat(3000) }));
+  assert.deepEqual(long.ticket.files.map((f) => [f.name, f.size]), [['what-you-wrote.txt', 3011]]);
+  assert.equal(long.ticket.why.length, 2000);
+  // the bytes come back exactly, to those who may read the ticket
+  const sha = one.ticket.files[0].sha256;
+  const got = app.api(as('lead'), 'GET', `/api/tickets/${one.ticket.id}/files/${sha}`);
+  assert.equal(got.status, 200); assert.ok(got.bytes.equals(png)); assert.equal(got.type, 'image/png');
+  refused(app.api(as('lead'), 'GET', `/api/tickets/${one.ticket.id}/files/${'0'.repeat(64)}`), 404, 'no_file');
+  refused(app.api(as('lead'), 'GET', `/api/tickets/${two.ticket.id}/files/${sha}`), 404, 'no_file'); // a file belongs to its ticket
+  const own = app.store.tokens.verify(app.store.tokens.mint('sol', 'seat', 1, { scope: 'own' }));
+  refused(app.api(own, 'GET', `/api/tickets/${one.ticket.id}/files/${sha}`), 404, 'no_ticket'); // a walled seat cannot reach another ticket's file
+  // the receiver is woken once, with the ticket and where each file is
+  clock.t += 4 * MIN; await app.tick();
+  const toLead = sent.dm.filter((m) => m.to === 'lead').map((m) => m.text).join('\n');
+  assert.match(toLead, /"The clock on the home screen is wrong" is assigned to you by boss/);
+  assert.match(toLead, new RegExp(`boss attached "shot one\\.png" \\(image/png, 16 bytes\\)\\. Fetch it: GET /api/tickets/${one.ticket.id}/files/${sha}`));
+  // a seat attaches to its own ticket; not to one it has nothing to do with; and it comes back to him as something to see
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/claim`));
+  const att = ok(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'fixed.png', type: 'image/png', data: b64(png) }));
+  assert.equal(att.ticket.files.length, 2);
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'x.png', type: 'image/png', data: b64(png) }), 403);
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'x', data: '' }), 400);
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'big', data: 'A'.repeat(12 * 1024 * 1024 + 4) }), 400);
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/done`, { evidence: 'the clock reads local time now' }));
+  assert.ok(ok(app.api(H, 'GET', '/api/exceptions')).waiting.some((t) => t.id === one.ticket.id));
+  // the record of a file survives a backup of the log (its name, size and hash; the bytes travel with the database)
+  const v = verifyBackup(exportBackup(app.store).text);
+  assert.equal(v.ok, true, v.reason);
 });

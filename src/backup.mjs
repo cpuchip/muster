@@ -8,7 +8,7 @@
  * restore brings back only the three token roles (never a human session, never the board's own actor).
  */
 import { createHash } from 'node:crypto';
-import { replay, RULES } from './state.mjs';
+import { replay, RULES, OLDEST_RULES } from './state.mjs';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const MAX_BACKUP = 512 * 1024 * 1024;
@@ -61,7 +61,7 @@ export function verifyBackup(text) {
   let b;
   try { b = parseBackup(text); } catch (err) { return { ok: false, reason: 'not valid JSON lines: ' + err.message }; }
   if (!b.header || !b.trailer || typeof b.trailer !== 'object') return { ok: false, reason: 'missing header or trailer (a cut-off file?)' };
-  if (b.header.rules !== RULES) return { ok: false, reason: `this backup was written under rules ${b.header.rules === undefined ? '1' : b.header.rules}; this muster reads rules ${RULES}` };
+  if (!(b.header.rules >= OLDEST_RULES && b.header.rules <= RULES)) return { ok: false, reason: `this backup was written under rules ${b.header.rules === undefined ? '1' : b.header.rules}; this muster reads rules ${OLDEST_RULES} to ${RULES}. Update this copy of muster.` };
   if (b.events.length !== b.trailer.events) return { ok: false, reason: `trailer says ${b.trailer.events} events, file holds ${b.events.length}` };
   try {
     const lh = logHash(b.events);
