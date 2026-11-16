@@ -61,8 +61,11 @@ export function makeApp(cfg = {}, deps = {}) {
   const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
    * oldest first within a project */
+  const isTodo = (t) => t.state === 'needs_human' && !!t.approval && t.approval.action === true;
+  // what is his to do, not to decide: kept apart from the short list, oldest first
+  const todos = () => [...S.tickets.values()].filter(isTodo).sort((a, b) => rank(a) - rank(b) || a.updated - b.updated);
   const waiting = () => [...S.tickets.values()]
-    .filter((t) => t.state === 'needs_human' || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'))
+    .filter((t) => (t.state === 'needs_human' && !isTodo(t)) || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'))
     .sort((a, b) => fyi(a) - fyi(b) || rank(a) - rank(b) || a.updated - b.updated);
   // a page that is owed survives a restart
   const pageWanted = () => store.meta.get('page_wanted') === '1';
@@ -165,6 +168,7 @@ export function makeApp(cfg = {}, deps = {}) {
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
       waiting: w.slice(0, showAtOnce).map((t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length })),
       afterThese: w.slice(showAtOnce).map((t) => brief(t, at)),
+      todo: todos().map((t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length })),
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d }))).sort((a, b) => b.at - a.at),
       inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
@@ -334,7 +338,7 @@ export function makeApp(cfg = {}, deps = {}) {
       return { status: 200, body: { ok: true, ticket: full(S.tickets.get(r.ticket.id)), to } };
     }
 
-    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().filter((t) => !own || mine(t)).map((t) => full(t)) } };
+    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().concat(todos()).filter((t) => !own || mine(t)).map((t) => full(t)) } };
 
     if (seg[1] === 'grants') {
       const out = (r, okBody) => (r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r });

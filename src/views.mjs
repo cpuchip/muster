@@ -207,11 +207,12 @@ function askCard(t, now) {
   const a = t.approval;
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
-  const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
+  const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
   const why = a.why && a.why.length > 300 ? `<p>${esc(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${esc(a.why.slice(300))}</p></details>` : a.why ? `<p>${esc(a.why)}</p>` : '';
   return `<article class="card yours" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
+${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${esc(a.against)}</div>` : ''}
 <div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea></div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
@@ -264,8 +265,9 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
   const trouble = x.stale.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
-${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
+${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.map((t) => askCard(t, now)).join('')}</section>` : ''}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the foreman, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}

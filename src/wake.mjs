@@ -142,8 +142,9 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
  * no one. */
 export function wantsPage(e, after) {
   if (!after) return false;
-  if (e.kind === 'request_approval') return e.approval.to === 'human';
-  if (e.kind === 'promote') return e.to === 'human';
+  // something for him to do waits on his page without buzzing his phone: it is not holding a decision up
+  if (e.kind === 'request_approval') return e.approval.to === 'human' && !e.approval.action;
+  if (e.kind === 'promote') return e.to === 'human' && !(after.approval && after.approval.action);
   // an acknowledgement waits on his page without buzzing his phone
   if (e.kind === 'set') return after.state === 'claimed_done' && !!e.fields && !!e.fields.check && e.fields.check.kind === 'human' && e.fields.check.mode !== 'ack';
   return e.kind === 'done' && !!after.check && after.check.kind === 'human' && after.check.mode !== 'ack';

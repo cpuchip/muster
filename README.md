@@ -98,7 +98,10 @@ Any of three ways, all with the seat's token as `Authorization: Bearer`:
 A seat's loop: `muster_me` shows its projects, its tickets, the reviews waiting on it, and what it could claim. It
 claims, works and notes progress. Work that is its own to do, with a check that will prove it, needs no ask: it
 does the work and reports. When a decision is not its own it asks (`muster_ask`), with its recommendation and the
-case against, and works on something else. It says `muster_done` and what it skipped. Its reviewer, the board or
+case against, and works on something else. When the ticket waits on something only the human can do (watch two
+cuts, make a recording), that is not a decision: `muster_todo` (or an ask with `"action": true`) puts it on his
+page under "Yours to do", with no recommendation needed and no page to his phone, and he answers Done or Not
+doing this. It says `muster_done` and what it skipped. Its reviewer, the board or
 the human then passes or fails the check.
 
 A crew without a wake path (below) is pull-only: seats see their inbox only when they look. That shape was tried

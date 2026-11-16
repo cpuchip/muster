@@ -17,6 +17,8 @@ export const TOOLS = [
   tool('muster_link', 'Attach a link (a commit, a PR, a page) to a ticket.', { id: str, url: str, label: str }, ['id', 'url']),
   tool('muster_ask', 'Ask for a decision on your ticket. It goes to your project\'s lead first, then the foreman, then the human; each answers it or passes it up. It must fit a phone: what up to 200 characters, 2 to 4 short options. Give your recommendation and the strongest reason against it. The ticket waits, without going stale; silence is never a yes.',
     { id: str, what: str, why: str, options: { type: 'array', items: str }, recommend: str, against: str, grantKind: str, expiresInMinutes: { type: 'number' } }, ['id', 'what', 'options']),
+  tool('muster_todo', 'Your ticket waits on something only the human can DO (watch two cuts, make a recording, run a test by hand): not a decision. Say what, in one phone-sized line, and why. It climbs like an ask, never pages him, sits on his page as "yours to do", and your ticket waits without going stale. He answers Done or Not doing this, with a note.',
+    { id: str, what: str, why: str }, ['id', 'what']),
   tool('muster_block', 'Mark your ticket blocked, with the reason.', { id: str, reason: str }, ['id', 'reason']),
   tool('muster_unblock', 'Lift a hold. A worker lifts only its own block; a hold from a lead, the foreman or the human is lifted by them or someone above them; after an expired ask, ask again.', { id: str }, ['id']),
   tool('muster_done', 'Say your ticket is done, and say what you skipped. It is finished only when its check passes; you cannot report that yourself.', { id: str, evidence: str, skipped: str }, ['id']),
@@ -51,6 +53,7 @@ function call(app, actor, name, a) {
     case 'muster_note': return P('note', { text: a.text });
     case 'muster_hold': return P('heartbeat', { hours: a.hours });
     case 'muster_link': return P('link', { url: a.url, label: a.label });
+    case 'muster_todo': return P('ask', { action: true, what: a.what, why: a.why });
     case 'muster_ask': return P('ask', { what: a.what, why: a.why, options: a.options, recommend: a.recommend, against: a.against, grantKind: a.grantKind, expiresInMinutes: a.expiresInMinutes });
     case 'muster_block': return P('block', { reason: a.reason });
     case 'muster_unblock': return P('unblock');

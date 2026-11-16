@@ -1069,3 +1069,57 @@ test('a long wait: the worker holds its claim for hours, within the limit, and l
   ok(app.api(as('bob'), 'POST', `/api/tickets/${u.id}/heartbeat`, { hours: 1 }));
   assert.equal(app.S.tickets.get(u.id).lease.expires, clock.t + 60 * MIN);
 });
+
+test('yours to do, not to decide: it climbs like an ask, needs no recommendation, never pages, sits apart, and only he answers it', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(H, 'POST', '/api/grants', { kind: 'spend', scope: 'small buys', expiresInDays: 3 }));
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the film cut', project: 'beta', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  // malformed ones are refused: a grant kind, three answers, a non-boolean
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts on the TV', grantKind: 'spend' }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts', options: ['a', 'b', 'c'] }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: 'yes', what: 'Watch both cuts', options: ['a', 'b'] }), 400, 'bad_request');
+  // an ordinary ask still needs its options
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { what: 'Watch both cuts' }), 400, 'bad_request');
+  // asked with nothing but what and why: it goes to the project's lead first, like any ask
+  const a = ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts on the TV and say which reads better', why: 'Only your eyes can judge it.' })).ticket;
+  assert.equal(a.state, 'needs_lead'); assert.equal(a.approval.action, true); assert.deepEqual(a.approval.options, ['Done', 'Not doing this']);
+  // the lead passes it up with no recommendation and no case against, and so does the foreman
+  ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id }));
+  const up = ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id })).ticket;
+  assert.equal(up.state, 'needs_human');
+  await app.tick(); await app.deliver();
+  assert.equal(sent.ntfy.length, 0); // it reached him and his phone stayed quiet
+  // it is on his page in its own place, not in the short list, and does not count as waiting
+  const x = app.exceptions();
+  assert.deepEqual(x.todo.map((y) => y.id), [t.id]); assert.equal(x.waitingTotal, 0); assert.equal(x.waiting.length, 0);
+  assert.equal(app.exceptions().stale.length, 0);
+  clock.t += 3 * DAY; // days later it is neither stale nor expired nor paged
+  await app.tick(); await app.deliver();
+  assert.equal(app.S.tickets.get(t.id).state, 'needs_human'); assert.equal(app.exceptions().stale.length, 0); assert.equal(sent.ntfy.length, 0);
+  // nobody else says it was done: not the foreman under a grant, not a seat
+  const g = [...app.S.grants.values()][0];
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/decide`, { approval: a.approval.id, choice: 'Done', grant: g.id }), 403, 'role');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/decide`, { approval: a.approval.id, choice: 'Done' }), 403, 'role');
+  // he does it and says so; the worker is told in his words and holds the ticket again
+  const n = sent.dm.length;
+  const d = ok(app.api(H, 'POST', `/api/tickets/${t.id}/decide`, { approval: a.approval.id, choice: 'Done', note: 'B reads better on the big screen' })).ticket;
+  assert.equal(d.state, 'claimed'); assert.equal(d.decisions.at(-1).byHuman, true);
+  await app.deliver();
+  assert.ok(sent.dm.slice(n).some((m) => m.to === 'ann' && /Done/.test(m.text) && /B reads better/.test(m.text)));
+  assert.equal(app.exceptions().todo.length, 0);
+  // asked by the foreman it goes straight to him, still without a page, and an ordinary ask beside it still pages
+  const u = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a recording', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${u.id}/claim`, {}));
+  assert.equal(ok(app.api(as('lead'), 'POST', `/api/tickets/${u.id}/ask`, { action: true, what: 'Record the two lines again' })).ticket.state, 'needs_human');
+  await app.tick(); await app.deliver();
+  assert.equal(sent.ntfy.length, 0);
+  const v = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a real decision', check: { kind: 'human' } })).ticket;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${v.id}/claim`, {}));
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${v.id}/ask`, { what: 'Ship it?', options: ['Yes', 'No'] }), 400, 'bad_request'); // no recommendation
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${v.id}/ask`, ASK));
+  await app.tick(); await app.deliver();
+  assert.equal(sent.ntfy.length, 1);
+  const y = app.exceptions();
+  assert.deepEqual(y.todo.map((z) => z.id), [u.id]); assert.deepEqual(y.waiting.map((z) => z.id), [v.id]);
+});

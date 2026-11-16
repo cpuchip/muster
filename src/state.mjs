@@ -43,6 +43,7 @@ const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewe
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
 
+export const ACTION_OPTIONS = ['Done', 'Not doing this'];
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
@@ -314,7 +315,11 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (isWorker && !leaseOk()) return fenced();
       if (!text(req.what, LIMITS.what, true)) return refuse('bad_request', `what is asked must fit a phone: 1 to ${LIMITS.what} characters`);
       if (!optText(req.why, LIMITS.askWhy) || !optText(req.against, LIMITS.against)) return refuse('bad_request', `why and against are at most ${LIMITS.askWhy} characters each`);
-      const o = req.options;
+      // "yours to do, not to decide": something only the human can do. Two plain answers unless the asker names them.
+      const action = req.action === true;
+      if (req.action !== undefined && req.action !== null && typeof req.action !== 'boolean') return refuse('bad_request', 'action is true or left out');
+      const o = action && (req.options === undefined || req.options === null) ? [...ACTION_OPTIONS] : req.options;
+      if (action && (o.length !== 2 || (req.grantKind ?? null) !== null)) return refuse('bad_request', 'something for the human to do has two answers (done, or not doing it) and is never decided under a grant');
       if (!Array.isArray(o) || o.length < 2 || o.length > LIMITS.options || !o.every((x) => text(x, LIMITS.option, true)) || new Set(o).size !== o.length) {
         return refuse('bad_request', `an ask has 2 to ${LIMITS.options} different short options`);
       }
@@ -328,11 +333,11 @@ export function decide(S, actor, req, now, ctx = {}) {
       const to = actor.role === 'human' || actor.role === 'foreman' ? 'human'
         : (lead && lead !== actor.name) ? 'lead' : ctx.hasForeman ? 'foreman' : 'human';
       const against = req.against || '';
-      if (to === 'human' && (recommend === null || !against.trim())) {
+      if (to === 'human' && !action && (recommend === null || !against.trim())) {
         return refuse('bad_request', 'an ask that goes to the human carries a recommendation and the strongest reason against it');
       }
       return accept([ev('request_approval', { approval: { id: 'A' + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
-        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now } })]);
+        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}) } })]);
     }
     case 'promote': {
       // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long.
@@ -349,7 +354,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const against = req.against ?? a.against;
       if (recommend !== null && !a.options.includes(recommend)) return refuse('bad_request', 'the recommendation must be one of the options');
       if (!optText(against, LIMITS.against)) return refuse('bad_request', `against is at most ${LIMITS.against} characters`);
-      if (to === 'human' && (recommend === null || !text(against, LIMITS.against, true))) {
+      if (to === 'human' && !a.action && (recommend === null || !text(against, LIMITS.against, true))) {
         return refuse('bad_request', 'an ask goes to the human with a recommendation and the strongest reason against it');
       }
       return accept([ev('promote', { approval: a.id, to, recommend, against: against || '', auto: false })]);
@@ -370,6 +375,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const ends = req.ends === true;
       const base = { approval: t.approval.id, choice: req.choice, note: req.note || '', ends, lease: ends ? null : nextLease(t.worker) };
       if (actor.role === 'human') return accept([ev('decide_approval', { ...base, under: null })]);
+      if (t.approval.action) return refuse('role', 'only the human says whether he did it');
       if (actor.role === 'foreman') {
         const g = typeof req.grant === 'string' ? S.grants.get(req.grant) : null;
         if (!liveGrant(g, now)) return refuse('no_grant', 'the foreman decides only under a live grant the human created');
