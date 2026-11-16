@@ -1,0 +1,144 @@
+/* server.mjs: HTTP on top of app.mjs.
+ *
+ * Who is calling: a seat sends its token as `Authorization: Bearer`; the human carries a session cookie he got
+ * from a one-time sign-in link. A cookie request that changes anything must be same-origin JSON, so no other
+ * site can act with his session. Pages are for the human; seats use /api and /mcp.
+ */
+import { createServer } from 'node:http';
+import { makeApp } from './app.mjs';
+import * as views from './views.mjs';
+import { handle as mcpHandle } from './mcp.mjs';
+
+const MAX_BODY = 256 * 1024;
+const COOKIE = 'muster_session';
+
+function cookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; let chunks = [];
+    // past the limit the rest is read and thrown away, so the caller gets a 413 and not a dropped socket;
+    // far past it, the socket is dropped
+    req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { chunks = null; if (size > 32 * MAX_BODY) req.destroy(); } else if (chunks) chunks.push(c); });
+    req.on('end', () => (chunks ? resolve(Buffer.concat(chunks).toString('utf8')) : reject(Object.assign(new Error('body too large'), { status: 413 }))));
+    req.on('error', reject);
+  });
+}
+
+export function makeServer(cfg = {}, deps = {}) {
+  const app = deps.app || makeApp(cfg, deps);
+  const now = deps.now || (() => Date.now());
+  const secure = String(cfg.publicUrl || '').startsWith('https:');
+
+  const send = (res, status, body, headers = {}) => {
+    const isText = typeof body === 'string';
+    res.writeHead(status, { 'Content-Type': isText ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
+      ...headers });
+    res.end(isText ? body : JSON.stringify(body));
+  };
+
+  function whoIs(req) {
+    const auth = String(req.headers.authorization || '');
+    if (auth.startsWith('Bearer ')) return { actor: app.store.tokens.verify(auth.slice(7).trim()), via: 'token' };
+    const s = cookies(req)[COOKIE];
+    if (s) return { actor: app.store.human.verify(s, now()), via: 'cookie' };
+    return { actor: null, via: null };
+  }
+
+  const sameOrigin = (req) => {
+    const origin = req.headers.origin;
+    if (!origin) return false;
+    try { return new URL(origin).host === req.headers.host; } catch { return false; }
+  };
+
+  async function onRequest(req, res) {
+    const url = new URL(req.url, 'http://x');
+    const path = url.pathname;
+    if (path === '/healthz') return send(res, 200, { ok: true, tickets: app.S.tickets.size, events: app.store.eventCount() });
+
+    if (path === '/signin' && req.method === 'GET') {
+      const got = app.store.human.redeem(url.searchParams.get('code'), now());
+      if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
+      const maxAge = Math.floor((got.expires - now()) / 1000);
+      return send(res, 303, '', { Location: '/', 'Set-Cookie': `${COOKIE}=${got.session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}` });
+    }
+
+    const { actor, via } = whoIs(req);
+    const changing = req.method !== 'GET' && req.method !== 'HEAD';
+    let body = {};
+    if (changing) {
+      if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return send(res, 415, { ok: false, code: 'json_only', message: 'send JSON' });
+      if (via === 'cookie' && !sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'a signed-in browser may only act from the board\'s own pages' });
+      try { const raw = await readBody(req); body = raw ? JSON.parse(raw) : {}; } catch (err) {
+        return send(res, err.status || 400, { ok: false, code: 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
+      }
+      if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
+    }
+
+    if (path === '/mcp') {
+      if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON-RPC here' }, { Allow: 'POST' });
+      if (!actor || via !== 'token') return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'send a seat token as a Bearer token' } });
+      const many = Array.isArray(body);
+      const answers = (many ? body : [body]).map((m) => mcpHandle(app, actor, m)).filter(Boolean);
+      if (!answers.length) { res.writeHead(202); return res.end(); }
+      return send(res, 200, many ? answers : answers[0]);
+    }
+
+    if (path.startsWith('/api/')) {
+      if (path === '/api/signout' && req.method === 'POST') {
+        if (actor && actor.role === 'human') app.store.human.signOutAll(actor.name);
+        return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+      }
+      const r = app.api(actor, req.method, path + url.search, body);
+      return send(res, r.status, r.body);
+    }
+
+    // pages: the human's
+    if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
+    if (!actor || actor.role !== 'human') return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : ''));
+    const x = app.exceptions();
+    if (path === '/') return send(res, 200, views.home(x, actor));
+    if (path === '/crew') return send(res, 200, views.crew(x, actor));
+    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor));
+    if (path === '/tickets') {
+      const project = url.searchParams.get('project');
+      let list = [...app.S.tickets.values()].map((t) => app.brief(t));
+      if (project !== null) list = list.filter((t) => (t.project || '') === project);
+      return send(res, 200, views.tickets(list, now(), project === null ? '' : (project || 'no project'), actor));
+    }
+    if (path.startsWith('/t/')) {
+      const t = app.S.tickets.get(decodeURIComponent(path.slice(3)));
+      if (!t) return send(res, 404, views.signedOut('No such ticket.'));
+      return send(res, 200, views.ticket(app.full(t), app.store.eventsOf(t.id), now(), actor));
+    }
+    return send(res, 404, views.signedOut('No such page.'));
+  }
+
+  const server = createServer((req, res) => {
+    onRequest(req, res).catch((err) => {
+      (deps.log || console.error)('request failed: ' + (err && err.stack || err));
+      if (!res.headersSent) send(res, 500, { ok: false, code: 'server', message: 'the board hit an error' });
+    });
+  });
+  let timer = null;
+  return {
+    app, server,
+    listen(port = cfg.port ?? 8150, host = cfg.bind || '127.0.0.1') {
+      return new Promise((resolve) => server.listen(port, host, () => {
+        timer = setInterval(() => app.tick().catch((e) => (deps.log || console.error)('tick failed: ' + e.message)), (cfg.tickSeconds || 20) * 1000);
+        timer.unref();
+        resolve(server.address());
+      }));
+    },
+    close() { if (timer) clearInterval(timer); return new Promise((r) => server.close(() => { app.store.close(); r(); })); },
+  };
+}

@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+/* muster: the operator's command.
+ *
+ *   muster serve                         run the board
+ *   muster token mint <name> [--role seat|foreman|reporter]   print a new token, once
+ *   muster token revoke <name> | muster token list
+ *   muster signin <name> [--page]        a one-time sign-in link for the human; --page sends it to his phone
+ *                                        through ntfy and prints nothing
+ *   muster backup [dir]                  write a backup now
+ *   muster verify <file>                 check a backup file is whole (no database needed)
+ *   muster restore <file> --db <new.db>  rebuild a database from a backup
+ *
+ * Configuration: a JSON file named by MUSTER_CONFIG (or ./muster.config.json), overridden by MUSTER_DB,
+ * MUSTER_BIND, MUSTER_PORT and MUSTER_PUBLIC_URL. See README.md.
+ */
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeServer } from '../src/server.mjs';
+import { openStore } from '../src/store.mjs';
+import { exportBackup, verifyBackup, restoreBackup } from '../src/backup.mjs';
+import { makeNtfy } from '../src/notify.mjs';
+
+function config() {
+  const file = process.env.MUSTER_CONFIG || (existsSync('muster.config.json') ? 'muster.config.json' : null);
+  const cfg = file ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  if (process.env.MUSTER_DB) cfg.db = process.env.MUSTER_DB;
+  if (process.env.MUSTER_BIND) cfg.bind = process.env.MUSTER_BIND;
+  if (process.env.MUSTER_PORT) cfg.port = Number(process.env.MUSTER_PORT);
+  if (process.env.MUSTER_PUBLIC_URL) cfg.publicUrl = process.env.MUSTER_PUBLIC_URL;
+  cfg.db = cfg.db || 'muster.db';
+  return cfg;
+}
+
+const args = process.argv.slice(2);
+const flag = (name) => { const i = args.indexOf('--' + name); return i >= 0 ? (args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : true) : null; };
+const die = (msg) => { console.error('muster: ' + msg); process.exit(2); };
+
+async function main() {
+  const [cmd, sub] = args;
+  if (cmd === 'serve') {
+    const cfg = config();
+    const s = makeServer(cfg, { log: (m) => console.error(new Date().toISOString() + ' ' + m) });
+    const a = await s.listen();
+    console.error(`muster listening on ${a.address}:${a.port} (db ${cfg.db})`);
+    const stop = () => s.close().then(() => process.exit(0));
+    process.on('SIGINT', stop); process.on('SIGTERM', stop);
+    return;
+  }
+  if (cmd === 'verify') {
+    if (!sub) die('verify <file>');
+    const v = verifyBackup(readFileSync(sub, 'utf8'));
+    const { parsed, ...out } = v;
+    console.log(JSON.stringify(out));
+    process.exit(v.ok ? 0 : 1);
+  }
+  if (cmd === 'restore') {
+    const db = flag('db');
+    if (!sub || !db || db === true) die('restore <file> --db <new.db>');
+    if (existsSync(db)) die(`${db} exists; restore writes a new database`);
+    const store = openStore(db);
+    const r = restoreBackup(readFileSync(sub, 'utf8'), store);
+    store.close();
+    console.log(JSON.stringify(r));
+    process.exit(r.ok ? 0 : 1);
+  }
+  const cfg = config();
+  const store = openStore(cfg.db, { leaseMs: (cfg.leaseMinutes || 60) * 60 * 1000 });
+  try {
+    if (cmd === 'token' && sub === 'mint') {
+      const name = args[2]; if (!name) die('token mint <name> [--role seat|foreman|reporter]');
+      const role = flag('role') || 'seat';
+      console.log(store.tokens.mint(name, role === true ? 'seat' : role));
+      console.error(`minted a ${role === true ? 'seat' : role} token for ${name}; it is shown once`);
+    } else if (cmd === 'token' && sub === 'revoke') {
+      console.log(JSON.stringify({ revoked: store.tokens.revoke(args[2] || die('token revoke <name>')) }));
+    } else if (cmd === 'token' && sub === 'list') {
+      for (const t of store.tokens.list()) console.log(`${t.name}\t${t.role}\t${t.revoked ? 'revoked' : 'active'}`);
+    } else if (cmd === 'signin') {
+      const name = sub || die('signin <name> [--page]');
+      const code = store.human.signinCode(name);
+      const link = `${(cfg.publicUrl || `http://${cfg.bind || '127.0.0.1'}:${cfg.port || 8150}`).replace(/\/+$/, '')}/signin?code=${code}`;
+      if (flag('page')) {
+        const page = makeNtfy(cfg.ntfy);
+        if (!page) die('no ntfy in the configuration to page with');
+        await page({ title: 'Your muster sign-in link', message: 'Open within 15 minutes. It works once.', priority: 4, tags: 'key', click: link });
+        console.error(`a sign-in link for ${name} was sent to the phone; nothing is printed`);
+      } else {
+        console.log(link);
+      }
+    } else if (cmd === 'backup') {
+      const dir = sub || cfg.backupDir || die('backup <dir>');
+      mkdirSync(dir, { recursive: true });
+      const { text, trailer } = exportBackup(store);
+      const file = join(dir, `muster-${new Date().toISOString().slice(0, 10)}.jsonl`);
+      writeFileSync(file, text);
+      console.log(JSON.stringify({ file, ...trailer }));
+    } else {
+      die('commands: serve | token mint|revoke|list | signin | backup | verify | restore');
+    }
+  } finally {
+    store.close();
+  }
+}
+
+main().catch((e) => die(e.message));

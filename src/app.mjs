@@ -138,7 +138,11 @@ export function makeApp(cfg = {}, deps = {}) {
       const t = S.tickets.get(seg[2]);
       if (!t) return bad(404, 'no_ticket', `no ticket ${seg[2]}`);
       if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id) } };
-      if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) return result(act(actor, { ...body, kind: VERBS[seg[3]], ticket: t.id }));
+      if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
+        const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
+        if (req.kind === 'request_approval' && Number(body.expiresInMinutes) > 0) req.expiresAt = now() + Number(body.expiresInMinutes) * 60 * 1000;
+        return result(act(actor, req));
+      }
       return bad(404, 'not_found', 'no such ticket action');
     }
 
