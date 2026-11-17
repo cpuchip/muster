@@ -85,7 +85,7 @@ export function makeApp(cfg = {}, deps = {}) {
       const tk = req && typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
       const p = S.projects.get(tk ? tk.project : req && req.project);
       if (!(actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && p && p.lead === actor.name))) {
-        return { ok: false, code: 'role', message: 'only the human, the foreman or the project lead writes quietly; leave quiet out' };
+        return { ok: false, code: 'role', message: 'only the human, the router or the project lead writes quietly; leave quiet out' };
       }
     }
     const r = store.submit(actor, req, t, quietNow ? { ...ctx(), quiet: true } : ctx());
@@ -200,7 +200,7 @@ export function makeApp(cfg = {}, deps = {}) {
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d }))).sort((a, b) => b.at - a.at),
       inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
-        holder: t.state === 'needs_lead' ? leadOf(S, t.project) : 'the foreman', climbsAt: t.approval.stageAt + (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs) })),
+        holder: t.state === 'needs_lead' ? leadOf(S, t.project) : 'the router', climbsAt: t.approval.stageAt + (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs) })),
       waitingBehind: Math.max(0, w.length - showAtOnce),
       waitingTotal: w.length,
       withForeman: all.filter((t) => t.state === 'needs_foreman').length,
@@ -272,7 +272,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const r = decide(S, actor, { kind: 'attach', ticket: t.id, seq: t.seq, file: { name: 'x', type: 'application/octet-stream', size, sha256: '0'.repeat(64) } }, now(), ctx());
     if (!r.ok) return no(r.code === 'too_large' ? 413 : r.code === 'role' ? 403 : r.code === 'bad_request' ? 400 : 409, r.code, r.message);
     const used = store.blobs.usage().bytes;
-    if (used + size > maxFilesBytes) return no(507, 'disk_full', `attached files may take ${(maxFilesBytes / 1073741824).toFixed(1)} GB on this board and ${(used / 1073741824).toFixed(1)} GB is used; this file does not fit. Tell the foreman.`);
+    if (used + size > maxFilesBytes) return no(507, 'disk_full', `attached files may take ${(maxFilesBytes / 1073741824).toFixed(1)} GB on this board and ${(used / 1073741824).toFixed(1)} GB is used; this file does not fit. Tell the router.`);
     return { ok: true };
   }
   function attachUpload(actor, id, { name, type, size, sha256: sha }, quiet = false) {
@@ -396,7 +396,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (wanted && !S.projects.has(wanted)) return bad(400, 'bad_request', `no project named "${wanted.slice(0, 40)}". Known: ${who.projects.join(', ')}`);
       if (!to && wanted) to = S.projects.get(wanted).lead || '';
       if (!to) to = foremen()[0] || '';
-      if (!to) return bad(409, 'no_foreman', 'there is no foreman to take it; name a seat');
+      if (!to) return bad(409, 'no_foreman', 'there is no router to take it; name a seat');
       const put = files.map(putFile);
       const badFile = put.find((x) => !x.ok);
       if (badFile) return bad(400, 'bad_request', badFile.message);
@@ -440,7 +440,7 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats.filter((s) => !own || s.name === actor.name) } };
 
     if ((seg[1] === 'exceptions' || seg[1] === 'stats') && method === 'GET') {
-      if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the foreman\'s');
+      if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the router\'s');
       if (seg[1] === 'stats') return { status: 200, body: { ok: true, ...stats(now() - num(Number(q.get('days')), 7) * DAY) } };
       return { status: 200, body: { ok: true, ...exceptions() } };
     }

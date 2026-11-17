@@ -107,7 +107,7 @@ function cleanFields(S, raw, selfId, repos) {
     if (k === 'title') { if (!text(v, LIMITS.title, true)) return { error: `title is 1 to ${LIMITS.title} characters` }; out.title = v; }
     if (k === 'why') { if (!text(v, LIMITS.why)) return { error: `why is at most ${LIMITS.why} characters` }; out.why = v; }
     if (k === 'project') {
-      if (typeof v !== 'string' || !S.projects.has(v)) return { error: `a ticket belongs to a project that exists: ${[...S.projects.keys()].join(', ') || 'none yet; the foreman or the human creates one'}` };
+      if (typeof v !== 'string' || !S.projects.has(v)) return { error: `a ticket belongs to a project that exists: ${[...S.projects.keys()].join(', ') || 'none yet; the router or the human creates one'}` };
       out.project = v;
     }
     if (k === 'labels') {
@@ -175,7 +175,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   const newLease = (holder, n) => ({ holder, n, expires: now + S.leaseMs });
 
   if (req.kind === 'project_set') {
-    if (!steersAll) return refuse('role', 'the foreman or the human creates a project and names its lead');
+    if (!steersAll) return refuse('role', 'the router or the human creates a project and names its lead');
     if (typeof req.name !== 'string' || !PROJECT.test(req.name) || !req.name.isWellFormed()) return refuse('bad_request', 'a project name is 1 to 60 letters, digits, spaces, dots, - and _');
     const lead = req.lead ?? null;
     if (lead !== null && !validName(lead)) return refuse('bad_request', 'a lead is a seat name, or null');
@@ -194,8 +194,8 @@ export function decide(S, actor, req, now, ctx = {}) {
     const steers = steersAll || leadOf(S, f.project) === actor.name;
     if (!steers) {
       // a seat may open a ticket in its own sphere: for itself, with a check the board verifies, or none yet
-      if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the foreman assigns others');
-      if (f.reviewer !== null) return refuse('role', 'the lead, the foreman or the human names a reviewer');
+      if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the router assigns others');
+      if (f.reviewer !== null) return refuse('role', 'the lead, the router or the human names a reviewer');
       if (f.check && f.check.kind !== 'commit' && f.check.kind !== 'ci') return refuse('role', 'a seat may set only a commit or ci check on its own ticket');
       f.worker = actor.name; f.owner = actor.name;
     }
@@ -226,7 +226,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   switch (req.kind) {
     case 'claim': {
       if (actor.role !== 'seat' && actor.role !== 'foreman') return refuse('role', 'seats claim work');
-      if (t.state !== 'queued') return refuse('not_claimable', `${t.id} is ${t.state}${t.worker ? ' with ' + t.worker : ''}; a stale ticket is reassigned by its lead or the foreman, not taken`);
+      if (t.state !== 'queued') return refuse('not_claimable', `${t.id} is ${t.state}${t.worker ? ' with ' + t.worker : ''}; a stale ticket is reassigned by its lead or the router, not taken`);
       if (t.worker && t.worker !== actor.name) return refuse('assigned', `${t.id} is assigned to ${t.worker}`);
       const waiting = openBlockers(S, t);
       if (waiting.length) return refuse('blocked_by', `${t.id} waits on ${waiting.join(', ')}`);
@@ -251,7 +251,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
       // the council project is where the leads settle the board's own business: any project's lead writes there
       const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
-      if (!steers && !isWorker && t.reviewer !== actor.name && !council) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human writes on a ticket');
+      if (!steers && !isWorker && t.reviewer !== actor.name && !council) return refuse('role', 'only the worker, the reviewer, the lead, the router or the human writes on a ticket');
       if (isWorker && t.state === 'claimed' && !leaseOk()) return fenced();
       let extra;
       if (req.kind === 'note') {
@@ -270,7 +270,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a file put on a ticket: the bytes live beside the log; the event records what they were
       if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not attach files');
-      if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the foreman or the human attaches a file');
+      if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the router or the human attaches a file');
       const f = req.file;
       if (!f || typeof f !== 'object' || Array.isArray(f) || !text(f.name, LIMITS.fileName, true) || !text(f.type, 80, true) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type)
         || !Number.isInteger(f.size) || f.size < 1 || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
@@ -282,12 +282,12 @@ export function decide(S, actor, req, now, ctx = {}) {
       return accept([ev('attach', { file: { sha256: f.sha256, name: f.name, type: f.type.toLowerCase(), size: f.size, by: actor.name, at: now } })]);
     }
     case 'set': {
-      if (!steers) return refuse('role', 'only the lead, the foreman or the human changes a ticket\'s fields');
+      if (!steers) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
-      if (('project' in f || 'owner' in f) && !steersAll) return refuse('role', 'the foreman or the human moves a ticket between projects or owners');
+      if (('project' in f || 'owner' in f) && !steersAll) return refuse('role', 'the router or the human moves a ticket between projects or owners');
       if ('worker' in f && t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}; use reassign to move work that has started`);
       if (('check' in f || 'reviewer' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check and its reviewer`);
       if ('check' in f && t.check && t.check.kind === 'human' && actor.role !== 'human') return refuse('role', 'only the human takes a ticket out of his own hands');
@@ -300,7 +300,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'reassign': {
       // no seat takes a sibling's ticket by itself; its lead, the foreman or the human moves it
-      if (!steers) return refuse('role', 'only the lead, the foreman or the human reassigns a ticket');
+      if (!steers) return refuse('role', 'only the lead, the router or the human reassigns a ticket');
       if (!['queued', 'claimed', 'blocked'].includes(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}`);
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held(); // a hold is not escaped by moving the ticket
       if (!validName(req.to)) return refuse('bad_request', 'reassign to a seat name');
@@ -313,7 +313,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const reask = t.state === 'blocked' && !!t.hold && t.hold.kind === 'expired' && isWorker;
       if (t.state !== 'claimed' && !reask) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed`);
       if (actor.role === 'service') return refuse('role', 'the board does not ask');
-      if (!(isWorker || steers)) return refuse('role', 'the worker, the lead, the foreman or the human asks');
+      if (!(isWorker || steers)) return refuse('role', 'the worker, the lead, the router or the human asks');
       if (isWorker && !leaseOk()) return fenced();
       if (!text(req.what, LIMITS.what, true)) return refuse('bad_request', `what is asked must fit a phone: 1 to ${LIMITS.what} characters`);
       if (!optText(req.why, LIMITS.askWhy) || !optText(req.against, LIMITS.against)) return refuse('bad_request', `why and against are at most ${LIMITS.askWhy} characters each`);
@@ -350,7 +350,7 @@ export function decide(S, actor, req, now, ctx = {}) {
         if (now - a.stageAt < (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs)) return refuse('not_due', 'the triager still has time');
         return accept([ev('promote', { approval: a.id, to, recommend: a.recommend, against: a.against, auto: true })]);
       }
-      if (!(steersAll || (isLead && t.state === 'needs_lead'))) return refuse('role', t.state === 'needs_lead' ? 'the lead, the foreman or the human promotes this ask' : 'the foreman or the human promotes this ask');
+      if (!(steersAll || (isLead && t.state === 'needs_lead'))) return refuse('role', t.state === 'needs_lead' ? 'the lead, the router or the human promotes this ask' : 'the router or the human promotes this ask');
       if (req.approval !== a.id) return refuse('no_approval', `the open ask on ${t.id} is ${a.id}; read it again`);
       const recommend = req.recommend ?? a.recommend;
       const against = req.against ?? a.against;
@@ -364,7 +364,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'answer': {
       // "this one is yours to do": execution with a check behind it is act and report, not an ask
       if ((t.state !== 'needs_lead' && t.state !== 'needs_foreman') || !t.approval) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
-      if (!((isLead && t.state === 'needs_lead') || actor.role === 'foreman')) return refuse('role', 'the lead or the foreman answers an ask; the human decides it');
+      if (!((isLead && t.state === 'needs_lead') || actor.role === 'foreman')) return refuse('role', 'the lead or the router answers an ask; the human decides it');
       if (req.approval !== t.approval.id) return refuse('no_approval', `the open ask on ${t.id} is ${t.approval.id}; read it again`);
       if (t.approval.by === actor.name) return refuse('own_ask', 'the asker never answers its own ask');
       if (!text(req.note, LIMITS.decisionNote, true)) return refuse('bad_request', 'an answer says why, in words');
@@ -380,12 +380,12 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.approval.action) return refuse('role', 'only the human says whether he did it');
       if (actor.role === 'foreman') {
         const g = typeof req.grant === 'string' ? S.grants.get(req.grant) : null;
-        if (!liveGrant(g, now)) return refuse('no_grant', 'the foreman decides only under a live grant the human created');
+        if (!liveGrant(g, now)) return refuse('no_grant', 'the router decides only under a live grant the human created');
         if (!t.approval.grantKind || t.approval.grantKind !== g.kind) return refuse('outside_grant', `grant ${g.id} covers ${g.kind}; this ask is ${t.approval.grantKind || 'unclassed'}`);
         if (t.approval.by === actor.name) return refuse('own_ask', 'the asker never decides its own ask');
         return accept([ev('decide_approval', { ...base, under: g.id })]);
       }
-      return refuse('role', 'only the human decides an ask, or the foreman under a grant');
+      return refuse('role', 'only the human decides an ask, or the router under a grant');
     }
     case 'approval_expire': {
       if (actor.role !== 'service') return refuse('role', 'only the board expires an ask');
@@ -395,7 +395,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'block':
     case 'unblock': {
-      if (rank < 0) return refuse('role', 'the worker, the lead, the foreman or the human blocks or unblocks');
+      if (rank < 0) return refuse('role', 'the worker, the lead, the router or the human blocks or unblocks');
       if (req.kind === 'block') {
         if (t.state !== 'claimed') return refuse('wrong_state', `${t.id} is ${t.state}`);
         if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'a block needs a reason');
@@ -412,7 +412,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.state !== 'claimed' || !isWorker) return refuse('not_holder', 'only the worker of a claimed ticket marks it done');
       if (!leaseOk()) return fenced();
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
-      if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the foreman names one first`);
+      if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
       return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' })]);
     }
@@ -454,7 +454,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'fail':
     case 'cancel': {
-      if (!steers) return refuse('role', 'only the lead, the foreman or the human fails or cancels a ticket');
+      if (!steers) return refuse('role', 'only the lead, the router or the human fails or cancels a ticket');
       if (!OPEN.has(t.state)) return refuse('closed', `${t.id} is ${t.state}`);
       if (t.state === 'needs_human' && actor.role !== 'human') return refuse('role', `${t.id} waits on the human; only he closes it while it does`);
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held();

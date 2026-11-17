@@ -108,7 +108,9 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.match(home.headers.get('content-security-policy'), /default-src 'none'/);
     for (const p of ['/tickets', '/tickets?project=alpha', '/crew', '/grants', '/t/T1']) assert.equal((await call(p, { cookie })).status, 200, p);
     const setup = await (await call('/grants', { cookie })).text();
-    assert.match(setup, /<form data-post="\/api\/projects"/); assert.match(setup, /<b>alpha<\/b>/); assert.match(setup, /no lead: asks go to the foreman/);
+    assert.match(setup, /<form data-post="\/api\/projects"/); assert.match(setup, /<b>alpha<\/b>/); assert.match(setup, /no lead: asks go to the router/);
+    // the routing role is called the router wherever a page speaks; the records underneath keep the old word
+    for (const p of ['/', '/new', '/crew', '/p', '/p/alpha', '/s/ann', '/s/lead', '/tickets', '/grants', '/t/T1']) assert.doesNotMatch(await (await call(p, { cookie })).text(), /the foreman/i, p);
     assert.match(html, /Last write by a seat: just now\. Your last decision here: just now\./); // the board says when it was last used
     assert.match(await (await call('/t/T1', { cookie })).text(), /first &lt;script&gt;/);
     assert.equal((await call('/t/T99', { cookie })).status, 404);

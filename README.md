@@ -40,7 +40,8 @@ States: `queued`, `claimed`, `needs_lead`, `needs_foreman`, `needs_human`, `bloc
 Roles: **seat** (works tickets; may open one for itself with a `commit` or `ci` check; steers a project it leads),
 **foreman** (makes projects and names their leads; steers every project; triages asks; decides only under a
 grant), **human** (decides anything; signs in on a browser, never holds a token), **reporter** (fetches backups and
-records restore drills, nothing else). One name holds one role.
+records restore drills, nothing else). One name holds one role. The pages and the board's replies call the foreman
+role **the router**; the token role, the state `needs_foreman` and the records keep the word `foreman`.
 
 An ask must fit a phone: what is asked in 200 characters, why and the case against in 600 each, two to four short
 options.
