@@ -7,6 +7,8 @@
  *
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
+import { createHash } from 'node:crypto';
+
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
 /* text people wrote, shown as they laid it out: line breaks and blank lines stay, a line that starts "- " or
@@ -164,18 +166,22 @@ const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.lengt
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
 const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
-function grow(a){const most=Math.round(innerHeight*0.7);if(a.dataset.sized){if(a.scrollHeight>a.clientHeight+2)a.style.height=Math.min(a.scrollHeight+2,most)+'px';return}
+function grow(a){if(a.dataset.sized)return;const most=Math.round(innerHeight*0.7);
 a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,most)+'px'}
 function dress(){document.querySelectorAll('textarea:not([data-g])').forEach((a)=>{a.dataset.g='1';const w=document.createElement('div');w.className='ta';a.parentNode.insertBefore(w,a);w.appendChild(a);
 const g=document.createElement('span');g.className='grip';g.setAttribute('aria-hidden','true');w.appendChild(g)})}
 dress();let drag=null;
 document.addEventListener('pointerdown',(ev)=>{const g=ev.target.closest&&ev.target.closest('.grip');if(!g)return;const a=g.parentNode.querySelector('textarea');
 drag={a:a,y:ev.clientY,h:a.getBoundingClientRect().height};try{g.setPointerCapture(ev.pointerId)}catch(e){}ev.preventDefault()});
-document.addEventListener('pointermove',(ev)=>{if(!drag)return;drag.a.style.height=Math.max(48,Math.round(drag.h+ev.clientY-drag.y))+'px';drag.a.dataset.sized='1'});
-document.addEventListener('pointerup',()=>{drag=null});document.addEventListener('pointercancel',()=>{drag=null});
+document.addEventListener('pointermove',(ev)=>{if(!drag)return;if(ev.pointerType==='mouse'&&ev.buttons===0){drag=null;return}drag.a.style.height=Math.max(48,Math.round(drag.h+ev.clientY-drag.y))+'px';drag.a.dataset.sized='1'});
+document.addEventListener('pointerup',()=>{drag=null});document.addEventListener('pointercancel',()=>{drag=null});document.addEventListener('lostpointercapture',()=>{drag=null});
+document.addEventListener('touchmove',(ev)=>{if(drag&&ev.cancelable)ev.preventDefault()},{passive:false});
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 const main=document.querySelector('main');let stale=false,busy=false;
-function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
+function boxKey(a){const c=a.closest('[data-path],[data-post]');return (c?(c.dataset.path||c.dataset.post)+'|'+(c.dataset.approval||''):'')+'|'+(a.id||a.name||a.getAttribute('aria-label')||'')}
+function sizes(){const o={};main.querySelectorAll('textarea[data-sized]').forEach((a)=>{o[boxKey(a)]=a.style.height});return o}
+function resize(o){main.querySelectorAll('textarea').forEach((a)=>{const h=o[boxKey(a)];if(h){a.style.height=h;a.dataset.sized='1'}})}
+function idle(){if(drag)return false;const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
 if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
@@ -187,11 +193,21 @@ b=document.createElement('div');b.className='fresh';b.setAttribute('role','statu
 b.innerHTML='<span>Something changed on the board. It shows when you are done here.</span><button type="button" data-fresh>Show it now</button>';document.body.appendChild(b)}
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
-if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';dress();
+if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){location.reload();return}stale=true;bar(true)}
+else if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);const kept=sizes();main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';dress();resize(kept);
 [...main.querySelectorAll('details')].forEach((x,i)=>{if(open[i])x.open=true});stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
 `;
+
+/* a fingerprint of the style and script this build serves: an open page compares it with the one it was loaded with */
+const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
+
+/* A page opened before pages carried a build mark has a script that only swaps <main> and can never learn of a
+ * newer one. This element rides in with the swapped <main>; its image is refused by the page's own rules, and
+ * the error handler loads the page whole, once, if the body has no build mark. On a current page it does
+ * nothing. Added 2026-11-17 for pages open across that day's deploy; take it out a release later. */
+const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who) {
   const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
@@ -200,9 +216,9 @@ function layout(title, active, body, who) {
   const hush = who && !body.includes('id="hush"') && /<form|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>${esc(title)}</title><style>${CSS}</style></head><body>
+<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}">
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
-<main>${hush}${body}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
+<main>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
 
 /* every project, seat and ticket is a link to its own page */

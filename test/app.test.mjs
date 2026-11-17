@@ -1230,3 +1230,29 @@ test('intake: he may pick a project, and with no seat named it goes to that proj
   assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.ticket === q.ticket.id).length, 0);
   assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.ticket === two.ticket.id).length, 1);
 });
+
+test('sent back with no wake-up: when the hour runs out the worker is told once, and its lead is not', async () => {
+  const { app, as, sent, clock } = rig();
+  for (const title of ['quietly', 'aloud', 'seen', 'told later']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title, worker: 'ann', check: { kind: 'human' } }));
+  for (const id of ['T1', 'T2', 'T3', 'T4']) { ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/done`, { evidence: 'did it' })); }
+  await app.tick();
+  const told = (to, re) => sent.dm.filter((m) => m.to === to && re.test(m.text)).length;
+  const before = sent.dm.length;
+  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'not quite', quiet: true }));
+  ok(app.api(H, 'POST', '/api/tickets/T3/check-result', { pass: false, evidence: 'nor this', quiet: true }));
+  ok(app.api(H, 'POST', '/api/tickets/T4/check-result', { pass: false, evidence: 'nor that', quiet: true }));
+  await app.tick();
+  assert.equal(sent.dm.length, before); // no one is told when he says no wake-up
+  ok(app.api(H, 'POST', '/api/tickets/T2/check-result', { pass: false, evidence: 'not this either' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/note', { text: 'I see it' })); // ann found T3 on her own
+  ok(app.api(H, 'POST', '/api/tickets/T4/note', { text: 'and one more thing' })); // a later note, sent aloud, told her of T4
+  clock.t += 61 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick();
+  assert.equal(told('ann', /T1 \(alpha\) "quietly" came back to you from boss with no wake-up/), 1); // once, to the worker
+  assert.equal(told('lead', /T1 \(alpha\) "quietly"/), 0);
+  assert.equal(told('lead', /T2 \(alpha\) "aloud" is stale/), 1); // a ticket she was told about goes to the foreman, as before
+  assert.equal(told('ann', /"aloud" came back/), 0);
+  assert.equal(told('lead', /T3 \(alpha\) "seen" is stale/), 1); // and so does one she has written on since
+  assert.equal(told('ann', /"seen" came back/), 0);
+  assert.equal(told('lead', /T4 \(alpha\) "told later" is stale/), 1); // and one a later word woke her for
+  assert.equal(told('ann', /"told later" came back/), 0);
+});

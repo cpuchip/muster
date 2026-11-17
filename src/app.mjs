@@ -562,7 +562,14 @@ export function makeApp(cfg = {}, deps = {}) {
             staleTold.add(key);
             const lead = leadOf(S, t.project);
             const tell = lead && lead !== t.worker ? [lead] : foremen().filter((f) => f !== t.worker);
-            for (const f of tell) store.inbox.push(f, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" is stale: ${t.worker}'s lease ran out. Reassign it or wait for its worker.` }, at);
+            // a ticket handed back with no wake-up started a lease its worker never heard of: when that runs out the
+            // worker is the one to tell, not its lead. A worker that has written since has seen it, and so has one
+            // that a later event woke.
+            const evs = store.eventsOf(t.id);
+            const i = evs.findLastIndex((e) => e.lease && e.lease.n === t.lease.n && e.lease.holder === t.worker);
+            const unheard = i >= 0 && evs[i].quiet === true && evs[i].by !== t.worker && !evs.slice(i + 1).some((e) => e.by === t.worker || e.quiet !== true);
+            if (unheard) store.inbox.push(t.worker, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" came back to you from ${evs[i].by} with no wake-up, and its hour has run out. It is yours: read ${t.id}.` }, at);
+            else for (const f of tell) store.inbox.push(f, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" is stale: ${t.worker}'s lease ran out. Reassign it or wait for its worker.` }, at);
           }
         }
         if (t.state === 'claimed_done' && t.check && (t.check.kind === 'commit' || t.check.kind === 'ci')) {
