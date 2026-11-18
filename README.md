@@ -162,6 +162,11 @@ picked file as a raw upload (so the size limit is the board's, not 8 MB), leaves
 the seat that holds the work is told where to fetch it. Every text box grows as he writes, up to most of the
 screen; there is no corner to drag (tried for a day, T38; he took it off, T44).
 
+**Finding a ticket.** The Tickets page narrows the list by words in the title (or a ticket's number), a status in
+his words (open, waiting on you, being worked on, queued, asked or blocked, done and waiting on a check, closed),
+a project and a seat. It is a plain form (`/tickets?q=...&s=...&project=...&seat=...`), so it works without script
+and a narrowed list is a link he can keep; with script, a choice in a list shows at once.
+
 **Live pages.** A page the human has open is told when the board changes (server-sent events on `/events`) and
 shows the change in place. It never redraws under him: while he is typing, has ticked something, or has a video
 part played, it shows a bar saying something changed and waits until he is done or taps it.

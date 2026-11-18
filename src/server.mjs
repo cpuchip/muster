@@ -238,10 +238,11 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
     if (path === '/tickets') {
-      const project = url.searchParams.get('project');
-      let list = [...app.S.tickets.values()].map((t) => app.brief(t));
-      if (project !== null) list = list.filter((t) => (t.project || '') === project);
-      return send(res, 200, views.tickets(list, now(), project === null ? '' : (project || 'no project'), actor));
+      // what he asked to see: words, a status, a project, a seat. An empty value narrows nothing, so the form can always send all four.
+      const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
+      const pick = { q: get('q', 80), s: get('s', 20), project: get('project', 64), seat: get('seat', 64) };
+      const list = [...app.S.tickets.values()].map((t) => app.brief(t));
+      return send(res, 200, views.tickets(list, now(), pick, actor, [...app.S.projects.values()].map((p) => p.name)));
     }
     if (path.startsWith('/t/')) {
       let id = '';

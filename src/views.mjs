@@ -115,6 +115,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;color:var(--muted)}label.hush input{width:20px;height:20px;flex:none}
 .fresh{position:fixed;left:0;right:0;bottom:0;padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:5;font-size:14px}
 .fresh button{min-height:44px;flex:none}
+.filters .pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:4px 12px}.filters .pick>div{min-width:0}
 `;
 
 const JS = `
@@ -166,6 +167,7 @@ const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
+document.addEventListener('change',(ev)=>{const f=ev.target.tagName==='SELECT'&&ev.target.closest('form[data-auto]');if(f)f.submit()});
 const main=document.querySelector('main');let stale=false,busy=false;
 function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
 if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
@@ -199,7 +201,8 @@ function layout(title, active, body, who) {
   const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
-  const hush = who && !body.includes('id="hush"') && /<form|data-post=/.test(body)
+  // (a form that only asks to see something, method="get", is not an action and gets no box)
+  const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}">
@@ -438,12 +441,45 @@ export function intake(names, who) {
 const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
 const filesBlock = (t) => ((t.files || []).length ? `<section class="stack"><h2>Files</h2>${t.files.map((f) => media(t, f)).join('')}</section>` : '');
 
-export function tickets(list, now, filter, who) {
-  const open = list.filter((t) => !['checked_done', 'failed', 'canceled'].includes(t.state));
-  const closed = list.filter((t) => ['checked_done', 'failed', 'canceled'].includes(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 50);
-  const body = `<h1>${filter ? esc(filter) : 'All tickets'}</h1>${filter ? '<p><a class="tap" href="/tickets">All projects</a></p>' : ''}
-${section('Open', rows(open.sort((a, b) => b.updated - a.updated), now) || '<p class="muted">Nothing open.</p>')}
-${section('Closed (latest 50)', rows(closed, now))}`;
+/* the Tickets page's status list, in his words, and which tickets each one means */
+const ENDED = ['checked_done', 'failed', 'canceled'];
+const STATUS = [
+  ['open', 'Open', (t) => !ENDED.includes(t.state)],
+  ['you', 'Waiting on you', (t) => t.state === 'needs_human' || (t.state === 'claimed_done' && !!t.check && t.check.kind === 'human')],
+  ['work', 'Being worked on', (t) => t.state === 'claimed'],
+  ['queued', 'Queued', (t) => t.state === 'queued'],
+  ['stuck', 'Asked or blocked', (t) => ['needs_lead', 'needs_foreman', 'blocked'].includes(t.state)],
+  ['check', 'Done, waiting on a check', (t) => t.state === 'claimed_done'],
+  ['closed', 'Closed', (t) => ENDED.includes(t.state)],
+];
+
+/* Every ticket, narrowed by what he picked: words in the title (or a ticket's number), a status, a project, a seat.
+ * The form is a plain GET, so it works with no script and a narrowed list is a link he can keep. */
+export function tickets(all, now, pick, who, projects = []) {
+  const status = STATUS.find(([v]) => v === pick.s);
+  const q = pick.q.toLowerCase();
+  const num = /^t?\d+$/.test(q) ? 'T' + q.replace(/^t/, '') : '';
+  const list = all.filter((t) => (!q || String(t.title || '').toLowerCase().includes(q) || t.id === num)
+    && (!status || status[2](t)) && (!pick.project || (t.project || '') === pick.project) && (!pick.seat || t.worker === pick.seat));
+  const narrowed = !!(q || status || pick.project || pick.seat);
+  const opt = (v, label, cur) => `<option value="${esc(v)}"${v && v === cur ? ' selected' : ''}>${esc(label)}</option>`;
+  const names = (xs) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const form = `<form method="get" action="/tickets" class="card filters" data-auto>
+<label for="f-q">Words in the title, or a ticket number</label><input id="f-q" type="text" name="q" value="${esc(pick.q)}" maxlength="80" autocomplete="off" enterkeyhint="search">
+<div class="pick"><div><label for="f-s">Status</label><select id="f-s" name="s">${opt('', 'Any status', '')}${STATUS.map(([v, l]) => opt(v, l, pick.s)).join('')}</select></div>
+<div><label for="f-p">Project</label><select id="f-p" name="project">${opt('', 'Any project', '')}${names([...projects, ...all.map((t) => t.project)]).map((p) => opt(p, p, pick.project)).join('')}</select></div>
+<div><label for="f-w">Seat</label><select id="f-w" name="seat">${opt('', 'Any seat', '')}${names(all.map((t) => t.worker)).map((w) => opt(w, w, pick.seat)).join('')}</select></div></div>
+<button type="submit" class="go">Show</button></form>`;
+  const count = narrowed
+    ? `<p class="small muted count">${list.length} of ${all.length} tickets. <a class="tap" href="/tickets">Clear filters</a></p>${list.length ? '' : '<p class="muted">Nothing matches.</p>'}`
+    : `<p class="small muted count">${all.length} ticket${all.length === 1 ? '' : 's'}</p>`;
+  const newest = (a, b) => b.updated - a.updated;
+  const open = list.filter((t) => !ENDED.includes(t.state)).sort(newest);
+  const ended = list.filter((t) => ENDED.includes(t.state)).sort(newest);
+  const most = narrowed ? 200 : 50;
+  const body = `<h1>Tickets</h1>${form}<div class="stack">${count}</div>
+${section('Open', rows(open, now) || (narrowed ? '' : '<p class="muted">Nothing open.</p>'))}
+${section(ended.length > most ? `Closed (latest ${most} of ${ended.length})` : 'Closed', rows(ended.slice(0, most), now))}`;
   return layout('Tickets', '/tickets', body, who);
 }
 

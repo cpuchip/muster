@@ -526,3 +526,61 @@ test('http: every card has a No wake-up box and a way to add a file; a file adde
     assert.deepEqual(s.app.S.tickets.get(t.id).files.map((f) => [f.name, f.by]), [['quiet.png', 'boss'], ['aloud.png', 'boss']]);
   } finally { await s.close(); }
 });
+
+test('http: the Tickets page narrows by words, status, project and seat, with or without script', async () => {
+  const { s, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'POST', '/api/projects', { name: 'beta' }).status, 200);
+    const open = async (title, project, worker, check) => (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title, project, worker, ...(check ? { check } : {}) } })).json()).ticket.id;
+    const pump = await open('fix the pump', 'alpha', 'ann', { kind: 'human' }); // done by ann: waits on him
+    const gate = await open('paint the gate', 'alpha', 'ann'); // queued
+    const manual = await open('Pump manual <draft>', 'beta', 'lead'); // being worked on by lead
+    const fence = await open('old fence', 'beta', 'ann'); // canceled
+    assert.equal((await call(`/api/tickets/${pump}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${pump}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'it runs' } })).status, 200);
+    assert.equal((await call(`/api/tickets/${manual}/claim`, { method: 'POST', token: tok.lead, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${fence}/cancel`, { method: 'POST', token: tok.lead, body: { reason: 'the fence is gone' } })).status, 200);
+    const page = async (q) => (await call('/tickets' + q, { cookie })).text();
+    const ids = (html) => [...html.matchAll(/<li><span class="t"><a href="\/t\/(T\d+)">/g)].map((m) => m[1]).sort();
+    const all = await page('');
+    assert.deepEqual(ids(all), [pump, gate, manual, fence].sort());
+    assert.match(all, /<h1>Tickets<\/h1>/);
+    assert.match(all, /<p class="small muted count">4 tickets<\/p>/);
+    // the form works without script: a plain GET with a button, and it is not a thing that wakes a seat
+    assert.match(all, /<form method="get" action="\/tickets" class="card filters" data-auto>/);
+    assert.match(all, /<button type="submit" class="go">Show<\/button>/);
+    assert.doesNotMatch(all, /id="hush"/);
+    assert.match(all, /<select id="f-p" name="project"><option value="">Any project<\/option><option value="alpha">alpha<\/option><option value="beta">beta<\/option><\/select>/);
+    assert.match(all, /<select id="f-w" name="seat"><option value="">Any seat<\/option><option value="ann">ann<\/option><option value="lead">lead<\/option><\/select>/);
+    // words: in the title, any case; or a ticket's number
+    assert.deepEqual(ids(await page('?q=PUMP')), [pump, manual].sort());
+    assert.deepEqual(ids(await page('?q=' + gate.toLowerCase())), [gate]);
+    assert.deepEqual(ids(await page('?q=no+such+words')), []);
+    assert.match(await page('?q=no+such+words'), /<p class="small muted count">0 of 4 tickets\. <a class="tap" href="\/tickets">Clear filters<\/a><\/p><p class="muted">Nothing matches\.<\/p>/);
+    // status
+    assert.deepEqual(ids(await page('?s=you')), [pump]);
+    assert.deepEqual(ids(await page('?s=queued')), [gate]);
+    assert.deepEqual(ids(await page('?s=work')), [manual]);
+    assert.deepEqual(ids(await page('?s=check')), [pump]);
+    assert.deepEqual(ids(await page('?s=closed')), [fence]);
+    assert.deepEqual(ids(await page('?s=open')), [pump, gate, manual].sort());
+    assert.deepEqual(ids(await page('?s=stuck')), []);
+    assert.deepEqual(ids(await page('?s=not-a-status')), [pump, gate, manual, fence].sort()); // an unknown value narrows nothing
+    // project and seat, and all of them together
+    assert.deepEqual(ids(await page('?project=beta')), [manual, fence].sort());
+    assert.deepEqual(ids(await page('?project=alpha')), [pump, gate].sort());
+    assert.deepEqual(ids(await page('?project=')), [pump, gate, manual, fence].sort()); // the form sends an empty project for "any"
+    assert.deepEqual(ids(await page('?seat=lead')), [manual]);
+    assert.deepEqual(ids(await page('?q=pump&s=open&project=alpha&seat=ann')), [pump]);
+    // the page remembers what he chose, and what he typed comes back escaped
+    const kept = await page('?q=' + encodeURIComponent('<pump> "x"') + '&s=open&project=alpha&seat=ann');
+    assert.match(kept, /<input id="f-q" type="text" name="q" value="&lt;pump&gt; &quot;x&quot;" maxlength="80"/);
+    assert.match(kept, /<option value="open" selected>Open<\/option>/);
+    assert.match(kept, /<option value="alpha" selected>alpha<\/option>/);
+    assert.match(kept, /<option value="ann" selected>ann<\/option>/);
+    assert.doesNotMatch(kept, /<pump>/);
+    // a choice in a list sends the form by itself when script runs
+    assert.match(all, /form\[data-auto\]/);
+  } finally { await s.close(); }
+});
