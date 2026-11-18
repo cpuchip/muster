@@ -20,5 +20,6 @@
   "wakeGapMinutes": 3,
   "wakeSettleSeconds": 45,
   "seatBoxes": { "ann": "desk" },
-  "pageGapMinutes": 5
+  "pageGapMinutes": 5,
+  "quietHours": { "from": "23:00", "to": "07:00", "tz": "America/Chicago" }
 }

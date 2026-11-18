@@ -29,9 +29,39 @@ const VERBS = {
 /* a setting that is not a positive number falls back to its default, so a typo cannot make a lease that never ends */
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);
 
+/* quietHours: { from: "23:00", to: "07:00", tz: "America/Chicago" } -> (at) => is this moment inside the window.
+ * The window is read on the wall clock of its zone, so it keeps its hours through daylight time, and it may cross
+ * midnight. No setting means no quiet hours. A setting that cannot be read throws: a typo must stop the board at
+ * start, not turn the nights loud. */
+export function quietWindow(q) {
+  if (q === undefined || q === null) return null;
+  const bad = (why) => new Error('quietHours: ' + why + '; it reads { "from": "23:00", "to": "07:00", "tz": "America/Chicago" }');
+  if (typeof q !== 'object' || Array.isArray(q)) throw bad('not an object');
+  const mins = (s, name) => {
+    const m = typeof s === 'string' ? /^([01]\d|2[0-3]):([0-5]\d)$/.exec(s) : null;
+    if (!m) throw bad(name + ' is not a time like 23:00');
+    return Number(m[1]) * 60 + Number(m[2]);
+  };
+  const from = mins(q.from, 'from'); const to = mins(q.to, 'to');
+  if (from === to) throw bad('from and to are the same time');
+  if (typeof q.tz !== 'string' || !q.tz) throw bad('tz is missing');
+  let clock;
+  try { clock = new Intl.DateTimeFormat('en-GB', { timeZone: q.tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); } catch { throw bad('tz "' + q.tz + '" is not a time zone this machine knows'); }
+  const inside = (at) => {
+    const p = clock.formatToParts(new Date(at));
+    const m = Number(p.find((x) => x.type === 'hour').value) * 60 + Number(p.find((x) => x.type === 'minute').value);
+    return from < to ? m >= from && m < to : m >= from || m < to;
+  };
+  inside.text = `from ${q.from} to ${q.to} ${q.tz}`;
+  return inside;
+}
+
 export function makeApp(cfg = {}, deps = {}) {
   const now = deps.now || (() => Date.now());
   const log = deps.log || (() => {});
+  const quietHours = quietWindow(cfg.quietHours);
+  const pagesQuiet = (at = now()) => !!quietHours && quietHours(at);
+  if (quietHours) log('pages keep quiet ' + quietHours.text + ': nothing goes to the phone inside it, and what is owed goes out when it ends');
   const store = openStore(cfg.db || ':memory:', { filesDir: cfg.filesDir, leaseMs: num(cfg.leaseMinutes, 60) * MIN, triageMs: num(cfg.triageHours, 4) * HOUR, leadTriageMs: num(cfg.leadTriageHours, 1) * HOUR });
   const S = store.S;
   const ntfy = makeNtfy(cfg.ntfy, deps);
@@ -504,6 +534,9 @@ export function makeApp(cfg = {}, deps = {}) {
       }
     }
     if (!ntfy) return;
+    // inside his quiet hours nothing is sent. Nothing is dropped either: the page that is owed stays owed (it is in
+    // the record) and problems stay queued, so both go out on the first tick after the window ends
+    if (pagesQuiet(at)) return;
     // problems and decisions are separate notices with separate gaps, so neither can crowd the other out
     if (urgent.length && (lastUrgent === undefined || at - lastUrgent >= pageGap)) {
       const lines = urgent; urgent = []; lastUrgent = at;
@@ -639,5 +672,5 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, refHref, cfg };
+  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

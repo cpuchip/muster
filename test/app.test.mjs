@@ -1484,3 +1484,85 @@ test('idle: a mark written before the time of the tell was kept still counts its
   assert.equal(idleLines(sent, 'bob', /T1 \(beta\) "old mark" is assigned to cat, who was told, and nothing has happened on it for 2 days/), 1);
   assert.equal(idleLines(sent, 'cat', IDLE), 0);
 });
+
+const NIGHT = { quietHours: { from: '23:00', to: '07:00', tz: 'America/Chicago' } };
+
+test('quiet hours: nothing reaches his phone inside the window, the card still lands, and what is owed goes out as one page when it ends', async () => {
+  const { app, clock, sent, as, logs } = rig(NIGHT);
+  assert.ok(logs.some((m) => /pages keep quiet from 23:00 to 07:00 America\/Chicago/.test(m))); // the board says so when it starts
+  clock.t = Date.UTC(2030, 0, 2, 4, 59, 0); // 22:59 in Chicago: one minute before the window
+  for (const title of ['a', 'b', 'c']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title, project: 'alpha', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1); // before the window he is paged as always
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  clock.t = Date.UTC(2030, 0, 2, 5, 0, 0); // 23:00: the window opens
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', ASK));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1); // his phone stays quiet
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).waitingTotal, 1); // and the card is on his page at once
+  clock.t = Date.UTC(2030, 0, 2, 9, 0, 0); // 03:00
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/ask', ASK));
+  await app.tick();
+  clock.t = Date.UTC(2030, 0, 2, 12, 59, 0); // 06:59: the last minute of the window
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1);
+  clock.t = Date.UTC(2030, 0, 2, 13, 0, 0); // 07:00: the window is over
+  await app.tick();
+  assert.equal(sent.ntfy.length, 2); // two asks through the night, one page
+  assert.equal(sent.ntfy[1].headers.Title, '2 decisions are waiting for you');
+  clock.t += 10 * MIN;
+  await app.tick();
+  assert.equal(sent.ntfy.length, 2); // and not again
+});
+
+test('quiet hours: a page owed from the night survives a restart, and a board problem waits for morning too', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-qh-'));
+  const db = join(dir, 'm.db');
+  const blocker = join(dir, 'not-a-dir');
+  writeFileSync(blocker, 'x');
+  const one = rig({ ...NIGHT, db });
+  one.clock.t = Date.UTC(2030, 0, 2, 8, 0, 0); // 02:00 in Chicago
+  ok(one.app.api(one.as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha', worker: 'ann' }));
+  ok(one.app.api(one.as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(one.app.api(one.as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
+  await one.app.tick();
+  assert.equal(one.sent.ntfy.length, 0);
+  one.app.store.close();
+  const two = rig({ ...NIGHT, db, backupDir: join(blocker, 'backups'), backupHourUtc: 0 }, { fresh: false });
+  two.clock.t = Date.UTC(2030, 0, 2, 8, 5, 0); // still night; this board's backup fails at once
+  await two.app.tick();
+  assert.equal(two.app.store.db.prepare("SELECT COUNT(*) c FROM drills WHERE kind = 'backup' AND pass = 0").get().c, 1);
+  assert.equal(two.sent.ntfy.length, 0); // neither the decision nor the failed backup rings at 02:05
+  two.clock.t = Date.UTC(2030, 0, 2, 13, 0, 0);
+  await two.app.tick();
+  assert.deepEqual(two.sent.ntfy.map((n) => n.headers.Title), ['The nightly backup failed', '1 decision is waiting for you']);
+  two.app.store.close();
+});
+
+test('quiet hours follow the wall clock of their zone through daylight time; a day window works; a setting the board cannot read stops it at start', () => {
+  const { app } = rig(NIGHT);
+  // winter, UTC-6: 23:00 is 05:00Z and 07:00 is 13:00Z
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 0, 2, 4, 59)), false);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 0, 2, 5, 0)), true);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 0, 2, 12, 59)), true);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 0, 2, 13, 0)), false);
+  // summer, UTC-5: 23:00 is 04:00Z and 07:00 is 12:00Z
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 6, 2, 3, 59)), false);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 6, 2, 4, 0)), true);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 6, 2, 11, 59)), true);
+  assert.equal(app.pagesQuiet(Date.UTC(2030, 6, 2, 12, 0)), false);
+  const day = rig({ quietHours: { from: '09:00', to: '17:30', tz: 'UTC' } }).app;
+  assert.equal(day.pagesQuiet(Date.UTC(2030, 0, 2, 8, 59)), false);
+  assert.equal(day.pagesQuiet(Date.UTC(2030, 0, 2, 9, 0)), true);
+  assert.equal(day.pagesQuiet(Date.UTC(2030, 0, 2, 17, 29)), true);
+  assert.equal(day.pagesQuiet(Date.UTC(2030, 0, 2, 17, 30)), false);
+  assert.equal(rig().app.pagesQuiet(Date.UTC(2030, 0, 2, 9, 0)), false); // no setting, no quiet hours
+  for (const bad of [
+    { from: '25:00', to: '07:00', tz: 'America/Chicago' }, { from: '23:00', to: '7am', tz: 'America/Chicago' },
+    { from: '23:00', to: '07:00', tz: 'Mars/Olympus' }, { from: '23:00', to: '07:00' }, { from: '07:00', to: '07:00', tz: 'UTC' }, '23-7',
+  ]) assert.throws(() => rig({ quietHours: bad }), /quietHours/, JSON.stringify(bad));
+});
