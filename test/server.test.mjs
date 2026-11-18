@@ -416,9 +416,9 @@ test('http: a seat uploads a deliverable of real size; it is streamed to disk, s
     const home = await call('/', { cookie });
     assert.match(home.headers.get('content-security-policy'), /media-src 'self'/);
     const html = await home.text();
-    assert.match(html, new RegExp(`<div class="stack shown" aria-label="Files on this card"><figure class="media"><video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}" aria-label="final cut\\.mp4"></video>`));
+    assert.match(html, new RegExp(`<div class="files shown" aria-label="Files on this card"><span class="lab">\\d+ files?[^<]*</span><figure class="media"><video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}" aria-label="final cut\\.mp4"></video>`));
     assert.match(html, new RegExp(`<img src="/api/tickets/${t.id}/files/${small.sha256}" alt="shot\\.png"`));
-    assert.match(html, new RegExp(`final cut\\.mp4 · 700 KB · from ann · <a class="tap" href="/api/tickets/${t.id}/files/${sha}\\?download=1" download>Download</a>`));
+    assert.match(html, new RegExp(`<span class="name">final cut\\.mp4</span> · 700 KB · from ann · <a class="tap" href="/api/tickets/${t.id}/files/${sha}\\?download=1" download>Download</a>`));
     assert.match(html, new RegExp(`<a class="tap" href="/api/tickets/${t.id}/files/${small.sha256}\\?download=1" download>Download</a>`));
     assert.match(await (await call('/t/' + t.id, { cookie })).text(), new RegExp(`<video controls playsinline preload="metadata" src="/api/tickets/${t.id}/files/${sha}"`));
     // the nightly copy holds it; a verify reads it from disk a piece at a time; a rotted copy is caught; a restore brings it back
@@ -618,8 +618,8 @@ test('http: a seat takes back its own ask; the one who had it is told, his card 
     assert.deepEqual(s.app.S.tickets.get(t.id).withdrawn.map((w) => [w.approval, w.by, w.reason]), [[a1, 'ann', 'he already said yes to bob'], [a2, 'ann', 'the page was taken down']]);
     // the ticket's page keeps both asks and both reasons, escaped
     const page = await (await call('/t/' + t.id, { cookie })).text();
-    assert.match(page, /took back its ask \(may I upload &lt;b&gt;it&lt;\/b&gt;\?\): he already said yes to bob/);
-    assert.match(page, /took back its ask \(publish it\?\): the page was taken down/);
+    assert.match(page, /took back its ask <a class="ref" href="\/t\/T1#A1">A1<\/a> \(may I upload &lt;b&gt;it&lt;\/b&gt;\?\): he already said yes to bob/);
+    assert.match(page, /took back its ask <a class="ref" href="\/t\/T1#A2">A2<\/a> \(publish it\?\): the page was taken down/);
     // the work goes on: ann reports, and the count of asks taken back is in the numbers
     assert.equal((await call(`/api/tickets/${t.id}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'uploaded' } })).status, 200);
     assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/stats?days=1').body.asks.takenBack, 2);
@@ -632,5 +632,68 @@ test('http: a seat takes back its own ask; the one who had it is told, his card 
     const fresh = openStore(':memory:');
     assert.equal(restoreBackup(bk, fresh).ok, true);
     assert.deepEqual(fresh.S.tickets.get(t.id).withdrawn, s.app.S.tickets.get(t.id).withdrawn);
+  } finally { await s.close(); }
+});
+
+test('http: a card shows its ticket and ask numbers, a ticket or ask named in a note is a link to it, and a seat\'s files stand out', async () => {
+  const { s, base, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    const post = (path, token, body) => call(path, { method: 'POST', token, body });
+    const t = (await (await post('/api/tickets', tok.lead, { title: 'time the film', project: 'alpha', worker: 'ann', check: { kind: 'human' } })).json()).ticket;
+    assert.equal((await post(`/api/tickets/${t.id}/claim`, tok.ann, {})).status, 200);
+    // the seat puts a plain text file on the card, then asks
+    const up = await fetch(`${base}/api/tickets/${t.id}/upload?name=${encodeURIComponent('reading copy.txt')}`, { method: 'POST', headers: { Authorization: 'Bearer ' + tok.ann, 'Content-Type': 'text/plain' }, body: 'Why does that star wink?\n' });
+    assert.equal(up.status, 200);
+    const sha = createHash('sha256').update('Why does that star wink?\n').digest('hex');
+    const a = (await (await post(`/api/tickets/${t.id}/ask`, tok.ann, { what: 'use the long cut?', options: ['Yes', 'No'] })).json()).ticket.approval.id;
+    assert.equal((await post(`/api/tickets/${t.id}/promote`, tok.lead, { approval: a, recommend: 'Yes', against: 'it runs nine minutes' })).status, 200);
+    // a second ticket whose note names the first, its ask, and things that only look like names
+    const u = (await (await post('/api/tickets', tok.lead, { title: 'the poster', project: 'alpha', worker: 'ann' })).json()).ticket;
+    assert.equal((await post(`/api/tickets/${u.id}/claim`, tok.ann, {})).status, 200);
+    const said = `See ${t.id} and ${a}; **${a}** again. Not T99 or A99, nor \`${t.id}\` in code, nor /t/${t.id}, nor B${t.id} or ${t.id}x or ${a}-2.`;
+    assert.equal((await post(`/api/tickets/${u.id}/note`, tok.ann, { text: said })).status, 200);
+
+    // his page: the card says which ticket and which ask it is, and can be landed on by the ask's number
+    const home = await (await call('/', { cookie })).text();
+    assert.match(home, new RegExp(`<article class="card yours" id="${a}" data-card data-kind="approval" data-approval="${a}"`));
+    assert.match(home, new RegExp(`<a class="num" href="/t/${t.id}" aria-label="Ticket ${t.id}, ask ${a}">${t.id} · ask ${a}</a>`));
+    // the seat's file is in a marked box that names who put it there, a button to open it, and it comes before the case against
+    const box = `<div class="files shown" aria-label="Files on this card"><span class="lab">1 file from ann</span><div class="file"><a class="open" href="/api/tickets/${t.id}/files/${sha}"><b>reading copy.txt</b><span class="small muted">text/plain · 25 B · from ann</span></a><a class="tap" href="/api/tickets/${t.id}/files/${sha}?download=1" download>Download</a></div></div>`;
+    assert.ok(home.includes(box), 'the file box is on the card');
+    assert.ok(home.indexOf(box) > home.indexOf('<h3>use the long cut?</h3>') && home.indexOf(box) < home.indexOf('<div class="against">'), 'the file sits under what is asked and above the case against');
+
+    // the note: real names are links, an ask's link goes to its ticket at the ask; look-alikes stay text
+    const page2 = await (await call('/t/' + u.id, { cookie })).text();
+    const T = `<a class="ref" href="/t/${t.id}">${t.id}</a>`; const A = `<a class="ref" href="/t/${t.id}#${a}">${a}</a>`;
+    assert.ok(page2.includes(`See ${T} and ${A}; <b>${A}</b> again. Not T99 or A99, nor <code>${t.id}</code> in code, nor /t/${t.id}, nor B${t.id} or ${t.id}x or ${a}-2.`), page2.slice(page2.indexOf('See '), page2.indexOf('See ') + 400));
+
+    // the first ticket's page while the ask is open: the ask's card is where its number lands, and only there
+    const open = await (await call('/t/' + t.id, { cookie })).text();
+    assert.equal(open.split(`id="${a}"`).length - 1, 1);
+    assert.match(open, new RegExp(`<article class="card yours" id="${a}"`));
+    assert.match(open, new RegExp(`<p class="meta"><span class="num">${t.id}</span>.*<a href="#files">1 file</a></p>`));
+    assert.match(open, new RegExp(`<section class="stack" id="files"><h2>Files \\(1\\)</h2><div class="files"><span class="lab">1 file from ann</span><div class="file">`));
+    assert.ok(open.indexOf('id="files"') < open.indexOf('<dl class="kv">'), 'the files come before the facts');
+    assert.match(open, new RegExp(`<br>attached <a class="ref" href="/api/tickets/${t.id}/files/${sha}">reading copy\\.txt</a> \\(25 B\\)</li>`));
+    assert.match(open, new RegExp(`<br>asked the router \\(ask ${A.replace(/[/#]/g, '\\$&')}\\): use the long cut\\?</li>`));
+    assert.match(open, new RegExp(`<br>took ask ${A.replace(/[/#]/g, '\\$&')} to you, recommending &quot;Yes&quot;</li>`));
+
+    // he decides: the number now lands on the line where it was asked, and the decision names the ask
+    assert.equal((await call(`/api/tickets/${t.id}/decide`, { method: 'POST', cookie, origin: PUBLIC, body: { approval: a, choice: 'Yes' } })).status, 200);
+    const after = await (await call('/t/' + t.id, { cookie })).text();
+    assert.equal(after.split(`id="${a}"`).length - 1, 1);
+    assert.match(after, new RegExp(`<li id="${a}"><span class="small muted">`));
+    assert.match(after, new RegExp(`<br>decided ask ${A.replace(/[/#]/g, '\\$&')}: Yes</li>`));
+
+    // the list of tickets says which ones carry files
+    const list = await (await call('/tickets', { cookie })).text();
+    assert.match(list, new RegExp(`time the film</span>\\s*<span class="small muted">.* · 1 file</span>`));
+    assert.doesNotMatch(list, new RegExp(`the poster</span>\\s*<span class="small muted">[^\\n]* file`));
+
+    // an unknown ask or ticket is no page of its own and no link; the API says what it carries
+    assert.equal((await (await call('/api/tickets/' + t.id, { token: tok.ann })).json()).ticket.fileCount, 1);
+    assert.equal(s.app.refHref('A99'), null); assert.equal(s.app.refHref('T99'), null);
+    assert.equal(s.app.refHref(a), `/t/${t.id}#${a}`); assert.equal(s.app.refHref(t.id), `/t/${t.id}`);
   } finally { await s.close(); }
 });

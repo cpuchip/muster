@@ -11,10 +11,17 @@ import { createHash } from 'node:crypto';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
+/* A ticket or an ask named in running text ("T47", "A21") becomes a link when the board has one by that name.
+ * The server says what exists (setRefs) before it draws a page; with nothing set, text stays text. An ask's
+ * link goes to its ticket, at the ask. Not inside `code`, a path or a longer word. */
+let refHref = () => null;
+export const setRefs = (f) => { refHref = typeof f === 'function' ? f : () => null; };
+const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TA][1-9]\d{0,5})(?![\w-])/g, (m, pre, id) => { const h = refHref(id); return h ? `${pre}<a class="ref" href="${esc(h)}">${id}</a>` : m; });
 /* text people wrote, shown as they laid it out: line breaks and blank lines stay, a line that starts "- " or
- * "* " gets a bullet, **bold** and `code` are read. Nothing else is markup, and everything is escaped first. */
+ * "* " gets a bullet, **bold** and `code` are read, and a ticket or ask that is named is linked. Nothing else
+ * is markup, and everything is escaped first. */
 export const rich = (s) => esc(String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim())
-  .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  .split(/(`[^`\n]+`)/).map((part, i) => (i % 2 ? `<code>${part.slice(1, -1)}</code>` : refs(part))).join('')
   .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
   .replace(/^[ \t]*[-*][ \t]+(?=\S)/gm, '\u2022 ')
   .replace(/\n/g, '<br>');
@@ -117,6 +124,17 @@ label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14p
 .fresh button{min-height:44px;flex:none}
 .filters .pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:4px 12px}.filters .pick>div{min-width:0}
 .filters .find{display:flex;gap:8px}.filters .find input{flex:1 1 auto;min-width:0}.filters .find button{flex:none}
+a.ref{display:inline;min-height:0;font-weight:600;padding:8px 2px;margin:-8px -2px}
+.num{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
+.meta a.num{min-height:0;display:inline-block;text-decoration:none}
+ol.log li:target,article.card:target{outline:2px solid var(--accent);outline-offset:2px;border-radius:8px}
+ol.log li,article.card{scroll-margin-top:12px}
+.files{border:1px solid var(--accent);background:var(--accent-soft);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:12px;min-width:0}
+.files .lab{color:var(--accent)}
+.file{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;min-width:0}
+.file .open{flex:1 1 12rem;min-width:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;min-height:48px;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface);text-decoration:none;overflow-wrap:anywhere}
+.file .open b{color:var(--ink);font-weight:600}
+figure.media .name{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 `;
 
 const JS = `
@@ -243,7 +261,7 @@ function pillFor(t, now) {
 }
 
 const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id)} ${esc(t.title)}</span>
-<span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
+<span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}${t.fileCount ? ` · ${t.fileCount} file${t.fileCount === 1 ? '' : 's'}` : ''}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
 const section = (title, inner) => (inner ? `<section><h2>${esc(title)}</h2>${inner}</section>` : '');
 const rows = (list, now, sub) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now, sub ? sub(t) : '')).join('')}</ul>` : '');
 
@@ -266,23 +284,25 @@ ${links ? `<details><summary>${t.links.length} link${t.links.length === 1 ? '' :
 <span class="when muted">Done when: ${checkWords(t)}</span></div>`;
 }
 
-const where = (t, a, now) => `<div class="meta">${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+const where = (t, a, now) => `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="Ticket ${esc(t.id)}${a ? ', ask ' + esc(a.id) : ''}">${esc(t.id)}${a ? ' · ask ' + esc(a.id) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
  * anything else as a link that downloads it */
 function media(t, f) {
   const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
-  const cap = `<p class="small muted">${esc(f.name)} · ${fileSize(f.size)} · from ${esc(f.by)} · <a class="tap" href="${url}?download=1" download>Download</a></p>`;
+  const cap = `<p class="small muted"><span class="name">${esc(f.name)}</span> · ${fileSize(f.size)} · from ${esc(f.by)} · <a class="tap" href="${url}?download=1" download>Download</a></p>`;
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type)) return `<figure class="media"><a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy"></a>${cap}</figure>`;
   if (/^video\/(mp4|webm)$/.test(f.type)) return `<figure class="media"><video controls playsinline preload="metadata" src="${url}" aria-label="${esc(f.name)}"></video>${cap}</figure>`;
   if (/^audio\/(mpeg|mp4|wav|x-wav|ogg|webm)$/.test(f.type)) return `<figure class="media"><audio controls preload="none" src="${url}" aria-label="${esc(f.name)}"></audio>${cap}</figure>`;
-  return `<p><a class="tap" href="${url}">${esc(f.name)}</a> <span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></p>`;
+  return `<div class="file"><a class="open" href="${url}"><b>${esc(f.name)}</b><span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></a><a class="tap" href="${url}?download=1" download>Download</a></div>`;
 }
+/* who put the files there, for the label: one name when they all came from one hand */
+const filesLabel = (fs) => { const by = [...new Set(fs.map((f) => f.by))]; return `${fs.length} file${fs.length === 1 ? '' : 's'}${by.length === 1 ? ' from ' + esc(by[0]) : ''}`; };
 /* the files on a card: what the seat is showing him, newest last; a long list keeps its older ones a tap away */
 function shown(t) {
   const fs = t.files || [];
   if (!fs.length) return '';
   const last = fs.slice(-4).map((f) => media(t, f)).join('');
-  return `<div class="stack shown" aria-label="Files on this card">${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
+  return `<div class="files shown" aria-label="Files on this card"><span class="lab">${filesLabel(fs)}</span>${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
 function talk(t, now) {
@@ -301,12 +321,12 @@ function askCard(t, now) {
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${rich(a.why.slice(300))}</p></details>` : a.why ? `<p>${rich(a.why)}</p>` : '';
-  return `<article class="card yours" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
+  return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
-${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
+${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against)}</div>` : ''}
-${shown(t)}${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
+${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
 
@@ -442,7 +462,7 @@ export function intake(names, who) {
 }
 
 const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
-const filesBlock = (t) => ((t.files || []).length ? `<section class="stack"><h2>Files</h2>${t.files.map((f) => media(t, f)).join('')}</section>` : '');
+const filesBlock = (t) => ((t.files || []).length ? `<section class="stack" id="files"><h2>Files (${t.files.length})</h2><div class="files"><span class="lab">${filesLabel(t.files)}</span>${t.files.map((f) => media(t, f)).join('')}</div></section>` : '');
 
 /* the Tickets page's status list, in his words, and which tickets each one means */
 const ENDED = ['checked_done', 'failed', 'canceled'];
@@ -509,21 +529,27 @@ ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class
 }
 
 export function ticket(t, events, now, who) {
+  const cardAsk = t.state === 'needs_human' && t.approval ? t.approval.id : null;
   const line = (e) => {
     if (e.kind === 'link') return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${sLink(e.by)}</span><br>linked <a href="${esc(e.url)}" rel="noreferrer noopener">${esc(e.label || e.url)}</a></li>`;
+    const stamp = `<span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}${e.quiet ? ' \u00b7 quiet: no one was told' : ''}</span>`;
+    if (e.kind === 'attach' && e.file) return `<li>${stamp}<br>attached <a class="ref" href="/api/tickets/${esc(t.id)}/files/${esc(e.file.sha256)}">${esc(e.file.name)}</a> (${fileSize(e.file.size)})</li>`;
+    const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
+    const n = typeof ask === 'string' ? ask : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it', note: e.text,
       set: 'changed ' + Object.keys(e.fields || {}).join(', '), reassign: `reassigned${e.from ? ' from ' + e.from : ''} to ${e.to}`,
-      request_approval: `asked ${e.approval?.to === 'foreman' ? 'the router' : e.approval?.to === 'lead' ? 'its lead' : 'you'}: ${e.approval?.what}`,
-      promote: e.auto ? `nobody triaged it in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took the ask to you, recommending "${e.recommend}"` : 'passed the ask up to the router',
-      answer: `answered the ask as the seat's own to do · ${e.note}`,
-      decide_approval: `decided: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
-      withdraw_approval: `took back its ask (${e.what}): ${e.reason}`,
-      approval_expire: 'the ask expired with no decision; the ticket is held', block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
+      request_approval: `asked ${e.approval?.to === 'foreman' ? 'the router' : e.approval?.to === 'lead' ? 'its lead' : 'you'}${n ? ' (ask ' + n + ')' : ''}: ${e.approval?.what}`,
+      promote: e.auto ? `nobody triaged ${n ? 'ask ' + n : 'it'} in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took ${n ? 'ask ' + n : 'the ask'} to you${e.recommend ? ', recommending "' + e.recommend + '"' : ''}` : `passed ${n ? 'ask ' + n : 'the ask'} up to the router`,
+      answer: `answered ${n ? 'ask ' + n : 'the ask'} as the seat's own to do · ${e.note}`,
+      decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
+      withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,
+      approval_expire: `${n ? 'ask ' + n : 'the ask'} expired with no decision; the ticket is held`, block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}`,
       check_result: `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
-    return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}${e.quiet ? ' \u00b7 quiet: no one was told' : ''}</span><br>${rich(d)}</li>`;
+    // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
+    return `<li${e.kind === 'request_approval' && n && n !== cardAsk ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d)}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
@@ -538,17 +564,17 @@ ${['queued', 'claimed', 'blocked'].includes(t.state) ? act('Give it to another s
 ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take the check into your own hands', `<div class="card"><p class="small muted">It will be done when you say so, not when ${t.check.kind === 'review' ? esc(t.reviewer || 'a reviewer') + ' passes it' : 'the forge sees the commit'}.</p><button type="button" class="go" data-post="${path}/set" data-body='{"fields":{"check":{"kind":"human"}}}'>Make it mine to check</button></div>`) : ''}
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
-  const body = `<div class="stack"><p class="meta">${pLink(t.project)}<span class="mono">${esc(t.id)}</span>${pillFor(t, now)}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
+  const body = `<div class="stack"><p class="meta"><span class="num">${esc(t.id)}</span>${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
 ${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</section>` : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
 ${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
+${filesBlock(t)}
 <section class="card"><dl class="kv"><dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
-${filesBlock(t)}
 ${closed ? '' : `<div class="opts"><button type="button" class="quiet follow" data-attach="${path}/upload">Add a picture or file</button></div>`}
 ${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
 <div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}

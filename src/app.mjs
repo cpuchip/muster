@@ -56,6 +56,11 @@ export function makeApp(cfg = {}, deps = {}) {
   let ticking = false;
 
   const foremen = () => store.tokens.names('foreman');
+  /* Which ticket holds each ask. Asks are numbered across the whole board (A1, A2, ...), so a note may name one
+   * that sits on another ticket; a page turns "A21" or "T47" into a link only when there is such a thing. */
+  const askAt = new Map();
+  for (const e of store.allEvents()) if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
+  const refHref = (id) => (id[0] === 'T' ? (S.tickets.has(id) ? '/t/' + id : null) : askAt.has(id) ? `/t/${askAt.get(id)}#${id}` : null);
   /* who hears of an idle ticket, in order: its worker, its project's lead, the router. A name is in it once. */
   const idleChain = (t) => {
     const lead = leadOf(S, t.project);
@@ -102,6 +107,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role === 'human') store.meta.set('last_human_act', t);
       for (const e of r.events) {
         // an ask taken back from his page: if nothing that pages is left waiting, the page that was owed is not sent
+        if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
         if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting().some((x) => !fyi(x))) wantPage(false);
         if (e.quiet) continue;
         for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) store.inbox.push(w.seat, w, t);
@@ -132,7 +138,7 @@ export function makeApp(cfg = {}, deps = {}) {
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
-    selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened });
+    selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length });
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
@@ -633,5 +639,5 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, cfg };
+  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, refHref, cfg };
 }

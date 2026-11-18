@@ -23,6 +23,13 @@ These are not part of `npm test`. They need an emulator and are run by hand.
 an existing work dir with another tree's code: an open page then meets new code, as it does at a deploy.
 `eval.mjs` evaluates one expression in the emulator's tab.
 
+`node test/phone/refs-and-files.mjs <sign-in link> <work dir> <folder for screenshots>` (T53) seeds its own
+content on a fresh `serve.mjs` board (a text file, a picture, an ask that reaches him, a note that names the
+ticket and the ask) and prints: page width against screen width on four pages, the number chip, the files box
+and its button, the links made from names and whether a touch at each one's middle hits it, where a real
+finger on an ask's name lands, and any script error. It saves seven screenshots; whether a link makes its line
+of text taller is read from `3-note.png`.
+
 ## What the run covers
 
 The text boxes had a corner to drag from T38 until he took it off (T44, 2026-11-18): "i think the auto grow will be

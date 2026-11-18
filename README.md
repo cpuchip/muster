@@ -176,6 +176,17 @@ part played, it shows a bar saying something changed and waits until he is done 
 **Written text keeps its layout.** In notes, asks, evidence and reasons, line breaks and blank lines are kept, a
 line that starts with `- ` or `* ` gets a bullet, and `**bold**` and `` `code` `` are read. Nothing else is markup.
 
+**Numbers that can be followed.** Tickets are numbered T1, T2, ... and asks A1, A2, ... across the whole board.
+A card on the human's page says both ("T24 · ask A21"), and a ticket's history names the ask on each line that
+is about one. When a note or a reason names a ticket or an ask that exists, the name is a link: a ticket's goes
+to its page, an ask's to its ticket, landing on the ask (its card while it is open, the line where it was asked
+after). A name inside `` `code` ``, a path or a longer word is left alone, and so is one the board does not have.
+
+**Files stand out.** What a seat attached sits in a marked box right under what is asked, labeled with how many
+files and from whom; a file that is not a picture, a video or a sound is a button to open it, with Download
+beside it. A ticket's page shows its files above its facts, with a link down to them at the top, its history
+names each file as it was attached, and the list of tickets says which ones carry files.
+
 | When | Who is told |
 |---|---|
 | a ticket is assigned or reassigned | the new worker (and the old one, on a reassign) |
