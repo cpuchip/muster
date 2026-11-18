@@ -3,7 +3,7 @@
 export function statsOf(store, since = 0) {
   const out = { since, tickets: { opened: 0, bySeatForItself: 0, bySteerer: 0, byHuman: 0 },
     closed: { forge: 0, peer: 0, human: 0, onItsOwnCheck: 0, failed: 0, canceled: 0, reopened: 0 },
-    asks: { made: 0, answeredByLead: 0, answeredByForeman: 0, decidedUnderGrant: 0, decidedByHuman: 0, expired: 0, reachedHuman: 0, autoPromoted: 0, overturned: 0 },
+    asks: { made: 0, answeredByLead: 0, answeredByForeman: 0, decidedUnderGrant: 0, decidedByHuman: 0, expired: 0, reachedHuman: 0, autoPromoted: 0, overturned: 0, takenBack: 0 },
     reviews: { passed: 0, sentBack: 0 }, bySeat: {} };
   const seat = (n) => (out.bySeat[n] ||= { opened: 0, claimed: 0, done: 0 });
   for (const e of store.allEvents()) {
@@ -24,6 +24,7 @@ export function statsOf(store, since = 0) {
     else if (e.kind === 'answer') { if (e.role === 'foreman') out.asks.answeredByForeman += 1; else out.asks.answeredByLead += 1; }
     else if (e.kind === 'decide_approval') { if (e.under) out.asks.decidedUnderGrant += 1; else out.asks.decidedByHuman += 1; }
     else if (e.kind === 'approval_expire') out.asks.expired += 1;
+    else if (e.kind === 'withdraw_approval') out.asks.takenBack += 1;
     else if (e.kind === 'overturn') out.asks.overturned += 1;
   }
   return out;

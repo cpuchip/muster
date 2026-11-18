@@ -22,7 +22,7 @@ const MIN = 60 * 1000;
 
 const VERBS = {
   claim: 'claim', heartbeat: 'heartbeat', note: 'note', link: 'link', set: 'set', reassign: 'reassign',
-  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', answer: 'answer',
+  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', answer: 'answer', withdraw: 'withdraw_approval',
   decide: 'decide_approval', overturn: 'overturn', reopen: 'reopen', block: 'block', unblock: 'unblock', done: 'done',
   'check-result': 'check_result', fail: 'fail', cancel: 'cancel',
 };
@@ -95,6 +95,8 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role === 'seat' || actor.role === 'foreman') store.meta.set('last_seat_write', t);
       if (actor.role === 'human') store.meta.set('last_human_act', t);
       for (const e of r.events) {
+        // an ask taken back from his page: if nothing that pages is left waiting, the page that was owed is not sent
+        if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting().some((x) => !fyi(x))) wantPage(false);
         if (e.quiet) continue;
         for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) store.inbox.push(w.seat, w, t);
         if (wantsPage(e, r.ticket)) wantPage(true);
@@ -125,7 +127,7 @@ export function makeApp(cfg = {}, deps = {}) {
     stale: isStale(t, at), lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened });
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [] });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {

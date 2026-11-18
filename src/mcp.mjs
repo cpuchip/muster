@@ -21,6 +21,8 @@ export const TOOLS = [
     { id: str, what: str, why: str, options: { type: 'array', items: str }, recommend: str, against: str, grantKind: str, expiresInMinutes: { type: 'number' } }, ['id', 'what', 'options']),
   tool('muster_todo', 'Your ticket waits on something only the human can DO (watch two cuts, make a recording, run a test by hand): not a decision. Say what, in one phone-sized line, and why. It climbs like an ask, never pages him, sits on his page as "yours to do", and your ticket waits without going stale. He answers Done or Not doing this, with a note.',
     { id: str, what: str, why: str }, ['id', 'what']),
+  tool('muster_withdraw', 'Take back an ask or a to-do YOU made, before anyone has answered it: what it asked about is gone or was settled elsewhere. Name the ask by its id and say why. The record keeps the ask and your reason, whoever had it is told, the human\'s card leaves his page, and your ticket is yours to work again. Only the asker can do this.',
+    { id: str, approval: str, reason: str }, ['id', 'approval', 'reason']),
   tool('muster_block', 'Mark your ticket blocked, with the reason.', { id: str, reason: str }, ['id', 'reason']),
   tool('muster_unblock', 'Lift a hold. A worker lifts only its own block; a hold from a lead, the router or the human is lifted by them or someone above them; after an expired ask, ask again.', { id: str }, ['id']),
   tool('muster_done', 'Say your ticket is done, and say what you skipped. It is finished only when its check passes; you cannot report that yourself.', { id: str, evidence: str, skipped: str }, ['id']),
@@ -57,6 +59,7 @@ function call(app, actor, name, a) {
     case 'muster_link': return P('link', { url: a.url, label: a.label });
     case 'muster_todo': return P('ask', { action: true, what: a.what, why: a.why });
     case 'muster_ask': return P('ask', { what: a.what, why: a.why, options: a.options, recommend: a.recommend, against: a.against, grantKind: a.grantKind, expiresInMinutes: a.expiresInMinutes });
+    case 'muster_withdraw': return P('withdraw', { approval: a.approval, reason: a.reason });
     case 'muster_block': return P('block', { reason: a.reason });
     case 'muster_unblock': return P('unblock');
     case 'muster_done': return P('done', { evidence: a.evidence, skipped: a.skipped });

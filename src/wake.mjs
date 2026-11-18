@@ -94,6 +94,15 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       for (const f of foremen) tell(f, 'overturned', text);
       break;
     }
+    case 'withdraw_approval': {
+      // whoever had the ask in front of them is told it is gone; the human is not woken, his card just leaves his page
+      const off = `${label(t)}: ${e.by} took back the ask "${e.what}" (ask ${e.approval}): "${e.reason}". It is off your list.`;
+      // (a router told "yours under grant" about an ask that went straight to him had it in front of them too)
+      const granted = e.to === 'human' && before && before.approval && before.approval.grantKind;
+      if (e.to === 'lead') tell(lead, 'withdrawn', off); else if (e.to === 'foreman' || granted) for (const f of foremen) tell(f, 'withdrawn', off);
+      if (t.worker !== e.by) tell(t.worker, 'withdrawn', `${label(t)}: ${e.by} took back the ask "${e.what}": "${e.reason}". ${e.held ? 'The ticket is held again; ask again.' : 'Your lease is fresh; carry on.'}`);
+      break;
+    }
     case 'approval_expire':
       tell(t.worker, 'expired', `${label(t)}: your ask expired with no decision. The ticket is held; ask again. Silence is not a yes.`);
       break;

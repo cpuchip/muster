@@ -595,8 +595,8 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
   assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
   assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
-  assert.match(verifyBackup(text.replace('"rules":3', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 3/);
-  assert.match(verifyBackup(text.replace('"rules":3', '"rules":4')).reason, /written under rules 4; .*Update this copy/); // an older copy says so plainly
+  assert.match(verifyBackup(text.replace('"rules":4', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 4/);
+  assert.match(verifyBackup(text.replace('"rules":4', '"rules":5')).reason, /written under rules 5; .*Update this copy/); // an older copy says so plainly
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -950,16 +950,21 @@ test('a backup from earlier rules still verifies and restores (found by the dril
     v2({ kind: 'claim', ticket: 'T1', seq: 1, by: 'ann', role: 'seat', at, lease: { holder: 'ann', n: 1, expires: at + 3600000 } }),
   ] });
   assert.notEqual(stateHash(store.S, 2), stateHash(store.S, 3)); // the field rules 3 added is in one and not the other
+  assert.notEqual(stateHash(store.S, 3), stateHash(store.S, 4)); // and the one rules 4 added (asks taken back)
   // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
   const now = exportBackup(store, at);
-  const old = now.text.replace('"rules":3', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
+  // a rules-3 file, as the board wrote them until asks could be taken back: header 3, no withdrawn list in the fingerprint
+  const three = now.text.replace('"rules":4', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
+  assert.equal(verifyBackup(three).ok, true, verifyBackup(three).reason);
+  assert.match(verifyBackup(now.text.replace('"rules":4', '"rules":3')).reason, /replayed state does not match/);
+  const old = now.text.replace('"rules":4', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
   const v = verifyBackup(old);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
   assert.equal(restoreBackup(old, fresh).ok, true);
   assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
   // and a rules-2 file whose fingerprint was taken the new way is still caught
-  assert.match(verifyBackup(now.text.replace('"rules":3', '"rules":2')).reason, /replayed state does not match/);
+  assert.match(verifyBackup(now.text.replace('"rules":4', '"rules":2')).reason, /replayed state does not match/);
 });
 
 test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {
@@ -1255,4 +1260,50 @@ test('sent back with no wake-up: when the hour runs out the worker is told once,
   assert.equal(told('ann', /"seen" came back/), 0);
   assert.equal(told('lead', /T4 \(alpha\) "told later" is stale/), 1); // and one a later word woke her for
   assert.equal(told('ann', /"told later" came back/), 0);
+});
+
+test('an ask taken back: whoever had it is told, the worker is told when a steerer asked, and a page owed for it is not sent', async () => {
+  const { app, as, sent, clock } = rig();
+  const inbox = (n, kind) => ok(app.api(as(n), 'GET', '/api/inbox')).items.filter((i) => i.kind === kind);
+  // beta has a project lead (bob): cat's ask is with bob, and bob is told when cat takes it back
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'in beta', project: 'beta', worker: 'cat', check: { kind: 'human', mode: 'ack' } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/ask', { what: 'rename the file?', options: ['Yes', 'No'] }));
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A1', reason: 'not needed' }), 403, 'role');
+  const back = ok(app.api(as('cat'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A1', reason: 'renamed already' }));
+  assert.deepEqual(back.ticket.withdrawn.map((w) => [w.approval, w.what, w.reason, w.by]), [['A1', 'rename the file?', 'renamed already', 'cat']]); // a seat reads it on the ticket
+  assert.equal(inbox('bob', 'withdrawn').length, 1);
+  assert.match(inbox('bob', 'withdrawn')[0].text, /T1 \(beta\) "in beta": cat took back the ask "rename the file\?" \(ask A1\): "renamed already"\. It is off your list\./);
+  assert.equal(inbox('lead', 'withdrawn').length, 0); // it never reached the router
+  assert.equal(inbox('cat', 'withdrawn').length, 0);
+  // the router asks on cat's ticket and takes it back: cat, whose ticket it is, is told the work is hers again
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A2', reason: 'wrong ticket' }));
+  assert.match(inbox('cat', 'withdrawn')[0].text, /lead took back the ask "publish to the public site\?": "wrong ticket"\. Your lease is fresh; carry on\./);
+  // an ask he made himself with a kind the router holds a grant for: the router was told "yours under grant", and is told it is gone
+  ok(app.api(H, 'POST', '/api/grants', { kind: 'releases', scope: 'green-gate releases' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/ask', { ...ASK, grantKind: 'releases' }));
+  assert.equal(inbox('lead', 'grant_call').length, 1);
+  ok(app.api(H, 'POST', '/api/tickets/T1/withdraw', { approval: 'A3', reason: 'I will just do it' }));
+  assert.equal(inbox('lead', 'withdrawn').length, 1);
+  // cat finishes: an acknowledgement waits on his page, which never pages
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'renamed' }));
+  await app.tick();
+  assert.equal(sent.ntfy.length, 0);
+  // an ask reaches him (a page is owed) and is taken back before the page goes out: nothing that pages is left, so none is sent
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'ship', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { what: ASK.what, options: ASK.options }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/promote', { approval: 'A4', recommend: 'Yes', against: ASK.against }));
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).waitingTotal, 2);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/withdraw', { approval: 'A4', reason: 'the site is gone' }));
+  clock.t += 5 * MIN;
+  await app.tick();
+  assert.equal(sent.ntfy.length, 0);
+  // and one that is not taken back still pages
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { what: ASK.what, options: ASK.options }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/promote', { approval: 'A5', recommend: 'Yes', against: ASK.against }));
+  clock.t += 5 * MIN;
+  await app.tick();
+  assert.equal(sent.ntfy.length, 1);
 });

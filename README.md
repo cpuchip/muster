@@ -29,6 +29,7 @@ Three things go wrong when several agents work for one person over days:
 | **Nobody passes their own work** | No one who ever worked a ticket may report its check, set its check, name its reviewer, or be its reviewer. No one may work a ticket whose reviewer they named. Only the human can take a ticket out of his own hands. A seat may pick a `commit` or `ci` check for its own ticket; that proves a push and no more, and the ticket is marked as closed on a check its worker chose. |
 | **Claims are leases** | A claim lasts an hour unless the worker keeps it alive (a heartbeat at the end of each turn does). An expired claim shows as stale. No seat takes another's ticket: its lead, the foreman or the human reassigns it, and both seats are told. |
 | **Asks climb one step at a time** | A seat's ask goes to its project's lead, who answers it ("this one is yours to do") or passes it up to the foreman, who answers it, decides it under a grant, or takes it to the human with a recommendation and the case against. An ask left an hour with a lead or four hours with the foreman moves up by itself. A missing step is skipped. |
+| **An ask is taken back only by its asker** | The one who made an ask, and no one else, may take it back before anyone has answered it, with a reason (`POST /api/tickets/T1/withdraw {"approval": "A1", "reason": "..."}`, or `muster_withdraw`): what it asked about is gone, or was settled elsewhere. The record keeps the ask and the reason, whoever had it is told, the card leaves the human's page, and the work goes on. One exception: an ask made again after one expired stands where a hold stood, so taking it back puts the hold back. Everyone else answers an ask, passes it up or decides it. |
 | **Decisions are the human's** | Only the human decides an ask. The foreman may decide one *kind* of ask under a standing **grant** the human created, never an ask it made itself. Every such call, and every answer a lead or the foreman gives, is listed for the human for a week, where he can overturn it. |
 | **A stop binds the one it stops** | A hold is lifted only by whoever placed it or someone above them: a worker lifts its own block, never its lead's, the foreman's or the human's. An ask that expires holds its ticket until the worker asks again or the human lifts it: silence is never a yes. An overturned decision holds the work until the human says go on. |
 | **The human overrules anything** | He can overturn a decision and reopen any closed ticket, a passed check included. A reopened ticket is done when he says so, not when its old check passes again. |
@@ -83,7 +84,7 @@ docker run -d --name muster --restart unless-stopped --network host --user "$(id
 Any of three ways, all with the seat's token as `Authorization: Bearer`:
 
 - **MCP** at `POST /mcp` (streamable HTTP). Tools: `muster_me`, `muster_open`, `muster_claim`, `muster_note`,
-  `muster_ask`, `muster_done`, `muster_review`, `muster_inbox` and more; a lead or the foreman also uses
+  `muster_ask`, `muster_withdraw`, `muster_done`, `muster_review`, `muster_inbox` and more; a lead or the foreman also uses
   `muster_set`, `muster_reassign`, `muster_answer`, `muster_promote`, `muster_cancel`; the foreman alone
   `muster_decide` and `muster_project`.
 - **HTTP JSON**: `GET /api/me`, `POST /api/tickets`, `POST /api/tickets/T1/claim`, `.../note`, `.../ask`,
@@ -220,7 +221,10 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   is refused.
 
 Every event carries the version of the rules it was written under. A log or a backup written under other rules is
-refused with a plain message, never folded into something its writers did not mean.
+refused with a plain message, never folded into something its writers did not mean. The rules are at version 4
+(2: the first kept; 3: a ticket keeps its files; 4: an asker takes back its own ask). This code reads 2 to 4. A
+copy of muster that only knows earlier rules refuses a newer backup and says "Update this copy of muster", so
+the machine that runs the restore drill is updated before the board is, or right after.
 
 The fingerprints catch damage, not forgery: keep backups where only the board and the backup machine can write.
 

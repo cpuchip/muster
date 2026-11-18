@@ -584,3 +584,53 @@ test('http: the Tickets page narrows by words, status, project and seat, with or
     assert.match(all, /form\[data-auto\]/);
   } finally { await s.close(); }
 });
+
+test('http: a seat takes back its own ask; the one who had it is told, his card leaves his page, the ticket says so', async () => {
+  const { s, base, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    const bob = s.app.store.tokens.mint('bob', 'seat');
+    const rpc = async (token, name, args) => { const r = await (await fetch(base + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) })).json(); return { isError: r.result.isError, data: JSON.parse(r.result.content[0].text) }; };
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'upload the cut', project: 'alpha', worker: 'ann', check: { kind: 'human' } } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    const back = (token, body) => call(`/api/tickets/${t.id}/withdraw`, { method: 'POST', token, body });
+    // an ask still with the router: taken back over the API
+    const a1 = (await (await call(`/api/tickets/${t.id}/ask`, { method: 'POST', token: tok.ann, body: { what: 'may I upload <b>it</b>?', options: ['Yes', 'No'] } })).json()).ticket.approval.id;
+    assert.ok(s.app.store.inbox.pending('lead').some((m) => m.kind === 'triage'));
+    assert.equal((await back(bob, { approval: a1, reason: 'not mine' })).status, 403); // another seat
+    assert.equal((await back(tok.lead, { approval: a1, reason: 'I will sort it' })).status, 403); // the one it is with answers or passes it up
+    assert.equal((await (await back(tok.ann, { approval: a1 })).json()).code, 'bad_request'); // it says why
+    const done = await (await back(tok.ann, { approval: a1, reason: 'he already said yes to bob' })).json();
+    assert.equal(done.ticket.state, 'claimed'); assert.equal(done.ticket.approval, null);
+    assert.ok(s.app.store.inbox.pending('lead').some((m) => m.kind === 'withdrawn' && /ann took back the ask "may I upload <b>it<\/b>\?" \(ask A1\): "he already said yes to bob"\. It is off your list\./.test(m.text)));
+    assert.equal(s.app.store.inbox.pending('ann').filter((m) => m.kind === 'withdrawn').length, 0); // the asker is not told what it just did
+    // an ask that reached him: on his page, then gone, with no decision recorded
+    const a2 = (await rpc(tok.ann, 'muster_ask', { id: t.id, what: 'publish it?', options: ['Yes', 'No'] })).data.ticket.approval.id;
+    assert.equal((await rpc(tok.lead, 'muster_promote', { id: t.id, approval: a2, recommend: 'Yes', against: 'it cannot be unpublished' })).data.ticket.state, 'needs_human');
+    assert.match(await (await call('/', { cookie })).text(), /<h3>publish it\?<\/h3>/);
+    assert.equal((await rpc(tok.lead, 'muster_withdraw', { id: t.id, approval: a2, reason: 'I passed it up' })).data.code, 'role');
+    const gone = await rpc(tok.ann, 'muster_withdraw', { id: t.id, approval: a2, reason: 'the page was taken down' });
+    assert.ok(!gone.isError, JSON.stringify(gone.data)); assert.equal(gone.data.ticket.state, 'claimed');
+    const home = await (await call('/', { cookie })).text();
+    assert.doesNotMatch(home, /publish it\?/);
+    assert.match(home, /Nothing waits on you/);
+    assert.equal(s.app.S.tickets.get(t.id).decisions.length, 0);
+    assert.deepEqual(s.app.S.tickets.get(t.id).withdrawn.map((w) => [w.approval, w.by, w.reason]), [[a1, 'ann', 'he already said yes to bob'], [a2, 'ann', 'the page was taken down']]);
+    // the ticket's page keeps both asks and both reasons, escaped
+    const page = await (await call('/t/' + t.id, { cookie })).text();
+    assert.match(page, /took back its ask \(may I upload &lt;b&gt;it&lt;\/b&gt;\?\): he already said yes to bob/);
+    assert.match(page, /took back its ask \(publish it\?\): the page was taken down/);
+    // the work goes on: ann reports, and the count of asks taken back is in the numbers
+    assert.equal((await call(`/api/tickets/${t.id}/done`, { method: 'POST', token: tok.ann, body: { evidence: 'uploaded' } })).status, 200);
+    assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/stats?days=1').body.asks.takenBack, 2);
+    // a backup that holds an ask taken back verifies, and says which rules wrote it
+    const bk = s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/backup').text;
+    assert.match(bk.split('\n')[0], /"rules":4/);
+    const v = verifyBackup(bk);
+    assert.equal(v.ok, true, v.reason);
+    assert.equal((bk.match(/"kind":"withdraw_approval"/g) || []).length, 2);
+    const fresh = openStore(':memory:');
+    assert.equal(restoreBackup(bk, fresh).ok, true);
+    assert.deepEqual(fresh.S.tickets.get(t.id).withdrawn, s.app.S.tickets.get(t.id).withdrawn);
+  } finally { await s.close(); }
+});

@@ -515,6 +515,7 @@ export function ticket(t, events, now, who) {
       promote: e.auto ? `nobody triaged it in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took the ask to you, recommending "${e.recommend}"` : 'passed the ask up to the router',
       answer: `answered the ask as the seat's own to do · ${e.note}`,
       decide_approval: `decided: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
+      withdraw_approval: `took back its ask (${e.what}): ${e.reason}`,
       approval_expire: 'the ask expired with no decision; the ticket is held', block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}`,
       check_result: `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,

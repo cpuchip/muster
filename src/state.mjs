@@ -14,7 +14,7 @@
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 3; // 3: a ticket keeps its files (attach)
+export const RULES = 4; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval)
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -339,7 +339,7 @@ export function decide(S, actor, req, now, ctx = {}) {
         return refuse('bad_request', 'an ask that goes to the human carries a recommendation and the strongest reason against it');
       }
       return accept([ev('request_approval', { approval: { id: 'A' + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
-        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}) } })]);
+        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}) } })]);
     }
     case 'promote': {
       // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long.
@@ -386,6 +386,19 @@ export function decide(S, actor, req, now, ctx = {}) {
         return accept([ev('decide_approval', { ...base, under: g.id })]);
       }
       return refuse('role', 'only the human decides an ask, or the router under a grant');
+    }
+    case 'withdraw_approval': {
+      // The one who asked, and only that one, takes back an ask nobody has answered: the thing asked about is gone or
+      // was settled elsewhere. The record keeps the ask and the reason; the work goes on under a fresh lease. Everyone
+      // else has their own verb for an ask in front of them: answer it, pass it up, or decide it.
+      if (!WAITING.has(t.state) || !t.approval || t.approval.id !== req.approval) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
+      if (actor.role === 'service' || t.approval.by !== actor.name) return refuse('role', 'only the one who asked takes an ask back; anyone else answers it, passes it up or decides it');
+      if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'say why, in words');
+      const base = { approval: t.approval.id, what: t.approval.what, to: t.approval.to, reason: req.reason };
+      // An ask made again after one expired stands where a hold stood. Taking it back puts the hold back: otherwise a
+      // worker could lift "silence is never a yes" alone, by asking again and withdrawing.
+      if (t.approval.reask) return accept([ev('withdraw_approval', { ...base, held: true, blocked: `the ask "${t.approval.what}" was taken back, and the ask before it had expired with no decision; ask again` })]);
+      return accept([ev('withdraw_approval', { ...base, lease: nextLease(t.worker) })]);
     }
     case 'approval_expire': {
       if (actor.role !== 'service') return refuse('role', 'only the board expires an ask');
@@ -490,7 +503,7 @@ export function apply(S, e) {
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
       checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
-      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [] });
+      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [] });
     const n = Number(e.ticket.slice(1));
     if (n >= S.nextTicket) S.nextTicket = n + 1;
     return;
@@ -535,6 +548,11 @@ export function apply(S, e) {
       if (e.ends) { t.state = 'canceled'; t.lease = null; } else { t.state = 'claimed'; t.lease = e.lease; }
       break;
     case 'approval_expire': t.approval = null; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); break;
+    case 'withdraw_approval':
+      t.withdrawn = [...(t.withdrawn || []), { approval: e.approval, what: e.what, reason: e.reason, by: e.by, at: e.at }].slice(-30);
+      t.approval = null;
+      if (e.held) { t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); } else { t.state = 'claimed'; t.lease = e.lease; }
+      break;
     case 'block': t.state = 'blocked'; t.blocked = e.reason; t.hold = e.hold; pause(); break;
     case 'unblock': t.state = 'claimed'; t.blocked = null; t.hold = null; t.lease = e.lease; break;
     case 'done': t.state = 'claimed_done'; t.doneNote = { evidence: e.evidence, skipped: e.skipped, by: e.by, at: e.at }; pause(); break;

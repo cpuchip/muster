@@ -572,6 +572,86 @@ test('only the worker, reviewer, lead, foreman or human writes notes; a worker n
   ok(go(A, { kind: 'link', ticket: 'T1', url: 'https://example.com/pr/1', label: 'the PR' }, T0 + 12 * MIN));
 });
 
+test('the one who asked takes an unanswered ask back, with a reason; no one else does; the record keeps both', () => {
+  const { go, t, log } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  const back = (who, approval, reason, now) => go(who, { kind: 'withdraw_approval', ticket: 'T1', approval, ...(reason === undefined ? {} : { reason }) }, now);
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  no(back(A, 'A1', 'nothing was asked'), 'no_approval'); // nothing is open
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'may I upload the cut?', options: ['yes', 'no'] }));
+  assert.equal(t().state, 'needs_lead');
+  const lease0 = t().lease.n;
+  // the lead, the foreman, another seat, the board and the human do not take it back: they answer, pass it up or decide
+  for (const who of [L, F, B, SVC, H]) no(back(who, 'A1', 'not needed'), 'role');
+  no(back(A, 'A1'), 'bad_request'); // it says why
+  no(back(A, 'A1', '   '), 'bad_request');
+  no(back(A, 'A9', 'not needed'), 'no_approval'); // it names the ask
+  ok(back(A, 'A1', 'he already said yes to bob', T0 + MIN));
+  assert.equal(t().state, 'claimed'); assert.equal(t().approval, null);
+  assert.deepEqual(t().lease, { n: lease0 + 1, holder: 'ann', expires: T0 + MIN + 60 * MIN }); // the work goes on under a fresh lease, an hour from the withdrawal
+  assert.deepEqual(t().withdrawn, [{ approval: 'A1', what: 'may I upload the cut?', reason: 'he already said yes to bob', by: 'ann', at: T0 + MIN }]);
+  assert.equal(t().decisions.length, 0); // nothing was decided, so there is nothing to overturn
+  no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }), 'no_decision');
+  no(back(A, 'A1', 'again'), 'no_approval'); // it is gone
+  // an ask that has reached the human can still be taken back, and his card goes with it
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'publish under his name?', options: ['yes', 'no'] }));
+  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2' }));
+  ok(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'it cannot be unpublished' }));
+  assert.equal(t().state, 'needs_human');
+  no(back(F, 'A2', 'I passed it up, it is not mine'), 'role'); // the one who passed it up is not the one who asked
+  ok(back(A, 'A2', 'the page was taken down; nothing to publish'));
+  assert.equal(t().state, 'claimed'); assert.equal(t().withdrawn.length, 2);
+  // something only he can do is taken back the same way
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'watch the two cuts', action: true }));
+  ok(back(A, 'A3', 'the second cut is gone'));
+  // an ask made by a steerer on someone's ticket: the steerer takes it back and the worker's lease is renewed
+  ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }));
+  assert.equal(t().state, 'needs_human');
+  no(back(A, 'A4', 'mine now'), 'role');
+  const paused = t().lease;
+  assert.equal(paused.expires, null); // the worker's lease is paused while the ask waits
+  ok(back(F, 'A4', 'asked on the wrong ticket', T0 + 9 * MIN));
+  assert.deepEqual(t().lease, { n: paused.n + 1, holder: 'ann', expires: T0 + 9 * MIN + 60 * MIN });
+  // once it is answered or decided there is nothing to take back
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'rename it?', options: ['yes', 'no'] }));
+  ok(go(L, { kind: 'answer', ticket: 'T1', approval: 'A5', note: 'yours' }));
+  no(back(A, 'A5', 'too late'), 'no_approval');
+  // the log replays to the same ticket, and every withdrawal is in it
+  assert.deepEqual(replay(JSON.parse(JSON.stringify(log))).tickets.get('T1'), t());
+  assert.equal(log.filter((e) => e.kind === 'withdraw_approval').length, 4);
+  assert.deepEqual(Object.keys(log.find((e) => e.kind === 'withdraw_approval')).sort(), ['approval', 'at', 'by', 'kind', 'lease', 'reason', 'role', 'seq', 'ticket', 'to', 'v', 'what']);
+});
+
+test('an ask made again after one expired cannot be taken back to lift the hold: the hold comes back', () => {
+  const { go, t, log } = setup();
+  ok(go(A, { kind: 'claim', ticket: 'T1' }, T0));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the old table?', options: ['yes', 'no'], expiresAt: T0 + 10 * MIN }, T0));
+  // taken back before it expires, an ask with an end time is an ordinary one: the work goes on
+  ok(go(A, { kind: 'withdraw_approval', ticket: 'T1', approval: 'A1', reason: 'the table is already gone' }, T0 + MIN));
+  assert.equal(t().state, 'claimed');
+  no(go(SVC, { kind: 'approval_expire', ticket: 'T1' }, T0 + 11 * MIN), 'not_expired'); // nothing is left to expire
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the index too?', options: ['yes', 'no'], expiresAt: T0 + 20 * MIN }, T0 + 12 * MIN));
+  ok(go(SVC, { kind: 'approval_expire', ticket: 'T1' }, T0 + 21 * MIN));
+  assert.equal(t().state, 'blocked'); assert.equal(t().hold.kind, 'expired');
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the index too?', options: ['yes', 'no'] }, T0 + 22 * MIN)); // asking again is the way on
+  assert.equal(t().approval.reask, true); assert.equal(t().hold, null);
+  ok(go(A, { kind: 'withdraw_approval', ticket: 'T1', approval: 'A3', reason: 'never mind' }, T0 + 23 * MIN));
+  // silence is still not a yes: the ticket is held as it was before the second ask
+  assert.equal(t().state, 'blocked'); assert.deepEqual(t().hold, { kind: 'expired', by: 'ann' });
+  assert.match(t().blocked, /was taken back, and the ask before it had expired with no decision; ask again/);
+  assert.equal(t().lease.expires, null);
+  no(go(A, { kind: 'done', ticket: 'T1' }, T0 + 24 * MIN), 'not_holder');
+  no(go(A, { kind: 'unblock', ticket: 'T1' }, T0 + 24 * MIN), 'held');
+  no(go(F, { kind: 'unblock', ticket: 'T1' }, T0 + 24 * MIN), 'held');
+  assert.equal(t().withdrawn.length, 2);
+  assert.deepEqual(replay(JSON.parse(JSON.stringify(log))).tickets.get('T1'), t());
+  // the ways on are the ones there were: ask again, or he lifts it
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'drop the index too?', options: ['yes', 'no'] }, T0 + 25 * MIN));
+  ok(go(A, { kind: 'withdraw_approval', ticket: 'T1', approval: 'A4', reason: 'again' }, T0 + 26 * MIN));
+  assert.equal(t().state, 'blocked');
+  ok(go(H, { kind: 'unblock', ticket: 'T1' }, T0 + 27 * MIN));
+  assert.equal(t().state, 'claimed');
+});
+
 test('replay rebuilds the same store from the log, whatever the settings of the machine that replays it', () => {
   const { S, go, log } = world({ lead: 'lee', leaseMs: 30 * MIN });
   const at = (m) => T0 + m * MIN;
@@ -583,6 +663,9 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
   ok(go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }, at(2)));
   ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }, at(3)));
   ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes' }, at(4)));
+  ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'again?', options: ['y', 'n'] }, at(4.2)));
+  ok(go(A, { kind: 'withdraw_approval', ticket: 'T1', approval: 'A3', reason: 'not needed' }, at(4.5))); // its lease is made under the 30-minute setting
+  assert.equal(S.tickets.get('T1').lease.expires, at(4.5) + 30 * MIN);
   ok(go(L, { kind: 'block', ticket: 'T1', reason: 'r' }, at(5)));
   ok(go(L, { kind: 'unblock', ticket: 'T1' }, at(6)));
   ok(go(A, { kind: 'done', ticket: 'T1' }, at(7)));
@@ -605,10 +688,13 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
 test('a log written under other rules is refused whole, with a plain reason', () => {
   const old = [{ kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: '' } },
     { kind: 'takeover', ticket: 'T1', seq: 1, by: 'bob', role: 'seat', at: T0 }];
-  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 3/);
+  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 4/);
   assert.throws(() => replay([{ ...old[0], v: 1 }]), /rules 1/);
   assert.throws(() => replay([null]), /other rules/);
-  assert.throws(() => replay([{ ...old[0], v: 4, fields: { title: 'x', project: 'p' } }]), /rules 4/); // newer than this code knows
+  assert.throws(() => replay([{ ...old[0], v: 5, fields: { title: 'x', project: 'p' } }]), /rules 5/); // newer than this code knows
+  // rules 3 events (before an ask could be taken back) still fold, and an event this code does not know is refused, not skipped
+  assert.deepEqual(replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 3, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 3, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }]).tickets.get('T1').withdrawn, []);
+  assert.throws(() => replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 4, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 4, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }, { kind: 'takeover', ticket: 'T1', seq: 1, v: 4, by: 'bob', role: 'seat', at: T0 }]), /unknown event takeover/);
   // rules 2 events (before a ticket kept files) still fold
   const two = replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 2, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 2, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }]);
   assert.deepEqual(two.tickets.get('T1').files, []);
