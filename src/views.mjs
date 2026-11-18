@@ -116,6 +116,7 @@ label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14p
 .fresh{position:fixed;left:0;right:0;bottom:0;padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:5;font-size:14px}
 .fresh button{min-height:44px;flex:none}
 .filters .pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:4px 12px}.filters .pick>div{min-width:0}
+.filters .find{display:flex;gap:8px}.filters .find input{flex:1 1 auto;min-width:0}.filters .find button{flex:none}
 `;
 
 const JS = `
@@ -465,11 +466,10 @@ export function tickets(all, now, pick, who, projects = []) {
   const opt = (v, label, cur) => `<option value="${esc(v)}"${v && v === cur ? ' selected' : ''}>${esc(label)}</option>`;
   const names = (xs) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const form = `<form method="get" action="/tickets" class="card filters" data-auto>
-<label for="f-q">Words in the title, or a ticket number</label><input id="f-q" type="text" name="q" value="${esc(pick.q)}" maxlength="80" autocomplete="off" enterkeyhint="search">
+<label for="f-q">Words in the title, or a ticket number</label><div class="find"><input id="f-q" type="text" name="q" value="${esc(pick.q)}" maxlength="80" autocomplete="off" enterkeyhint="search"><button type="submit" class="go">Show</button></div>
 <div class="pick"><div><label for="f-s">Status</label><select id="f-s" name="s">${opt('', 'Any status', '')}${STATUS.map(([v, l]) => opt(v, l, pick.s)).join('')}</select></div>
 <div><label for="f-p">Project</label><select id="f-p" name="project">${opt('', 'Any project', '')}${names([...projects, ...all.map((t) => t.project)]).map((p) => opt(p, p, pick.project)).join('')}</select></div>
-<div><label for="f-w">Seat</label><select id="f-w" name="seat">${opt('', 'Any seat', '')}${names(all.map((t) => t.worker)).map((w) => opt(w, w, pick.seat)).join('')}</select></div></div>
-<button type="submit" class="go">Show</button></form>`;
+<div><label for="f-w">Seat</label><select id="f-w" name="seat">${opt('', 'Any seat', '')}${names(all.map((t) => t.worker)).map((w) => opt(w, w, pick.seat)).join('')}</select></div></div></form>`;
   const count = narrowed
     ? `<p class="small muted count">${list.length} of ${all.length} tickets. <a class="tap" href="/tickets">Clear filters</a></p>${list.length ? '' : '<p class="muted">Nothing matches.</p>'}`
     : `<p class="small muted count">${all.length} ticket${all.length === 1 ? '' : 's'}</p>`;
