@@ -154,6 +154,18 @@ export function isStale(t, now) {
   return t.state === 'claimed' && !!t.lease && t.lease.expires !== null && now >= t.lease.expires;
 }
 
+/* A queued ticket is idle when it could start (nothing it waits on is open) and no event has touched it for a
+ * day. Nothing else on the board tells anyone about a ticket that nobody picks up. Idle is a flag, not a state. */
+export const IDLE_MS = 24 * HOUR_MS;
+export function isIdle(S, t, now) {
+  return t.state === 'queued' && openBlockers(S, t).length === 0 && now - idleSince(S, t) >= IDLE_MS;
+}
+/* The silence is counted from the ticket's own last event or from the last event on a ticket it waited on,
+ * whichever is later: a ticket that could not start until an hour ago has not been left alone for a day. */
+export function idleSince(S, t) {
+  return Math.max(t.updated, ...(t.blockedBy || []).map((id) => { const b = S.tickets.get(id); return b ? b.updated : 0; }));
+}
+
 /* the seat that leads a project, or null */
 export function leadOf(S, project) {
   const p = S.projects.get(project);

@@ -225,6 +225,7 @@ const holdWords = (t) => (!t.hold ? '' : t.hold.kind === 'expired' ? 'an ask exp
 /* a pill is color plus words, and the words name the person */
 function pillFor(t, now) {
   if (t.stale) return `<span class="pill bad">stale${t.lease && t.lease.expires ? ' ' + span(now - t.lease.expires) : ''}</span>`;
+  if (t.idle) return `<span class="pill bad">queued${t.worker ? ' for ' + esc(t.worker) : ''}, untouched ${span(now - (t.idleSince || t.updated))}</span>`;
   const a = t.approval;
   switch (t.state) {
     case 'needs_human': return '<span class="pill wait">yours</span>';
@@ -353,7 +354,7 @@ export function home(x, who) {
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
-  const trouble = x.stale.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
+  const trouble = x.stale.length + x.idle.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
@@ -363,6 +364,7 @@ ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}<
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
+${section('Could start, and nobody has touched it for over a day', rows(x.idle, now, (t) => (t.worker ? `assigned to ${esc(t.worker)}; told after a day, then its lead, then the router` : t.lead ? `no worker; its lead ${esc(t.lead)} is told, then the router` : 'no worker and no lead; the router is told')))}
 ${section('Held or blocked', rows(x.blocked, now, (t) => `${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}`))}
 ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}

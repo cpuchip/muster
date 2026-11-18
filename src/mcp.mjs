@@ -7,7 +7,7 @@ const tool = (name, description, properties = {}, required = []) => ({ name, des
 const quiet = { type: 'boolean', description: 'true: no seat is woken and nobody is paged for this write (a backfill, a bulk move). The event records it. Only the router or the lead of the project may.' };
 
 export const TOOLS = [
-  tool('muster_me', 'Your tickets, the reviews waiting on you, and the tickets you could claim. The router also sees the asks to triage and the stale tickets.'),
+  tool('muster_me', 'Your tickets, the reviews waiting on you, and the tickets you could claim. A lead and the router also see the asks to triage, the stale tickets, and the idle ones (queued, able to start, untouched for a day).'),
   tool('muster_ticket', 'One ticket with its whole event log.', { id: str }, ['id']),
   tool('muster_list', 'List tickets, optionally by state, project or worker; open=true for unfinished ones only.', { state: str, project: str, worker: str, open: { type: 'boolean' } }),
   tool('muster_open', 'Open a ticket in a project that exists (muster_me lists them). A seat opens one for itself only, with a commit or ci check or none; a project\'s lead and the router open for anyone. check is {kind: commit|ci|review|human, ...}; a human check may be {kind: human, mode: ack} when he only needs to see it, and may word its two answers with yes and no.',

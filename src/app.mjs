@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, openBlockers, deadBlockers, leadOf, OPEN, decide } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide } from './state.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
@@ -56,6 +56,12 @@ export function makeApp(cfg = {}, deps = {}) {
   let ticking = false;
 
   const foremen = () => store.tokens.names('foreman');
+  /* who hears of an idle ticket, in order: its worker, its project's lead, the router. A name is in it once. */
+  const idleChain = (t) => {
+    const lead = leadOf(S, t.project);
+    const rest = foremen().filter((f) => f !== t.worker && f !== lead);
+    return [t.worker ? [t.worker] : null, lead && lead !== t.worker ? [lead] : null, rest.length ? rest : null].filter(Boolean);
+  };
   const council = typeof cfg.councilProject === 'string' && cfg.councilProject ? cfg.councilProject : null;
   const maxHoldMs = Math.min(Math.max(num(cfg.maxHoldHours, 12), 1), 72) * HOUR;
   // how large one attached file may be, and how much all of them together may take on the disk
@@ -124,7 +130,7 @@ export function makeApp(cfg = {}, deps = {}) {
   /* --- views of the state ------------------------------------------------------------------------- */
   const brief = (t, at = now()) => ({ id: t.id, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
-    stale: isStale(t, at), lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
+    stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened });
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
@@ -144,10 +150,12 @@ export function makeApp(cfg = {}, deps = {}) {
       out.leads = leads;
       out.toTriage = all.filter((t) => t.state === 'needs_lead' && leads.includes(t.project)).map((t) => brief(t));
       out.stale = all.filter((t) => isStale(t, now()) && leads.includes(t.project)).map((t) => brief(t));
+      out.idle = all.filter((t) => isIdle(S, t, now()) && leads.includes(t.project)).map((t) => brief(t));
     }
     if (actor.role === 'foreman') {
       out.toTriage = all.filter((t) => t.state === 'needs_foreman').map((t) => brief(t));
       out.stale = all.filter((t) => isStale(t, now())).map((t) => brief(t));
+      out.idle = all.filter((t) => isIdle(S, t, now())).map((t) => brief(t));
     }
     return out;
   }
@@ -209,6 +217,7 @@ export function makeApp(cfg = {}, deps = {}) {
       withLead: all.filter((t) => t.state === 'needs_lead').length,
       calls: calls.sort((a, b) => b.at - a.at),
       stale: all.filter((t) => isStale(t, at)).map((t) => brief(t, at)),
+      idle: all.filter((t) => isIdle(S, t, at)).map((t) => brief(t, at)),
       blocked: all.filter((t) => t.state === 'blocked').map((t) => brief(t, at)),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
@@ -572,6 +581,26 @@ export function makeApp(cfg = {}, deps = {}) {
             const unheard = i >= 0 && evs[i].quiet === true && evs[i].by !== t.worker && !evs.slice(i + 1).some((e) => e.by === t.worker || e.quiet !== true);
             if (unheard) store.inbox.push(t.worker, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" came back to you from ${evs[i].by} with no wake-up, and its hour has run out. It is yours: read ${t.id}.` }, at);
             else for (const f of tell) store.inbox.push(f, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" is stale: ${t.worker}'s lease ran out. Reassign it or wait for its worker.` }, at);
+          }
+        }
+        // a queued ticket nobody picks up: its seat is told once per silence. The mark is kept on disk, so a
+        // restart of the board does not wake every seat that has a parked ticket.
+        // One step a day: the worker after one day, its lead after two, the router after three, each once. So a
+        // seat that is not running, or a name nobody answers to, does not bury the ticket. With nobody to tell,
+        // no mark is spent, and whoever is named later hears of it.
+        if (isIdle(S, t, at)) {
+          const since = idleSince(S, t);
+          const chain = idleChain(t);
+          const mark = String(store.meta.get('idle_told_' + t.id) || '').split(':');
+          const told = mark[0] === String(since) ? Number(mark[1]) || 0 : 0;
+          if (told < chain.length && at - since >= (told + 1) * IDLE_MS) {
+            store.meta.set('idle_told_' + t.id, `${since}:${told + 1}`);
+            const what = `${t.id} (${t.project}) "${t.title}"`;
+            const days = told === 0 ? 'a day' : `${told + 1} days`;
+            const text = t.worker && told === 0 ? `${what} is assigned to you and nothing has happened on it for a day. Claim it, or put a note on ${t.id} saying what it waits for.`
+              : t.worker ? `${what} is assigned to ${t.worker}, who was told, and nothing has happened on it for ${days}. Reassign it, or put a note on ${t.id} saying what it waits for.`
+                : `${what} has no worker and nothing has happened on it for ${days}. Name a worker, claim it, or put a note on ${t.id} saying what it waits for.`;
+            for (const f of chain[told]) store.inbox.push(f, { ticket: t.id, kind: 'idle', text }, at);
           }
         }
         if (t.state === 'claimed_done' && t.check && (t.check.kind === 'commit' || t.check.kind === 'ci')) {

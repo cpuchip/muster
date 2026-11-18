@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeApp } from '../src/app.mjs';
+import * as views from '../src/views.mjs';
 import { openStore, sha256 } from '../src/store.mjs';
 import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/backup.mjs';
 
@@ -1306,4 +1307,140 @@ test('an ask taken back: whoever had it is told, the worker is told when a steer
   clock.t += 5 * MIN;
   await app.tick();
   assert.equal(sent.ntfy.length, 1);
+});
+
+/* idle: every line the board sent a seat that matches, counted by line, so two tickets in one message count twice */
+const idleLines = (sent, to, re) => sent.dm.filter((m) => to === null || m.to === to).flatMap((m) => m.text.split('\n')).filter((l) => re.test(l)).length;
+const IDLE = /nothing has happened on it for/;
+
+test('idle: a queued ticket that could start and sits a day is told up one step a day (worker, lead, router), once each per silence, is listed, and a restart does not tell it again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-idle-'));
+  const db = join(dir, 'm.db');
+  const one = rig({ db });
+  const { app, as, sent, clock } = one;
+  // go to a moment counted from a base, tick, then let the three-minute gap between wake messages pass and tick again
+  const from = (base) => async (ms) => { clock.t = base + ms; await app.tick(); clock.t += 4 * MIN; await app.tick(); };
+  const t0 = clock.t; const at = from(t0);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'assigned', worker: 'ann' })); // T1 alpha (no lead): ann, then the router
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'open pool', project: 'beta' })); // T2 beta, no worker: its lead bob, then the router
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'no lead' })); // T3 alpha, no worker, no lead: the router alone
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits', worker: 'cat', blockedBy: ['T1'] })); // T4 cannot start
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'in hand', worker: 'cat' })); // T5 is claimed, so never idle
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'lead works it', project: 'beta', worker: 'bob' })); // T6: bob is worker and lead, named once
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three steps', project: 'beta', worker: 'cat' })); // T7: cat, then its lead bob, then the router
+  await app.tick();
+  await at(DAY - 10 * MIN);
+  assert.equal(idleLines(sent, null, IDLE), 0); // six minutes short of a day, after the flush
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle, []);
+  await at(DAY); // a day to the millisecond
+  assert.equal(idleLines(sent, 'ann', /T1 \(alpha\) "assigned" is assigned to you and nothing has happened on it for a day\. Claim it, or put a note on T1 saying what it waits for\./), 1);
+  assert.equal(idleLines(sent, 'bob', /T2 \(beta\) "open pool" has no worker and nothing has happened on it for a day\. Name a worker, claim it, or put a note on T2/), 1);
+  assert.equal(idleLines(sent, 'bob', /T6 \(beta\) "lead works it" is assigned to you and nothing has happened on it for a day/), 1);
+  assert.equal(idleLines(sent, 'lead', /T3 \(alpha\) "no lead" has no worker and nothing has happened on it for a day/), 1);
+  assert.equal(idleLines(sent, 'cat', /T7 \(beta\) "three steps" is assigned to you and nothing has happened on it for a day/), 1);
+  assert.equal(idleLines(sent, null, IDLE), 5); // and nobody else: not T4 (waits on T1), not T5 (claimed), not bob or the router for cat's T7 yet
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T1', 'T2', 'T3', 'T6', 'T7']);
+  assert.deepEqual(ok(app.api(as('bob'), 'GET', '/api/me')).idle.map((t) => t.id), ['T2', 'T6', 'T7']);
+  assert.deepEqual(ok(app.api(as('lead'), 'GET', '/api/me')).idle.map((t) => t.id), ['T1', 'T2', 'T3', 'T6', 'T7']);
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/me')).idle, undefined);
+  assert.equal(ok(app.api(H, 'GET', '/api/tickets/T1')).ticket.idle, true);
+  assert.equal(ok(app.api(H, 'GET', '/api/tickets/T4')).ticket.idle, false);
+  // nothing more that day
+  await at(2 * DAY - 10 * MIN);
+  assert.equal(idleLines(sent, null, IDLE), 5);
+  // the second day: one step up. The router hears of ann's ticket and of the two in bob's project; T3 has no step left
+  await at(2 * DAY);
+  assert.equal(idleLines(sent, 'lead', /T1 \(alpha\) "assigned" is assigned to ann, who was told, and nothing has happened on it for 2 days\. Reassign it, or put a note on T1/), 1);
+  assert.equal(idleLines(sent, 'lead', /T2 \(beta\) "open pool" has no worker and nothing has happened on it for 2 days/), 1);
+  assert.equal(idleLines(sent, 'lead', /T6 \(beta\) "lead works it" is assigned to bob, who was told, and nothing has happened on it for 2 days/), 1);
+  assert.equal(idleLines(sent, 'bob', /T7 \(beta\) "three steps" is assigned to cat, who was told, and nothing has happened on it for 2 days\. Reassign it/), 1);
+  assert.equal(idleLines(sent, 'lead', /T7 /), 0); // the router is the third step, not the second
+  assert.equal(idleLines(sent, null, IDLE), 9);
+  // the third day: the router hears of the one ticket that had a step left
+  await at(3 * DAY - 10 * MIN);
+  assert.equal(idleLines(sent, null, IDLE), 9);
+  await at(3 * DAY);
+  assert.equal(idleLines(sent, 'lead', /T7 \(beta\) "three steps" is assigned to cat, who was told, and nothing has happened on it for 3 days/), 1);
+  assert.equal(idleLines(sent, null, IDLE), 10);
+  // and then it stops: no step is left for any of them, however long they sit
+  await at(11 * DAY);
+  assert.equal(idleLines(sent, null, IDLE), 10);
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).idle.length, 5); // still in sight until someone touches it
+  // a note is a touch: the ticket leaves the list, and a further silence starts again from the worker
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'waits for the new board, which ships Friday' }));
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T2', 'T3', 'T6', 'T7']);
+  const after = from(clock.t);
+  await after(DAY - 10 * MIN);
+  assert.equal(idleLines(sent, 'ann', /T1 \(alpha\) "assigned" is assigned to you and nothing/), 1);
+  await after(DAY);
+  assert.equal(idleLines(sent, 'ann', /T1 \(alpha\) "assigned" is assigned to you and nothing/), 2);
+  assert.equal(idleLines(sent, 'lead', /T1 \(alpha\) "assigned" is assigned to ann, who was told/), 1);
+  await after(2 * DAY);
+  assert.equal(idleLines(sent, 'lead', /T1 \(alpha\) "assigned" is assigned to ann, who was told/), 2);
+  assert.equal(idleLines(sent, null, IDLE), 12);
+  // a claim ends it
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T1', 'T3', 'T6', 'T7']);
+  // being idle and being told are not events: the record holds only what seats and people did
+  assert.equal(app.store.allEvents().filter((e) => /idle/.test(e.kind)).length, 0);
+  // the board restarts: no seat is woken a second time for the same silence
+  app.store.close();
+  const two = rig({ db }, { fresh: false });
+  two.clock.t = clock.t + MIN;
+  await two.app.tick(); two.clock.t += 5 * MIN; await two.app.tick();
+  assert.equal(idleLines(two.sent, null, IDLE), 0);
+  assert.deepEqual(ok(two.app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T1', 'T3', 'T6', 'T7']);
+});
+
+test('idle: a ticket freed by the one it waited on starts its day then, not from its own last event', async () => {
+  const { app, as, sent, clock } = rig();
+  // go to a moment counted from a base, tick, then let the three-minute gap between wake messages pass and tick again
+  const from = (base) => async (ms) => { clock.t = base + ms; await app.tick(); clock.t += 4 * MIN; await app.tick(); };
+  const t0 = clock.t; const at = from(t0);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second', worker: 'cat', blockedBy: ['T1'] }));
+  await at(3 * DAY); // T2's own last event is three days old, and it could not have started on any of them
+  assert.equal(idleLines(sent, 'cat', IDLE), 0);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'seen' }));
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle, []);
+  const freed = from(clock.t);
+  await freed(MIN);
+  assert.equal(idleLines(sent, 'cat', /T2 \(alpha\) "second" can start: T1 is done and checked/), 1);
+  assert.equal(idleLines(sent, 'cat', IDLE), 0); // told it can start, and not in the same breath that it sat a day
+  await freed(DAY - 10 * MIN);
+  assert.equal(idleLines(sent, 'cat', IDLE), 0);
+  await freed(DAY);
+  assert.equal(idleLines(sent, 'cat', /T2 \(alpha\) "second" is assigned to you and nothing has happened on it for a day/), 1);
+  assert.equal(ok(app.api(H, 'GET', '/api/tickets/T2')).ticket.idleSince, app.S.tickets.get('T1').updated);
+});
+
+test('idle: with nobody to tell, no mark is spent, and the router named later hears of it', async () => {
+  const { app, sent, clock } = rig({}, { foreman: false });
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'orphan' })); // alpha has no lead, and this board has no router
+  clock.t += 2 * DAY; await app.tick(); clock.t += 5 * MIN; await app.tick();
+  assert.equal(idleLines(sent, null, IDLE), 0);
+  assert.equal(app.store.meta.get('idle_told_T1'), null);
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T1']); // he still sees it
+  app.store.tokens.mint('late', 'foreman', clock.t);
+  await app.tick(); clock.t += 5 * MIN; await app.tick();
+  assert.equal(idleLines(sent, 'late', /T1 \(alpha\) "orphan" has no worker and nothing has happened on it for a day/), 1);
+  clock.t += 5 * DAY; await app.tick(); clock.t += 5 * MIN; await app.tick();
+  assert.equal(idleLines(sent, null, IDLE), 1);
+});
+
+test('idle: the pages say so, on the ticket\'s pill and on the home page, and "the crew is working" is not said over idle work', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'left alone', worker: 'ann' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'in the pool', project: 'beta' }));
+  const calm = /Nothing is stuck\. The crew is working\./;
+  assert.match(views.home(ok(app.api(H, 'GET', '/api/exceptions')), 'michael'), calm);
+  clock.t += DAY; await app.tick();
+  const page = views.home(ok(app.api(H, 'GET', '/api/exceptions')), 'michael');
+  assert.doesNotMatch(page, calm);
+  assert.match(page, /<h2>Could start, and nobody has touched it for over a day<\/h2>/);
+  assert.match(page, /<span class="pill bad">queued for ann, untouched 24 h<\/span><span class="sub">assigned to ann; told after a day, then its lead, then the router<\/span>/);
+  assert.match(page, /<span class="pill bad">queued, untouched 24 h<\/span><span class="sub">no worker; its lead bob is told, then the router<\/span>/);
 });
