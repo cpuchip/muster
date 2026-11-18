@@ -1426,7 +1426,7 @@ test('idle: with nobody to tell, no mark is spent, and the router named later he
   assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).idle.map((t) => t.id), ['T1']); // he still sees it
   app.store.tokens.mint('late', 'foreman', clock.t);
   await app.tick(); clock.t += 5 * MIN; await app.tick();
-  assert.equal(idleLines(sent, 'late', /T1 \(alpha\) "orphan" has no worker and nothing has happened on it for a day/), 1);
+  assert.equal(idleLines(sent, 'late', /T1 \(alpha\) "orphan" has no worker and nothing has happened on it for 2 days/), 1);
   clock.t += 5 * DAY; await app.tick(); clock.t += 5 * MIN; await app.tick();
   assert.equal(idleLines(sent, null, IDLE), 1);
 });
@@ -1443,4 +1443,44 @@ test('idle: the pages say so, on the ticket\'s pill and on the home page, and "t
   assert.match(page, /<h2>Could start, and nobody has touched it for over a day<\/h2>/);
   assert.match(page, /<span class="pill bad">queued for ann, untouched 24 h<\/span><span class="sub">assigned to ann; told after a day, then its lead, then the router<\/span>/);
   assert.match(page, /<span class="pill bad">queued, untouched 24 h<\/span><span class="sub">no worker; its lead bob is told, then the router<\/span>/);
+});
+
+test('idle: after days with no ticks the steps still come a day apart, and a name is told once even when the worker is the router', async () => {
+  const { app, as, sent, clock } = rig();
+  const from = (base) => async (ms) => { clock.t = base + ms; await app.tick(); clock.t += 4 * MIN; await app.tick(); };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'left in an outage', project: 'beta', worker: 'cat' })); // T1: cat, bob, the router
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router works it', worker: 'lead' })); // T2 alpha: the router is its worker, and its only step
+  await app.tick();
+  const at = from(clock.t);
+  // the board is down for three days and a minute, then ticks four times, four minutes apart
+  await at(3 * DAY + MIN); await at(3 * DAY + 9 * MIN);
+  assert.equal(idleLines(sent, 'cat', /T1 \(beta\) "left in an outage" is assigned to you and nothing has happened on it for 3 days\. Claim it/), 1);
+  assert.equal(idleLines(sent, 'lead', /T2 \(alpha\) "the router works it" is assigned to you and nothing has happened on it for 3 days/), 1);
+  assert.equal(idleLines(sent, null, IDLE), 2); // the worker of each, and nobody above them yet
+  // a day after cat was told, not before: its lead
+  await at(4 * DAY - 10 * MIN);
+  assert.equal(idleLines(sent, null, IDLE), 2);
+  await at(4 * DAY + 2 * MIN);
+  assert.equal(idleLines(sent, 'bob', /T1 \(beta\) "left in an outage" is assigned to cat, who was told, and nothing has happened on it for 4 days/), 1);
+  assert.equal(idleLines(sent, null, IDLE), 3);
+  // a day after bob: the router. And the router is never told again of the ticket it works itself
+  await at(5 * DAY - 10 * MIN);
+  assert.equal(idleLines(sent, null, IDLE), 3);
+  await at(5 * DAY + 4 * MIN);
+  assert.equal(idleLines(sent, 'lead', /T1 \(beta\) "left in an outage" is assigned to cat, who was told, and nothing has happened on it for 5 days/), 1);
+  await at(12 * DAY);
+  assert.equal(idleLines(sent, 'lead', /T2 /), 1);
+  assert.equal(idleLines(sent, null, IDLE), 4);
+});
+
+test('idle: a mark written before the time of the tell was kept still counts its step from where it was due', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'old mark', project: 'beta', worker: 'cat' }));
+  const t0 = clock.t;
+  app.store.meta.set('idle_told_T1', `${app.S.tickets.get('T1').updated}:1`); // as muster 66e7dfd wrote it, after telling cat
+  clock.t = t0 + 2 * DAY - 10 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(idleLines(sent, null, IDLE), 0);
+  clock.t = t0 + 2 * DAY; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(idleLines(sent, 'bob', /T1 \(beta\) "old mark" is assigned to cat, who was told, and nothing has happened on it for 2 days/), 1);
+  assert.equal(idleLines(sent, 'cat', IDLE), 0);
 });

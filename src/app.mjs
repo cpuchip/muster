@@ -587,17 +587,21 @@ export function makeApp(cfg = {}, deps = {}) {
         // restart of the board does not wake every seat that has a parked ticket.
         // One step a day: the worker after one day, its lead after two, the router after three, each once. So a
         // seat that is not running, or a name nobody answers to, does not bury the ticket. With nobody to tell,
-        // no mark is spent, and whoever is named later hears of it.
+        // no mark is spent, and whoever is named later hears of it. A step waits a day after the step before it,
+        // by the time that step was really told: after an outage the worker still gets its day before its lead hears.
         if (isIdle(S, t, at)) {
           const since = idleSince(S, t);
           const chain = idleChain(t);
           const mark = String(store.meta.get('idle_told_' + t.id) || '').split(':');
           const told = mark[0] === String(since) ? Number(mark[1]) || 0 : 0;
-          if (told < chain.length && at - since >= (told + 1) * IDLE_MS) {
-            store.meta.set('idle_told_' + t.id, `${since}:${told + 1}`);
+          // a mark written before the time was kept has no third part: count that step from where it was due
+          const last = told ? Number(mark[2]) || since + told * IDLE_MS : since;
+          if (told < chain.length && at - last >= IDLE_MS) {
+            store.meta.set('idle_told_' + t.id, `${since}:${told + 1}:${at}`);
             const what = `${t.id} (${t.project}) "${t.title}"`;
-            const days = told === 0 ? 'a day' : `${told + 1} days`;
-            const text = t.worker && told === 0 ? `${what} is assigned to you and nothing has happened on it for a day. Claim it, or put a note on ${t.id} saying what it waits for.`
+            const n = Math.floor((at - since) / IDLE_MS);
+            const days = n === 1 ? 'a day' : `${n} days`;
+            const text = t.worker && told === 0 ? `${what} is assigned to you and nothing has happened on it for ${days}. Claim it, or put a note on ${t.id} saying what it waits for.`
               : t.worker ? `${what} is assigned to ${t.worker}, who was told, and nothing has happened on it for ${days}. Reassign it, or put a note on ${t.id} saying what it waits for.`
                 : `${what} has no worker and nothing has happened on it for ${days}. Name a worker, claim it, or put a note on ${t.id} saying what it waits for.`;
             for (const f of chain[told]) store.inbox.push(f, { ticket: t.id, kind: 'idle', text }, at);
