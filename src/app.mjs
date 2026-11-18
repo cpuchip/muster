@@ -37,6 +37,8 @@ export function quietWindow(q) {
   if (q === undefined || q === null) return null;
   const bad = (why) => new Error('quietHours: ' + why + '; it reads { "from": "23:00", "to": "07:00", "tz": "America/Chicago" }');
   if (typeof q !== 'object' || Array.isArray(q)) throw bad('not an object');
+  const extra = Object.keys(q).filter((k) => !['from', 'to', 'tz'].includes(k));
+  if (extra.length) throw bad('it has "' + extra[0] + '", which is not from, to or tz');
   const mins = (s, name) => {
     const m = typeof s === 'string' ? /^([01]\d|2[0-3]):([0-5]\d)$/.exec(s) : null;
     if (!m) throw bad(name + ' is not a time like 23:00');
@@ -59,6 +61,9 @@ export function quietWindow(q) {
 export function makeApp(cfg = {}, deps = {}) {
   const now = deps.now || (() => Date.now());
   const log = deps.log || (() => {});
+  // a near miss in the name ("quiteHours") would be ignored and the nights would be loud, so it stops the board too
+  const nearMiss = Object.keys(cfg).find((k) => k !== 'quietHours' && /qui(et|te).?hour/i.test(k));
+  if (nearMiss) throw new Error('quietHours: the config has "' + nearMiss + '", which the board would ignore; the setting is spelled quietHours');
   const quietHours = quietWindow(cfg.quietHours);
   const pagesQuiet = (at = now()) => !!quietHours && quietHours(at);
   if (quietHours) log('pages keep quiet ' + quietHours.text + ': nothing goes to the phone inside it, and what is owed goes out when it ends');
@@ -81,7 +86,10 @@ export function makeApp(cfg = {}, deps = {}) {
   const staleTold = new Set();
   const nextVerify = new Map(); // ticket -> {at, wait}: the forge is asked again with a growing gap
   const urgentTold = new Set(); // one page per problem per day
-  let urgent = [];
+  // problems he has not been told yet. Kept in the record's meta, like the page that is owed, so one that is
+  // raised in his quiet hours is still told in the morning if the board restarts in between
+  let urgent = (() => { try { const v = JSON.parse(store.meta.get('urgent_owed') || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []; } catch { return []; } })();
+  const keepUrgent = () => store.meta.set('urgent_owed', JSON.stringify(urgent));
   let lastPage; let lastUrgent;
   let ticking = false;
 
@@ -150,7 +158,7 @@ export function makeApp(cfg = {}, deps = {}) {
 
   function problem(key, text) {
     const k = key + ':' + new Date(now()).toISOString().slice(0, 10);
-    if (!urgentTold.has(k)) { urgentTold.add(k); urgent.push(text); }
+    if (!urgentTold.has(k)) { urgentTold.add(k); if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); } }
   }
 
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
@@ -543,6 +551,7 @@ export function makeApp(cfg = {}, deps = {}) {
       try {
         await ntfy({ title: lines.length === 1 ? lines[0] : `${lines.length} board problems`, message: lines.join('; '), priority: 4, tags: 'warning', click: cfg.publicUrl || '' });
       } catch (err) { urgent = lines.concat(urgent); log('page failed: ' + err.message); }
+      keepUrgent();
     }
     if (pageWanted() && (lastPage === undefined || at - lastPage >= pageGap)) {
       const w = waiting();

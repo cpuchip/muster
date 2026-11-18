@@ -147,7 +147,7 @@ a notification is stored on the ntfy server. An ask that is still with a lead or
 that is owed survives a restart. A failed backup or a missed restore drill pages once a day, separately, so neither
 kind hides the other. Set `quietHours` (`{ "from": "23:00", "to": "07:00", "tz": "America/Chicago" }`) and nothing
 goes to his phone inside that window, on the wall clock of that zone: cards still land on his page at once, so
-nobody needs to hold an ask back for the morning, and what is owed goes out as one notification when the window
+nobody needs to hold an ask back for the morning, and what is owed (decisions and board problems) goes out when the window
 ends. A `quietHours` the board cannot read stops it at start.
 
 **Waking (optional, [chillacks](https://github.com/cpuchip/chillacks))**: an event wakes only the seat it concerns,

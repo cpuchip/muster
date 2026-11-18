@@ -1490,7 +1490,7 @@ const NIGHT = { quietHours: { from: '23:00', to: '07:00', tz: 'America/Chicago' 
 test('quiet hours: nothing reaches his phone inside the window, the card still lands, and what is owed goes out as one page when it ends', async () => {
   const { app, clock, sent, as, logs } = rig(NIGHT);
   assert.ok(logs.some((m) => /pages keep quiet from 23:00 to 07:00 America\/Chicago/.test(m))); // the board says so when it starts
-  clock.t = Date.UTC(2030, 0, 2, 4, 59, 0); // 22:59 in Chicago: one minute before the window
+  clock.t = Date.UTC(2030, 0, 2, 4, 50, 0); // 22:50 in Chicago: before the window, and more than a page gap before it
   for (const title of ['a', 'b', 'c']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title, project: 'alpha', worker: 'ann' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', ASK));
@@ -1565,4 +1565,59 @@ test('quiet hours follow the wall clock of their zone through daylight time; a d
     { from: '25:00', to: '07:00', tz: 'America/Chicago' }, { from: '23:00', to: '7am', tz: 'America/Chicago' },
     { from: '23:00', to: '07:00', tz: 'Mars/Olympus' }, { from: '23:00', to: '07:00' }, { from: '07:00', to: '07:00', tz: 'UTC' }, '23-7',
   ]) assert.throws(() => rig({ quietHours: bad }), /quietHours/, JSON.stringify(bad));
+});
+
+test('quiet hours: a board problem reported in the night is still owed after a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-qu-'));
+  const db = join(dir, 'm.db');
+  const one = rig({ ...NIGHT, db });
+  one.clock.t = Date.UTC(2030, 0, 2, 8, 0, 0); // 02:00 in Chicago
+  ok(one.app.api(one.as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: false, detail: { why: 'hash differs' } }));
+  await one.app.tick();
+  assert.equal(one.sent.ntfy.length, 0);
+  one.app.store.close(); // the board restarts before morning; nothing re-reports a drill
+  const two = rig({ ...NIGHT, db }, { fresh: false });
+  two.clock.t = Date.UTC(2030, 0, 2, 12, 59, 0);
+  await two.app.tick();
+  assert.equal(two.sent.ntfy.length, 0);
+  two.clock.t = Date.UTC(2030, 0, 2, 13, 0, 0);
+  await two.app.tick();
+  assert.deepEqual(two.sent.ntfy.map((n) => n.headers.Title), ['A backup restore drill failed']);
+  two.clock.t += 10 * MIN;
+  await two.app.tick();
+  assert.equal(two.sent.ntfy.length, 1); // told once
+  two.app.store.close();
+  const three = rig({ ...NIGHT, db }, { fresh: false }); // and once it is sent it is no longer owed
+  three.clock.t = Date.UTC(2030, 0, 2, 14, 0, 0);
+  await three.app.tick();
+  assert.equal(three.sent.ntfy.length, 0);
+  three.app.store.close();
+});
+
+test('quiet hours: a misspelled setting stops the board at start, in the name or inside it', () => {
+  const W = { from: '23:00', to: '07:00', tz: 'America/Chicago' };
+  for (const name of ['quiteHours', 'quietHour', 'QuietHours', 'quiet_hours']) assert.throws(() => rig({ [name]: W }), /quietHours/, name);
+  assert.throws(() => rig({ quietHours: { ...W, zone: 'America/Chicago' } }), /quietHours.*zone/);
+  assert.throws(() => rig({ quietHours: { from: '23:00', until: '07:00', tz: 'America/Chicago' } }), /quietHours/);
+});
+
+test('quiet hours: a problem that is raised again after a restart in the night is told once in the morning', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-qd-'));
+  const db = join(dir, 'm.db');
+  const blocker = join(dir, 'not-a-dir');
+  writeFileSync(blocker, 'x');
+  const bad = { ...NIGHT, db, backupDir: join(blocker, 'backups'), backupHourUtc: 0 };
+  const one = rig(bad);
+  one.clock.t = Date.UTC(2030, 0, 2, 8, 0, 0); // 02:00 in Chicago: the backup fails
+  await one.app.tick();
+  one.app.store.close();
+  const two = rig(bad, { fresh: false });
+  two.clock.t = Date.UTC(2030, 0, 2, 9, 5, 0); // 03:05: it is tried again and fails again
+  await two.app.tick();
+  assert.equal(two.app.store.db.prepare("SELECT COUNT(*) c FROM drills WHERE kind = 'backup' AND pass = 0").get().c, 2);
+  assert.equal(two.sent.ntfy.length, 0);
+  two.clock.t = Date.UTC(2030, 0, 2, 13, 0, 0);
+  await two.app.tick();
+  assert.deepEqual(two.sent.ntfy.map((n) => n.headers.Title), ['The nightly backup failed']); // one line, not "2 board problems"
+  two.app.store.close();
 });
