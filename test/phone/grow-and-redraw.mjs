@@ -1,5 +1,7 @@
-/* emu_t38.mjs: T38 on a real Android Chrome (emulator), with OS-level touches from adb. It prints what it sees
- * and judges nothing, so the same run can be read against the old code and the new.
+/* grow-and-redraw.mjs: the text boxes on a real Android Chrome (emulator), with OS-level touches from adb. It
+ * prints what it sees and judges nothing, so the same run can be read against an older tree and the current one.
+ * The boxes had a corner to drag for a day (T38); he took it off (T44), so this run covers what is left:
+ * a box grows as he writes, the page never redraws under his text, and a finger on a box's corner is a plain scroll.
  * argv: sign-in link, ann's token file. Needs adb reverse for 18153 and adb forward tcp:9333 to Chrome. */
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -28,53 +30,53 @@ await go(link); await js("document.querySelector('form') && document.querySelect
 await go(BASE + '/');
 console.log('ua: ' + await js('navigator.userAgent'));
 console.log('build on the page: ' + await js("document.body.dataset.b || '(none)'"));
-const W = `document.querySelector('section[aria-label="Your short list"] article .ta')`;
-const TA = `${W}.querySelector('textarea')`;
-if (!(await js(`!!${W}`))) { console.log('no card box; title ' + await js('document.title')); process.exit(2); }
-console.log('first checkbox in main sits in: ' + await js("(() => { const c = document.querySelector('main input[type=checkbox]'); const p = c.parentNode; return p.outerHTML.slice(0, 220) + ' :: text color ' + getComputedStyle(p).color + ' size ' + getComputedStyle(p).fontSize + ' width ' + Math.round(p.getBoundingClientRect().width); })()"));
-await js(`${W}.scrollIntoView({ block: 'center' })`); await sleep(400);
+const TA = `document.querySelector('section[aria-label="Your short list"] article textarea')`;
+if (!(await js(`!!${TA}`))) { console.log('no card box; title ' + await js('document.title')); process.exit(2); }
+console.log(`0 corners on the page: ${await js("document.querySelectorAll('.grip').length")}; boxes in a wrapper: ${await js("document.querySelectorAll('.ta').length")}; text boxes: ${await js("document.querySelectorAll('textarea').length")}`);
+await js(`${TA}.scrollIntoView({ block: 'center' })`); await sleep(400);
 
 // where CSS pixels sit on the screen: one probe touch, swallowed
 await js(`(() => { window.__p = null; const f = (e) => { if (!window.__p) window.__p = { x: e.touches[0].clientX, y: e.touches[0].clientY }; e.preventDefault(); };
   document.addEventListener('touchstart', f, { capture: true, passive: false }); window.__off = () => document.removeEventListener('touchstart', f, { capture: true }); return true; })()`);
 const size = adb('shell', 'wm', 'size').match(/(\d+)x(\d+)/).slice(1).map(Number);
 const PX = Math.round(size[0] / 2), PY = Math.round(size[1] * 0.3);
-adb('shell', 'input', 'tap', String(PX), String(PY)); await sleep(500);
-const p = JSON.parse(await js('JSON.stringify(window.__p)'));
+// Chrome may hang a tip under its address bar after a load; the tip takes the first touch, so the probe is tried up to four times
+let p = null;
+for (let i = 0; i < 4 && !p; i += 1) { adb('shell', 'input', 'tap', String(PX), String(PY)); await sleep(900); p = JSON.parse(await js('JSON.stringify(window.__p)')); }
 if (!p) { console.log('the probe touch did not reach the page'); process.exit(2); }
 await js('window.__off(); true');
 const dpr = await js('devicePixelRatio');
 const offX = PX - p.x * dpr, offY = PY - p.y * dpr;
 const h = async () => Math.round(await js(`${TA}.getBoundingClientRect().height`));
+// a finger put down on the box's lower right corner (where the corner to drag was) and moved by dyCss
 const swipe = async (dyCss, ms) => {
-  const g = JSON.parse(await js(`(() => { const b = ${W}.querySelector('.grip').getBoundingClientRect(); return JSON.stringify({ x: b.left + b.width / 2, y: b.top + b.height / 2 }); })()`));
+  const g = JSON.parse(await js(`(() => { const b = ${TA}.getBoundingClientRect(); return JSON.stringify({ x: b.right - 18, y: b.bottom - 18 }); })()`));
   const vv = JSON.parse(await js('JSON.stringify({ x: visualViewport.offsetLeft, y: visualViewport.offsetTop })'));
   const sx = Math.round((g.x - vv.x) * dpr + offX), sy = Math.round((g.y - vv.y) * dpr + offY);
   adb('shell', 'input', 'swipe', String(sx), String(sy), String(sx), String(Math.round(sy + dyCss * dpr)), String(ms)); await sleep(500);
 };
 
+// make the page tall enough to scroll, so a swipe has somewhere to go
+await js("(() => { const s = document.createElement('div'); s.style.height = '1600px'; s.id = 'pad'; document.querySelector('main').appendChild(s); return true; })()");
 const h0 = await h(); const y0 = await js('scrollY');
-await swipe(120, 900);
-const h1 = await h();
-console.log(`1 drag: the box went ${h0} -> ${h1} for a finger moved 120; page scroll moved ${Math.round(await js('scrollY') - y0)}`);
+await swipe(-160, 600);
+console.log(`1 a finger on the box's corner moved up 160: the box went ${h0} -> ${await h()}; the page scrolled ${Math.round(await js('scrollY') - y0)}`);
+await js(`${TA}.scrollIntoView({ block: 'center' })`); await sleep(400);
 
-await js('window.__marker = 1; true');
-console.log('  (a seat writes a note: http ' + await note('a board event while he is on the page') + ')');
-await sleep(3500);
-console.log(`2 after a board event with the box empty: the box is ${await h()} (it was ${h1}); page redrawn in place: ${await js('window.__marker === 1')}; n on the page ${await js("document.querySelector('main').dataset.n")}`);
-
-const h2 = await h();
 await js(`${TA}.focus(); true`);
 await cdp('Input.insertText', { text: 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve' }); await sleep(300);
-console.log(`3 typing twelve lines into it: the box is ${await h()} (it was ${h2}); sized mark "${await js(`${TA}.dataset.sized || ''`)}"; text kept: ${await js(`${TA}.value.split('\\n').length`)} lines`);
+const h1 = await h();
+console.log(`2 typing twelve lines into the card's box: ${h0} -> ${h1}; text kept: ${await js(`${TA}.value.split('\\n').length`)} lines; inner scroll needed: ${await js(`${TA}.scrollHeight > ${TA}.clientHeight + 2`)}`);
 
-await swipe(-60, 700);
-const h3 = await h();
-await cdp('Input.insertText', { text: '\nthirteen' }); await sleep(300);
-console.log(`4 dragged smaller with text in it: ${h3}; after one more line typed: ${await h()}`);
+await js('window.__marker = 1; true');
+console.log('  (a seat writes a note: http ' + await note('a board event while he is writing') + ')');
+await sleep(3500);
+console.log(`3 a board event with his text in the box: the box is ${await h()}; text kept: ${await js(`${TA}.value.split('\\n').length`)} lines; page not redrawn: ${await js('window.__marker === 1')}; the bar that says something changed: ${await js("!!document.querySelector('.fresh')")}`);
 
-// an untouched box still grows as he writes: a second box on the ticket page
 await js(`(() => { const a = ${TA}; a.value = ''; a.blur(); return true; })()`);
+await sleep(5000);
+console.log(`4 the box emptied and left: redrawn in place: ${await js('window.__marker === 1')}; the bar gone: ${await js("!document.querySelector('.fresh')")}; n on the page ${await js("document.querySelector('main').dataset.n")}; the box is ${await h()} (it started at ${h0})`);
+
 await js("document.body.dataset.b = 'an-older-build'; window.__marker = 2; true");
 console.log('  (a seat writes a note: http ' + await note('a board event after a deploy') + ')');
 await sleep(4000);
@@ -85,7 +87,9 @@ const SAY = "document.getElementById('say-T1')";
 const s0 = Math.round(await js(`${SAY}.getBoundingClientRect().height`));
 await js(`${SAY}.focus(); true`);
 await cdp('Input.insertText', { text: 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight' }); await sleep(300);
-console.log(`6 a box he has not dragged, typing eight lines: ${s0} -> ${Math.round(await js(`${SAY}.getBoundingClientRect().height`))}`);
+const s1 = Math.round(await js(`${SAY}.getBoundingClientRect().height`));
+await cdp('Input.insertText', { text: '\n' + Array.from({ length: 60 }, (_, i) => 'line ' + (i + 9)).join('\n') }); await sleep(300);
+console.log(`6 the box on the ticket's page, typing eight lines: ${s0} -> ${s1}; sixty more: ${Math.round(await js(`${SAY}.getBoundingClientRect().height`))} of a screen ${await js('innerHeight')} tall`);
 console.log('script errors: ' + (errors.length ? errors.join(' | ') : 'none'));
 ws.close();
 process.exit(0);

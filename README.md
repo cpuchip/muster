@@ -159,8 +159,8 @@ one on any page with a form or a one-tap action on it. An upload is quiet with `
 
 **Adding a file from a page.** Every card and every open ticket's page has "Add a picture or file": it sends each
 picked file as a raw upload (so the size limit is the board's, not 8 MB), leaves what he was typing alone, and
-the seat that holds the work is told where to fetch it. Every text box has a corner he can drag with a finger
-and also grows as he writes.
+the seat that holds the work is told where to fetch it. Every text box grows as he writes, up to most of the
+screen; there is no corner to drag (tried for a day, T38; he took it off, T44).
 
 **Live pages.** A page the human has open is told when the board changes (server-sent events on `/events`) and
 shows the change in place. It never redraws under him: while he is typing, has ticked something, or has a video

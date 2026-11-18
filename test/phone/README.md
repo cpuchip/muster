@@ -16,21 +16,25 @@ These are not part of `npm test`. They need an emulator and are run by hand.
    `POST /api/tickets/T1/done {"evidence":"..."}` with ann's token.
 3. Wire the emulator: `adb reverse tcp:18153 tcp:18153`, start Chrome on the board's address, then
    `adb forward tcp:9333 localabstract:chrome_devtools_remote`. Dismiss Chrome's first-run and notification sheets.
-4. `node test/phone/drag-and-redraw.mjs <sign-in link> <work dir>/ann-token`
+4. `node test/phone/grow-and-redraw.mjs <sign-in link> <work dir>/ann-token`
 
-`drag-and-redraw.mjs` prints what it sees and judges nothing, so the same run can be read against an older tree
+`grow-and-redraw.mjs` prints what it sees and judges nothing, so the same run can be read against an older tree
 (`git archive <commit> | tar -x -C <dir>`, then `serve.mjs <dir> ...`) and the current one. `serve-again.mjs` serves
 an existing work dir with another tree's code: an open page then meets new code, as it does at a deploy.
 `eval.mjs` evaluates one expression in the emulator's tab.
 
 ## What the run covers
 
-1. A finger on the corner drags the box, and the page does not scroll under it.
-2. A board event arrives while the box is empty: the page redraws in place and the size stays.
-3. Typing into a sized box does not change its size.
-4. A box dragged smaller with text in it stays smaller at the next keystroke.
+The text boxes had a corner to drag from T38 until he took it off (T44, 2026-11-18): "i think the auto grow will be
+enough as is". The run covers what is left.
+
+0. No box has a corner or a wrapper.
+1. A finger put down on a box's lower right corner and moved is a plain scroll: the box keeps its height.
+2. A box grows as he writes.
+3. A board event arrives while his text is in the box: the page does not redraw, and a bar says something changed.
+4. With the box emptied and left, the page redraws in place.
 5. A page from an older build loads whole at the next board event.
-6. A box he has not dragged still grows as he writes.
+6. The box on a ticket's page grows as he writes, and stops at most of the screen.
 
 ## Two things that cost time
 

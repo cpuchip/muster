@@ -111,6 +111,13 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.match(setup, /<form data-post="\/api\/projects"/); assert.match(setup, /<b>alpha<\/b>/); assert.match(setup, /no lead: asks go to the router/);
     // the routing role is called the router wherever a page speaks; the records underneath keep the old word
     for (const p of ['/', '/new', '/crew', '/p', '/p/alpha', '/s/ann', '/s/lead', '/tickets', '/grants', '/t/T1']) assert.doesNotMatch(await (await call(p, { cookie })).text(), /the foreman/i, p);
+    // a text box grows as he writes and has no corner to drag (his word on T38): no grip, no kept size, no pointer handlers
+    for (const p of ['/', '/new', '/t/T1']) {
+      const page = await (await call(p, { cookie })).text();
+      assert.doesNotMatch(page, /grip|dataset\.sized|data-sized|pointerdown|class="ta"|className='ta'/, p);
+      assert.match(page, /document\.addEventListener\('input',\(ev\)=>\{if\(ev\.target\.tagName==='TEXTAREA'\)grow\(ev\.target\)\}\)/, p);
+      assert.match(page, /textarea\{resize:vertical;min-height:48px\}/, p);
+    }
     assert.match(html, /Last write by a seat: just now\. Your last decision here: just now\./); // the board says when it was last used
     assert.match(await (await call('/t/T1', { cookie })).text(), /first &lt;script&gt;/);
     assert.equal((await call('/t/T99', { cookie })).status, 404);

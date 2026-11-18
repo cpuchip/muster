@@ -115,8 +115,6 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;color:var(--muted)}label.hush input{width:20px;height:20px;flex:none}
 .fresh{position:fixed;left:0;right:0;bottom:0;padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:5;font-size:14px}
 .fresh button{min-height:44px;flex:none}
-.ta{position:relative;display:block}.ta textarea{display:block;resize:none}
-.grip{position:absolute;right:1px;bottom:1px;width:36px;height:36px;touch-action:none;cursor:ns-resize;border-radius:0 0 8px 0;background:linear-gradient(135deg,transparent 0 58%,var(--muted) 58% 62%,transparent 62% 70%,var(--muted) 70% 74%,transparent 74% 82%,var(--muted) 82% 86%,transparent 86%)}
 `;
 
 const JS = `
@@ -166,22 +164,10 @@ const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.lengt
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
 const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
-function grow(a){if(a.dataset.sized)return;const most=Math.round(innerHeight*0.7);
-a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,most)+'px'}
-function dress(){document.querySelectorAll('textarea:not([data-g])').forEach((a)=>{a.dataset.g='1';const w=document.createElement('div');w.className='ta';a.parentNode.insertBefore(w,a);w.appendChild(a);
-const g=document.createElement('span');g.className='grip';g.setAttribute('aria-hidden','true');w.appendChild(g)})}
-dress();let drag=null;
-document.addEventListener('pointerdown',(ev)=>{const g=ev.target.closest&&ev.target.closest('.grip');if(!g)return;const a=g.parentNode.querySelector('textarea');
-drag={a:a,y:ev.clientY,h:a.getBoundingClientRect().height};try{g.setPointerCapture(ev.pointerId)}catch(e){}ev.preventDefault()});
-document.addEventListener('pointermove',(ev)=>{if(!drag)return;if(ev.pointerType==='mouse'&&ev.buttons===0){drag=null;return}drag.a.style.height=Math.max(48,Math.round(drag.h+ev.clientY-drag.y))+'px';drag.a.dataset.sized='1'});
-document.addEventListener('pointerup',()=>{drag=null});document.addEventListener('pointercancel',()=>{drag=null});document.addEventListener('lostpointercapture',()=>{drag=null});
-document.addEventListener('touchmove',(ev)=>{if(drag&&ev.cancelable)ev.preventDefault()},{passive:false});
+function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 const main=document.querySelector('main');let stale=false,busy=false;
-function boxKey(a){const c=a.closest('[data-path],[data-post]');return (c?(c.dataset.path||c.dataset.post)+'|'+(c.dataset.approval||''):'')+'|'+(a.id||a.name||a.getAttribute('aria-label')||'')}
-function sizes(){const o={};main.querySelectorAll('textarea[data-sized]').forEach((a)=>{o[boxKey(a)]=a.style.height});return o}
-function resize(o){main.querySelectorAll('textarea').forEach((a)=>{const h=o[boxKey(a)];if(h){a.style.height=h;a.dataset.sized='1'}})}
-function idle(){if(drag)return false;const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
+function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
 if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
@@ -194,7 +180,7 @@ b.innerHTML='<span>Something changed on the board. It shows when you are done he
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){location.reload();return}stale=true;bar(true)}
-else if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);const kept=sizes();main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';dress();resize(kept);
+else if(m&&(force||idle())){const open=[...main.querySelectorAll('details')].map((x)=>x.open);main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
 [...main.querySelectorAll('details')].forEach((x,i)=>{if(open[i])x.open=true});stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
