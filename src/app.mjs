@@ -171,6 +171,22 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t) });
 
+  /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
+   * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
+   * times; acked is when the seat cleared its inbox past it. next is that seat's first act on the ticket after it
+   * was told: being sent a wake is not acting on it, and a seat that is signed out still takes messages. A
+   * heartbeat is not an act: a seat's keepalive renews every ticket it holds. room is whether this board has a
+   * room to send through at all; old marks a line from before the board kept a give-up apart from a send */
+  const gaveUpFrom = Number(store.meta.get('gave_up_from') || 0);
+  const wakeRow = (r, evs) => {
+    const t = r.ticket ? S.tickets.get(r.ticket) : null;
+    return { id: r.id, seat: r.seat, ticket: r.ticket || null, kind: r.kind, text: r.text, at: r.at,
+      sent: r.gave_up ? null : r.delivered || null, gaveUp: r.gave_up || null, acked: r.acked || null,
+      room: !!dm, old: !r.gave_up && !!r.delivered && r.delivered <= gaveUpFrom, open: !!t && OPEN.has(t.state),
+      next: evs ? (evs.find((e) => e.by === r.seat && e.at > r.at && e.kind !== 'heartbeat')?.at ?? null) : null };
+  };
+  const toldOf = (id) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs)); };
+
   /* --- views of the state ------------------------------------------------------------------------- */
   const brief = (t, at = now()) => ({ id: t.id, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
@@ -252,7 +268,9 @@ export function makeApp(cfg = {}, deps = {}) {
       afterThese: w.slice(showAtOnce).map((t) => brief(t, at)),
       todo: todos().map((t) => card(t)),
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
-      justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d }))).sort((a, b) => b.at - a.at),
+      justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d,
+        // the wakes this very decision queued (same instant, kind decided): never a later note's or a new worker's
+        told: toldOf(t.id).filter((w) => w.kind === 'decided' && w.at === d.at) }))).sort((a, b) => b.at - a.at),
       inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
         holder: t.state === 'needs_lead' ? leadOf(S, t.project) : 'the router', climbsAt: t.approval.stageAt + (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs) })),
       waitingBehind: Math.max(0, w.length - showAtOnce),
@@ -299,7 +317,8 @@ export function makeApp(cfg = {}, deps = {}) {
       leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
       reviews: all.filter((t) => t.reviewer === name && t.state === 'claimed_done').map((t) => brief(t, at)),
-      closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)) };
+      closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)),
+      wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
   }
 
   /* a file as it arrives: {name, type, data} with the bytes in base64. Stored by hash; returns what the event needs. */
@@ -409,7 +428,9 @@ export function makeApp(cfg = {}, deps = {}) {
       if (seg.length === 2 && method === 'POST') return result(act(actor, { ...body, kind: 'open' }));
       const t = S.tickets.get(seg[2]);
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
-      if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id) } };
+      if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id),
+        // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
+        told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
         const f = (t.files || []).find((x) => x.sha256 === seg[4]);
         const w = f ? store.blobs.where(f.sha256) : null;
@@ -534,7 +555,7 @@ export function makeApp(cfg = {}, deps = {}) {
           wakeFails.set(g.key, n);
           log('wake failed for ' + g.key + ': ' + err.message);
           if (n >= 5) { // a name the hub will not take: stop sending; the items still wait in the seat's inbox
-            store.inbox.markDelivered(g.items.map((i) => i.id), at);
+            store.inbox.markGaveUp(g.items.map((i) => i.id), at);
             wakeFails.delete(g.key);
             log('gave up waking ' + g.key + ' after 5 tries; its items stay in its inbox');
           }
@@ -681,5 +702,5 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

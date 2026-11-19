@@ -42,6 +42,16 @@ export function openStore(path = ':memory:', opts = {}) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
   if (!db.prepare('PRAGMA table_info(tokens)').all().some((c) => c.name === 'scope')) db.exec('ALTER TABLE tokens ADD COLUMN scope TEXT');
+  // when the room refused a seat's name five times and the board stopped sending: kept apart from delivered, so a
+  // page can say "not sent" instead of "sent"
+  if (!db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up')) {
+    db.exec('ALTER TABLE inbox ADD COLUMN gave_up INTEGER');
+    // until now a send the board gave up on was stored like one that went. The latest delivery time is kept, so a
+    // page can say that a line at or before it may be either
+    const last = db.prepare('SELECT MAX(delivered) m FROM inbox').get().m;
+    if (last) db.prepare("INSERT INTO meta (key, value) VALUES ('gave_up_from', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(last));
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS inbox_ticket ON inbox(ticket, id)');
   const S = newStore(opts);
   for (const row of db.prepare('SELECT body FROM events ORDER BY id').all()) apply(S, JSON.parse(row.body));
 
@@ -172,6 +182,15 @@ export function openStore(path = ':memory:', opts = {}) {
       const st = db.prepare('UPDATE inbox SET delivered = ? WHERE id = ?');
       for (const id of ids) st.run(now, id);
     },
+    /* the room would not take the name: stop sending, and keep the fact, so nothing reads as sent */
+    markGaveUp(ids, now = Date.now()) {
+      const st = db.prepare('UPDATE inbox SET delivered = ?, gave_up = ? WHERE id = ?');
+      for (const id of ids) st.run(now, now, id);
+    },
+    /* what the board told about one ticket (oldest first) and what it told one seat (newest first): the pages
+     * that show who was told what and when read these */
+    ofTicket: (ticket) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up FROM inbox WHERE ticket = ? ORDER BY id').all(ticket),
+    ofSeat: (seat, limit = 10) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up FROM inbox WHERE seat = ? ORDER BY id DESC LIMIT ?').all(seat, limit),
     ack: (seat, upTo, now = Date.now()) => db.prepare('UPDATE inbox SET acked = ? WHERE seat = ? AND id <= ? AND acked IS NULL').run(now, seat, upTo).changes,
     /* how often each seat was told something since a time: the wake census */
     countsSince: (since) => new Map(db.prepare('SELECT seat, COUNT(*) c FROM inbox WHERE at >= ? GROUP BY seat').all(since).map((r) => [r.seat, r.c])),

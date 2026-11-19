@@ -1621,3 +1621,212 @@ test('quiet hours: a problem that is raised again after a restart in the night i
   assert.deepEqual(two.sent.ntfy.map((n) => n.headers.Title), ['The nightly backup failed']); // one line, not "2 board problems"
   two.app.store.close();
 });
+
+/* --- who was told what, and when (T21) ----------------------------------------------------------------- */
+const ticketPage = (app, id, at) => views.ticket({ ...app.card(app.S.tickets.get(id)), told: app.toldOf(id) }, app.store.eventsOf(id), at, H);
+
+test('who was told: a wake reads as waiting, then as sent, and the seat\'s next act on the ticket is read beside it', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  const first = ok(app.api(as('lead'), 'GET', '/api/tickets/T1')).told; // the api carries it too, so a seat can check before it writes "told"
+  assert.deepEqual(first.map((w) => [w.seat, w.ticket, w.sent, w.gaveUp, w.next, w.open]), [['ann', 'T1', null, null, null, true]]);
+  const before = ticketPage(app, 'T1', clock.t);
+  assert.match(before, /<h2>Who was told<\/h2>/);
+  assert.match(before, /<span class="pill wait">waiting to go<\/span>/);
+  assert.doesNotMatch(before, /sent <span class="at">2030/);
+  clock.t += MIN;
+  await app.tick();
+  assert.equal(app.toldOf('T1')[0].sent, clock.t);
+  const sent = ticketPage(app, 'T1', clock.t);
+  assert.match(sent, /sent <span class="at">2030-01-01 12:01Z<\/span>/);
+  assert.match(sent, /<b>nothing from it here since<\/b>/); // sent is not acted on: the page says so
+  assert.match(sent, /What it was sent/);
+  clock.t += 5 * MIN;
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  assert.equal(app.toldOf('T1')[0].next, clock.t);
+  const acted = ticketPage(app, 'T1', clock.t);
+  assert.match(acted, /next acted here <span class="at">2030-01-01 12:06Z<\/span>/);
+  assert.doesNotMatch(acted, /nothing from it here since/);
+  // the seat's own page lists what the board told it, newest first, each line a way to its ticket
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'ann' }));
+  const v = app.seatView('ann');
+  assert.deepEqual(v.wakeLog.map((w) => w.ticket), ['T2', 'T1']);
+  const seat = views.seat(v, H);
+  assert.match(seat, /<h2>What the board told it lately<\/h2>/);
+  assert.match(seat, /<a href="\/t\/T2">T2<\/a>/);
+  assert.match(seat, /next acted there <span class="at">2030-01-01 12:06Z<\/span>/);
+  // a seat the board never told anything has no such section
+  assert.doesNotMatch(views.seat(app.seatView('cat'), H), /What the board told it lately/);
+});
+
+test('who was told: a name the room will not take reads as not sent, never as sent', async () => {
+  const { app, as, net, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  net.hubDown = true;
+  for (let i = 0; i < 9; i++) { await app.tick(); clock.t += 4 * MIN; }
+  const [w] = app.toldOf('T1');
+  assert.equal(w.sent, null);
+  assert.ok(w.gaveUp > 0);
+  const page = ticketPage(app, 'T1', clock.t);
+  assert.match(page, /<span class="pill bad">not sent<\/span>/);
+  assert.doesNotMatch(page, /sent <span class="at">2030/);
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.length, 1); // and it still waits for the seat to pull
+});
+
+test('who was told: after he decides, the strip says what really happened to the worker\'s wake', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'go?', options: ['Yes', 'No'], to: 'human', recommend: 'Yes', against: 'it could wait' }));
+  assert.equal(app.S.tickets.get('T1').state, 'needs_human');
+  await app.tick();
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  assert.match(views.home(app.exceptions(), H), /You chose: <b>Yes<\/b> on "go\?" · waiting to go to ann/);
+  clock.t += 5 * MIN;
+  await app.tick();
+  assert.match(views.home(app.exceptions(), H), /You chose: <b>Yes<\/b> on "go\?" · ann was sent it <span class="at">2030-01-01 12:06Z<\/span>/);
+  // a decision made with "no wake-up" says so, instead of promising a wake that was never queued
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'bob' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/claim', {}));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', { what: 'stay?', options: ['Yes', 'No'], to: 'human', recommend: 'Yes', against: 'it could wait' }));
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T2/decide', { approval: 'A2', choice: 'No', quiet: true }));
+  assert.match(views.home(app.exceptions(), H), /You chose: <b>No<\/b> on "stay\?" · nobody was woken/);
+});
+
+test('who was told: a board file from before this column opens, and its old wakes still read', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-told-'));
+  const path = join(dir, 'board.db');
+  const a = openStore(path);
+  a.inbox.push('ann', { ticket: 'T1', kind: 'assigned', text: 'T1 is yours' }, 1000);
+  a.db.exec('DROP INDEX inbox_ticket; ALTER TABLE inbox DROP COLUMN gave_up'); // the file as an older board left it
+  assert.ok(!a.db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up'));
+  a.close();
+  const b = openStore(path);
+  assert.ok(b.db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up'));
+  assert.deepEqual(b.inbox.ofTicket('T1').map((r) => [r.seat, r.kind, r.at, r.delivered, r.gave_up]), [['ann', 'assigned', 1000, null, null]]);
+  b.inbox.markGaveUp([b.inbox.ofTicket('T1')[0].id], 2000);
+  assert.deepEqual(b.inbox.ofSeat('ann').map((r) => [r.ticket, r.delivered, r.gave_up]), [['T1', 2000, 2000]]);
+  assert.equal(b.inbox.undelivered().length, 0); // the board has stopped sending it
+  b.close();
+});
+
+/* the cases a fresh reader found on the first pass (2026-11-19): each one was a line that said more than the record */
+const wakeLines = (html) => (html.match(/<li><div class="t">.*?<details>/gs) || []).map((s) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+const strips = (app) => (views.home(app.exceptions(), H).match(/<div class="strip">.*?<\/div>/g) || []).map((s) => s.replace(/<[^>]+>/g, ''));
+const TOHIM = { options: ['Yes', 'No'], to: 'human', recommend: 'Yes', against: 'it could wait' };
+
+test('who was told: a decision\'s strip shows that decision\'s own wake, never a later note\'s or a new worker\'s', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'go?', ...TOHIM }));
+  await app.tick(); clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes', quiet: true }));
+  clock.t += 5 * MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'an unrelated remark' })); // this does wake ann
+  clock.t += 5 * MIN; await app.tick();
+  assert.deepEqual(strips(app), ['You chose: Yes on "go?" · nobody was woken · Open T1']);
+  // a second decision inside the hour, not quiet: each strip keeps its own
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'again?', ...TOHIM }));
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'No' }));
+  clock.t += 5 * MIN; await app.tick();
+  const sentAt = new Date(clock.t).toISOString().replace('T', ' ').slice(0, 16) + 'Z';
+  assert.deepEqual(strips(app), [`You chose: No on "again?" · ann was sent it ${sentAt} · Open T1`, 'You chose: Yes on "go?" · nobody was woken · Open T1']);
+  // the ticket moves to bob: bob's assignment wake is not the decision's
+  clock.t += MIN;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' }));
+  clock.t += 5 * MIN; await app.tick();
+  assert.equal(strips(app)[0], `You chose: No on "again?" · ann was sent it ${sentAt} · Open T1`);
+});
+
+test('who was told: five failed tries read as five failed tries, whatever made them fail', async () => {
+  const { app, as, net, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  net.hubDown = true;
+  for (let i = 0; i < 9; i++) { await app.tick(); clock.t += 4 * MIN; }
+  const lines = wakeLines(ticketPage(app, 'T1', clock.t));
+  assert.deepEqual(lines, ['ann assigned not sent five tries to send it failed, so it waits in the seat\'s inbox']);
+  assert.doesNotMatch(ticketPage(app, 'T1', clock.t), /would not take/); // the record does not hold the cause
+  // and once the seat clears it, the line stops saying it waits
+  ok(app.api(as('ann'), 'POST', '/api/inbox/ack', { upTo: ok(app.api(as('ann'), 'GET', '/api/inbox')).items.at(-1).id }));
+  assert.match(wakeLines(ticketPage(app, 'T1', clock.t))[0], /^ann assigned not sent five tries to send it failed; the seat cleared it from its inbox 2030-/);
+});
+
+test('who was told: a wake that will never go does not read as waiting to go', async () => {
+  // the seat pulls its inbox and clears it before the board sends: the board will not send that one
+  const one = rig();
+  ok(one.app.api(one.as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  ok(one.app.api(one.as('ann'), 'POST', '/api/inbox/ack', { upTo: ok(one.app.api(one.as('ann'), 'GET', '/api/inbox')).items.at(-1).id }));
+  one.clock.t += 60 * MIN; await one.app.tick();
+  assert.equal(one.sent.dm.filter((m) => m.to === 'ann').length, 0);
+  assert.deepEqual(wakeLines(ticketPage(one.app, 'T1', one.clock.t)), ['ann assigned not sent the seat cleared it from its inbox 2030-01-01 12:00Z before it went']);
+  // a board with no room set up never sends anything
+  const two = rig({ chillacks: undefined });
+  ok(two.app.api(two.as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  two.clock.t += 60 * MIN; await two.app.tick();
+  assert.deepEqual(wakeLines(ticketPage(two.app, 'T1', two.clock.t)), ['ann assigned not sent no room is set up, so it waits in the seat\'s inbox']);
+  ok(two.app.api(two.as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  ok(two.app.api(two.as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'go?', ...TOHIM }));
+  ok(two.app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  assert.deepEqual(strips(two.app), ['You chose: Yes on "go?" · no room is set up, so it waits in ann\'s inbox · Open T1']);
+});
+
+test('who was told: a keepalive is not an act', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  await app.tick(); clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'how is it going?' }));
+  clock.t += 4 * MIN; await app.tick();
+  clock.t += MIN;
+  ok(app.api(as('ann'), 'POST', '/api/heartbeat', {}));
+  assert.ok(app.store.eventsOf('T1').some((e) => e.kind === 'heartbeat' && e.by === 'ann' && e.at === clock.t)); // the keepalive did land on the ticket
+  const said = app.toldOf('T1').find((w) => w.kind === 'said');
+  assert.equal(said.next, null);
+  assert.match(wakeLines(ticketPage(app, 'T1', clock.t)).at(-1), /nothing from it here since$/);
+  clock.t += MIN;
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'nearly there' }));
+  assert.equal(app.toldOf('T1').find((w) => w.kind === 'said').next, clock.t); // a note is
+});
+
+test('who was told: a token limited to its own tickets reads only what it was told itself', () => {
+  const { app, as } = rig();
+  const sol = app.store.tokens.verify(app.store.tokens.mint('sol', 'seat', 1, { scope: 'own' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'sol', reviewer: 'bob', check: { kind: 'review' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'SECRET title of another lane', worker: 'cat', blockedBy: ['T1'] }));
+  ok(app.api(sol, 'POST', '/api/tickets/T1/claim', {}));
+  ok(app.api(sol, 'POST', '/api/tickets/T1/done', {}));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  const whole = ok(app.api(as('lead'), 'GET', '/api/tickets/T1')).told;
+  assert.ok(whole.some((w) => w.seat === 'cat' && /SECRET/.test(w.text))); // the wake that names the other ticket is filed here
+  const body = ok(app.api(sol, 'GET', '/api/tickets/T1'));
+  assert.ok(body.told.length > 0);
+  assert.ok(body.told.every((w) => w.seat === 'sol'));
+  assert.doesNotMatch(JSON.stringify(body), /SECRET/);
+});
+
+test('who was told: lines from before the board kept a give-up apart from a send say so', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-told-old-'));
+  const db = join(dir, 'board.db');
+  const a = openStore(db);
+  a.inbox.push('ann', { ticket: 'T1', kind: 'assigned', text: 'T1 is yours' }, 1000);
+  a.inbox.markDelivered([a.inbox.ofTicket('T1')[0].id], 5000); // as an older board stored a send, and a give-up, alike
+  a.db.exec('DROP INDEX inbox_ticket; ALTER TABLE inbox DROP COLUMN gave_up');
+  a.close();
+  const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
+  const app = makeApp({ db, chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' }, wakeSettleSeconds: 0 },
+    { now: () => clock.t, fetch: async () => ({ ok: true, status: 200 }), log: () => {} });
+  assert.equal(app.store.meta.get('gave_up_from'), '5000');
+  const lead = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
+  ok(app.api(lead, 'POST', '/api/tickets', { title: 'one', project: 'alpha', worker: 'ann' }));
+  clock.t += MIN; await app.tick();
+  assert.deepEqual(app.toldOf('T1').map((w) => [w.at, w.old]), [[1000, true], [clock.t - MIN, false]]); // the old line, and one sent since
+  const page = views.ticket({ ...app.card(app.S.tickets.get('T1')), told: app.toldOf('T1') }, app.store.eventsOf('T1'), clock.t, H);
+  assert.match(page, /from before the board recorded a send it gave up on/);
+  assert.doesNotMatch(views.ticket({ ...app.card(app.S.tickets.get('T1')), told: app.toldOf('T1').filter((w) => !w.old) }, app.store.eventsOf('T1'), clock.t, H), /from before the board recorded/);
+  app.store.close();
+});

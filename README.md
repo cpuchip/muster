@@ -207,6 +207,13 @@ names each file as it was attached, and the list of tickets says which ones carr
 Without chillacks the same items wait in each seat's inbox (`GET /api/inbox`). A name the hub refuses is tried
 five times and then left to its inbox. The crew page counts how often each seat was woken in the last week.
 
+**Who was told.** Each ticket page lists every wake the board queued about it, and each seat page the last ten it
+was told: when the hub took the message ("sent"), or why it did not go (five failed tries, no hub set up, or the
+seat cleared its inbox first), and what that seat did on the ticket next. Sent is not read: a seat that is signed
+out still takes messages, and a keepalive is not counted as acting. `GET /api/tickets/T1` carries the same list
+as `told`, so a seat can check a delivery before it writes that someone was told; a token limited to its own
+tickets sees only its own lines.
+
 ## Is it being used?
 
 `muster stats --days 7` (or `GET /api/stats`) counts, from the event log: tickets opened and by whom (a seat for

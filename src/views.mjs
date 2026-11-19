@@ -114,6 +114,7 @@ figure.media img{background:none}figure.media audio{width:100%}figure.media p{ma
 .proj{text-decoration:none;color:inherit;gap:4px;display:flex;align-items:stretch}.proj b{overflow-wrap:anywhere}.proj span{font-size:14px;color:var(--muted)}
 dl.kv{display:grid;grid-template-columns:minmax(0,7rem) minmax(0,1fr);gap:4px 12px;margin:0}
 dl.kv dt{color:var(--muted);font-size:14px;padding-top:2px}dl.kv dd{margin:0;overflow-wrap:anywhere}
+.at{white-space:nowrap}
 ol.log{list-style:none;margin:0;padding:0}
 ol.log li{padding:8px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 ol.log li:first-child{border-top:0}
@@ -263,6 +264,36 @@ function pillFor(t, now) {
 const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id)} ${esc(t.title)}</span>
 <span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}${t.fileCount ? ` · ${t.fileCount} file${t.fileCount === 1 ? '' : 's'}` : ''}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
 const section = (title, inner) => (inner ? `<section><h2>${esc(title)}</h2>${inner}</section>` : '');
+const stampOf = (at) => `<span class="at">${esc(new Date(at).toISOString().replace('T', ' ').slice(0, 16))}Z</span>`;
+/* where one wake stands, in words. Sent means the room took it; every other line says why it did not go, and
+ * names no cause the record does not hold (five failed tries, not why they failed) */
+function wakeWent(w, now) {
+  const cleared = w.acked ? stampOf(w.acked) : '';
+  if (w.gaveUp) return `<span class="pill bad">not sent</span> five tries to send it failed${cleared ? `; the seat cleared it from its inbox ${cleared}` : ', so it waits in the seat\'s inbox'}`;
+  if (w.sent) return `sent ${stampOf(w.sent)}${cleared ? ` \u00b7 cleared from its inbox ${cleared}` : ''}`;
+  if (cleared) return `<span class="pill">not sent</span> the seat cleared it from its inbox ${cleared} before it went`;
+  if (!w.room) return `<span class="pill bad">not sent</span> no room is set up, so it waits in the seat's inbox`;
+  return `<span class="pill wait">waiting to go</span> queued ${ago(w.at, now)}`;
+}
+/* one wake as a line he can open: who was told, when it went, what that seat did on the ticket next, and (on tap)
+ * the words it was sent. on is 'ticket' for a ticket's own page and 'seat' for a seat's page */
+function wakeLine(w, now, on) {
+  const who = on === 'ticket' ? sLink(w.seat) || esc(w.seat) : w.ticket ? tLink(w.ticket) : 'no ticket';
+  const there = on === 'ticket' ? 'here' : 'there';
+  const next = !w.ticket ? '' : w.next ? ` · next acted ${there} ${stampOf(w.next)}` : w.sent && w.open ? ` · <b>nothing from it ${there} since</b>` : '';
+  return `<li><div class="t">${who} <span class="pill">${esc(w.kind)}</span></div>
+<div class="sub">${wakeWent(w, now)}${next}
+<details><summary>What it was sent</summary>${rich(w.text)}</details></div></li>`;
+}
+/* the list, with what "sent" means under it; and, when a line is old enough, that the board did not yet keep a
+ * give-up apart from a send */
+const wakeList = (list, now, on) => (list && list.length ? `<ul class="rows">${list.map((w) => wakeLine(w, now, on)).join('')}</ul>
+<p class="small muted">Sent means the room took the message for that seat. A seat that is signed out still takes messages, so read what it did next.</p>${list.some((w) => w.old)
+    ? '<p class="small muted">The oldest lines here are from before the board recorded a send it gave up on, so one of them marked sent may never have gone.</p>' : ''}` : '');
+/* after he decides: what happened to the wakes that decision queued, one clause per seat */
+const toldWords = (d) => (!(d.told || []).length ? (d.ticket.worker ? 'nobody was woken' : 'no seat holds it')
+  : d.told.map((w) => (w.gaveUp ? `five tries to reach ${esc(w.seat)} failed, so it waits in its inbox` : w.sent ? `${esc(w.seat)} was sent it ${stampOf(w.sent)}`
+    : w.acked ? `${esc(w.seat)} cleared it from its inbox before it went` : !w.room ? `no room is set up, so it waits in ${esc(w.seat)}'s inbox` : `waiting to go to ${esc(w.seat)}`)).join(' · '));
 const rows = (list, now, sub) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now, sub ? sub(t) : '')).join('')}</ul>` : '');
 
 /* what "done" means for a ticket, with a link to the commit when the forge is the judge */
@@ -367,7 +398,7 @@ export function home(x, who) {
   const now = x.at;
   const n = x.waitingTotal;
   const cards = x.waiting.map((t) => (t.state === 'needs_human' && t.approval ? askCard(t, now) : checkCard(t, now))).join('');
-  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.note ? ` · note "${esc(d.note)}"` : ''} · ${d.ticket.worker ? esc(d.ticket.worker) + ' is told within a few minutes' : 'no seat holds it'} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
 <div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
@@ -439,6 +470,7 @@ ${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</
 ${section('What it holds', rows(v.holds, now, (t) => (t.approval ? `asks: ${esc(t.approval.what)}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
 ${section('Reviews it owes', rows(v.reviews, now))}
 ${section('Closed lately', rows(v.closed, now))}
+${section('What the board told it lately', wakeList(v.wakeLog, now, 'seat'))}
 <p class="small muted">To say something to ${esc(v.name)}, open one of its tickets: what you say there reaches it in your words.</p>
 <section class="stack"><h2>Give it work</h2>${v.leads.length ? openForm(v.leads[0], v.name) : `<p class="small muted">Open a ticket for ${esc(v.name)} from a project's page.</p>`}</section>`;
   return layout(v.name, '/crew', body, who);
@@ -582,6 +614,7 @@ ${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/t
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the router are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>
 ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
+${section('Who was told', wakeList(t.told, now, 'ticket'))}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${t.id} ${t.title}`, '', body, who);
 }

@@ -134,7 +134,7 @@ test('http: tokens, the sign-in link, same-origin writes, and pages only for the
     assert.equal((await call('/api/tickets/T1/decide', { method: 'POST', cookie, body: decide, origin: PUBLIC })).status, 200);
     assert.equal(s.app.S.tickets.get('T1').state, 'claimed');
     assert.equal(s.app.S.tickets.get('T1').decisions[0].by, 'boss');
-    assert.match(await (await call('/', { cookie })).text(), /You chose: <b>Yes<\/b> on "go\?" · note "ok" · ann is told within a few minutes/); // a decision leaves a trace
+    assert.match(await (await call('/', { cookie })).text(), /You chose: <b>Yes<\/b> on "go\?" · note "ok" · no room is set up, so it waits in ann's inbox/); // a decision leaves a trace
 
     // a closed ticket shows who checked it and offers him the way back
     assert.equal((await call('/api/tickets/T1/link', { method: 'POST', token: tok.ann, body: { url: 'https://example.com/pr/7?a=1&b=2', label: 'the <PR>' } })).status, 200);
