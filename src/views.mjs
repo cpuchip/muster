@@ -282,7 +282,7 @@ function wakeLine(w, now, on) {
   const there = on === 'ticket' ? 'here' : 'there';
   const next = !w.ticket ? '' : w.next ? ` · next acted ${there} ${stampOf(w.next)}` : w.sent && w.open ? ` · <b>nothing from it ${there} since</b>` : '';
   return `<li><div class="t">${who} <span class="pill">${esc(w.kind)}</span></div>
-<div class="sub">${wakeWent(w, now)}${next}
+<div class="sub">${wakeWent(w, now)}${next}${w.routerTold ? ` · the router was told ${stampOf(w.routerTold)} that nothing followed` : ''}
 <details><summary>What it was sent</summary>${rich(w.text)}</details></div></li>`;
 }
 /* the list, with what "sent" means under it; and, when a line is old enough, that the board did not yet keep a

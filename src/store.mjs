@@ -52,6 +52,13 @@ export function openStore(path = ':memory:', opts = {}) {
     if (last) db.prepare("INSERT INTO meta (key, value) VALUES ('gave_up_from', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(last));
   }
   db.exec('CREATE INDEX IF NOT EXISTS inbox_ticket ON inbox(ticket, id)');
+  // when the router was told that a wake got no answer (0: settled with nothing to tell; -1: from before the
+  // board looked). Every row that exists when the column is added is marked -1, so the first tick after an
+  // upgrade does not tell the router about every old wake at once
+  if (!db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'nudged')) {
+    // one transaction: a stop between the two would leave every old wake looking new
+    db.exec('BEGIN; ALTER TABLE inbox ADD COLUMN nudged INTEGER; UPDATE inbox SET nudged = -1; COMMIT;');
+  }
   const S = newStore(opts);
   for (const row of db.prepare('SELECT body FROM events ORDER BY id').all()) apply(S, JSON.parse(row.body));
 
@@ -189,8 +196,15 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     /* what the board told about one ticket (oldest first) and what it told one seat (newest first): the pages
      * that show who was told what and when read these */
-    ofTicket: (ticket) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up FROM inbox WHERE ticket = ? ORDER BY id').all(ticket),
-    ofSeat: (seat, limit = 10) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up FROM inbox WHERE seat = ? ORDER BY id DESC LIMIT ?').all(seat, limit),
+    ofTicket: (ticket) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up, nudged FROM inbox WHERE ticket = ? ORDER BY id').all(ticket),
+    ofSeat: (seat, limit = 10) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up, nudged FROM inbox WHERE seat = ? ORDER BY id DESC LIMIT ?').all(seat, limit),
+    /* wakes the room took at or before a time that nobody has looked at yet: has the seat done anything since? */
+    unsettled: (before) => db.prepare('SELECT id, seat, ticket, kind, at, delivered FROM inbox WHERE nudged IS NULL AND gave_up IS NULL AND delivered IS NOT NULL AND delivered <= ? ORDER BY id').all(before),
+    /* pairs of [id, value]: 0 when there was nothing to tell, the time when the router was told */
+    settle(pairs) {
+      const st = db.prepare('UPDATE inbox SET nudged = ? WHERE id = ?');
+      for (const [id, v] of pairs) st.run(v, id);
+    },
     ack: (seat, upTo, now = Date.now()) => db.prepare('UPDATE inbox SET acked = ? WHERE seat = ? AND id <= ? AND acked IS NULL').run(now, seat, upTo).changes,
     /* how often each seat was told something since a time: the wake census */
     countsSince: (since) => new Map(db.prepare('SELECT seat, COUNT(*) c FROM inbox WHERE at >= ? GROUP BY seat').all(since).map((r) => [r.seat, r.c])),

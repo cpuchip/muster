@@ -225,6 +225,9 @@ test('a project\'s lead hears its crew first: it answers what is theirs to do an
   ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'second', project: 'beta', worker: 'cat' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
   clock.t += 61 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.ok(sent.dm.some((m) => m.to === 'cat' && /T2 \(beta\) "second": your lease ran out/.test(m.text))); // the worker hears first
+  assert.ok(!sent.dm.some((m) => m.to === 'bob' && /is stale/.test(m.text)));
+  clock.t += 60 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick(); // an hour on and still lapsed: its lead
   assert.ok(sent.dm.some((m) => m.to === 'bob' && /T2 \(beta\) "second" is stale/.test(m.text)));
   assert.ok(!sent.dm.some((m) => m.to === 'lead' && /is stale/.test(m.text)));
 });
@@ -493,8 +496,13 @@ test('the clock: a stale lease reaches the foreman once; reassigning tells both 
   await app.tick();
   clock.t += 5 * MIN;
   await app.tick();
-  assert.equal(sent.dm.filter((m) => m.to === 'lead' && /is stale/.test(m.text)).length, 1);
-  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).stale.length, 1);
+  // the worker hears first, once; the router an hour later, once, and only because it is still lapsed (T57)
+  assert.equal(sent.dm.filter((m) => m.to === 'ann' && /T1 \(alpha\) "a": your lease ran out/.test(m.text)).length, 1);
+  assert.equal(sent.dm.filter((m) => m.to === 'lead' && /is stale/.test(m.text)).length, 0);
+  assert.equal(ok(app.api(H, 'GET', '/api/exceptions')).stale.length, 1); // his page shows it from the lapse
+  clock.t += 60 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'ann' && /your lease ran out/.test(m.text)).length, 1);
+  assert.equal(sent.dm.filter((m) => m.to === 'lead' && /is stale: ann's lease ran out, the board queued a nudge to ann 6\d min ago, and it is still lapsed/.test(m.text)).length, 1);
   assert.deepEqual(ok(app.api(as('lead'), 'GET', '/api/me')).stale.map((t) => t.id), ['T1']);
   refused(app.api(as('bob'), 'POST', '/api/tickets/T1/claim'), 409, 'not_claimable');
   refused(app.api(as('bob'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' }), 403);
@@ -1254,13 +1262,17 @@ test('sent back with no wake-up: when the hour runs out the worker is told once,
   ok(app.api(H, 'POST', '/api/tickets/T4/note', { text: 'and one more thing' })); // a later note, sent aloud, told her of T4
   clock.t += 61 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick();
   assert.equal(told('ann', /T1 \(alpha\) "quietly" came back to you from boss with no wake-up/), 1); // once, to the worker
-  assert.equal(told('lead', /T1 \(alpha\) "quietly"/), 0);
-  assert.equal(told('lead', /T2 \(alpha\) "aloud" is stale/), 1); // a ticket she was told about goes to the foreman, as before
-  assert.equal(told('ann', /"aloud" came back/), 0);
-  assert.equal(told('lead', /T3 \(alpha\) "seen" is stale/), 1); // and so does one she has written on since
-  assert.equal(told('ann', /"seen" came back/), 0);
-  assert.equal(told('lead', /T4 \(alpha\) "told later" is stale/), 1); // and one a later word woke her for
-  assert.equal(told('ann', /"told later" came back/), 0);
+  assert.equal(told('lead', /is stale/), 0); // nobody above her hears at the lapse (T57: the worker first)
+  // a ticket she was told about, one she has written on since, and one a later word woke her for: the plain line
+  for (const title of ['aloud', 'seen', 'told later']) {
+    assert.equal(told('ann', new RegExp(`"${title}": your lease ran out`)), 1);
+    assert.equal(told('ann', new RegExp(`"${title}" came back`)), 0);
+  }
+  assert.equal(told('ann', /"quietly": your lease ran out/), 0);
+  // an hour on, all four still lapsed: the router hears of each, once
+  clock.t += 60 * MIN; await app.tick(); clock.t += 5 * MIN; await app.tick();
+  for (const title of ['quietly', 'aloud', 'seen', 'told later']) assert.equal(told('lead', new RegExp(`"${title}" is stale: ann's lease ran out, the board queued a nudge to ann \\d+ min ago`)), 1);
+  assert.equal(told('ann', /came back to you/), 1);
 });
 
 test('an ask taken back: whoever had it is told, the worker is told when a steerer asked, and a page owed for it is not sent', async () => {
@@ -1355,7 +1367,7 @@ test('idle: a queued ticket that could start and sits a day is told up one step 
   assert.equal(idleLines(sent, 'lead', /T2 \(beta\) "open pool" has no worker and nothing has happened on it for 2 days/), 1);
   assert.equal(idleLines(sent, 'lead', /T6 \(beta\) "lead works it" is assigned to bob, who was told, and nothing has happened on it for 2 days/), 1);
   assert.equal(idleLines(sent, 'bob', /T7 \(beta\) "three steps" is assigned to cat, who was told, and nothing has happened on it for 2 days\. Reassign it/), 1);
-  assert.equal(idleLines(sent, 'lead', /T7 /), 0); // the router is the third step, not the second
+  assert.equal(idleLines(sent, 'lead', /T7 .*nothing has happened on it for/), 0); // the router is the third step, not the second
   assert.equal(idleLines(sent, null, IDLE), 9);
   // the third day: the router hears of the one ticket that had a step left
   await at(3 * DAY - 10 * MIN);
@@ -1801,7 +1813,9 @@ test('who was told: a token limited to its own tickets reads only what it was to
   ok(app.api(sol, 'POST', '/api/tickets/T1/done', {}));
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
   const whole = ok(app.api(as('lead'), 'GET', '/api/tickets/T1')).told;
-  assert.ok(whole.some((w) => w.seat === 'cat' && /SECRET/.test(w.text))); // the wake that names the other ticket is filed here
+  assert.ok(whole.some((w) => w.seat === 'bob' && w.kind === 'review')); // a wake to another seat is filed here
+  assert.ok(!whole.some((w) => /SECRET/.test(w.text))); // the wake about the other ticket is filed under that ticket (T57)
+  assert.ok(ok(app.api(as('lead'), 'GET', '/api/tickets/T2')).told.some((w) => w.seat === 'cat' && w.kind === 'unblocked' && /SECRET/.test(w.text)));
   const body = ok(app.api(sol, 'GET', '/api/tickets/T1'));
   assert.ok(body.told.length > 0);
   assert.ok(body.told.every((w) => w.seat === 'sol'));
@@ -1814,7 +1828,7 @@ test('who was told: lines from before the board kept a give-up apart from a send
   const a = openStore(db);
   a.inbox.push('ann', { ticket: 'T1', kind: 'assigned', text: 'T1 is yours' }, 1000);
   a.inbox.markDelivered([a.inbox.ofTicket('T1')[0].id], 5000); // as an older board stored a send, and a give-up, alike
-  a.db.exec('DROP INDEX inbox_ticket; ALTER TABLE inbox DROP COLUMN gave_up');
+  a.db.exec('DROP INDEX inbox_ticket; ALTER TABLE inbox DROP COLUMN gave_up; ALTER TABLE inbox DROP COLUMN nudged');
   a.close();
   const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
   const app = makeApp({ db, chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' }, wakeSettleSeconds: 0 },
@@ -1938,4 +1952,435 @@ test('only those who may give a ticket to a seat learn that a name is no seat', 
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', { to: 'ghost', worker: 'ghost' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'x', to: 'ghost', kind: 'reassign' }));
   assert.equal(app.S.tickets.get('T1').worker, 'ann');
+});
+
+/* --- sent and nothing since (T57, the council's ruling) --------------------------------------------------- */
+const unanswered = (app, as) => ok(app.api(as('lead'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unanswered');
+
+test('sent and nothing since: the router is told once, half an hour after a wake its seat did not act on', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  await app.tick(); // the room takes ann's wake
+  const sentAt = clock.t;
+  clock.t += 29 * MIN; await app.tick();
+  assert.equal(unanswered(app, as).length, 0); // not yet
+  clock.t += 2 * MIN; await app.tick();
+  const got = unanswered(app, as);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].ticket, 'T1');
+  assert.match(got[0].text, /^ann was sent a wake about T1 \(alpha\) "one" \(assigned\) 31 min ago and has written nothing on it since\. The board has heard nothing from it in that time: no event and no call\. It may be signed out; read its session record/);
+  clock.t += 3 * 60 * MIN; await app.tick(); await app.tick();
+  assert.equal(unanswered(app, as).length, 1); // once
+  // the ticket's page says the router was told, on the wake's own line
+  const w = app.toldOf('T1').find((x) => x.seat === 'ann');
+  assert.equal(w.routerTold, sentAt + 31 * MIN);
+  assert.match(ticketPage(app, 'T1', clock.t), /the router was told <span class="at">2030-01-01 12:31Z<\/span> that nothing followed/);
+});
+
+test('sent and nothing since: a seat that is busy elsewhere reads apart from one that may be signed out', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for bob', worker: 'bob' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'other', worker: 'bob' }));
+  await app.tick();
+  clock.t += 5 * MIN;
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/claim')); // bob is at work, on the other ticket
+  clock.t += 26 * MIN; await app.tick();
+  const got = unanswered(app, as);
+  assert.deepEqual(got.map((i) => i.ticket), ['T1']); // T2 was acted on; T1 was not
+  assert.match(got[0].text, /has written nothing on it since\. It has written elsewhere on the board in that time, so it is awake and busy\.$/);
+});
+
+test('sent and nothing since: any word on the ticket counts as acting, a keepalive does not', async () => {
+  const { app, as, clock } = rig();
+  for (const [title, worker] of [['long run', 'ann'], ['kept alive', 'bob']]) ok(app.api(as('lead'), 'POST', '/api/tickets', { title, worker }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/claim'));
+  await app.tick(); clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'how is it going?' }));
+  ok(app.api(H, 'POST', '/api/tickets/T2/note', { text: 'and this one?' }));
+  await app.tick(); clock.t += 10 * MIN;
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'running, 40 min' })); // a seat in a long run says so
+  ok(app.api(as('bob'), 'POST', '/api/heartbeat', {})); // a keepalive is not a word
+  await app.tick(); // his notes go out now: the room had just taken each seat's first wake, and one seat is woken once per gap
+  clock.t += 31 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T2']);
+  assert.match(unanswered(app, as)[0].text, /\(said\)/);
+});
+
+test('sent and nothing since: nothing is told about a closed ticket, about the router itself, or when it is switched off', async () => {
+  const { app, as, clock } = rig();
+  const deliver = async () => { clock.t += 4 * MIN; await app.tick(); };
+  const marks = (id, seat) => app.store.db.prepare('SELECT nudged FROM inbox WHERE ticket = ? AND seat = ? ORDER BY id').all(id, seat).map((x) => x.nudged);
+  // closed before the half hour: nothing to tell, and the row is settled, not looked at for ever
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'canceled', worker: 'ann' }));
+  // the router works a ticket itself and he says something on it: the router is not told about itself
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router works it', worker: 'lead' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/claim'));
+  await deliver();
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'not needed' }));
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T2/note', { text: 'how is it going?' }));
+  await deliver();
+  assert.equal(app.toldOf('T2').filter((w) => w.seat === 'lead' && w.kind === 'said' && w.sent).length, 1);
+  clock.t += 45 * MIN; await app.tick(); await app.tick();
+  assert.deepEqual(unanswered(app, as), []);
+  assert.ok(marks('T1', 'ann').length >= 1 && marks('T1', 'ann').every((x) => x === 0)); // every wake ann had about it
+  assert.deepEqual(marks('T2', 'lead'), [0]);
+  // switched off
+  const off = rig({ unansweredMinutes: 0 });
+  ok(off.app.api(off.as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  await off.app.tick(); off.clock.t += 90 * MIN; await off.app.tick();
+  assert.deepEqual(unanswered(off.app, off.as), []);
+});
+
+test('sent and nothing since: wakes from before the board looked are not told about at an upgrade', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-nudge-'));
+  const db = join(dir, 'board.db');
+  const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
+  const mk = () => makeApp({ db, chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' }, wakeSettleSeconds: 0 },
+    { now: () => clock.t, fetch: async () => ({ ok: true, status: 200 }), log: () => {} });
+  const one = mk();
+  const lead = one.store.tokens.verify(one.store.tokens.mint('lead', 'foreman', clock.t));
+  one.store.tokens.mint('ann', 'seat', clock.t);
+  ok(one.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
+  ok(one.api(lead, 'POST', '/api/tickets', { title: 'old', project: 'alpha', worker: 'ann' }));
+  await one.tick();
+  one.store.db.exec('ALTER TABLE inbox DROP COLUMN nudged'); // the file as an older board left it, with a delivered wake nobody answered
+  one.store.close();
+  clock.t += 5 * 60 * MIN;
+  const two = mk();
+  await two.tick();
+  assert.equal(two.store.inbox.pending('lead').filter((i) => i.kind === 'unanswered').length, 0);
+  // and a wake sent after the upgrade is looked at as usual
+  ok(two.api(lead, 'POST', '/api/tickets', { title: 'new', project: 'alpha', worker: 'ann' }));
+  await two.tick(); clock.t += 31 * MIN; await two.tick();
+  assert.deepEqual(two.store.inbox.pending('lead').filter((i) => i.kind === 'unanswered').map((i) => i.ticket), ['T2']);
+  two.store.close();
+});
+
+test('a ticket given by a set wakes its new worker, unless the set is quiet', async () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { worker: 'ann' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { worker: 'ann' }, quiet: true }));
+  const mine = ok(app.api(as('ann'), 'GET', '/api/inbox')).items;
+  assert.deepEqual(mine.map((i) => [i.ticket, i.kind]), [['T1', 'assigned']]); // the quiet one starts no clock: nobody was told
+});
+
+test('sent and nothing since: a wake that only informs expects no act', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'moves', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  await app.tick(); clock.t += 5 * MIN;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' })); // ann is told it is no longer hers: nothing to do
+  await app.tick(); clock.t += MIN;
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 40 * MIN; await app.tick();
+  assert.ok(app.toldOf('T1').some((w) => w.seat === 'ann' && w.kind === 'reassigned' && w.sent));
+  assert.deepEqual(unanswered(app, as), []);
+});
+
+test('sent and nothing since: two wakes that come due together are one line', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two words', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 4 * MIN; await app.tick();
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'first' }));
+  clock.t += 1000;
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'and another thing' }));
+  clock.t += 4 * MIN; await app.tick(); // both go out in one message
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'cat' && w.kind === 'said' && w.sent).length, 2);
+  clock.t += 31 * MIN; await app.tick(); await app.tick();
+  assert.equal(unanswered(app, as).length, 1);
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'cat' && w.routerTold).length, 2);
+});
+
+/* the cases a fresh reader found on T57's first pass (2026-11-19) */
+test('sent and nothing since: time a ticket spent held does not count against its seat, and one silence is one line', async () => {
+  const { app, as, clock } = rig();
+  const deliver = async () => { clock.t += 4 * MIN; await app.tick(); };
+  const TOHIM2 = { options: ['Yes', 'No'], to: 'human', recommend: 'Yes', against: 'it could wait' };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'held', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'go?', ...TOHIM2 }));
+  await deliver();
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' })); // cat is told to carry on
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'and this way?', ...TOHIM2 })); // and at once it waits on him again
+  await deliver();
+  assert.equal(app.S.tickets.get('T1').state, 'needs_human');
+  clock.t += 2 * 60 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // two hours on his page: cat could not move it
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'one more thing first' }));
+  await app.tick(); // his words go out
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'No' })); // cat can act from here
+  const free = clock.t;
+  await app.tick(); // too soon after the last message to cat: the second "decided" waits out the gap
+  await deliver();
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'cat' && w.sent).length, 4); // assigned, decided, said, decided
+  assert.deepEqual(unanswered(app, as), []);
+  clock.t = free + 24 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // 24 minutes since it could act, though the first wake is hours old
+  clock.t = free + 31 * MIN; await app.tick();
+  assert.equal(unanswered(app, as).length, 1);
+  assert.match(unanswered(app, as)[0].text, /^cat was sent a wake about T1 \(alpha\) "held" \(decided\) 1\d\d min ago, could act on it from 31 min ago, and has written nothing on it since\./);
+  clock.t = free + 36 * MIN; await app.tick(); await app.tick(); // the last wake comes due on a later tick: the same silence
+  assert.equal(unanswered(app, as).length, 1);
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'cat' && w.routerTold).length, 3); // both decisions and his words carry the mark
+});
+
+test('sent and nothing since: a seat the ticket no longer asks is not told about', async () => {
+  const { app, as, clock } = rig();
+  const deliver = async () => { clock.t += 4 * MIN; await app.tick(); };
+  // assigned, then given to another seat before it acted
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'moved on', worker: 'ann' }));
+  // a review, then the reviewer is changed
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'reviewed', worker: 'cat', reviewer: 'ann', check: { kind: 'review' } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/done', { evidence: 'did it' }));
+  // an ask that came to a lead, then he decided it himself
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'in beta', project: 'beta', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/claim'));
+  clock.t += MIN;
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/ask', { what: 'rename it?', options: ['Yes', 'No'] }));
+  // assigned, but it waits on a ticket that is still open: it cannot be claimed
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits', worker: 'ann', blockedBy: ['T2'] }));
+  await deliver();
+  assert.equal(app.S.tickets.get('T3').state, 'needs_lead');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { reviewer: 'bob' } }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/check-result', { pass: true, evidence: 'green' })); // which lets T4 start
+  ok(app.api(H, 'POST', '/api/tickets/T3/decide', { approval: 'A1', choice: 'Yes' }));
+  clock.t += MIN;
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/note', { text: 'on it' }));
+  await deliver();
+  clock.t += 20 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // not ann for T1, not ann for T2's review, not bob for T3's triage, not yet ann for T4 (25 min since it could start)
+  // T4 could start when T2 closed; that wake is filed under T4, and half an hour later ann has not claimed it
+  assert.ok(app.toldOf('T4').some((w) => w.seat === 'ann' && w.kind === 'unblocked' && w.sent));
+  clock.t += 6 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T4']);
+});
+
+test('sent and nothing since: the line says what the board has heard from the seat, and no more', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for ann', worker: 'ann' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for bob', worker: 'bob' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for cat', worker: 'cat' }));
+  await app.tick(); clock.t += 5 * MIN;
+  ok(app.api(as('ann'), 'POST', '/api/heartbeat', {})); // ann's turn ended: it is taking turns
+  ok(app.api(as('bob'), 'POST', '/api/inbox/ack', { upTo: ok(app.api(as('bob'), 'GET', '/api/inbox')).items.at(-1).id })); // bob read its inbox
+  clock.t += 26 * MIN; await app.tick();
+  const by = Object.fromEntries(unanswered(app, as).map((i) => [i.ticket, i.text]));
+  assert.match(by.T1, /It has written nothing anywhere on the board in that time, but it has called the board \(a keepalive or a read\), so it is taking turns\.$/);
+  assert.match(by.T2, /but it has called the board/);
+  assert.match(by.T3, /The board has heard nothing from it in that time: no event and no call\. It may be signed out/);
+});
+
+test('sent and nothing since: with no router nobody is told, and the page does not say the router was', async () => {
+  const { app, as, clock } = rig({}, { foreman: false });
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  await app.tick(); clock.t += 31 * MIN; await app.tick();
+  assert.equal(app.toldOf('T1').find((w) => w.seat === 'ann').routerTold, null);
+  assert.doesNotMatch(ticketPage(app, 'T1', clock.t), /the router was told/);
+});
+
+test('a lapsed lease: the marks are kept, so a restart tells nobody twice, and a renewal means the lead never hears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-stale-'));
+  const db = join(dir, 'board.db');
+  const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
+  const sent = [];
+  const mk = () => makeApp({ db, chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' }, wakeSettleSeconds: 0, unansweredMinutes: 0 },
+    { now: () => clock.t, fetch: async (url, init = {}) => { if (url.includes('/send')) sent.push(JSON.parse(init.body)); return { ok: true, status: 200 }; }, log: () => {} });
+  const count = (to, re) => sent.filter((m) => m.to === to && re.test(m.text)).length;
+  let app = mk();
+  const lead = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  const ann = app.store.tokens.verify(app.store.tokens.mint('ann', 'seat', clock.t));
+  ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
+  ok(app.api(lead, 'POST', '/api/tickets', { title: 'one', project: 'alpha' }));
+  ok(app.api(ann, 'POST', '/api/tickets/T1/claim'));
+  clock.t += 61 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(count('ann', /"one": your lease ran out\..* lead will hear in an hour if it is still lapsed\./), 1);
+  // the board restarts, twice: ann is not told again, and the router not before its hour
+  for (let i = 0; i < 2; i++) { app.store.close(); app = mk(); clock.t += 4 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick(); }
+  assert.equal(count('ann', /your lease ran out/), 1);
+  assert.equal(count('lead', /is stale/), 0);
+  clock.t += 45 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(count('lead', /"one" is stale: ann's lease ran out, the board queued a nudge to ann \d+ min ago, and it is still lapsed/), 1);
+  app.store.close(); app = mk(); clock.t += 4 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(count('lead', /is stale/), 1); // nor is the router told again
+  // a second lease on the same ticket: ann renews inside the hour, so nobody above her hears
+  const ann2 = app.store.tokens.verify(app.store.tokens.mint('ann', 'seat', clock.t));
+  ok(app.api(ann2, 'POST', '/api/tickets/T1/note', { text: 'back on it' }));
+  clock.t += 61 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(count('ann', /your lease ran out/), 2); // the new lease lapsed: told once for it
+  clock.t += 20 * MIN;
+  ok(app.api(ann2, 'POST', '/api/tickets/T1/note', { text: 'still on it' }));
+  clock.t += 50 * MIN; await app.tick(); clock.t += 4 * MIN; await app.tick();
+  assert.equal(count('lead', /is stale/), 1);
+  app.store.close();
+});
+
+test('sent and nothing since: a reviewer who was replaced is not told about; the new one is', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'reviewed', worker: 'cat', reviewer: 'ann', check: { kind: 'review' } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  clock.t += 4 * MIN; await app.tick();
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { reviewer: 'bob' } }));
+  clock.t += 4 * MIN; await app.tick();
+  clock.t += 31 * MIN; await app.tick();
+  const lines = unanswered(app, as).map((i) => i.text.split(' ')[0]);
+  assert.deepEqual(lines, ['bob']); // ann was asked first and is no longer its reviewer
+});
+
+test('sent and nothing since: a ticket that waits on another starts its half hour when that one closes', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'cat', check: { kind: 'human' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits', worker: 'ann', blockedBy: ['T1'] }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 4 * MIN; await app.tick();
+  clock.t += 50 * MIN;
+  await app.tick(); await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // ann was told T2 is hers 50 minutes ago and cannot claim it: nothing is said
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'yes' }));
+  clock.t += 20 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // twenty minutes since it could start
+  clock.t += 11 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T2']);
+});
+
+test('sent and nothing since: a fault in the sweep is logged and the wakes still go out', async () => {
+  const { app, as, sent, logs } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  const real = app.store.inbox.unsettled;
+  app.store.inbox.unsettled = () => { throw new Error('disk fault'); };
+  await app.tick();
+  app.store.inbox.unsettled = real;
+  assert.ok(logs.some((m) => /the sent-and-nothing-since sweep failed: disk fault/.test(m)));
+  assert.equal(sent.dm.filter((m) => m.to === 'ann').length, 1); // ann's wake went out all the same
+});
+
+/* the cases a second fresh reader found on T57 (2026-11-19) */
+test('sent and nothing since: the board\'s own nudge about a lapsed lease is not a wake that expects an act', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'lapses' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 61 * MIN; await app.tick(); // ann is told her lease ran out
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'ann' && w.kind === 'stale' && w.sent).length, 1);
+  clock.t += 45 * MIN; await app.tick(); await app.tick();
+  assert.deepEqual(unanswered(app, as), []); // the lapse has its own way up: her lead hears at the hour
+});
+
+test('sent and nothing since: his words reach the lead of a ticket with no worker, and are watched in any open state', async () => {
+  const { app, as, clock } = rig();
+  const deliver = async () => { clock.t += 4 * MIN; await app.tick(); };
+  // no worker: bob leads beta and is the one he is talking to
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'pool', project: 'beta' }));
+  // a ticket that waits on him: cat can still answer his words with a note
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on him', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', { what: 'go?', options: ['Yes', 'No'], to: 'human', recommend: 'Yes', against: 'it could wait' }));
+  await deliver();
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'who takes this?' }));
+  ok(app.api(H, 'POST', '/api/tickets/T2/note', { text: 'what would yes cost?' }));
+  await deliver();
+  clock.t += 31 * MIN; await app.tick();
+  assert.equal(app.S.tickets.get('T2').state, 'needs_human');
+  assert.deepEqual(unanswered(app, as).map((i) => [i.ticket, i.text.split(' ')[0]]), [['T1', 'bob'], ['T2', 'cat']]);
+});
+
+test('sent and nothing since: a review that is no longer a review asks nothing of its reviewer', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'reviewed', worker: 'cat', reviewer: 'ann', check: { kind: 'review' } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  clock.t += 4 * MIN; await app.tick();
+  assert.equal(app.toldOf('T1').filter((w) => w.seat === 'ann' && w.kind === 'review' && w.sent).length, 1);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human' } } })); // he will check it himself
+  clock.t += 45 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []);
+});
+
+test('sent and nothing since: a fault in the sweep repeats no line on the next tick', async () => {
+  const { app, as, clock, logs } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'bob' }));
+  await app.tick(); clock.t += 31 * MIN;
+  const real = app.store.inbox.ofTicket;
+  app.store.inbox.ofTicket = (id) => { if (id === 'T2') throw new Error('disk fault'); return real(id); };
+  for (let i = 0; i < 4; i++) { await app.tick(); clock.t += MIN; }
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T1']); // told once, though the sweep failed four times after it
+  assert.ok(logs.filter((m) => /sweep failed: disk fault/.test(m)).length >= 4);
+  app.store.inbox.ofTicket = real;
+  await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T1', 'T2']);
+});
+
+test('sent and nothing since: a ticket behind a blocker that is still being worked is watched like any other', async () => {
+  const { app, as, clock } = rig();
+  const deliver = async () => { clock.t += 4 * MIN; await app.tick(); };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the long one', worker: 'cat' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'claimed first', worker: 'ann' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { blockedBy: ['T1'] } })); // found later that it waits on T1
+  await deliver();
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { what: 'rename it?', options: ['Yes', 'No'], to: 'foreman' }));
+  clock.t += MIN;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/answer', { approval: 'A1', note: 'yours: it is inside the ticket' }));
+  await deliver();
+  assert.equal(app.toldOf('T2').filter((w) => w.seat === 'ann' && w.kind === 'answered' && w.sent).length, 1);
+  for (let i = 0; i < 4; i++) { clock.t += 9 * MIN; ok(app.api(as('cat'), 'POST', '/api/heartbeat', {})); await app.tick(); } // cat keeps T1 alive
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T2']); // ann was answered 40 minutes ago and has written nothing
+});
+
+test('a lapsed lease with nobody above its worker: the mark is not spent, so a router that comes later still hears', async () => {
+  const { app, as, clock } = rig({}, { foreman: false });
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'one' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  clock.t += 61 * MIN; await app.tick();
+  const mine = ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'stale');
+  assert.equal(mine.length, 1);
+  assert.doesNotMatch(mine[0].text, /will hear in an hour/); // there is nobody to hear
+  clock.t += 2 * 60 * MIN; await app.tick(); await app.tick();
+  const rex = app.store.tokens.verify(app.store.tokens.mint('rex', 'foreman', clock.t));
+  clock.t += MIN; await app.tick(); await app.tick();
+  const told = ok(app.api(rex, 'GET', '/api/inbox')).items.filter((i) => i.kind === 'stale');
+  assert.equal(told.length, 1);
+  assert.match(told[0].text, /is stale: ann's lease ran out, the board queued a nudge to ann 121 min ago, and it is still lapsed/);
+});
+
+test('sent and nothing since: what the line says of the seat looks back only as far as the time it could act', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'quiet one', worker: 'cat' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the other', worker: 'cat' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  clock.t += 4 * MIN; await app.tick();
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'how is it going?' }));
+  clock.t += 4 * MIN; await app.tick();
+  clock.t += 6 * MIN;
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/note', { text: 'busy over here' })); // cat was at work then, elsewhere
+  clock.t += 50 * MIN;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/note', { text: 'I looked into it too' })); // someone else on T1: the half hour starts again
+  clock.t += 31 * MIN; await app.tick();
+  const got = unanswered(app, as).filter((i) => i.ticket === 'T1');
+  assert.equal(got.length, 1);
+  assert.match(got[0].text, /\(said\) 87 min ago, could act on it from 31 min ago, and has written nothing on it since\. The board has heard nothing from it in that time: no event and no call\./);
+});
+
+test('one check that lets two tickets start tells their worker about each, filed under each', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'cat', check: { kind: 'human' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second', worker: 'ann', blockedBy: ['T1'] }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'third', worker: 'ann', blockedBy: ['T1'] }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'yes' }));
+  const mine = ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked');
+  assert.deepEqual(mine.map((i) => i.ticket), ['T2', 'T3']);
 });

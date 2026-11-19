@@ -83,7 +83,10 @@ export function makeApp(cfg = {}, deps = {}) {
   let quietNow = false; // set for the length of one api() call whose body said quiet: true
   const listeners = new Set(); // told after every write, so an open page can show it
   const wakeFails = new Map(); // seat -> sends that failed in a row
-  const staleTold = new Set();
+  // how long a seat has to act on a wake before the router hears (0 turns it off), and which wakes expect an act
+  const unansweredMs = cfg.unansweredMinutes === 0 ? 0 : num(cfg.unansweredMinutes, 30) * MIN;
+  const ACT_KINDS = new Set(['assigned', 'review', 'said', 'decided', 'check_failed', 'triage', 'answered', 'unblocked', 'reopened']);
+  const expectsAct = (kind) => ACT_KINDS.has(kind) || String(kind).startsWith('file:');
   const nextVerify = new Map(); // ticket -> {at, wait}: the forge is asked again with a growing gap
   const urgentTold = new Set(); // one page per problem per day
   // problems he has not been told yet. Kept in the record's meta, like the page that is owed, so one that is
@@ -208,7 +211,8 @@ export function makeApp(cfg = {}, deps = {}) {
     return { id: r.id, seat: r.seat, ticket: r.ticket || null, kind: r.kind, text: r.text, at: r.at,
       sent: r.gave_up ? null : r.delivered || null, gaveUp: r.gave_up || null, acked: r.acked || null,
       room: !!dm, old: !r.gave_up && !!r.delivered && r.delivered <= gaveUpFrom, open: !!t && OPEN.has(t.state),
-      next: evs ? (evs.find((e) => e.by === r.seat && e.at > r.at && e.kind !== 'heartbeat')?.at ?? null) : null };
+      routerTold: r.nudged > 0 ? r.nudged : null,
+      next: evs ? (evs.find((e) => e.by === r.seat && e.at >= r.at && e.kind !== 'heartbeat')?.at ?? null) : null };
   };
   const toldOf = (id) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs)); };
 
@@ -670,19 +674,26 @@ export function makeApp(cfg = {}, deps = {}) {
           act(BOARD, { kind: 'promote', ticket: t.id });
         }
         if (isStale(t, at)) {
-          const key = `${t.id}:${t.lease.n}:${t.lease.expires}`;
-          if (!staleTold.has(key)) {
-            staleTold.add(key);
-            const lead = leadOf(S, t.project);
-            const tell = lead && lead !== t.worker ? [lead] : foremen().filter((f) => f !== t.worker);
-            // a ticket handed back with no wake-up started a lease its worker never heard of: when that runs out the
-            // worker is the one to tell, not its lead. A worker that has written since has seen it, and so has one
-            // that a later event woke.
+          // the worker hears first: it is the one that can say "still on it" in a line. Its lead, or the router,
+          // hears an hour after the worker was told, and only if the lease is still lapsed (the council's ruling,
+          // T57). The marks are kept on disk, like the idle marks, so a restart tells nobody a second time
+          const lease = `${t.lease.n}:${t.lease.expires}`;
+          const mark = String(store.meta.get('stale_told_' + t.id) || '').split('|');
+          const toldWorker = mark[0] === lease ? Number(mark[1]) || 0 : 0;
+          const toldUp = mark[0] === lease ? Number(mark[2]) || 0 : 0;
+          const lead = leadOf(S, t.project);
+          const up = lead && lead !== t.worker ? [lead] : foremen().filter((f) => f !== t.worker);
+          if (!toldWorker) {
+            store.meta.set('stale_told_' + t.id, `${lease}|${at}|0`);
+            // a ticket handed back with no wake-up started a lease its worker never heard of: it is told so
             const evs = store.eventsOf(t.id);
             const i = evs.findLastIndex((e) => e.lease && e.lease.n === t.lease.n && e.lease.holder === t.worker);
             const unheard = i >= 0 && evs[i].quiet === true && evs[i].by !== t.worker && !evs.slice(i + 1).some((e) => e.by === t.worker || e.quiet !== true);
-            if (unheard) store.inbox.push(t.worker, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" came back to you from ${evs[i].by} with no wake-up, and its hour has run out. It is yours: read ${t.id}.` }, at);
-            else for (const f of tell) store.inbox.push(f, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" is stale: ${t.worker}'s lease ran out. Reassign it or wait for its worker.` }, at);
+            store.inbox.push(t.worker, { ticket: t.id, kind: 'stale', text: unheard ? `${t.id} (${t.project}) "${t.title}" came back to you from ${evs[i].by} with no wake-up, and its hour has run out. It is yours: read ${t.id}.`
+              : `${t.id} (${t.project}) "${t.title}": your lease ran out. If you are on it, a heartbeat or a note keeps it; if it waits on something, say what on ${t.id}.${up.length ? ` ${up.join(' and ')} will hear in an hour if it is still lapsed.` : ''}` }, at);
+          } else if (!toldUp && up.length && at - toldWorker >= HOUR) { // with nobody above, the mark is not spent
+            store.meta.set('stale_told_' + t.id, `${lease}|${toldWorker}|${at}`);
+            for (const f of up) store.inbox.push(f, { ticket: t.id, kind: 'stale', text: `${t.id} (${t.project}) "${t.title}" is stale: ${t.worker}'s lease ran out, the board queued a nudge to ${t.worker} ${Math.round((at - toldWorker) / MIN)} min ago, and it is still lapsed. Reassign it or wait for its worker.` }, at);
           }
         }
         // a queued ticket nobody picks up: its seat is told once per silence. The mark is kept on disk, so a
@@ -721,6 +732,61 @@ export function makeApp(cfg = {}, deps = {}) {
           }
         } else nextVerify.delete(t.id);
       }
+      // sent and nothing since (the council's ruling, T57): the room took a wake that expects an act, and half an
+      // hour after the seat could act it has written nothing on the ticket. The router is told once per silence.
+      // A seat that is signed out still takes messages, so this is the only place such a seat shows. With no
+      // router there is nobody to tell, so nothing is marked either. While anyone else keeps writing on the
+      // ticket the half hour starts again: someone is on it. A fault in this sweep must not stop the wakes that
+      // follow it from going out, and each row is marked as it is decided, so a fault repeats nothing
+      if (unansweredMs && foremen().length) try {
+        let all = null;
+        const seenAt = new Map(store.seats.list().map((x) => [x.name, x.last_seen]));
+        const settle = (r, v) => store.inbox.settle([[r.id, v]]);
+        for (const r of store.inbox.unsettled(at - unansweredMs)) {
+          const t = r.ticket ? S.tickets.get(r.ticket) : null;
+          if (!t || !OPEN.has(t.state) || !expectsAct(r.kind) || foremen().includes(r.seat)) { settle(r, 0); continue; }
+          const lead = leadOf(S, t.project);
+          // whom the ticket asks now: its worker, or its lead while it has no worker. His words and his files can be
+          // answered with a note in any open state; the other kinds wait until the seat can move the ticket.
+          // gone: the ticket moved on or the role changed, and nothing is expected of this seat. later: it is still
+          // the one, and has to wait on someone else first
+          const asked = t.worker ? t.worker === r.seat : lead === r.seat;
+          const words = r.kind === 'said' || String(r.kind).startsWith('file:');
+          const role = r.kind === 'review' ? (t.reviewer !== r.seat || !t.check || t.check.kind !== 'review' ? 'gone' : t.state === 'claimed_done' ? 'now' : 'later')
+            : r.kind === 'triage' ? (t.state === 'needs_lead' && lead === r.seat ? 'now' : 'gone')
+            : !asked ? 'gone'
+            : words || t.state === 'claimed' || (t.state === 'queued' && openBlockers(S, t).length === 0) ? 'now' : 'later';
+          if (role === 'gone') { settle(r, 0); continue; }
+          if (role === 'later') continue; // looked at again when that changes
+          const evs = store.eventsOf(t.id);
+          const acted = (since) => evs.some((e) => e.by === r.seat && e.at >= since && e.kind !== 'heartbeat');
+          if (acted(r.at)) { settle(r, 0); continue; }
+          // the half hour runs from when the seat could act: the room taking the wake, the last thing anyone else
+          // did on the ticket (a decision, a lifted hold), or the closing of the last ticket it waited on,
+          // whichever is latest. Time spent held is not the seat's
+          const other = evs.findLast((e) => e.by !== r.seat && e.kind !== 'heartbeat');
+          const freed = Math.max(0, ...(t.blockedBy || []).map((b) => { const x = S.tickets.get(b); return x && !OPEN.has(x.state) ? x.updated : 0; }));
+          const from = Math.max(r.delivered, other ? other.at : 0, freed);
+          if (at - from < unansweredMs) continue;
+          // one silence, one line: if the router was already told about an earlier wake to this seat on this ticket and
+          // the seat has written nothing since that wake, this one carries the same mark and nobody is told again
+          const earlier = store.inbox.ofTicket(t.id).filter((x) => x.seat === r.seat && x.nudged > 0 && x.id !== r.id).at(-1);
+          if (earlier && !acted(earlier.at)) { settle(r, earlier.nudged); continue; }
+          {
+            if (all === null) all = store.allEvents();
+            // what the board has heard from the seat in the time it could act, and no further back
+            const busy = all.some((e) => e.by === r.seat && e.at > from && e.kind !== 'heartbeat');
+            const called = (seenAt.get(r.seat) || 0) > from; // any call a seat makes to the board is noted
+            const sentAgo = Math.round((at - r.delivered) / MIN); const freeAgo = Math.round((at - from) / MIN);
+            const text = `${r.seat} was sent a wake about ${t.id} (${t.project}) "${t.title}" (${r.kind}) ${sentAgo} min ago${freeAgo < sentAgo ? `, could act on it from ${freeAgo} min ago,` : ''} and has written nothing on it since. `
+              + (busy ? 'It has written elsewhere on the board in that time, so it is awake and busy.'
+                : called ? 'It has written nothing anywhere on the board in that time, but it has called the board (a keepalive or a read), so it is taking turns.'
+                  : 'The board has heard nothing from it in that time: no event and no call. It may be signed out; read its session record before sending it more.');
+            for (const f of foremen()) store.inbox.push(f, { ticket: t.id, kind: 'unanswered', text }, at);
+          }
+          settle(r, at);
+        }
+      } catch (err) { log('the sent-and-nothing-since sweep failed: ' + err.message); }
       if (cfg.backupDir) {
         const d = new Date(at);
         const lastTry = Number(store.meta.get('last_backup_try') || 0);

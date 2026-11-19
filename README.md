@@ -201,7 +201,8 @@ names each file as it was attached, and the list of tickets says which ones carr
 | a ticket is ready for review | the reviewer |
 | a check fails | the worker |
 | a blocker finishes | the worker of the ticket it freed |
-| a lease runs out | the project's lead, or the foreman if there is none, once |
+| a lease runs out | its worker, once; an hour later, if it is still lapsed, the project's lead, or the router if there is none, once |
+| the room took a wake that expects an act, and half an hour after the seat could act it has written nothing on that ticket | the router, once per silence, with whether the seat has written elsewhere, only called the board, or not been heard from at all (`unansweredMinutes`, 30 unless set; 0 turns it off). Time a ticket spends waiting on someone else is not counted, his words and files are watched in any open state, and while anyone else keeps writing on the ticket the half hour starts again |
 | a seat is named a project's lead | that seat |
 
 Without chillacks the same items wait in each seat's inbox (`GET /api/inbox`). A name the hub refuses is tried

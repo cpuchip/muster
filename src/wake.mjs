@@ -11,8 +11,11 @@ const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.tit
 /* wakes(event, before, after, store, {foremen}) -> [{seat, ticket, kind, text}] */
 export function wakes(e, before, after, S, { foremen = [] } = {}) {
   const out = [];
-  const tell = (seat, kind, text) => {
-    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind)) out.push({ seat, ticket: e.ticket || null, kind, text });
+  // about is the ticket the wake is about when that is not the one the event happened on (a ticket that can start
+  // because its blocker closed): it is filed there, so its seat is asked about the ticket it can act on
+  const tell = (seat, kind, text, about) => {
+    const ticket = about || e.ticket || null;
+    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind && w.ticket === ticket)) out.push({ seat, ticket, kind, text });
   };
   if (e.kind === 'project_set') {
     if (e.project.lead) tell(e.project.lead, 'lead', `You lead the project "${e.project.name}": its seats' asks come to you first, and you assign and review its work.`);
@@ -123,9 +126,9 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
             const text = `${label(o)} can start: ${t.id} is done and checked.`;
-            if (o.worker) tell(o.worker, 'unblocked', text);
-            else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text);
-            else for (const f of foremen) tell(f, 'unblocked', text);
+            if (o.worker) tell(o.worker, 'unblocked', text, o.id);
+            else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text, o.id);
+            else for (const f of foremen) tell(f, 'unblocked', text, o.id);
           }
         }
       }
