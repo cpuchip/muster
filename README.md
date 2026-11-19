@@ -214,6 +214,13 @@ out still takes messages, and a keepalive is not counted as acting. `GET /api/ti
 as `told`, so a seat can check a delivery before it writes that someone was told; a token limited to its own
 tickets sees only its own lines.
 
+**Only a seat can be given a ticket.** Naming a worker or a reviewer the board has no seat for (nobody holds an
+unrevoked seat or router token under that name) is refused with `no_seat`, on open, on set and on reassign, so a
+ticket cannot be sent to someone who could never claim, pass or fail it. `GET /api/seats` lists every seat with
+`holdsToken`. If a name loses its token while it still has open tickets, or a ticket is reopened for it, those
+tickets show on the human's page under "Given to a name the board has no seat for" until they are given to
+another seat.
+
 ## Is it being used?
 
 `muster stats --days 7` (or `GET /api/stats`) counts, from the event log: tickets opened and by whom (a seat for

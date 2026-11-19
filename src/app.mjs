@@ -127,8 +127,33 @@ export function makeApp(cfg = {}, deps = {}) {
   const pageWanted = () => store.meta.get('page_wanted') === '1';
   const wantPage = (v) => store.meta.set('page_wanted', v ? '1' : '0');
 
+  /* a name the board has no seat for: nobody holds a seat's or the router's token under it. A ticket given to such
+   * a worker or reviewer could never be claimed, passed or failed by it, and would sit until someone noticed. This
+   * is asked here and not in the rules, because the rules replay old events and do not know who holds a token */
+  const seatNames = () => store.tokens.list().filter((r) => !r.revoked && (r.role === 'seat' || r.role === 'foreman')).map((r) => r.name);
+  const noSeat = (actor, req) => {
+    if (!req || typeof req !== 'object') return null;
+    const f = req.kind === 'set' && req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields) ? req.fields : null;
+    const tk = typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
+    // a set that repeats the name a ticket already carries names nobody new, so it is not asked about
+    const named = (req.kind === 'open' ? [['worker', req.worker], ['reviewer', req.reviewer]]
+      : f ? [['worker', f.worker], ['reviewer', f.reviewer]] : req.kind === 'reassign' ? [['worker', req.to]] : [])
+      .filter(([k, n]) => typeof n === 'string' && n && !(f && tk && tk[k] === n));
+    if (!named.length) return null;
+    // only those who may give a ticket to a seat are told a name is no seat; anyone else meets the rules' own
+    // refusal, so the answer does not tell a seat which names exist
+    const p = S.projects.get(tk ? tk.project : req.project);
+    if (!(actor && (actor.role === 'human' || actor.role === 'foreman' || (p && p.lead === actor.name)))) return null;
+    const names = seatNames();
+    return named.find(([, n]) => !names.includes(n)) || null;
+  };
+
   function act(actor, req) {
     const t = now();
+    const lost = noSeat(actor, req);
+    if (lost) {
+      return { ok: false, code: 'no_seat', message: `the board has no seat named ${String(lost[1]).slice(0, 64)}, so it could never ${lost[0] === 'reviewer' ? 'pass or fail' : 'claim'} this ticket; name a seat that holds a board token (GET /api/seats marks them holdsToken)` };
+    }
     if (quietNow) {
       // a quiet write wakes no seat and pages nobody: for backfills and bulk moves, by those who steer
       const tk = req && typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
@@ -256,6 +281,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (t.state === 'checked_done') p.done += 1;
     }
     const seen = new Map(store.seats.list().map((s) => [s.name, s]));
+    const holders = seatNames();
     const woken = store.inbox.countsSince(at - 7 * DAY);
     const w = waiting();
     const lastSeat = Number(store.meta.get('last_seat_write') || 0) || null;
@@ -280,6 +306,10 @@ export function makeApp(cfg = {}, deps = {}) {
       calls: calls.sort((a, b) => b.at - a.at),
       stale: all.filter((t) => isStale(t, at)).map((t) => brief(t, at)),
       idle: all.filter((t) => isIdle(S, t, at)).map((t) => brief(t, at)),
+      // open tickets whose worker or reviewer holds no seat (a token taken away, a ticket reopened): nobody can
+      // take them until they are given to another seat
+      seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer].some((n) => n && !holders.includes(n)))
+        .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer].filter((n) => n && !holders.includes(n)) })),
       blocked: all.filter((t) => t.state === 'blocked').map((t) => brief(t, at)),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
@@ -288,10 +318,12 @@ export function makeApp(cfg = {}, deps = {}) {
       backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir },
       files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),
-      seats: [...new Set([...seen.keys(), ...all.map((t) => t.worker).filter(Boolean)])].sort().map((name) => {
+      // every seat that holds a token is listed, seen or not. holdsToken marks the names a ticket can be given to:
+      // a name seen once, or a worker on an old ticket, stays listed after its token is gone
+      seats: [...new Set([...seen.keys(), ...holders, ...all.map((t) => t.worker).filter(Boolean)])].sort().map((name) => {
         const s = seen.get(name);
         return { name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.last_seen || null,
-          live: !!s && at - s.last_seen < 10 * MIN, wakes: woken.get(name) || 0,
+          live: !!s && at - s.last_seen < 10 * MIN, holdsToken: holders.includes(name), wakes: woken.get(name) || 0,
           leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
           open: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)) };
       }),
@@ -470,7 +502,8 @@ export function makeApp(cfg = {}, deps = {}) {
       // a project he picked: it lands there, and with no seat named it goes to that project's lead
       const wanted = typeof body.project === 'string' ? body.project.trim() : '';
       if (wanted && !S.projects.has(wanted)) return bad(400, 'bad_request', `no project named "${wanted.slice(0, 40)}". Known: ${who.projects.join(', ')}`);
-      if (!to && wanted) to = S.projects.get(wanted).lead || '';
+      // (a lead the board has no seat for cannot take it either, so it goes on to the router)
+      if (!to && wanted) { const l = S.projects.get(wanted).lead; to = l && seatNames().includes(l) ? l : ''; }
       if (!to) to = foremen()[0] || '';
       if (!to) return bad(409, 'no_foreman', 'there is no router to take it; name a seat');
       const put = files.map(putFile);

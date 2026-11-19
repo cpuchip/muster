@@ -1821,6 +1821,7 @@ test('who was told: lines from before the board kept a give-up apart from a send
     { now: () => clock.t, fetch: async () => ({ ok: true, status: 200 }), log: () => {} });
   assert.equal(app.store.meta.get('gave_up_from'), '5000');
   const lead = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  app.store.tokens.mint('ann', 'seat', clock.t); // a ticket is only given to a seat the board has
   ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
   ok(app.api(lead, 'POST', '/api/tickets', { title: 'one', project: 'alpha', worker: 'ann' }));
   clock.t += MIN; await app.tick();
@@ -1829,4 +1830,112 @@ test('who was told: lines from before the board kept a give-up apart from a send
   assert.match(page, /from before the board recorded a send it gave up on/);
   assert.doesNotMatch(views.ticket({ ...app.card(app.S.tickets.get('T1')), told: app.toldOf('T1').filter((w) => !w.old) }, app.store.eventsOf('T1'), clock.t, H), /from before the board recorded/);
   app.store.close();
+});
+
+/* --- a ticket is only given to a seat the board has (T56) ------------------------------------------------- */
+test('a worker or a reviewer the board has no seat for is refused, on open, on set and on reassign', () => {
+  const { app, as } = rig();
+  // on open: the worker, then the reviewer
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'nocix' }), 409, 'no_seat');
+  const r = app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann', reviewer: 'nocix', check: { kind: 'review' } });
+  refused(r, 409, 'no_seat');
+  assert.match(r.body.message, /no seat named nocix, so it could never pass or fail this ticket/);
+  assert.equal(app.S.tickets.size, 0); // nothing was opened
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+  // on set
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { reviewer: 'nocix' } }), 409, 'no_seat');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { worker: 'nobody' } }), 409, 'no_seat');
+  assert.equal(app.S.tickets.get('T1').reviewer, 'bob');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { reviewer: 'cat' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { reviewer: null } })); // clearing one is not naming one
+  // on reassign
+  const m = app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'nocix' });
+  refused(m, 409, 'no_seat');
+  assert.match(m.body.message, /could never claim this ticket/);
+  assert.equal(app.S.tickets.get('T1').worker, 'ann');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' }));
+  // he is told the same thing: a name he mistypes must not make a ticket nobody can take
+  refused(app.api(H, 'POST', '/api/tickets/T1/reassign', { to: 'anne' }), 409, 'no_seat');
+  // a seat whose token was taken away is no seat; a reporter token never was one
+  app.store.db.prepare('UPDATE tokens SET revoked = 1 WHERE name = ?').run('cat');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'cat' }), 409, 'no_seat');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'drill' }), 409, 'no_seat');
+  // the events the refusals would have written are not there
+  assert.deepEqual(app.store.eventsOf('T1').filter((e) => e.kind === 'reassign').map((e) => e.to), ['bob']);
+});
+
+test('the seat list names every seat that holds a token, seen or not', () => {
+  const { app, as } = rig();
+  const names = ok(app.api(as('lead'), 'GET', '/api/seats')).seats.map((s) => s.name);
+  assert.deepEqual(names, ['ann', 'bob', 'cat', 'lead']); // token holders are listed before they are ever seen; the reporter is not a seat
+  assert.equal(ok(app.api(as('lead'), 'GET', '/api/seats')).seats.find((s) => s.name === 'ann').lastSeen, null);
+  assert.match(views.crew(app.exceptions(), H), /href="\/s\/ann"/);
+});
+
+test('what he hands in for a project whose lead holds no seat goes to the router, not to nobody', () => {
+  const { app } = rig();
+  ok(app.api(H, 'POST', '/api/projects', { name: 'omega', lead: 'ghost' })); // a lead can be named before its seat exists
+  const r = ok(app.api(H, 'POST', '/api/intake', { text: 'please look at this', project: 'omega' }));
+  const t = app.S.tickets.get(r.ticket.id);
+  assert.equal(t.project, 'omega');
+  assert.equal(t.worker, 'lead'); // the rig's router
+});
+
+/* the cases a fresh reader found on T56's first pass (2026-11-19) */
+test('a name that lost its seat after the ticket was given is shown, not hidden', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'cat' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', worker: 'ann', reviewer: 'cat', check: { kind: 'review' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', worker: 'bob' }));
+  assert.deepEqual(app.exceptions().seatless, []);
+  app.store.db.prepare('UPDATE tokens SET revoked = 1 WHERE name = ?').run('cat'); // as the command line revokes it, from outside
+  assert.deepEqual(app.exceptions().seatless.map((t) => [t.id, t.noSeat]), [['T1', ['cat']], ['T2', ['cat']]]);
+  const home = views.home(app.exceptions(), H);
+  assert.match(home, /<h2>Given to a name the board has no seat for<\/h2>/);
+  assert.match(home, /cat holds no board token, so nobody can take it/);
+  // the seat list still names cat (it has a ticket) and says it cannot be given work
+  const cat = ok(app.api(as('lead'), 'GET', '/api/seats')).seats.find((s) => s.name === 'cat');
+  assert.equal(cat.holdsToken, false);
+  assert.equal(ok(app.api(as('lead'), 'GET', '/api/seats')).seats.find((s) => s.name === 'ann').holdsToken, true);
+  assert.match(views.crew(app.exceptions(), H), /no token: cannot be given work/);
+  // a reopened ticket whose worker lost its seat is not refused (he could not then move it) and shows the same way
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'not now' }));
+  assert.deepEqual(app.exceptions().seatless.map((t) => t.id), ['T2']);
+  ok(app.api(H, 'POST', '/api/tickets/T1/reopen', { note: 'yes now' }));
+  assert.deepEqual(app.exceptions().seatless.map((t) => t.id), ['T1', 'T2']);
+  // giving each to a seat clears it
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { reviewer: 'bob' } }));
+  assert.deepEqual(app.exceptions().seatless, []);
+  assert.doesNotMatch(views.home(app.exceptions(), H), /Given to a name the board has no seat for/);
+});
+
+test('a set that leaves a seatless name where it was is not refused for it', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann', reviewer: 'cat', check: { kind: 'review' } }));
+  app.store.db.prepare('UPDATE tokens SET revoked = 1 WHERE name = ?').run('cat');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { title: 'one, renamed', reviewer: 'cat' } })); // a form that sends every field back
+  assert.equal(app.S.tickets.get('T1').title, 'one, renamed');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'cat' }), 409, 'no_seat'); // naming it anew is still refused
+});
+
+test('only those who may give a ticket to a seat learn that a name is no seat', () => {
+  const { app, as } = rig();
+  const sol = app.store.tokens.verify(app.store.tokens.mint('sol', 'seat', 1, { scope: 'own' }));
+  const known = app.api(sol, 'POST', '/api/tickets', { title: 'x', worker: 'ann' });
+  const ghost = app.api(sol, 'POST', '/api/tickets', { title: 'x', worker: 'zed' });
+  assert.equal(ghost.status, known.status); // the same refusal for a seat and for no seat
+  assert.equal(ghost.body.code, known.body.code);
+  assert.notEqual(ghost.body.code, 'no_seat');
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', worker: 'ann' }));
+  const a = app.api(as('cat'), 'POST', '/api/tickets/T1/reassign', { to: 'ghost' }); // cat steers nothing here
+  const b = app.api(as('cat'), 'POST', '/api/tickets/T1/reassign', { to: 'bob' });
+  assert.equal(a.body.code, b.body.code);
+  assert.notEqual(a.body.code, 'no_seat');
+  // a project's own lead is told
+  refused(app.api(as('bob'), 'POST', '/api/tickets', { title: 'in beta', project: 'beta', worker: 'ghost' }), 409, 'no_seat');
+  // and other verbs that carry a "to" are not read as naming a worker
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', { to: 'ghost', worker: 'ghost' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'x', to: 'ghost', kind: 'reassign' }));
+  assert.equal(app.S.tickets.get('T1').worker, 'ann');
 });
