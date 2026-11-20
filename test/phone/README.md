@@ -57,3 +57,13 @@ in, opens two folds on the home page, lets seats write so that new folds appear 
 redraw itself, and checks that the folds he opened are still open and the new ones closed. It runs headless
 desktop Chrome at phone size, so it checks the page's own redraw script and nothing about touch. It does not
 replace the emulator run above.
+
+## The house section, on the emulator
+
+`node test/phone/house-phone.mjs <repo> <new work dir> <dir for pictures>` is the same board and the same redraw
+on Android Chrome, with every touch sent by the system: a finger on the "to do" line at the top lands on his
+to-dos, a finger on each fold opens it, seats write and the page redraws itself, the folds his finger opened are
+still open and the new ones closed, and a finger on a ticket's name in the house opens that ticket. It serves the
+board itself on 18153 and sets `adb reverse` and `adb forward`; the emulator and Chrome must already be up.
+It judges (ok or FAIL lines). It has been seen red: with the reopen step taken out of the page script, and with
+folds matched by position instead of by name (2026-11-20).
