@@ -49,3 +49,11 @@ enough as is". The run covers what is left.
   `(clientY - visualViewport.offsetTop) * devicePixelRatio + the offset of the page on the screen`; without the
   shift the touch lands on the keyboard and the page hears nothing.
 - The offset of the page on the screen is learned from one probe touch whose default is prevented.
+
+## The house section, across a redraw (desktop Chrome)
+
+`node test/phone/house-redraw.mjs <repo> <new work dir> <dir for pictures>` serves a throwaway board itself, signs
+in, opens two folds on the home page, lets seats write so that new folds appear above them, waits for the page to
+redraw itself, and checks that the folds he opened are still open and the new ones closed. It runs headless
+desktop Chrome at phone size, so it checks the page's own redraw script and nothing about touch. It does not
+replace the emulator run above.

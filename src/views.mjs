@@ -311,7 +311,7 @@ function checkWords(t) {
 function context(t) {
   const links = (t.links || []).map((l) => `<a href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('');
   return `<div class="chips">${tLink(t.id, `Ticket ${esc(t.id)}${t.eventCount ? ': ' + t.eventCount + ' events' : ''}`)}
-${links ? `<details><summary>${t.links.length} link${t.links.length === 1 ? '' : 's'}</summary>${links}</details>` : ''}
+${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link${t.links.length === 1 ? '' : 's'}</summary>${links}</details>` : ''}
 <span class="when muted">Done when: ${checkWords(t)}</span></div>`;
 }
 
@@ -351,7 +351,7 @@ function askCard(t, now) {
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
-  const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300))}</p><details><summary>the rest</summary><p>${rich(a.why.slice(300))}</p></details>` : a.why ? `<p>${rich(a.why)}</p>` : '';
+  const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300))}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300))}</p></details>` : a.why ? `<p>${rich(a.why)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
@@ -400,19 +400,19 @@ const fold = (list, now, sub, show = 5, key = '') => (!list.length ? '' : rows(l
   + (list.length > show ? `<details class="more"${key ? ` data-k="${esc(key)}"` : ''}><summary>${show ? list.length - show + ' more' : 'Show ' + list.length}</summary>${rows(list.slice(show), now, sub)}</details>` : ''));
 /* why a ticket is held, in one line. The pill already says "blocked by its worker", so the holder is named here
  * only when it is someone else */
-const heldWhy = (t) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t)) + ': ' : ''}${esc(t.reason || t.blocked || 'no reason given')}`;
+const heldWhy = (t) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t)) + ': ' : ''}${esc(t.reason || 'no reason given')}`;
 /* the whole house, under what waits on him and under what is stuck: what seats hold now, what closed in the last
  * two days, what nobody has taken, and what a seat or a lead has parked. Each row carries one plain line of a
  * seat's own words, so he need not open a card or a chat to know what is going on. Nothing in these four lists
  * asks him for anything: a hold only he can lift is not here, it has its own section above */
 function house(x, now) {
-  const said = (l) => (l ? `${esc(l.by)}, ${ago(l.at, now)}: ${esc(l.text)}` : 'nothing written on it yet');
-  const working = x.working || []; const queued = x.queuedUp || [];
+  const said = (l) => `${esc(l.by)}: ${esc(l.text)}`;
+  const working = (x.working || []).map((t) => ({ ...t, updated: t.last.at })); const queued = x.queuedUp || [];
   // a finished row's age is the age of its close, not of a note someone filed on it afterwards
   const finished = (x.finished || []).map((t) => ({ ...t, updated: t.closedAt || t.updated }));
-  const parked = (x.blocked || []).filter((t) => !t.his);
+  const parked = (x.blocked || []).filter((t) => !t.his && !t.ranOut);
   if (!working.length && !queued.length && !finished.length && !parked.length) return '';
-  return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">Four lists: in work, finished, queued, parked. None of them asks you for anything.</p></section>
+  return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">Work that does not wait on you.</p></section>
 ${section(`In work now (${working.length})`, fold(working, now, (t) => said(t.last), 6, 'house-work'))}
 ${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line'), 4, 'house-done'))}
 ${section(`Queued (${queued.length})`, fold(queued, now, (t) => (t.worker ? `for ${esc(t.worker)}` : 'no worker yet') + (t.waitsOn.length ? ` · waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''), 3, 'house-queued'))}
@@ -430,14 +430,15 @@ export function home(x, who) {
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
-  const trouble = x.stale.length + x.idle.length + x.blocked.filter((t) => t.his).length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
+  const trouble = x.stale.length + x.idle.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
-  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
+  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#todo">${x.todo.length} to do, when you can</a></p>` : ''}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
+${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
 ${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.`))}
@@ -446,7 +447,7 @@ ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}
 ${section('Failed this week', rows(x.failed, now))}
 ${house(x, now)}
-${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
+${x.todo && x.todo.length ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more" data-k="todo-more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
 <section class="stack"><h2>The board</h2>
 <p class="small ${x.pulse.quiet ? 'err' : 'muted'}">Last write by a seat: ${when(x.pulse.lastSeatWrite, now)}. Your last decision here: ${when(x.pulse.lastHumanAct, now)}.${x.pulse.quiet ? ' No seat has written in three days: the board is not being used.' : ''}</p>

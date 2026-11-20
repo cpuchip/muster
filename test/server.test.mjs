@@ -491,7 +491,7 @@ test('http: three things to do show whole on his page and the rest wait folded u
     }
     const page = await (await call('/', { cookie })).text();
     assert.match(page, /<h2>Yours to do, when you can \(5\)<\/h2>/);
-    const [whole, folded] = page.split('<details class="more"><summary>2 more to do</summary>');
+    const [whole, folded] = page.split('<details class="more" data-k="todo-more"><summary>2 more to do</summary>');
     assert.ok(folded !== undefined, 'the fold is there');
     assert.deepEqual([1, 2, 3, 4, 5].map((i) => whole.includes('<h3>do thing ' + i + '</h3>')), [true, true, true, false, false]);
     assert.deepEqual([4, 5].map((i) => folded.includes('<h3>do thing ' + i + '</h3>')), [true, true]);
