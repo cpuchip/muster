@@ -879,20 +879,47 @@ test('a seat walled off by its own rule holds a token that reads only its own ti
   again.close();
 });
 
-test('an acknowledgement waits on his page, after what needs deciding, and does not buzz his phone', async () => {
+test('a ticket nobody is asked to check closes when its worker marks it done: no tap, no page, listed as finished, his to reopen', async () => {
   const { app, as, sent, clock } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to see', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to judge', worker: 'ann', check: { kind: 'human' } }));
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'restarted it' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'judged, then only to see', worker: 'cat', check: { kind: 'human' } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on the first', worker: 'cat', blockedBy: ['T1'] }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  const done = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'restarted it' })).ticket;
+  assert.equal(done.state, 'checked_done');                                       // closed in the same act
+  assert.deepEqual([done.closedHow, done.closedSelf, done.lastCheck.by, done.lastCheck.pass], ['none', false, 'ann', true]);   // and the record says nobody checked it
+  assert.deepEqual(app.store.eventsOf('T1').slice(-2).map((e) => [e.kind, e.by, e.how]), [['done', 'ann', undefined], ['check_result', 'ann', 'none']]);
   clock.t += 6 * MIN; await app.tick();
-  assert.equal(sent.ntfy.length, 0); // seen when he next looks, not pushed at him
-  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T1']);
+  assert.equal(sent.ntfy.length, 0);                                              // nothing is pushed at him
+  const x = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.deepEqual(x.waiting.map((t) => t.id), []);                               // and nothing waits for a tap
+  assert.deepEqual(x.finished.map((t) => [t.id, t.result]), [['T1', 'restarted it']]);   // it is on his page as finished, with the worker's own line
+  assert.match(views.home(x, H), /for him to see.*<span class="pill ok">done · not checked, on its worker&#39;s word<\/span>/s);
+  const told = ok(app.api(as('ann'), 'GET', '/api/inbox')).items;
+  assert.ok(!told.some((i) => i.kind === 'passed'), 'the worker is not told its own word passed');
+  assert.deepEqual(ok(app.api(as('cat'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => i.ticket), ['T4'], 'work that waited on it is released');
+  const t1Page = views.ticket({ ...app.card(app.S.tickets.get('T1')), told: app.toldOf('T1') }, app.store.eventsOf('T1'), clock.t, H);
+  assert.match(t1Page, /closed on its worker&#39;s word: nobody was asked to check it/);         // the ticket's own page says how it closed
+  assert.match(t1Page, /<dt>Closed<\/dt><dd>not checked, on its worker&#39;s word \(ann\)<\/dd>/);
+  const openAck = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'another to see', worker: 'ann', check: { kind: 'human', mode: 'ack' } })).ticket.id;
+  assert.match(views.ticket({ ...app.card(app.S.tickets.get(openAck)), told: app.toldOf(openAck) }, app.store.eventsOf(openAck), clock.t, H), /its worker says so; nobody is asked to check it/);
+  assert.match(views.project(app.projectView('alpha'), H), /<option value="ack">the seat says it is done \(nothing for me to judge or tap\)<\/option>/);
+  // a judgment still waits for him and still pages
   ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done'));
   clock.t += 6 * MIN; await app.tick();
-  assert.equal(sent.ntfy.length, 1); // a judgment does page him
-  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T1']); // and comes first
-  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
-  assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true })).ticket.state, 'checked_done');
+  assert.equal(sent.ntfy.length, 1);
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2']);
+  // a ticket already done when he makes it "only to see" keeps waiting for his tap, after what needs deciding
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/claim')); ok(app.api(as('cat'), 'POST', '/api/tickets/T3/done'));
+  ok(app.api(H, 'POST', '/api/tickets/T3/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T3']);
+  const tapped = ok(app.api(H, 'POST', '/api/tickets/T3/check-result', { pass: true })).ticket;
+  assert.deepEqual([tapped.state, tapped.closedHow], ['checked_done', 'human']);
+  // what closed on its worker's word is his to reopen
+  assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/reopen', { note: 'it is still down' })).ticket.state, 'queued');
+  // the week's numbers count it apart from what was checked
+  assert.equal(app.stats(clock.t - DAY).closed.none, 1);
 });
 
 test('intake: he hands in text and files for a seat, a box or nobody named, and the receiver is told where to fetch them', async () => {
@@ -941,7 +968,9 @@ test('intake: he hands in text and files for a seat, a box or nobody named, and 
   refused(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'x', data: '' }), 400);
   refused(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/attach`, { name: 'big', data: 'A'.repeat(12 * 1024 * 1024 + 4) }), 400);
   ok(app.api(as('lead'), 'POST', `/api/tickets/${one.ticket.id}/done`, { evidence: 'the clock reads local time now' }));
-  assert.ok(ok(app.api(H, 'GET', '/api/exceptions')).waiting.some((t) => t.id === one.ticket.id));
+  const afterDone = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.ok(!afterDone.waiting.some((t) => t.id === one.ticket.id));   // what he handed in closes on the seat's word: no tap is asked of him
+  assert.ok(afterDone.finished.some((t) => t.id === one.ticket.id && t.result === 'the clock reads local time now'));   // and it is listed on his page as finished
   // the record of a file survives a backup of the log (its name, size and hash; the bytes travel with the database)
   const v = verifyBackup(exportBackup(app.store).text);
   assert.equal(v.ok, true, v.reason);
@@ -1299,8 +1328,11 @@ test('an ask taken back: whoever had it is told, the worker is told when a steer
   assert.equal(inbox('lead', 'grant_call').length, 1);
   ok(app.api(H, 'POST', '/api/tickets/T1/withdraw', { approval: 'A3', reason: 'I will just do it' }));
   assert.equal(inbox('lead', 'withdrawn').length, 1);
-  // cat finishes: an acknowledgement waits on his page, which never pages
+  // cat finishes a ticket he then makes "only to see": that waits on his page, and never pages
+  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'review' }, reviewer: 'ann' } }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done', { evidence: 'renamed' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
+  assert.equal(ok(app.api(H, 'GET', '/api/tickets/T1')).ticket.state, 'claimed_done');
   await app.tick();
   assert.equal(sent.ntfy.length, 0);
   // an ask reaches him (a page is owed) and is taken back before the page goes out: nothing that pages is left, so none is sent

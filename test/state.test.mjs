@@ -748,11 +748,25 @@ test('a human check is a judgment or an acknowledgement, and its answers can be 
   assert.deepEqual(S.tickets.get('T1').check, { kind: 'human', mode: 'ack' });
   assert.deepEqual(S.tickets.get('T2').check, { kind: 'human', yes: 'Ship it', no: 'Not yet' });
   assert.deepEqual(S.tickets.get('T3').check, { kind: 'human' });
-  // an acknowledgement is still his alone to give
-  ok(go(A, { kind: 'claim', ticket: 'T1' })); ok(go(A, { kind: 'done', ticket: 'T1' }));
-  no(go(F, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
-  no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');
-  ok(go(H, { kind: 'check_result', ticket: 'T1', pass: true }));
+  // a ticket nobody is asked to check closes on its worker's word, in the same act, and the record says so
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');   // only he takes a ticket out of his own hands
+  const r = ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }));
+  assert.deepEqual(r.events.map((e) => [e.kind, e.how, e.pass, e.self, e.lease]), [['done', undefined, undefined, undefined, undefined], ['check_result', 'none', true, false, null]]);
+  const t1 = S.tickets.get('T1');
+  assert.deepEqual([t1.state, t1.closedHow, t1.closedSelf, t1.lease, t1.lastCheck.by, t1.doneNote.evidence], ['checked_done', 'none', false, null, 'ann', 'did it']);
+  no(go(H, { kind: 'check_result', ticket: 'T1', pass: true }), 'wrong_state');   // there is nothing left to tap
+  // a judgment does not: it waits for him, and nobody else may give it
+  ok(go(A, { kind: 'claim', ticket: 'T3' }));
+  assert.deepEqual(ok(go(A, { kind: 'done', ticket: 'T3' })).events.map((e) => e.kind), ['done']);
+  assert.equal(S.tickets.get('T3').state, 'claimed_done');
+  no(go(F, { kind: 'check_result', ticket: 'T3', pass: true, evidence: 'x' }), 'role');
+  // one he makes "only to see" after it was done still waits for his tap, and is still his alone to give
+  ok(go(H, { kind: 'set', ticket: 'T3', fields: { check: { kind: 'human', mode: 'ack' } } }));
+  assert.equal(S.tickets.get('T3').state, 'claimed_done');
+  no(go(F, { kind: 'check_result', ticket: 'T3', pass: true, evidence: 'x' }), 'role');
+  ok(go(H, { kind: 'check_result', ticket: 'T3', pass: true }));
+  assert.equal(S.tickets.get('T3').closedHow, 'human');
 });
 
 test('a file is attached by those who write on a ticket, and what the event records is checked', () => {

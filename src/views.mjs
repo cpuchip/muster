@@ -237,7 +237,7 @@ const tLink = (id, text) => `<a href="/t/${esc(id)}">${text === undefined ? esc(
 
 /* who stood behind a closed ticket: the forge (a commit or a CI run the board read), a peer, or the human */
 const checkedBy = (t) => ({ forge: t.closedSelf ? 'checked by the forge, on a check its worker chose' : 'checked by the forge',
-  peer: 'checked by ' + (t.lastCheck ? t.lastCheck.by : 'a peer'), human: 'checked by you' }[t.closedHow] || 'checked');
+  peer: 'checked by ' + (t.lastCheck ? t.lastCheck.by : 'a peer'), human: 'checked by you', none: 'not checked, on its worker\'s word' }[t.closedHow] || 'checked');
 const holdWords = (t) => (!t.hold ? '' : t.hold.kind === 'expired' ? 'an ask expired with no decision' : t.hold.kind === 'overturn' ? 'you overturned a decision; it waits for you'
   : t.hold.kind === 'worker' ? 'blocked by its worker' : 'held by ' + t.hold.by);
 
@@ -304,7 +304,7 @@ function checkWords(t) {
   if (c.kind === 'commit') return `commit ${commit} is on ${esc(c.branch)} of ${esc(c.repo)}`;
   if (c.kind === 'ci') return `"${esc(c.workflow)}" passes on ${commit} in ${esc(c.repo)}`;
   if (c.kind === 'review') return t.reviewer ? `${sLink(t.reviewer)} reviews it` : 'a review, by a reviewer not yet named';
-  return c.mode === 'ack' ? 'you have seen it' : 'you say it is right';
+  return c.mode === 'ack' ? 'its worker says so; nobody is asked to check it' : 'you say it is right';
 }
 
 /* the context row: the ticket's history, what it links, and what done means. Real links, with or without script. */
@@ -473,7 +473,7 @@ const openForm = (project, worker) => `<form class="card" data-post="/api/ticket
 <label for="o-title">Open a ticket${worker ? ' for ' + esc(worker) : ' in ' + esc(project)}</label><input id="o-title" type="text" name="title" required maxlength="200" placeholder="What is to be done">
 ${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<label for="o-worker">For (a seat\'s name; empty for anyone)</label><input id="o-worker" type="text" name="worker" maxlength="64">'}
 <label for="o-why">Why (optional)</label><textarea id="o-why" name="why" rows="2" maxlength="2000"></textarea>
-<label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say it is right</option><option value="ack">I have seen it (nothing to judge)</option><option value="later">its lead or the router sets a check</option></select>
+<label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say it is right</option><option value="ack">the seat says it is done (nothing for me to judge or tap)</option><option value="later">its lead or the router sets a check</option></select>
 <button type="submit" class="go">Open it</button></form>`;
 
 export function project(v, who) {
@@ -609,7 +609,7 @@ export function ticket(t, events, now, who) {
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,
       approval_expire: `${n ? 'ask ' + n : 'the ask'} expired with no decision; the ticket is held`, block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}`,
-      check_result: `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
+      check_result: e.how === 'none' ? 'closed on its worker\'s word: nobody was asked to check it' : `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked

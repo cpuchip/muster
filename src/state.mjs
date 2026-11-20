@@ -439,7 +439,10 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
-      return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' })]);
+      // a ticket nobody is asked to check ("seen it") closes on its worker's word, in the same act. The record says
+      // that nobody checked it (how 'none'); it is listed on his page as finished, and he can reopen it
+      return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
+        ...(t.check.kind === 'human' && t.check.mode === 'ack' ? [ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null })] : [])]);
     }
     case 'check_result': {
       if (t.state !== 'claimed_done') return refuse('wrong_state', `${t.id} is ${t.state}; results are for claimed_done`);
