@@ -2402,85 +2402,203 @@ const houseRig = () => {
   return r;
 };
 const houseSection = (page, title) => { const m = page.match(new RegExp('<section><h2>' + title + '</h2>(.*?)</section>', 's')); return m ? m[1] : null; };
-const ids = (list) => list.map((t) => t.id).sort();
+const idsOf = (list) => list.map((t) => t.id);
+const lineOf = (app, id) => { const t = app.exceptions().working.find((w) => w.id === id); return t && t.last ? t.last.text : t ? null : undefined; };
 
 test('the house: his page lists what seats hold, what closed, what is queued and what is parked, each with one line, under his own cards', () => {
   const { app, as, clock } = houseRig();
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'an older line' }));
   clock.t += MIN;
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: '\n~~the count was 3~~\n**Build** is green   at abc.\na second line' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: '\n~~the count\nwas 3~~\n**Build** is green   at abc.\na second line' }));
+  const saidAt = clock.t;
   clock.t += MIN;
   ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'his own words are not the news' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: 'ran the suite: 12 of 12\nmore detail' }));
   ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'saw it' }));
+  const closedAt = clock.t;
   ok(app.api(as('cat'), 'POST', '/api/tickets/T4/done', { evidence: 'for him' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'tests pass at def' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: 'waiting on a part' }));
+  clock.t += MIN;
+  ok(app.api(as('ann'), 'POST', '/api/heartbeat', {}));   // a keepalive touches T1 last of all, and must not make it the newest news
   const x = app.exceptions();
-  assert.deepEqual(ids(x.working), ['T1', 'T5']);     // T4 is done and his to judge: it is a card, not house news
-  assert.deepEqual(x.working.find((t) => t.id === 'T1').last, { by: 'ann', text: 'Build is green at abc.', at: clock.t - MIN });
-  assert.equal(x.working.find((t) => t.id === 'T5').last.text, 'tests pass at def');
-  assert.deepEqual(ids(x.queuedUp), ['T2']);
-  assert.deepEqual(x.finished.map((t) => [t.id, t.result]), [['T3', 'ran the suite: 12 of 12']]);
-  assert.deepEqual(ids(x.blocked), ['T6']);
+  assert.deepEqual(idsOf(x.working), ['T5', 'T1']);   // by when a seat last said something. T4 is done and his to judge: a card, not house news
+  assert.deepEqual(x.working[1].last, { by: 'ann', text: 'Build is green at abc.', at: saidAt });
+  assert.deepEqual(x.working[0].last, { by: 'cat', text: 'done: tests pass at def', at: closedAt });
+  assert.deepEqual(idsOf(x.queuedUp), ['T2']);
+  assert.deepEqual(x.finished.map((t) => [t.id, t.result, t.closedAt]), [['T3', 'ran the suite: 12 of 12', closedAt]]);
+  assert.deepEqual(x.blocked.map((t) => [t.id, t.his, t.reason]), [['T6', false, 'waiting on a part']]);
+  const viaApi = ok(app.api(H, 'GET', '/api/exceptions'));
+  assert.deepEqual([idsOf(viaApi.working), idsOf(viaApi.queuedUp), idsOf(viaApi.finished)], [['T5', 'T1'], ['T2'], ['T3']]);
   const page = views.home(x, H);
   const work = houseSection(page, 'In work now \\(2\\)');
-  assert.match(work, /in hand/); assert.match(work, /with its reviewer/);
+  assert.ok(work.indexOf('with its reviewer') < work.indexOf('in hand'), 'newest news first');
   assert.match(work, /<span class="sub">ann, [^<]*: Build is green at abc\.<\/span>/);
-  assert.doesNotMatch(work, /the count was 3|his own words|his to judge|an older line/);
+  assert.match(work, /<span class="sub">cat, [^<]*: done: tests pass at def<\/span>/);
+  assert.doesNotMatch(work, /the count|was 3|his own words|his to judge|an older line/);
   assert.match(houseSection(page, 'Finished in the last two days \\(1\\)'), /closed today.*<span class="sub">ran the suite: 12 of 12<\/span>/s);
-  assert.match(houseSection(page, 'Queued, not started \\(1\\)'), /not begun.*<span class="sub">for cat<\/span>/s);
-  const held = houseSection(page, 'Held or blocked \\(1\\)');
-  assert.match(held, /^<details class="more"><summary>Show 1<\/summary>/);   // parked work is not news: folded until he opens it
-  assert.match(held, /<span class="sub">waiting on a part<\/span>/);          // the pill names the holder; the line is the reason alone
-  assert.ok(page.indexOf('his to judge') < page.indexOf('<h2>Everything else</h2>'), 'his own card comes first');
-  assert.match(page, /Nothing in this part asks you for anything\./);
+  assert.match(houseSection(page, 'Queued \\(1\\)'), /not begun.*<span class="sub">for cat<\/span>/s);
+  const parked = houseSection(page, 'Parked \\(1\\)');
+  assert.match(parked, /^<details class="more" data-k="house-parked"><summary>Show 1<\/summary>/);   // parked by its own worker: not news, folded
+  assert.match(parked, /<span class="sub">waiting on a part<\/span>/);                               // the pill names the holder; the line is the reason alone
+  const card = page.indexOf('his to judge');
+  assert.ok(card > 0 && card < page.indexOf('<h2>Everything else</h2>'), 'his own card is on the page, and first');
+  assert.match(page, /Four lists: in work, finished, queued, parked\. None of them asks you for anything\./);
+  assert.doesNotMatch(page, /Held, and only you can lift it/);
 });
 
-test('the house: a to-do of his sits under the house, and an empty board says nothing about a house', () => {
+test('the house: it sits under what he decided and what is stuck, a to-do of his sits under it, and an empty board draws none', async () => {
   const empty = rig();
   assert.doesNotMatch(views.home(empty.app.exceptions(), H), /Everything else/);
-  const { app, as } = houseRig();
+  const { app, as, clock } = houseRig();
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'press the key', options: ['Done', 'Not doing this'], action: true }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1', to: 'human' }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/ask', { what: 'go?', options: ['Yes', 'No'] }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T5/promote', { approval: 'A2', to: 'human', recommend: 'Yes', against: 'it cannot be undone' }));
+  ok(app.api(H, 'POST', '/api/tickets/T5/decide', { approval: 'A2', choice: 'Yes' }));
+  ok(app.api(H, 'POST', '/api/tickets/T6/block', { reason: 'not this week' }));
   const x = app.exceptions();
   assert.equal(x.todo.length, 1);
+  assert.deepEqual(x.blocked.map((t) => [t.id, t.his]), [['T6', true]]);
   const page = views.home(x, H);
-  assert.ok(page.indexOf('<h2>Everything else</h2>') < page.indexOf('Yours to do, when you can'), 'what is going on comes before the chores');
+  const at = (s) => { const i = page.indexOf(s); assert.ok(i > 0, s + ' is on the page'); return i; };
+  const order = [at('<h2>Decided in the last hour</h2>'), at('<h2>Held, and only you can lift it</h2>'), at('<h2>Everything else</h2>'), at('Yours to do, when you can')];
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'decided, then what only he can lift, then the house, then his chores');
   assert.doesNotMatch(houseSection(page, 'In work now \\(\\d\\)'), /in hand/);   // T1 waits on him now: it is on his own list, not in the house
+  const his = houseSection(page, 'Held, and only you can lift it');
+  assert.match(his, /parked.*<span class="sub">held by boss: not this week<\/span>/s);
+  assert.doesNotMatch(his, /<details/);                                            // a hold only he can lift is never folded away
+  assert.doesNotMatch(page, /<h2>Parked/);                                         // and it is not counted among what seats parked
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/block', { reason: '**wait** for the part' }));
+  const second = views.home(app.exceptions(), H);
+  assert.match(houseSection(second, 'Parked \\(1\\)'), /<span class="sub">held by lead: wait for the part<\/span>/);   // a lead's or the router's hold is parked work, with its holder named
+  clock.t += 3 * 60 * MIN; await app.tick();
+  const late = app.exceptions();
+  assert.ok(late.stale.some((t) => t.id === 'T4'));
+  assert.ok(!late.working.some((t) => t.id === 'T4'), 'a ticket whose worker went quiet is stale, not in work');
 });
 
-test('the house: finished work leaves after two days, a long line is cut, and a long list folds', () => {
+test('the house: finished work is counted from its close, lines are cut whole, and each list folds at its own length', () => {
   const { app, as, clock } = houseRig();
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: 'x'.repeat(300) }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'saw it' }));
-  const cut = app.exceptions().finished[0].result;
-  assert.equal(cut.length, 140); assert.ok(cut.endsWith('...'));
-  clock.t += 2 * DAY - MIN;
-  assert.deepEqual(ids(app.exceptions().finished), ['T3']);
-  clock.t += 2 * MIN;
-  assert.deepEqual(app.exceptions().finished, []);
-  for (let i = 0; i < 5; i++) ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'more ' + i, worker: 'bob' }));
-  for (let i = 7; i <= 11; i++) ok(app.api(as('bob'), 'POST', `/api/tickets/T${i}/claim`));
-  const work = houseSection(views.home(app.exceptions(), H), 'In work now \\(9\\)');   // T1, T4, T5, T6 and the five new ones
-  assert.match(work, /<details class="more"><summary>3 more<\/summary>/);
-  assert.equal(work.split('<details')[0].split('<li>').length - 1, 6);
-});
-
-test('the house: a line that was only struck text is passed over, a hold someone else placed names them, and a ticket with no words says so', () => {
-  const { app, as, clock } = houseRig();
-  assert.equal(app.exceptions().working.find((t) => t.id === 'T1').last, null);
-  assert.match(houseSection(views.home(app.exceptions(), H), 'In work now \\(5\\)'), /<span class="sub">nothing written on it yet<\/span>/);
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'the real line' }));
   clock.t += MIN;
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: '~~all of this was wrong~~' }));
-  assert.equal(app.exceptions().working.find((t) => t.id === 'T1').last.text, 'the real line');
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: 'first reason' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on one', worker: 'cat', blockedBy: ['T1'] }));   // T7
+  clock.t += MIN;
+  for (let i = 0; i < 3; i++) ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'queued ' + i, worker: 'cat' }));   // T8 to T10
+  assert.deepEqual(idsOf(app.exceptions().queuedUp), ['T8', 'T9', 'T10', 'T7', 'T2']);   // newest opened first, and a tie by number
+  const first = views.home(app.exceptions(), H);
+  assert.match(houseSection(first, 'In work now \\(5\\)'), /^<ul class="rows">(?:(?!<details).)*$/s);   // five fit under six: no fold
+  const queued = houseSection(first, 'Queued \\(5\\)');
+  assert.match(queued, /<details class="more" data-k="house-queued"><summary>2 more<\/summary>/);
+  assert.equal(queued.split('<details')[0].split('<li>').length - 1, 3);
+  assert.match(queued, /<span class="sub">for cat · waits on <a [^>]*>T1<\/a><\/span>/);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one more', worker: 'bob' })); ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'and another', worker: 'bob' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T11/claim')); ok(app.api(as('bob'), 'POST', '/api/tickets/T12/claim'));
+  const work = houseSection(views.home(app.exceptions(), H), 'In work now \\(7\\)');
+  assert.match(work, /<details class="more" data-k="house-work"><summary>1 more<\/summary>/);
+  assert.equal(work.split('<details')[0].split('<li>').length - 1, 6);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'y'.repeat(300) }));
+  const cut = app.exceptions().working.find((t) => t.id === 'T1').last.text;
+  assert.equal(cut.length, 140); assert.ok(cut.endsWith('...'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: '\u{1F600}'.repeat(200) }));
+  const faces = app.exceptions().working.find((t) => t.id === 'T1').last.text;
+  assert.equal(Array.from(faces).length, 140); assert.ok(faces.isWellFormed(), 'the cut never splits a character');
+  // five closed tickets: four show, one folds
+  for (const id of ['T3', 'T5']) { ok(app.api(as(id === 'T3' ? 'ann' : 'cat'), 'POST', `/api/tickets/${id}/done`, { evidence: 'x'.repeat(300) })); clock.t += MIN; ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/check-result`, { pass: true, evidence: 'saw it' })); }
+  const closedLast = clock.t;
+  assert.deepEqual(idsOf(app.exceptions().finished), ['T5', 'T3']);   // newest close first
+  assert.equal(app.exceptions().finished[0].result.length, 140);
+  for (let i = 13; i <= 15; i++) {
+    ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'small ' + i, worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+    ok(app.api(as('ann'), 'POST', `/api/tickets/T${i}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/T${i}/done`, i === 15 ? undefined : { evidence: 'did ' + i }));
+    ok(app.api(as('bob'), 'POST', `/api/tickets/T${i}/check-result`, { pass: true, evidence: 'ok' }));
+  }
+  const done = houseSection(views.home(app.exceptions(), H), 'Finished in the last two days \\(5\\)');
+  assert.match(done, /<details class="more" data-k="house-done"><summary>1 more<\/summary>/);
+  assert.equal(done.split('<details')[0].split('<li>').length - 1, 4);
+  assert.match(done, /<span class="sub">closed with no evidence line<\/span>/);
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'in the pool', project: 'beta' }));
+  assert.match(houseSection(views.home(app.exceptions(), H), 'Queued \\(6\\)'), /in the pool.*<span class="sub">no worker yet<\/span>/s);
+  clock.t = closedLast + 2 * DAY - MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T5/note', { text: 'filed for later' }));   // a note on a closed ticket is not a new close
+  assert.ok(idsOf(app.exceptions().finished).includes('T5'));
+  assert.doesNotMatch(houseSection(views.home(app.exceptions(), H), 'Finished in the last two days \\(\\d\\)'), /just now/);   // its age is the age of its close
+  clock.t = closedLast + 2 * DAY + MIN;
+  assert.ok(!idsOf(app.exceptions().finished).includes('T5'), 'two days after its check it leaves, whatever was written on it since');
+});
+
+test('the house: the line is plain, is never the opposite of where the ticket stands, and every word a seat wrote is escaped', () => {
+  const { app, as, clock } = houseRig();
+  assert.equal(lineOf(app, 'T1'), null);
+  assert.match(houseSection(views.home(app.exceptions(), H), 'In work now \\(5\\)'), /<span class="sub">nothing written on it yet<\/span>/);
+  const says = (text) => { clock.t += MIN; ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text })); return lineOf(app, 'T1'); };
+  assert.equal(says('the real line'), 'the real line');
+  assert.equal(says('~~all of this was wrong~~'), 'the real line');                       // only struck text: passed over
+  assert.equal(says('took ~~5~~ 7 min on fermion'), 'took 7 min on fermion');               // a strike inside a line goes
+  assert.equal(says('took ~~5 min on fermion, ~~40 min on lepton'), 'took ~~5 min on fermion, ~~40 min on lepton');   // two "about" marks are not a strike
+  assert.equal(says('ran 2**10 cases, 2**3 failed in src/**/*.mjs'), 'ran 2**10 cases, 2**3 failed in src/**/*.mjs'); // nor is a power or a glob bold
+  assert.equal(says('## Status\nall green on **both** boxes'), 'all green on both boxes');  // a heading is a label; the words under it are the line
+  assert.equal(says('## Status'), 'Status');
+  assert.equal(says('```\nnpm test\n```'), 'npm test');
+  // a review that sent the work back is the line, not the "done" before it
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'all 12 tests pass, shipped at abc' }));
+  clock.t += MIN;
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/check-result', { pass: false, evidence: 'tests 3 and 7 fail on a clean checkout' }));
+  assert.deepEqual(app.exceptions().working.find((t) => t.id === 'T5').last, { by: 'bob', text: 'sent back: tests 3 and 7 fail on a clean checkout', at: clock.t });
+  // a lifted hold is not still the reason it was parked
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: 'the build box is down' }));
+  assert.equal(lineOf(app, 'T6'), undefined);                                                // parked: not in work
+  clock.t += MIN;
   ok(app.api(as('ann'), 'POST', '/api/tickets/T6/unblock'));
-  assert.equal(app.exceptions().working.find((t) => t.id === 'T6').last.text, 'first reason');   // a lifted block is still the last thing said
-  ok(app.api(H, 'POST', '/api/tickets/T5/block', { reason: 'not this week' }));
-  assert.match(houseSection(views.home(app.exceptions(), H), 'Held or blocked \\(1\\)'), /<span class="sub">held by boss: not this week<\/span>/);
+  assert.equal(lineOf(app, 'T6'), 'lifted the hold on it');
+  // hostile words reach the page escaped, in every line the house draws
+  const bad = '<img src=x onerror=1> & "q"'; const safe = '&lt;img src=x onerror=1&gt; &amp; &quot;q&quot;';
+  says(bad);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: bad }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: bad })); ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'ok' }));
+  const page = views.home(app.exceptions(), H);
+  for (const title of ['In work now \\(\\d\\)', 'Finished in the last two days \\(1\\)', 'Parked \\(1\\)']) {
+    const part = houseSection(page, title);
+    assert.ok(part.includes(safe), title + ' carries the words, escaped'); assert.ok(!part.includes('<img'), title + ' carries no markup from a seat');
+  }
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on a dead one', worker: 'cat', blockedBy: ['T2'] }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T2/cancel', { reason: 'not needed' }));
-  assert.deepEqual(ids(app.exceptions().queuedUp), []);   // T2 is canceled, and T7 has its own section: it cannot start
+  assert.deepEqual(idsOf(app.exceptions().queuedUp), []);   // T2 is canceled, and T7 has its own section: it cannot start
+});
+
+test('the house: an ask answered or taken back and a check sent back are the line, a hold only he can lift is his, and stuck work is not "in work"', async () => {
+  const { app, as, clock } = houseRig();
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'ok?', options: ['y', 'n'] }));
+  clock.t += MIN;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours: it is inside the ticket' }));
+  assert.deepEqual(app.exceptions().working.find((t) => t.id === 'T1').last, { by: 'lead', text: 'answered the ask: yours: it is inside the ticket', at: clock.t });
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/ask', { what: 'rename it?', options: ['y', 'n'] }));
+  clock.t += MIN;
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/withdraw', { approval: 'A2', reason: 'renamed already' }));
+  assert.equal(lineOf(app, 'T3'), 'took back its ask: renamed already');
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T4/done', { evidence: 'for him: the totals are in' }));
+  clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T4/check-result', { pass: false, evidence: 'the totals are off' }));
+  assert.deepEqual(app.exceptions().working.find((t) => t.id === 'T4').last, { by: 'boss', text: 'sent back: the totals are off', at: clock.t });   // his own send-back is where it stands
+  // parked by its own worker: nothing is stuck, and the calm line stays. A hold only he can lift ends the calm
+  const quiet = rig();
+  ok(quiet.app.api(quiet.as('lead'), 'POST', '/api/tickets', { title: 'resting', worker: 'ann' })); ok(quiet.app.api(quiet.as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(quiet.app.api(quiet.as('ann'), 'POST', '/api/tickets/T1/block', { reason: 'until Monday' }));
+  assert.match(views.home(quiet.app.exceptions(), H), /Nothing is stuck\./);
+  ok(quiet.app.api(quiet.as('ann'), 'POST', '/api/tickets/T1/unblock')); ok(quiet.app.api(H, 'POST', '/api/tickets/T1/block', { reason: 'not yet' }));
+  assert.doesNotMatch(views.home(quiet.app.exceptions(), H), /Nothing is stuck\./);
+  // he overturns the lead's answer: the ticket is held for him, in his own section, never folded
+  ok(app.api(H, 'POST', '/api/tickets/T1/overturn', { approval: 'A1', note: 'wait for me' }));
+  const x = app.exceptions();
+  assert.deepEqual(x.blocked.map((t) => [t.id, t.his, t.hold.kind]), [['T1', true, 'overturn']]);
+  const page = views.home(x, H);
+  const his = houseSection(page, 'Held, and only you can lift it');
+  assert.match(his, /<span class="sub">you overturned a decision; it waits for you: /);
+  assert.doesNotMatch(his, /<details/);
+  assert.ok(page.indexOf('<h2>Held, and only you can lift it</h2>') < page.indexOf('<h2>Everything else</h2>'));
+  // a day on: done and still unchecked, or queued and untouched, each has its own section and is not house news
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'ready' }));
+  clock.t += DAY + MIN; await app.tick();
+  const late = app.exceptions();
+  assert.ok(late.unchecked.some((t) => t.id === 'T5')); assert.ok(!late.working.some((t) => t.id === 'T5'), 'unchecked for a day is not in work');
+  assert.ok(late.idle.some((t) => t.id === 'T2')); assert.deepEqual(idsOf(late.queuedUp), [], 'untouched for a day is not just queued');
 });

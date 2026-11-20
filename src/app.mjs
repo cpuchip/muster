@@ -59,6 +59,8 @@ export function quietWindow(q) {
 }
 
 export function makeApp(cfg = {}, deps = {}) {
+  // the last plain line a seat wrote on a ticket, kept until the ticket's next event (the home page asks on every draw)
+  const lastLines = new Map();
   const now = deps.now || (() => Date.now());
   const log = deps.log || (() => {});
   // a near miss in the name ("quiteHours") would be ignored and the nights would be loud, so it stops the board too
@@ -291,33 +293,58 @@ export function makeApp(cfg = {}, deps = {}) {
     const lastSeat = Number(store.meta.get('last_seat_write') || 0) || null;
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
     /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
-     * few urgent items"). One line per ticket: the first line of the last thing a seat wrote on it, so he reads
-     * what is going on without opening a card or a chat. His own notes are not a seat's news */
-    // struck text is a correction's old half and bold marks are noise in one plain line; a line that was only struck text is skipped
-    const plain = (s) => s.replace(/~~.*?~~/g, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
-    const firstLine = (s) => { const l = String(s || '').split('\n').map(plain).find(Boolean) || ''; return l.length > 140 ? l.slice(0, 137) + '...' : l; };
-    const lastLine = (t) => {
-      const ev = store.eventsOf(t.id);
-      for (let i = ev.length - 1; i >= 0; i--) {
-        const e = ev[i];
-        if (e.role === 'human') continue;
-        if (e.kind === 'note' && firstLine(e.text)) return { by: e.by, text: firstLine(e.text), at: e.at };
-        if (e.kind === 'done' && firstLine(e.evidence)) return { by: e.by, text: firstLine(e.evidence), at: e.at };
-        if (e.kind === 'block' && firstLine(e.reason)) return { by: e.by, text: firstLine(e.reason), at: e.at };
-      }
-      return null;
+     * few urgent items"). One line per ticket: the first plain line of the last thing a seat did on it, so he reads
+     * what is going on without opening a card or a chat. His own notes are not a seat's news.
+     * A struck passage is a correction's old half, so it goes, across lines too; but only a real strike or bold
+     * pair is read as one ("~~5 min" and "2**10" are left alone). A heading or a fence is a label, not the news */
+    const plain = (s) => s.replace(/~~(?=\S)[\s\S]*?(?<=\S)~~/g, ' ').replace(/(?<![\w*])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w*])/g, '$1');
+    const firstLine = (s) => {
+      const lines = plain(String(s || '')).split('\n').map((x) => x.replace(/\s+/g, ' ').trim()).filter((x) => x && !/^(`{3,}|~{3,}|-{3,}$|\*{3,}$)/.test(x));
+      const words = lines.find((x) => !/^#{1,6}\s/.test(x)) || (lines[0] || '').replace(/^#{1,6}\s+/, '');
+      const cp = Array.from(words);   // by code point, so the cut never splits a character
+      return cp.length > 140 ? cp.slice(0, 137).join('') + '...' : words;
     };
-    const newest = (a, b) => b.updated - a.updated;
+    /* the last thing a seat did that has words, said so it cannot be read as the opposite of where the ticket
+     * stands: a review that sent the work back is the line, not the "done" before it; a lifted hold is not still
+     * the reason it was parked */
+    const lastLine = (t) => {
+      const hit = lastLines.get(t.id);
+      if (hit && hit.seq === t.seq) return hit.last;
+      const ev = store.eventsOf(t.id);
+      let last = null;
+      for (let i = ev.length - 1; i >= 0 && !last; i--) {
+        const e = ev[i];
+        const say = (text, lead = '') => { const l = firstLine(text); return l ? { by: e.by, text: lead + l, at: e.at } : null; };
+        // a check that sent the work back is where the ticket stands, whoever made it, he included
+        if (e.kind === 'check_result' && !e.pass) last = say(e.evidence, 'sent back: ') || { by: e.by, text: 'sent it back', at: e.at };
+        else if (e.role === 'human') continue;
+        else if (e.kind === 'note') last = say(e.text);
+        else if (e.kind === 'done') last = say(e.evidence, 'done: ');
+        else if (e.kind === 'unblock') last = { by: e.by, text: 'lifted the hold on it', at: e.at };
+        else if (e.kind === 'answer') last = say(e.note, 'answered the ask: ');
+        else if (e.kind === 'withdraw_approval') last = say(e.reason, 'took back its ask: ');
+      }
+      lastLines.set(t.id, { seq: t.seq, last });
+      return last;
+    };
+    // newest news first: by when a seat last said something, never by a keepalive (a heartbeat touches every ticket a seat holds)
     const house = (t) => ({ ...brief(t, at), last: lastLine(t) });
+    const bySaid = (a, b) => ((b.last ? b.last.at : b.opened) - (a.last ? a.last.at : a.opened)) || a.id.localeCompare(b.id, 'en', { numeric: true });
+    const closedAt = (t) => (t.lastCheck && t.lastCheck.pass ? t.lastCheck.at : t.updated);
     return {
       at,
-      // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page
-      working: all.filter((t) => t.state === 'claimed' || (t.state === 'claimed_done' && !(t.check && t.check.kind === 'human'))).sort(newest).map(house),
-      // could start: nobody has taken it yet (one that waits on a dead ticket has its own section)
-      queuedUp: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length === 0).sort(newest).map((t) => brief(t, at)),
-      // closed in the last two days, with the worker's own first line of evidence
-      finished: all.filter((t) => t.state === 'checked_done' && at - t.updated < 2 * DAY).sort(newest)
-        .map((t) => ({ ...brief(t, at), result: t.doneNote ? firstLine(t.doneNote.evidence) : '' })),
+      // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page.
+      // One whose worker went quiet, or that has sat unchecked for a day, has its own section and is not "in work"
+      working: all.filter((t) => (t.state === 'claimed' && !isStale(t, at)) || (t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated <= DAY))
+        .map(house).sort(bySaid),
+      // nobody has taken it yet; it says so when it waits on another ticket. One that waits on a dead ticket, or
+      // has sat untouched for a day, has its own section
+      queuedUp: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length === 0 && !isIdle(S, t, at))
+        .sort((a, b) => b.opened - a.opened || a.id.localeCompare(b.id, 'en', { numeric: true })).map((t) => brief(t, at)),
+      // closed in the last two days, counted from the check that closed it (a later note on a closed ticket does
+      // not bring it back), with the worker's own first line of evidence
+      finished: all.filter((t) => t.state === 'checked_done' && at - closedAt(t) < 2 * DAY).sort((a, b) => closedAt(b) - closedAt(a) || a.id.localeCompare(b.id, 'en', { numeric: true }))
+        .map((t) => ({ ...brief(t, at), closedAt: closedAt(t), result: t.doneNote ? firstLine(t.doneNote.evidence) : '' })),
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
       waiting: w.slice(0, showAtOnce).map((t) => card(t)),
@@ -340,7 +367,8 @@ export function makeApp(cfg = {}, deps = {}) {
       // take them until they are given to another seat
       seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer].some((n) => n && !holders.includes(n)))
         .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer].filter((n) => n && !holders.includes(n)) })),
-      blocked: all.filter((t) => t.state === 'blocked').map((t) => brief(t, at)),
+      // every held ticket, as before; his page splits it by who can lift the hold. reason is the one plain line of why
+      blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: firstLine(t.blocked), his: !!t.hold && ['human', 'expired', 'overturn'].includes(t.hold.kind) })),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
       failed: all.filter((t) => t.state === 'failed' && at - t.updated < 7 * DAY).map((t) => brief(t, at)),
