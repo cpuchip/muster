@@ -22,9 +22,9 @@ const as = (n) => app.store.tokens.verify(tok[n]);
 const ok = (r) => { if (r.status !== 200) throw new Error(JSON.stringify(r.body)); return r.body; };
 ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
 const open = (title, worker, extra = {}) => ok(app.api(as('lead'), 'POST', '/api/tickets', { title, project: 'alpha', worker, ...extra })).ticket.id;
-// five in work (no fold yet), two parked, five to-dos for him (three show, two fold)
+// five in work (no fold yet), five parked (three show), five to-dos for him (three show, two fold)
 const work5 = []; for (let i = 0; i < 5; i++) { const id = open('in work ' + i, 'ann'); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { text: 'line for ' + id })); work5.push(id); }
-for (let i = 0; i < 2; i++) { const id = open('parked ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/block`, { reason: 'waits for part ' + i })); }
+for (let i = 0; i < 5; i++) { const id = open('parked ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/block`, { reason: 'waits for part ' + i })); }
 for (let i = 0; i < 5; i++) { const id = open('to do ' + i, 'cat'); ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/claim`)); const a = ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/ask`, { what: 'press key ' + i, options: ['Done', 'Not doing this'], action: true })); ok(app.api(as('lead'), 'POST', `/api/tickets/${id}/promote`, { approval: a.ticket.approval.id, to: 'human' })); }
 const link = `http://127.0.0.1:${PORT}/signin?code=${app.store.human.signinCode('michael')}`;
 

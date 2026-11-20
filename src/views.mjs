@@ -397,26 +397,28 @@ export function signedOut(message = '') {
 /* a list that shows its first few rows and folds the rest, so a long section never pushes the next one off a phone.
  * The fold carries a name (data-k): the page keeps an open fold open across a redraw by that name */
 const fold = (list, now, sub, show = 5, key = '') => (!list.length ? '' : rows(list.slice(0, show), now, sub)
-  + (list.length > show ? `<details class="more"${key ? ` data-k="${esc(key)}"` : ''}><summary>${show ? list.length - show + ' more' : 'Show ' + list.length}</summary>${rows(list.slice(show), now, sub)}</details>` : ''));
+  + (list.length > show ? `<details class="more"${key ? ` data-k="${esc(key)}"` : ''}><summary>${list.length - show} more</summary>${rows(list.slice(show), now, sub)}</details>` : ''));
 /* why a ticket is held, in one line. The pill already says "blocked by its worker", so the holder is named here
  * only when it is someone else */
 const heldWhy = (t) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t)) + ': ' : ''}${esc(t.reason || 'no reason given')}`;
 /* the whole house, under what waits on him and under what is stuck: what seats hold now, what closed in the last
- * two days, what nobody has taken, and what a seat or a lead has parked. Each row carries one plain line of a
- * seat's own words, so he need not open a card or a chat to know what is going on. Nothing in these four lists
- * asks him for anything: a hold only he can lift is not here, it has its own section above */
+ * two days, what nobody has taken, and what a seat or a lead has parked. Each row carries one plain line saying
+ * where the ticket stands, so he need not open a card or a chat to know what is going on. The board asks him for
+ * nothing here, but a seat's words may: so the heading claims nothing, and parked work shows its reasons open.
+ * A hold only he can lift is not here; it has its own section above */
 function house(x, now) {
-  const said = (l) => `${esc(l.by)}: ${esc(l.text)}`;
-  const working = (x.working || []).map((t) => ({ ...t, updated: t.last.at })); const queued = x.queuedUp || [];
+  // who, and the words; with the line's own age when something lesser (a file, a link) touched the ticket since
+  const said = (t) => `${t.last.you ? 'you' : esc(t.last.by)}${t.touched - t.last.at > 90000 ? ', ' + ago(t.last.at, now) : ''}: ${esc(t.last.text)}`;
+  const working = (x.working || []).map((t) => ({ ...t, updated: t.touched })); const queued = x.queuedUp || [];
   // a finished row's age is the age of its close, not of a note someone filed on it afterwards
   const finished = (x.finished || []).map((t) => ({ ...t, updated: t.closedAt || t.updated }));
-  const parked = (x.blocked || []).filter((t) => !t.his && !t.ranOut);
+  const parked = (x.blocked || []).filter((t) => !t.his && !t.ranOut && !t.seatless);
   if (!working.length && !queued.length && !finished.length && !parked.length) return '';
-  return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">Work that does not wait on you.</p></section>
-${section(`In work now (${working.length})`, fold(working, now, (t) => said(t.last), 6, 'house-work'))}
+  return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">What the seats are doing.</p></section>
+${section(`In work now (${working.length})`, fold(working, now, said, 6, 'house-work'))}
 ${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line'), 4, 'house-done'))}
-${section(`Queued (${queued.length})`, fold(queued, now, (t) => (t.worker ? `for ${esc(t.worker)}` : 'no worker yet') + (t.waitsOn.length ? ` · waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''), 3, 'house-queued'))}
-${section(`Parked (${parked.length})`, fold(parked, now, heldWhy, 0, 'house-parked'))}`;
+${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.worker ? '' : 'no worker yet', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
+${section(`Parked (${parked.length})`, fold(parked, now, heldWhy, 3, 'house-parked'))}`;
 }
 
 export function home(x, who) {
@@ -430,7 +432,7 @@ export function home(x, who) {
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
-  const trouble = x.stale.length + x.idle.length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
+  const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#todo">${x.todo.length} to do, when you can</a></p>` : ''}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}

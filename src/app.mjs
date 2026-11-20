@@ -59,7 +59,7 @@ export function quietWindow(q) {
 }
 
 export function makeApp(cfg = {}, deps = {}) {
-  // the last plain line a seat wrote on a ticket, kept until the ticket's next event (the home page asks on every draw)
+  // where each ticket stands, in one line, kept until the ticket's next event (the home page asks on every draw)
   const lastLines = new Map();
   const now = deps.now || (() => Date.now());
   const log = deps.log || (() => {});
@@ -294,52 +294,63 @@ export function makeApp(cfg = {}, deps = {}) {
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
     /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
      * few urgent items"). One line per ticket, so he reads what is going on without opening a card or a chat.
-     * The plain line of some written words: a fenced block is dropped whole, a struck passage (the old half of a
-     * correction) goes when it is a pair on one line or a block of whole lines, bold marks go when they are a
-     * pair, list and quote marks, code ticks and link targets go, and a heading is passed over when words follow
-     * it. "~~5 min", "2**10" and "src/**" are left alone. The cut is by whole characters as a reader sees them */
+     * The plain line of some written words: a fenced block is dropped whole, indented or not; a struck passage
+     * (the old half of a correction) goes when it is a pair on one line or a block of whole lines with no other
+     * strike inside it; bold marks go when they are a pair; list marks, code ticks and link targets go; a heading
+     * is passed over when words follow it, and so is a quoted line, which is somebody else's words. "~~5 min",
+     * "2**10" and "src/**" are left alone. The cut is by whole characters as a reader sees them, and by length */
     const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-    const plain = (s) => s.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\1[^\S\n]*$/gm, '')
-      .replace(/^~~(?=\S)[\s\S]*?(?<=\S)~~[^\S\n]*$/gm, '').replace(/~~(?=\S)[^\n]*?(?<=\S)~~/g, ' ')
+    const plain = (s) => s.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[^\S\n]*\1[^\S\n]*$/gm, '')
+      .replace(/^~~(?=\S)(?:(?!~~)[\s\S])*?(?<=\S)~~[^\S\n]*$/gm, '').replace(/~~(?=\S)[^\n]*?(?<=\S)~~/g, ' ')
       .replace(/(?<![\w*])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w*])/g, '$1').replace(/`([^`\n]+)`/g, '$1').replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1');
     const firstLine = (s) => {
-      const pick = (text) => text.split('\n').map((x) => x.replace(/^(?:\s*[-*>]\s+)+/, '').replace(/\s+/g, ' ').trim()).filter((x) => x && !/^(`{3,}|~{3,}|-{3,}$|\*{3,}$)/.test(x));
+      // a rule line ("---", "* * *") is dropped before list marks are, or its own stars would read as a list
+      const pick = (text) => text.split('\n').map((x) => x.replace(/\s+/g, ' ').trim())
+        .filter((x) => x && !/^(`{3,}|~{3,}|(-\s?){3,}$|(\*\s?){3,}$)/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, ''));
       const raw = String(s || '');
       let lines = pick(plain(raw));
-      if (!lines.length) lines = pick(raw.replace(/^(`{3,}|~{3,})[^\n]*$/gm, '').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
-      const words = lines.find((x) => !/^#{1,6}\s/.test(x)) || (lines[0] || '').replace(/^#{1,6}\s+/, '');
-      const cp = [...seg.segment(words)].map((g) => g.segment);
-      return cp.length > 140 ? cp.slice(0, 137).join('') + '...' : words;
+      if (!lines.length) lines = pick(raw.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*$/gm, '').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
+      const label = (x) => /^#{1,6}\s/.test(x);
+      const words = lines.find((x) => !label(x) && !x.startsWith('>')) || lines.find((x) => !label(x)) || (lines[0] || '').replace(/^#{1,6}\s+/, '');
+      const gs = [...seg.segment(words)].map((g) => g.segment);
+      if (gs.length <= 140 && words.length <= 600) return words;
+      let cut = ''; let k = 0;
+      for (const g of gs) { if (k === 137 || cut.length + g.length > 600) break; cut += g; k += 1; }
+      return cut + '...';
     };
     /* where a ticket stands, in one line: the last event that moved it or said something, whatever its kind and
-     * whoever made it, he included. A file, a link, a field edit, a keepalive and his own note move nothing and
-     * are passed over; so is a seat's note that was only struck text. Every other event stops the walk, with its
-     * own words when it has any, so the line can never be older than where the ticket stands */
+     * whoever made it, he included (a lead's, a reviewer's or the router's note is the line too, under its
+     * writer's name). A file, a link, a field edit and his own note move nothing and are passed over; so is a
+     * note that was only struck text. Every other event stops the walk, with its own words when it has any, so
+     * the line can never be older than where the ticket stands. touched is the last thing anyone did on the
+     * ticket that was not a keepalive (a heartbeat touches every ticket a seat holds): the row's age and place */
     const SAID = { done: ['done: ', 'marked it done', 'evidence'], unblock: [null, 'lifted the hold on it'], answer: ['answered the ask: ', 'answered the ask', 'note'],
       withdraw_approval: ['took back its ask: ', 'took back its ask', 'reason'], decide_approval: ['decided: ', 'decided it', 'choice'], claim: [null, 'took it up'],
       reopen: ['reopened it: ', 'reopened it', 'note'], block: ['parked it: ', 'parked it', 'reason'] };
-    const PASSED_OVER = new Set(['heartbeat', 'attach', 'link', 'set']);
-    const lastLine = (t) => {
+    const PASSED_OVER = new Set(['attach', 'link', 'set']);
+    const story = (t) => {
       const hit = lastLines.get(t.id);
-      if (hit && hit.seq === t.seq) return hit.last;
+      if (hit && hit.seq === t.seq) return hit;
       const ev = store.eventsOf(t.id);
-      let last = null;
+      let last = null; let touched = null;
       for (let i = ev.length - 1; i >= 0 && !last; i--) {
         const e = ev[i];
+        if (e.kind === 'heartbeat') continue;
+        if (touched === null) touched = e.at;
         if (PASSED_OVER.has(e.kind)) continue;
-        if (e.kind === 'note') { const l = e.role === 'human' ? '' : firstLine(e.text); if (l) last = { by: e.by, text: l, at: e.at }; continue; }
+        if (e.kind === 'note') { const l = e.role === 'human' ? '' : firstLine(e.text); if (l) last = { by: e.by, you: false, text: l, at: e.at }; continue; }
         const [lead, bare, field] = e.kind === 'check_result' ? (e.pass ? ['passed its check: ', 'passed its check', 'evidence'] : ['sent back: ', 'sent it back', 'evidence'])
           : SAID[e.kind] || [null, e.kind.replace(/_/g, ' ')];
         const l = lead && field ? firstLine(e[field]) : '';
-        last = { by: e.by, text: l ? lead + l : bare, at: e.at };
+        last = { by: e.by, you: e.role === 'human', text: l ? lead + l : bare, at: e.at };
       }
-      lastLines.set(t.id, { seq: t.seq, last });
-      return last;
+      const kept = { seq: t.seq, last, touched: touched === null ? t.opened : touched };
+      lastLines.set(t.id, kept);
+      return kept;
     };
-    // newest news first: by when the ticket last moved or a seat last spoke, never by a keepalive (a heartbeat touches every ticket a seat holds)
-    const house = (t) => ({ ...brief(t, at), last: lastLine(t) });
+    const house = (t) => { const s = story(t); return { ...brief(t, at), last: s.last, touched: s.touched }; };
     const num = (a, b) => a.id.localeCompare(b.id, 'en', { numeric: true });
-    const bySaid = (a, b) => ((b.last ? b.last.at : b.opened) - (a.last ? a.last.at : a.opened)) || num(a, b);
+    const byTouched = (a, b) => (b.touched - a.touched) || num(a, b);
     const closedAt = (t) => (t.lastCheck && t.lastCheck.pass ? t.lastCheck.at : t.updated);
     // a ticket given to a name with no token has its own section, which asks him to give it to another seat: it is not house news
     const noSeat = (t) => [t.worker, t.reviewer].some((n) => n && !holders.includes(n));
@@ -348,7 +359,7 @@ export function makeApp(cfg = {}, deps = {}) {
       // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page.
       // One whose worker went quiet, or that has sat unchecked for a day, has its own section and is not "in work"
       working: all.filter((t) => !noSeat(t) && ((t.state === 'claimed' && !isStale(t, at)) || (t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated <= DAY)))
-        .map(house).sort(bySaid),
+        .map(house).sort(byTouched),
       // nobody has taken it yet; it says so when it waits on another ticket. One that waits on a dead ticket, or
       // has sat untouched for a day, has its own section
       queuedUp: all.filter((t) => t.state === 'queued' && !noSeat(t) && deadBlockers(S, t).length === 0 && !isIdle(S, t, at))
@@ -380,7 +391,7 @@ export function makeApp(cfg = {}, deps = {}) {
       seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer].some((n) => n && !holders.includes(n)))
         .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer].filter((n) => n && !holders.includes(n)) })),
       // every held ticket, as before; his page splits it by who can lift the hold. reason is the one plain line of why
-      blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: firstLine(t.blocked),
+      blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: firstLine(t.blocked), seatless: noSeat(t),
         // his: a hold only he can lift. ranOut: an ask expired with no decision; the seat may ask again, or he may lift it
         his: !!t.hold && ['human', 'overturn'].includes(t.hold.kind), ranOut: !!t.hold && t.hold.kind === 'expired' })),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
