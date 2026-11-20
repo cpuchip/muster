@@ -1,5 +1,3 @@
-import { firstLine } from './line.mjs';
-
 /* state.mjs: muster's ticket rules.
  *
  * Pure: no clock, no disk, no network. The server passes `now` (ms since the epoch) and the actor in, appends the
@@ -13,6 +11,7 @@ import { firstLine } from './line.mjs';
  * project, triages asks, decides them only under a grant the human made), `human` (decides anything), `service`
  * (the board's own checker and clock, never a token).
  */
+import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
@@ -56,10 +55,11 @@ const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
 /* onWord(t, humans): will this ticket close on its worker's word, with nobody asked to check it? Only when its
  * check says there is nothing to judge (human, mode ack); the human himself set that check (humans: his names; no
- * seat, lead or router can); its last check did not fail (what he sent back comes back to him, until he marks it
- * anew after a pass or a reopen); and at most one seat has worked on it (work handed on mid-way gets his tap). */
+ * seat, lead or router can, and one of them rewriting the task makes the mark its own: see set); its last check
+ * did not fail (what he sent back comes back to him); and nobody but its present worker has ever worked on it
+ * (work handed on mid-way gets his tap). */
 export const onWord = (t, humans) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
-  && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false) && (t.workedBy || []).length <= 1;
+  && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false) && (t.workedBy || []).every((n) => n === t.worker);
 export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERVED_NAMES.has(v.toLowerCase());
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
 
@@ -316,6 +316,10 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (reviewer && worker && reviewer === worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
       if (reviewer && t.workedBy.includes(reviewer)) return refuse('reviewer_is_worker', `${reviewer} worked ${t.id} and cannot review it`);
       if ('reviewer' in f && f.reviewer && worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket assigned to you');
+      // he marked THIS task as having nothing to judge. A lead or the router who rewrites what the task is takes
+      // that mark over: the same check, now set by them, so the ticket waits for his tap. Moving it to another
+      // seat is routing and leaves his mark alone
+      if (actor.role !== 'human' && !('check' in f) && ('title' in f || 'why' in f) && onWord(t, ctx.humans)) f.check = t.check;
       return accept([ev('set', { fields: f })]);
     }
     case 'reassign': {

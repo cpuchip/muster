@@ -899,6 +899,7 @@ test('a ticket he marks as having nothing to judge closes when its worker marks 
   assert.deepEqual(x.waiting.map((t) => t.id), []);                               // and nothing waits for a tap
   assert.deepEqual(x.finished.map((t) => [t.id, t.result]), [['T1', 'restarted it']]);   // it is on his page as finished, with the worker's own line
   assert.match(views.home(x, H), /for him to see.*<span class="pill ok">done · not checked, on its worker&#39;s word<\/span>/s);
+  assert.match(views.home(x, H), /<p class="small muted">1 closed this week on its worker's word, on a ticket you marked as having nothing to judge\. Nobody checked it\.<\/p>/);
   assert.ok(!ok(app.api(as('ann'), 'GET', '/api/inbox')).items.some((i) => i.kind === 'passed'), 'the worker is not told its own word passed');
   assert.deepEqual(ok(app.api(as('cat'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => i.ticket), ['T4'], 'work that waited on it is released');
   const t1Page = ticketPage(app, 'T1', clock.t);
@@ -2857,6 +2858,13 @@ test('nothing to judge, on his page: no page for it, what was skipped shows, who
   app.store.tokens.revoke('drill');
   assert.throws(() => app.store.human.signinCode('drill'), /token's name/);
   assert.throws(() => app.store.tokens.mint(H.name, 'seat', clock.t), /human's name/);
-  // the page he hands work in from no longer promises a card to tap
-  assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done\. It asks nothing more of you; reopen it if it is not right\./);
+  // while his marked ticket is parked, and after it changes hands part way, the page says which it will be
+  const pk = ok(app.api(H, 'POST', '/api/tickets', { title: 'parked for a while', worker: 'ann', check: ACK })).ticket.id;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${pk}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${pk}/block`, { reason: 'waiting for a part' }));
+  assert.match(ticketPage(app, pk, clock.t), /<dt>Done when<\/dt><dd>its worker says so; nobody is asked to check it<\/dd>/);
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${pk}/unblock`));
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${pk}/reassign`, { to: 'cat' }));
+  assert.match(ticketPage(app, pk, clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);   // ann worked on it: cat's word alone will not close it
+  // the page he hands work in from says what will happen, both ways
+  assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done, and asks nothing more of you\. If the work changed hands part way, or its task was rewritten, it comes to you as a card to see instead\./);
 });

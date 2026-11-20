@@ -860,6 +860,29 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   ok(go(H, { kind: 'set', ticket: 'T6', fields: { check: ACK } }));
   ok(go(A, { kind: 'claim', ticket: 'T6' }));
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T6', evidence: 'third time' }))), ['done', 'check_result']);
+  // a line of fillers above real words, or a letter past where the page cuts the line, is still no account
+  ok(go(H, { kind: 'open', title: 'more lines', project: 'alpha', worker: 'ann', check: ACK }));   // T11
+  ok(go(A, { kind: 'claim', ticket: 'T11' }));
+  for (const empty of ['​\nreal words here', '.'.repeat(150) + 'a']) no(go(A, { kind: 'done', ticket: 'T11', evidence: empty }), 'bad_request');
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T11', evidence: '\n\n- [x] 修正しました' }))), ['done', 'check_result']);   // words in any script, under blank lines and a list mark
+  // a lead or the router who rewrites what his marked task is takes the mark over: it then waits for his tap
+  ok(go(H, { kind: 'open', title: 'tidy the notes folder', project: 'alpha', worker: 'ann', check: ACK }));   // T12
+  const re = ok(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'Rewrite the auth module and deploy it' } }));
+  assert.deepEqual(re.events[0].fields, { title: 'Rewrite the auth module and deploy it', check: ACK });
+  assert.equal(S.tickets.get('T12').checkBy, 'fore');
+  ok(go(A, { kind: 'claim', ticket: 'T12' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T12', evidence: 'rewrote auth' }))), ['done']);
+  ok(go(H, { kind: 'open', title: 'why rewritten', project: 'alpha', worker: 'ann', check: ACK }));   // T13
+  ok(go(L, { kind: 'set', ticket: 'T13', fields: { why: 'something else entirely' } }));
+  assert.equal(S.tickets.get('T13').checkBy, 'lee');
+  // routing it to another seat before anyone began leaves his mark; so does his own rewrite; so does a lead's edit of a ticket he did not mark
+  ok(go(H, { kind: 'open', title: 'routed', project: 'alpha', worker: 'ann', check: ACK }));   // T14
+  assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T14', fields: { worker: 'bob', labels: ['x'] } })).events[0].fields, { worker: 'bob', labels: ['x'] });
+  assert.deepEqual(ok(go(H, { kind: 'set', ticket: 'T14', fields: { title: 'routed, and he renamed it' } })).events[0].fields, { title: 'routed, and he renamed it' });
+  assert.equal(S.tickets.get('T14').checkBy, 'boss');
+  ok(go(B, { kind: 'claim', ticket: 'T14' }));
+  assert.deepEqual(kinds(ok(go(B, { kind: 'done', ticket: 'T14', evidence: 'did it' }))), ['done', 'check_result']);
+  assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T2', fields: { title: 'the router chose, renamed' } })).events[0].fields, { title: 'the router chose, renamed' });
   // a board that does not know his name closes nothing on a word
   const bare = world({ ctx: { hasForeman: true } });
   ok(bare.go(H, { kind: 'open', title: 'no names', project: 'alpha', worker: 'ann', check: ACK }));
