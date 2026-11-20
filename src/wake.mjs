@@ -1,6 +1,7 @@
 /* wake.mjs: who is told what when a ticket moves. Pure: events in, messages out.
  *
- * Rules: an event wakes only the seat it concerns, never everyone, and never the seat that caused it. Claims,
+ * Rules: an event wakes only the seat it concerns, never everyone, and never the seat that caused it (one
+ * exception: whoever closes a ticket on its own word is told what that released). Claims,
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */

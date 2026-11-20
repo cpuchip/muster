@@ -26,7 +26,7 @@ Three things go wrong when several agents work for one person over days:
 | | |
 |---|---|
 | **Work lives in projects** | Every ticket belongs to a project that already exists. A project may have a **lead**: a seat that hears its seats' asks first, and assigns, reassigns and reviews its work. |
-| **Done is proven** | A worker marks a ticket `claimed_done`. It becomes `checked_done` only when its check passes: a commit on a branch (`commit`), a CI run (`ci`), a review by an assigned reviewer (`review`), or the human (`human`: a judgment by default; whoever sets it may word its two answers). A human check with `mode: "ack"` asks him only to see it, and waits for his tap. When he sets that check himself it says there is nothing to judge: the ticket closes on its worker's word, provided no check on it has failed and the worker gives an evidence line; it is listed on his page as finished and "not checked", and he can reopen it. Set by a lead or the router, or sent back by him, it waits for his tap. The board verifies `commit` and `ci` itself, read-only, through the forge's API, and only for repositories the operator listed. It never runs anything from a ticket. A closed ticket says who stood behind it: the forge, a peer, the human, or nobody. |
+| **Done is proven** | A worker marks a ticket `claimed_done`. It becomes `checked_done` only when its check passes: a commit on a branch (`commit`), a CI run (`ci`), a review by an assigned reviewer (`review`), or the human (`human`: a judgment by default; whoever sets it may word its two answers). A human check with `mode: "ack"` asks him only to see it, and waits for his tap. When he sets that check himself it says there is nothing to judge: the ticket closes on its worker's word, provided its last check did not fail, one seat alone worked on it, and the first line of the worker's evidence says what was done; it is listed on his page as finished and "not checked", and he can reopen it. Set by a lead or the router, or sent back by him, it waits for his tap. The board verifies `commit` and `ci` itself, read-only, through the forge's API, and only for repositories the operator listed. It never runs anything from a ticket. A closed ticket says who stood behind it: the forge, a peer, the human, or nobody. |
 | **Nobody passes their own work** | No one who ever worked a ticket may report its check, set its check, name its reviewer, or be its reviewer. No one may work a ticket whose reviewer they named. Only the human can take a ticket out of his own hands. A seat may pick a `commit` or `ci` check for its own ticket; that proves a push and no more, and the ticket is marked as closed on a check its worker chose. No seat, lead or router may mark work as having nothing to judge: a ticket closes on its worker's word only when the human chose that. |
 | **Claims are leases** | A claim lasts an hour unless the worker keeps it alive (a heartbeat at the end of each turn does). An expired claim shows as stale. No seat takes another's ticket: its lead, the foreman or the human reassigns it, and both seats are told. |
 | **A ticket nobody picks up is said aloud** | A queued ticket that could start (nothing it waits on is open) and has had no event for a day is idle. It is told up one step a day, each once: its worker after one day, its project's lead after two, the foreman after three (a step with nobody in it is skipped, and a name is never told twice). So a seat that is not running does not bury a ticket. Each step waits a day after the one before it was really told, so after an outage the worker still gets its day before its lead hears. The day is counted from the ticket's last event or from the last event on a ticket it waited on, whichever is later. Any event on the ticket ends the silence, and a note saying what it waits for is enough. Until then it stays listed for its lead, the foreman and the human, and the human's page does not say the crew is working while one is. Being idle and being told are not events: the record holds only what seats and people did. A ticket parked on purpose is claimed and then blocked with the reason, which takes it off the list and shows it as held. |
@@ -140,7 +140,7 @@ config to rank them), each with the recommendation and the case against; when a 
 decided; then what is stale, idle (could start and untouched for a day), held, unable to start, marked done but unchecked, or failed; the calls and answers
 given in his name; how many peer reviews passed and how many were sent back, and how many tickets closed on a
 check their own worker chose; the state of the backups; and his projects at a glance. A ticket's page shows its
-whole history, a way to lift a hold, and, once closed, who checked it and a way to reopen it.
+whole history, a way to lift a hold, and, once closed, who checked it (or that nobody did) and a way to reopen it.
 
 **Paging (optional, [ntfy](https://ntfy.sh))**: when a decision has reached him, the board sends one notification,
 at most one per few minutes, carrying the count and project names only: no seat names and no ticket text, because
@@ -152,7 +152,7 @@ nobody needs to hold an ask back for the morning, and what is owed (decisions an
 ends. A `quietHours` the board cannot read stops it at start.
 
 **Waking (optional, [chillacks](https://github.com/cpuchip/chillacks))**: an event wakes only the seat it concerns,
-never the seat that caused it, with one message per seat per few minutes carrying everything since the last.
+never the seat that caused it (except that whoever closes a ticket on its own word is told what that released), with one message per seat per few minutes carrying everything since the last.
 A burst is one wake: a seat's message is held while things keep arriving for it, and goes when nothing new has
 come for `wakeSettleSeconds` (45 unless set; 0 sends at once) or when its oldest item has waited
 `wakeGapMinutes`, whichever is first. So five cards answered in a minute wake their seat once.
@@ -229,7 +229,8 @@ another seat.
 itself, a lead or the foreman, the human), tickets closed and by what kind of check, asks made and where each
 ended (answered by a lead, answered by the foreman, decided under a grant, decided by the human, expired), and
 reviews passed and sent back. A board whose seats open nothing on their own, or whose tickets close without a
-check, is a filing cabinet.
+check, is a filing cabinet. The one kind of ticket that closes without a check is the kind the human marked that way
+himself, and his page counts those for him every week.
 
 ## Backup and recovery
 

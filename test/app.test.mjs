@@ -2836,6 +2836,27 @@ test('nothing to judge, on his page: no page for it, what was skipped shows, who
   ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/claim`));
   ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/done`, { evidence: 'tidied', quiet: true }));
   assert.deepEqual(app.store.eventsOf(q).slice(-2).map((e) => [e.kind, e.quiet]), [['done', true], ['check_result', true]]);
+  // a quiet close on a word wakes nobody, the seat it releases included
+  const q2 = ok(app.api(H, 'POST', '/api/tickets', { title: 'quietly again', worker: 'lead', check: ACK })).ticket.id;
+  const afterQ = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on the quiet one', worker: 'cat', blockedBy: [q2] })).ticket.id;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${q2}/claim`));
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${q2}/done`, { evidence: 'tidied again', quiet: true }));
+  assert.ok(!unblocked('cat').includes(afterQ));
+  // released work nobody holds, in a project with a lead: the lead is told
+  const w1 = ok(app.api(H, 'POST', '/api/tickets', { title: 'for ann in beta', project: 'beta', worker: 'ann', check: ACK })).ticket.id;
+  const w2 = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'nobody holds this in beta', project: 'beta', blockedBy: [w1] })).ticket.id;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${w1}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${w1}/done`, { evidence: 'beta work done' }));
+  assert.ok(unblocked('bob').includes(w2));
+  // his page counts what closed on a word this week, and says nobody checked it
+  assert.match(views.home(app.exceptions(), H), /<p class="small muted">5 closed this week on their worker's word, on tickets you marked as having nothing to judge\. Nobody checked those\.<\/p>/);
+  // a ticket of his that was canceled does not say it will close on a word
+  const gone = ok(app.api(H, 'POST', '/api/tickets', { title: 'to cancel', worker: 'ann', check: ACK })).ticket.id;
+  ok(app.api(H, 'POST', `/api/tickets/${gone}/cancel`, { reason: 'not needed' }));
+  assert.match(ticketPage(app, gone, clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
+  // nobody can become him: a name a token ever carried, live or revoked, is refused as his
+  app.store.tokens.revoke('drill');
+  assert.throws(() => app.store.human.signinCode('drill'), /token's name/);
+  assert.throws(() => app.store.tokens.mint(H.name, 'seat', clock.t), /human's name/);
   // the page he hands work in from no longer promises a card to tap
   assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done\. It asks nothing more of you; reopen it if it is not right\./);
 });

@@ -840,6 +840,26 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   ok(go(B, { kind: 'check_result', ticket: 'T7', pass: false, evidence: 'no' }));
   ok(go(H, { kind: 'set', ticket: 'T7', fields: { check: ACK } }));
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T7', evidence: 'redo' }))), ['done']);
+  // the line his page will show must say something: a struck line, an empty fence, a lone mark or a link on a dot is no account
+  ok(go(H, { kind: 'open', title: 'lines', project: 'alpha', worker: 'ann', check: ACK }));   // T8
+  ok(go(A, { kind: 'claim', ticket: 'T8' }));
+  for (const empty of ['~~done~~', '~~done\nall of it~~', '```done\n\n```', '---\n~~x~~', '[.](http://example.com/done)', '.\nreal words here', '> ~~x~~']) no(go(A, { kind: 'done', ticket: 'T8', evidence: empty }), 'bad_request');
+  no(go(A, { kind: 'done', ticket: 'T8', evidence: '', skipped: 'I skipped the words' }), 'bad_request');   // what was skipped is not the account
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T8', evidence: '42' }))), ['done', 'check_result']);   // a number is one
+  // work handed on mid-way gets his tap: two seats worked on it
+  ok(go(H, { kind: 'open', title: 'handed on', project: 'alpha', worker: 'ann', check: ACK }));   // T9
+  ok(go(A, { kind: 'claim', ticket: 'T9' })); ok(go(F, { kind: 'reassign', ticket: 'T9', to: 'bob' })); ok(go(B, { kind: 'claim', ticket: 'T9' }));
+  assert.deepEqual(kinds(ok(go(B, { kind: 'done', ticket: 'T9', evidence: 'finished it' }))), ['done']);
+  assert.equal(S.tickets.get('T9').state, 'claimed_done');
+  // moved before anyone began, it is still one seat's work
+  ok(go(H, { kind: 'open', title: 'moved first', project: 'alpha', worker: 'ann', check: ACK }));   // T10
+  ok(go(F, { kind: 'reassign', ticket: 'T10', to: 'bob' })); ok(go(B, { kind: 'claim', ticket: 'T10' }));
+  assert.deepEqual(kinds(ok(go(B, { kind: 'done', ticket: 'T10', evidence: 'did it' }))), ['done', 'check_result']);
+  // sent back, tapped through, reopened, and marked anew by him: his fresh mark stands, for the seat that had it
+  ok(go(H, { kind: 'reopen', ticket: 'T6', note: 'once more' }));
+  ok(go(H, { kind: 'set', ticket: 'T6', fields: { check: ACK } }));
+  ok(go(A, { kind: 'claim', ticket: 'T6' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T6', evidence: 'third time' }))), ['done', 'check_result']);
   // a board that does not know his name closes nothing on a word
   const bare = world({ ctx: { hasForeman: true } });
   ok(bare.go(H, { kind: 'open', title: 'no names', project: 'alpha', worker: 'ann', check: ACK }));

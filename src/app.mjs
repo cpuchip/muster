@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFile
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
 import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord } from './state.mjs';
+import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
@@ -225,7 +226,7 @@ export function makeApp(cfg = {}, deps = {}) {
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
-    onWord: t.state === 'checked_done' ? t.closedHow === 'none' : t.state !== 'claimed_done' && onWord(t, store.human.names()) });
+    onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
@@ -257,7 +258,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const at = now();
     const all = [...S.tickets.values()];
     const calls = [];
-    let reviewsPassed = 0; let reviewsFailed = 0; let selfChecked = 0;
+    let reviewsPassed = 0; let reviewsFailed = 0; let selfChecked = 0; let onTheirWord = 0;
     for (const t of all) {
       for (const d of t.decisions) if ((d.under || d.answered) && at - d.at < 7 * DAY) calls.push({ ticket: brief(t, at), ...d });
     }
@@ -265,6 +266,7 @@ export function makeApp(cfg = {}, deps = {}) {
       const c = JSON.parse(e.body);
       if (c.how === 'peer') { if (c.pass) reviewsPassed += 1; else reviewsFailed += 1; }
       if (c.pass && c.self) selfChecked += 1;
+      if (c.pass && c.how === 'none') onTheirWord += 1;
     }
     const lastBackup = store.drills.last('backup');
     const lastRestore = store.drills.last('restore');
@@ -296,30 +298,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
     /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
      * few urgent items"). One line per ticket, so he reads what is going on without opening a card or a chat.
-     * The plain line of some written words: a fenced block is dropped whole, indented or not; a struck passage
-     * (the old half of a correction) goes when it is a pair on one line or a block of whole lines with no other
-     * strike inside it; bold marks go when they are a pair; list marks, code ticks and link targets go; a heading
-     * is passed over when words follow it, and so is a quoted line, which is somebody else's words. "~~5 min",
-     * "2**10" and "src/**" are left alone. The cut is by whole characters as a reader sees them, and by length */
-    const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-    const plain = (s) => s.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[^\S\n]*\1[^\S\n]*$/gm, '')
-      .replace(/^~~(?=\S)(?:(?!~~)[\s\S])*?(?<=\S)~~[^\S\n]*$/gm, '').replace(/~~(?=\S)[^\n]*?(?<=\S)~~/g, ' ')
-      .replace(/(?<![\w*])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w*])/g, '$1').replace(/`([^`\n]+)`/g, '$1').replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1');
-    const firstLine = (s) => {
-      // a rule line ("---", "* * *") is dropped before list marks are, or its own stars would read as a list
-      const pick = (text) => text.split('\n').map((x) => x.replace(/\s+/g, ' ').trim())
-        .filter((x) => x && !/^(`{3,}|~{3,}|(-\s?){3,}$|(\*\s?){3,}$)/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, '')).filter((x) => !/^[-*]$/.test(x)); // a list mark with nothing after it is not words
-      const raw = String(s || '');
-      let lines = pick(plain(raw));
-      if (!lines.length) lines = pick(raw.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*$/gm, '').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
-      const label = (x) => /^#{1,6}\s/.test(x);
-      const words = lines.find((x) => !label(x) && !x.startsWith('>')) || lines.find((x) => !label(x)) || (lines[0] || '').replace(/^#{1,6}\s+/, '');
-      const gs = [...seg.segment(words)].map((g) => g.segment);
-      if (gs.length <= 140 && words.length <= 600) return words;
-      let cut = ''; let k = 0;
-      for (const g of gs) { if (k === 137 || cut.length + g.length > 600) break; cut += g; k += 1; }
-      return cut + '...';
-    };
+     * The one plain line of some written words is firstLine (line.mjs). */
     /* where a ticket stands, in one line: the last event that moved it or said something, whatever its kind and
      * whoever made it, he included (a lead's, a reviewer's or the router's note is the line too, under its
      * writer's name). A file, a link, a field edit and his own note move nothing and are passed over; so is a
@@ -400,7 +379,7 @@ export function makeApp(cfg = {}, deps = {}) {
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
       failed: all.filter((t) => t.state === 'failed' && at - t.updated < 7 * DAY).map((t) => brief(t, at)),
-      reviews: { passed: reviewsPassed, failed: reviewsFailed, selfChecked },
+      reviews: { passed: reviewsPassed, failed: reviewsFailed, selfChecked, onTheirWord },
       backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir },
       files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),

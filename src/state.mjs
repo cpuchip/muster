@@ -1,3 +1,5 @@
+import { firstLine } from './line.mjs';
+
 /* state.mjs: muster's ticket rules.
  *
  * Pure: no clock, no disk, no network. The server passes `now` (ms since the epoch) and the actor in, appends the
@@ -53,10 +55,11 @@ export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE
 const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
 /* onWord(t, humans): will this ticket close on its worker's word, with nobody asked to check it? Only when its
- * check says there is nothing to judge (human, mode ack), the human himself chose that (humans: his names; no
- * seat, lead or router can), and no check on it has failed: what he sent back comes back to him. */
+ * check says there is nothing to judge (human, mode ack); the human himself set that check (humans: his names; no
+ * seat, lead or router can); its last check did not fail (what he sent back comes back to him, until he marks it
+ * anew after a pass or a reopen); and at most one seat has worked on it (work handed on mid-way gets his tap). */
 export const onWord = (t, humans) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
-  && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false);
+  && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false) && (t.workedBy || []).length <= 1;
 export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERVED_NAMES.has(v.toLowerCase());
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
 
@@ -446,10 +449,11 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
       // a ticket with nothing to judge closes on its worker's word, in the same act, when he chose that for it
       // (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished, with
-      // this evidence line as its whole account (so it must hold a letter or a digit), and he can reopen it
+      // this evidence as its whole account, and he can reopen it. So the line his page will show for it (firstLine)
+      // must hold a letter or a digit that can be seen: a struck line, an empty fence, a lone mark or a filler
+      // such as U+3164 is no account at all
       const word = onWord(t, ctx.humans);
-      // (a filler such as U+3164 counts as a letter and shows as nothing, so what cannot be seen is taken out first)
-      if (word && !/[\p{L}\p{N}]/u.test((req.evidence || '').replace(/\p{Default_Ignorable_Code_Point}/gu, ''))) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done (evidence)`);
+      if (word && !/[\p{L}\p{N}]/u.test(firstLine(req.evidence || '').replace(/\p{Default_Ignorable_Code_Point}/gu, ''))) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done, in plain words on the first line of the evidence`);
       return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
         ...(word ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
     }

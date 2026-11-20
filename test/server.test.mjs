@@ -197,11 +197,12 @@ test('mcp: initialize, list tools, call them as the token\'s seat; no token, no 
     const init = await rpc(tok.ann, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
     assert.equal(init.body.result.serverInfo.name, 'muster');
     assert.equal(init.body.result.protocolVersion, '2025-03-26');
+    assert.match(init.body.result.instructions, /you never report your own \(a ticket he marked as having nothing to judge closes on your word\)/);
     assert.equal((await rpc(tok.ann, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
     const list = await rpc(tok.ann, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     for (const name of ['muster_claim', 'muster_ask', 'muster_promote', 'muster_answer', 'muster_reassign', 'muster_project']) assert.ok(list.body.result.tools.some((t) => t.name === name), name);
     const said = (name) => list.body.result.tools.find((t) => t.name === name).description;
-    assert.match(said('muster_done'), /a ticket he himself marked as having nothing to judge \(human, mode ack, set by him, and never sent back\) closes on your word, so its evidence line is required/);
+    assert.match(said('muster_done'), /a ticket he himself marked as having nothing to judge \(human, mode ack, set by him; not back from a failed check; worked by you alone\) closes on your word, so the first line of its evidence must say what was done/);
     assert.match(said('muster_open'), /Only he can mark a ticket as having nothing to judge at all/);
     const callTool = async (token, name, args) => {
       const r = await rpc(token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } });

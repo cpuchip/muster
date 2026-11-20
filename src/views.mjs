@@ -456,6 +456,7 @@ ${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}
 <section class="stack"><h2>The board</h2>
 <p class="small ${x.pulse.quiet ? 'err' : 'muted'}">Last write by a seat: ${when(x.pulse.lastSeatWrite, now)}. Your last decision here: ${when(x.pulse.lastHumanAct, now)}.${x.pulse.quiet ? ' No seat has written in three days: the board is not being used.' : ''}</p>
 ${rv.passed + rv.failed ? `<p class="small muted">Peer reviews this week: ${rv.passed} passed, ${rv.failed} sent back.${rv.failed === 0 && rv.passed >= 5 ? ' Not one was sent back. When everyone agrees, look at one yourself.' : ''}</p>` : ''}
+${rv.onTheirWord ? `<p class="small muted">${rv.onTheirWord} closed this week on ${rv.onTheirWord === 1 ? 'its' : 'their'} worker's word, on tickets you marked as having nothing to judge. Nobody checked ${rv.onTheirWord === 1 ? 'it' : 'those'}.</p>` : ''}
 ${rv.selfChecked ? `<p class="small muted">${rv.selfChecked} closed this week on a forge check its own worker chose. That proves a push, not more.</p>` : ''}
 ${x.backup.configured && !x.backup.problems.length ? `<p class="small muted">Last backup ${ago(x.backup.last?.at, now)}; last restore drill ${ago(x.backup.restore?.at, now)}.</p>` : ''}</section>
 ${section('Projects', projectGrid(x.projects))}`;
