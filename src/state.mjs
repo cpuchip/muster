@@ -52,6 +52,11 @@ export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE
 
 const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
+/* onWord(t, worker): will this ticket close on its worker's word, with nobody asked to check it? Only when its
+ * check says there is nothing to judge (human, mode ack), someone other than its worker chose that, and no check
+ * on it has failed: what he sent back comes back to him. Nobody marks their own work as needing no check. */
+export const onWord = (t, worker = t.worker) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
+  && !(t.checkBy && (t.checkBy === worker || (t.workedBy || []).includes(t.checkBy))) && !(t.lastCheck && t.lastCheck.pass === false);
 export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERVED_NAMES.has(v.toLowerCase());
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
 
@@ -83,10 +88,10 @@ function cleanCheck(c, repos) {
     return { kind: 'ci', repo: c.repo, workflow: c.workflow, commit: c.commit };
   }
   if (c.kind === 'human') {
-    // a human check is either a judgment (is it right?) or an acknowledgement (he has seen it); whoever sets it
+    // a human check is either a judgment (is it right?) or says there is nothing to judge (mode ack); whoever sets it
     // may also word its two answers
     const out = { kind: 'human' };
-    if (c.mode !== undefined && c.mode !== null && c.mode !== 'judge') { if (c.mode !== 'ack') return 'a human check is a judgment (mode judge) or an acknowledgement (mode ack)'; out.mode = 'ack'; }
+    if (c.mode !== undefined && c.mode !== null && c.mode !== 'judge') { if (c.mode !== 'ack') return 'a human check is a judgment (mode judge) or says there is nothing to judge (mode ack)'; out.mode = 'ack'; }
     for (const k of ['yes', 'no']) {
       if (c[k] === undefined || c[k] === null) continue;
       if (!text(c[k], 40, true)) return 'the words on a check button are 1 to 40 characters';
@@ -439,10 +444,13 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
-      // a ticket nobody is asked to check ("seen it") closes on its worker's word, in the same act. The record says
-      // that nobody checked it (how 'none'); it is listed on his page as finished, and he can reopen it
+      // a ticket with nothing to judge closes on its worker's word, in the same act, when someone else chose that
+      // for it (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished,
+      // with this evidence line as its whole account, and he can reopen it
+      const word = onWord(t, actor.name);
+      if (word && !(req.evidence || '').trim()) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done (evidence)`);
       return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
-        ...(t.check.kind === 'human' && t.check.mode === 'ack' ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
+        ...(word ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
     }
     case 'check_result': {
       if (t.state !== 'claimed_done') return refuse('wrong_state', `${t.id} is ${t.state}; results are for claimed_done`);

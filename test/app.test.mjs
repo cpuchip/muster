@@ -2764,3 +2764,43 @@ test('the house: parked work is all open with its reason whole, newest first; a 
   ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/note', { text: '* \nwords after an empty mark' }));
   assert.equal(lineOf(b.app, 'T1'), 'words after an empty mark');
 });
+
+test('nothing to judge, on his page: no page for it, what was skipped shows, the same seat\'s next ticket starts, and a ticket that still waits for his tap says so', async () => {
+  const { app, as, sent, clock } = rig();
+  // something already waits on him and has paged
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'his to judge', worker: 'cat', check: { kind: 'human' } }));   // T1
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim')); ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done'));
+  clock.t += 6 * MIN; await app.tick();
+  assert.equal(sent.ntfy.length, 1);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'nothing to judge', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));   // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'her next one', worker: 'ann', blockedBy: ['T2'] }));   // T3
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T2/done', {}), 400);   // nobody else will look: the line is required
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: 'moved the files', skipped: 'the <b>old</b> folder is still there' }));
+  clock.t += 6 * MIN; await app.tick(); clock.t += 6 * MIN; await app.tick();
+  assert.equal(sent.ntfy.length, 1, 'closing on a word asks for no page, even while something else waits on him');
+  const page = views.home(app.exceptions(), H);
+  assert.match(houseSection(page, 'Finished in the last two days \\(1\\)'), /<span class="sub">moved the files · Skipped: the &lt;b&gt;old&lt;\/b&gt; folder is still there<\/span>/);   // what the seat skipped is in front of him
+  assert.deepEqual(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => [i.ticket, /T2 is done\.$/.test(i.text)]), [['T3', true]]);   // she is told her own next one can start, and not that T2 was checked
+  const t2 = ticketPage(app, 'T2', clock.t);
+  assert.doesNotMatch(t2, /Last check/);                                           // no check happened, so none is reported
+  assert.match(t2, /<dt>Done when<\/dt><dd>its worker says so; nobody is asked to check it<\/dd>/);
+  // chosen by the router for its own work: it waits for his tap, and the page says so before and after
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router for itself', worker: 'lead', check: { kind: 'human', mode: 'ack' } }));   // T4
+  assert.match(ticketPage(app, 'T4', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T4/claim')); ok(app.api(as('lead'), 'POST', '/api/tickets/T4/done', { evidence: 'did it myself' }));
+  assert.deepEqual(app.exceptions().waiting.map((t) => t.id), ['T1', 'T4']);
+  assert.match(ticketPage(app, 'T4', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
+  ok(app.api(H, 'POST', '/api/tickets/T4/check-result', { pass: true }));
+  assert.match(ticketPage(app, 'T4', clock.t), /<dt>Last check<\/dt><dd>passed/);   // a check that did happen is still reported
+  // a ticket already done when he marks it "nothing to judge" waits for his tap, and says so
+  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
+  assert.match(ticketPage(app, 'T1', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
+  // a quiet done by a steerer on a ticket he marked: both events are quiet, so the record says nobody was told
+  const q = ok(app.api(H, 'POST', '/api/tickets', { title: 'quietly', project: 'alpha', worker: 'lead', check: { kind: 'human', mode: 'ack' } })).ticket.id;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/claim`));
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/done`, { evidence: 'tidied', quiet: true }));
+  assert.deepEqual(app.store.eventsOf(q).slice(-2).map((e) => [e.kind, e.quiet]), [['done', true], ['check_result', true]]);
+  // the page he hands work in from no longer promises a card to tap
+  assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done\. It asks nothing more of you; reopen it if it is not right\./);
+});

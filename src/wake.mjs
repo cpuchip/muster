@@ -125,8 +125,10 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         tell(t.worker, 'passed', `${label(t)} passed its check (${e.how === 'forge' ? 'the forge' : e.by}). It is closed.`);
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
-            const text = `${label(o)} can start: ${t.id} is done and checked.`;
-            if (o.worker) tell(o.worker, 'unblocked', text, o.id);
+            const text = `${label(o)} can start: ${t.id} is done${e.how === 'none' ? '' : ' and checked'}.`;
+            // a worker that closed a ticket on its own word is told its own next one can start: nobody else's act will
+            if (o.worker && o.worker === e.by && e.how === 'none') out.push({ seat: o.worker, ticket: o.id, kind: 'unblocked', text });
+            else if (o.worker) tell(o.worker, 'unblocked', text, o.id);
             else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text, o.id);
             else for (const f of foremen) tell(f, 'unblocked', text, o.id);
           }

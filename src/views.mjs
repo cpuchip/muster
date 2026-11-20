@@ -304,7 +304,7 @@ function checkWords(t) {
   if (c.kind === 'commit') return `commit ${commit} is on ${esc(c.branch)} of ${esc(c.repo)}`;
   if (c.kind === 'ci') return `"${esc(c.workflow)}" passes on ${commit} in ${esc(c.repo)}`;
   if (c.kind === 'review') return t.reviewer ? `${sLink(t.reviewer)} reviews it` : 'a review, by a reviewer not yet named';
-  return c.mode === 'ack' ? 'its worker says so; nobody is asked to check it' : 'you say it is right';
+  return c.mode === 'ack' ? (t.onWord ? 'its worker says so; nobody is asked to check it' : 'you have seen it') : 'you say it is right';
 }
 
 /* the context row: the ticket's history, what it links, and what done means. Real links, with or without script. */
@@ -418,7 +418,7 @@ function house(x, now) {
   if (!working.length && !queued.length && !finished.length && !parked.length) return '';
   return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">What the seats are doing.</p></section>
 ${section(`In work now (${working.length})`, fold(working, now, said, 6, 'house-work'))}
-${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line'), 4, 'house-done'))}
+${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line') + (t.skipped ? ' · Skipped: ' + esc(t.skipped) : ''), 4, 'house-done'))}
 ${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.worker ? '' : 'no worker yet', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
 ${section(`Parked (${parked.length})`, rows(parked, now, heldWhy))}`;
 }
@@ -521,7 +521,7 @@ export function intake(names, who) {
 <label for="i-project">Project (optional)</label><select id="i-project" name="project"><option value="">Where its receiver works, or Intake</option>${projects}</select>
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake the seat for this</label>
 <button type="submit" class="go">Send</button></form>
-<p class="small muted">It becomes a ticket you can follow. When it has been dealt with it comes back to your short list as something to see, with what was done.</p>`;
+<p class="small muted">It becomes a ticket you can follow. When the seat has dealt with it, it is listed on your short list as finished, with what was done. It asks nothing more of you; reopen it if it is not right.</p>`;
   return layout('Hand something in', '/new', body, who);
 }
 
@@ -635,7 +635,7 @@ ${early ? `<section><details class="more"><summary>Step in: decide this now (it 
 ${filesBlock(t)}
 <section class="card"><dl class="kv"><dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
-${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
+${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>

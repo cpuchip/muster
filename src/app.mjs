@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord } from './state.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
@@ -223,7 +223,9 @@ export function makeApp(cfg = {}, deps = {}) {
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
-    selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length });
+    selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
+    // true while the ticket will close (or did close) on its worker's word; one that waits for his tap is not
+    onWord: onWord(t) && t.state !== 'claimed_done' });
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
@@ -367,7 +369,7 @@ export function makeApp(cfg = {}, deps = {}) {
       // closed in the last two days, counted from the check that closed it (a later note on a closed ticket does
       // not bring it back), with the worker's own first line of evidence
       finished: all.filter((t) => t.state === 'checked_done' && at - closedAt(t) < 2 * DAY).sort((a, b) => closedAt(b) - closedAt(a) || num(a, b))
-        .map((t) => ({ ...brief(t, at), closedAt: closedAt(t), result: t.doneNote ? firstLine(t.doneNote.evidence) : '' })),
+        .map((t) => ({ ...brief(t, at), closedAt: closedAt(t), result: t.doneNote ? firstLine(t.doneNote.evidence) : '', skipped: t.doneNote && t.doneNote.skipped ? firstLine(t.doneNote.skipped) : '' })),
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
       waiting: w.slice(0, showAtOnce).map((t) => card(t)),
