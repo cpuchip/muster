@@ -870,6 +870,9 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'Rewrite the auth module and deploy it' } }), 'role');
   no(go(L, { kind: 'set', ticket: 'T12', fields: { why: 'something else entirely' } }), 'role');
   no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'tidy the notes folder' } }), 'role');   // even to the same words: it is not theirs to set
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { why: '' } }), 'role');                          // nor to blank the why
+  no(go(L, { kind: 'set', ticket: 'T12', fields: { title: 'renamed, with a label alongside', labels: ['y'] } }), 'role');   // nor with other fields riding along
+  assert.match(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'x' } }).message, /^he marked T12 as having nothing to judge, so its title and its why are his: leave a note on it, or ask him$/);
   // not while it is claimed, nor while it is parked with another seat, which is when its word would not have closed it anyway
   ok(go(A, { kind: 'claim', ticket: 'T12' }));
   no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'renamed while claimed' } }), 'role');
@@ -879,6 +882,9 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T12', evidence: 'tidied the notes folder' }))), ['done', 'check_result']);
   assert.deepEqual([S.tickets.get('T12').title, S.tickets.get('T12').checkBy], ['tidy the notes folder', 'boss']);
   no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'renamed after it closed' } }), 'role');
+  // nor after he sent it back: T7 is his mark on a ticket whose last check failed
+  assert.deepEqual([S.tickets.get('T7').checkBy, S.tickets.get('T7').lastCheck.pass, S.tickets.get('T7').check], ['boss', false, ACK]);
+  no(go(F, { kind: 'set', ticket: 'T7', fields: { title: 'renamed after a failed check' } }), 'role');
   // routing, labels and his own rewrite are untouched, and so is a ticket he did not mark
   ok(go(H, { kind: 'open', title: 'routed', project: 'alpha', worker: 'ann', check: ACK }));   // T13
   assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T13', fields: { worker: 'bob', labels: ['x'] } })).events[0].fields, { worker: 'bob', labels: ['x'] });
