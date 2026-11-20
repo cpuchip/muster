@@ -55,7 +55,7 @@ const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
 /* onWord(t, humans): will this ticket close on its worker's word, with nobody asked to check it? Only when its
  * check says there is nothing to judge (human, mode ack); the human himself set that check (humans: his names; no
- * seat, lead or router can, and one of them rewriting the task makes the mark its own: see set); its last check
+ * seat, lead or router can, and none of them can rewrite the task he marked: see set); its last check
  * did not fail (what he sent back comes back to him); and nobody but its present worker has ever worked on it
  * (work handed on mid-way gets his tap). */
 export const onWord = (t, humans) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
@@ -316,10 +316,9 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (reviewer && worker && reviewer === worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
       if (reviewer && t.workedBy.includes(reviewer)) return refuse('reviewer_is_worker', `${reviewer} worked ${t.id} and cannot review it`);
       if ('reviewer' in f && f.reviewer && worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket assigned to you');
-      // he marked THIS task as having nothing to judge. A lead or the router who rewrites what the task is takes
-      // that mark over: the same check, now set by them, so the ticket waits for his tap. Moving it to another
-      // seat is routing and leaves his mark alone
-      if (actor.role !== 'human' && !('check' in f) && ('title' in f || 'why' in f) && onWord(t, ctx.humans)) f.check = t.check;
+      // he marked THIS task as having nothing to judge, so what the task is stays in his words. A lead or the
+      // router moves it, labels it and notes on it; only he rewrites its title or its why
+      if (actor.role !== 'human' && ('title' in f || 'why' in f) && t.check && t.check.kind === 'human' && t.check.mode === 'ack' && (ctx.humans || []).includes(t.checkBy)) return refuse('role', `he marked ${t.id} as having nothing to judge, so its title and its why are his: leave a note on it, or ask him`);
       return accept([ev('set', { fields: f })]);
     }
     case 'reassign': {

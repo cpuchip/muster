@@ -865,24 +865,30 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   ok(go(A, { kind: 'claim', ticket: 'T11' }));
   for (const empty of ['​\nreal words here', '.'.repeat(150) + 'a']) no(go(A, { kind: 'done', ticket: 'T11', evidence: empty }), 'bad_request');
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T11', evidence: '\n\n- [x] 修正しました' }))), ['done', 'check_result']);   // words in any script, under blank lines and a list mark
-  // a lead or the router who rewrites what his marked task is takes the mark over: it then waits for his tap
+  // what the task is stays in his words: a lead or the router cannot rewrite the title or the why of a ticket he marked
   ok(go(H, { kind: 'open', title: 'tidy the notes folder', project: 'alpha', worker: 'ann', check: ACK }));   // T12
-  const re = ok(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'Rewrite the auth module and deploy it' } }));
-  assert.deepEqual(re.events[0].fields, { title: 'Rewrite the auth module and deploy it', check: ACK });
-  assert.equal(S.tickets.get('T12').checkBy, 'fore');
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'Rewrite the auth module and deploy it' } }), 'role');
+  no(go(L, { kind: 'set', ticket: 'T12', fields: { why: 'something else entirely' } }), 'role');
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'tidy the notes folder' } }), 'role');   // even to the same words: it is not theirs to set
+  // not while it is claimed, nor while it is parked with another seat, which is when its word would not have closed it anyway
   ok(go(A, { kind: 'claim', ticket: 'T12' }));
-  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T12', evidence: 'rewrote auth' }))), ['done']);
-  ok(go(H, { kind: 'open', title: 'why rewritten', project: 'alpha', worker: 'ann', check: ACK }));   // T13
-  ok(go(L, { kind: 'set', ticket: 'T13', fields: { why: 'something else entirely' } }));
-  assert.equal(S.tickets.get('T13').checkBy, 'lee');
-  // routing it to another seat before anyone began leaves his mark; so does his own rewrite; so does a lead's edit of a ticket he did not mark
-  ok(go(H, { kind: 'open', title: 'routed', project: 'alpha', worker: 'ann', check: ACK }));   // T14
-  assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T14', fields: { worker: 'bob', labels: ['x'] } })).events[0].fields, { worker: 'bob', labels: ['x'] });
-  assert.deepEqual(ok(go(H, { kind: 'set', ticket: 'T14', fields: { title: 'routed, and he renamed it' } })).events[0].fields, { title: 'routed, and he renamed it' });
-  assert.equal(S.tickets.get('T14').checkBy, 'boss');
-  ok(go(B, { kind: 'claim', ticket: 'T14' }));
-  assert.deepEqual(kinds(ok(go(B, { kind: 'done', ticket: 'T14', evidence: 'did it' }))), ['done', 'check_result']);
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'renamed while claimed' } }), 'role');
+  ok(go(F, { kind: 'reassign', ticket: 'T12', to: 'bob' }));
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'renamed while parked', why: 'new why' } }), 'role');
+  ok(go(F, { kind: 'reassign', ticket: 'T12', to: 'ann' })); ok(go(A, { kind: 'claim', ticket: 'T12' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T12', evidence: 'tidied the notes folder' }))), ['done', 'check_result']);
+  assert.deepEqual([S.tickets.get('T12').title, S.tickets.get('T12').checkBy], ['tidy the notes folder', 'boss']);
+  no(go(F, { kind: 'set', ticket: 'T12', fields: { title: 'renamed after it closed' } }), 'role');
+  // routing, labels and his own rewrite are untouched, and so is a ticket he did not mark
+  ok(go(H, { kind: 'open', title: 'routed', project: 'alpha', worker: 'ann', check: ACK }));   // T13
+  assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T13', fields: { worker: 'bob', labels: ['x'] } })).events[0].fields, { worker: 'bob', labels: ['x'] });
+  assert.deepEqual(ok(go(H, { kind: 'set', ticket: 'T13', fields: { title: 'routed, and he renamed it', why: 'his own why' } })).events[0].fields, { title: 'routed, and he renamed it', why: 'his own why' });
+  assert.equal(S.tickets.get('T13').checkBy, 'boss');
+  ok(go(B, { kind: 'claim', ticket: 'T13' }));
+  assert.deepEqual(kinds(ok(go(B, { kind: 'done', ticket: 'T13', evidence: 'did it' }))), ['done', 'check_result']);
   assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T2', fields: { title: 'the router chose, renamed' } })).events[0].fields, { title: 'the router chose, renamed' });
+  ok(go(H, { kind: 'open', title: 'his to judge, by his own hand', project: 'alpha', worker: 'ann', check: { kind: 'human' } }));   // a judgment of his is still tidied by those who steer: he will see the result
+  assert.deepEqual(ok(go(F, { kind: 'set', ticket: 'T14', fields: { title: 'his to judge, tidied' } })).events[0].fields, { title: 'his to judge, tidied' });
   // a board that does not know his name closes nothing on a word
   const bare = world({ ctx: { hasForeman: true } });
   ok(bare.go(H, { kind: 'open', title: 'no names', project: 'alpha', worker: 'ann', check: ACK }));

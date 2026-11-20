@@ -2866,5 +2866,5 @@ test('nothing to judge, on his page: no page for it, what was skipped shows, who
   ok(app.api(as('lead'), 'POST', `/api/tickets/${pk}/reassign`, { to: 'cat' }));
   assert.match(ticketPage(app, pk, clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);   // ann worked on it: cat's word alone will not close it
   // the page he hands work in from says what will happen, both ways
-  assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done, and asks nothing more of you\. If the work changed hands part way, or its task was rewritten, it comes to you as a card to see instead\./);
+  assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done, and asks nothing more of you\. If the work changed hands part way, it comes to you as a card to see instead\. Reopen it if it is not right\./);
 });

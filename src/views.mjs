@@ -522,7 +522,7 @@ export function intake(names, who) {
 <label for="i-project">Project (optional)</label><select id="i-project" name="project"><option value="">Where its receiver works, or Intake</option>${projects}</select>
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake the seat for this</label>
 <button type="submit" class="go">Send</button></form>
-<p class="small muted">It becomes a ticket you can follow. When the seat has dealt with it, it is listed on your short list as finished, with what was done, and asks nothing more of you. If the work changed hands part way, or its task was rewritten, it comes to you as a card to see instead. Reopen it if it is not right.</p>`;
+<p class="small muted">It becomes a ticket you can follow. When the seat has dealt with it, it is listed on your short list as finished, with what was done, and asks nothing more of you. If the work changed hands part way, it comes to you as a card to see instead. Reopen it if it is not right.</p>`;
   return layout('Hand something in', '/new', body, who);
 }
 
