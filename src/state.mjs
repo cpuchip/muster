@@ -442,7 +442,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a ticket nobody is asked to check ("seen it") closes on its worker's word, in the same act. The record says
       // that nobody checked it (how 'none'); it is listed on his page as finished, and he can reopen it
       return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
-        ...(t.check.kind === 'human' && t.check.mode === 'ack' ? [ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null })] : [])]);
+        ...(t.check.kind === 'human' && t.check.mode === 'ack' ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
     }
     case 'check_result': {
       if (t.state !== 'claimed_done') return refuse('wrong_state', `${t.id} is ${t.state}; results are for claimed_done`);

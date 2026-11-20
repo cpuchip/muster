@@ -751,8 +751,11 @@ test('a human check is a judgment or an acknowledgement, and its answers can be 
   // a ticket nobody is asked to check closes on its worker's word, in the same act, and the record says so
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');   // only he takes a ticket out of his own hands
+  const seqBefore = S.tickets.get('T1').seq;
   const r = ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }));
   assert.deepEqual(r.events.map((e) => [e.kind, e.how, e.pass, e.self, e.lease]), [['done', undefined, undefined, undefined, undefined], ['check_result', 'none', true, false, null]]);
+  assert.deepEqual(r.events.map((e) => e.seq), [seqBefore, seqBefore + 1], 'each event has its own place in the ticket\'s order');
+  assert.equal(S.tickets.get('T1').seq, seqBefore + 2);
   const t1 = S.tickets.get('T1');
   assert.deepEqual([t1.state, t1.closedHow, t1.closedSelf, t1.lease, t1.lastCheck.by, t1.doneNote.evidence], ['checked_done', 'none', false, null, 'ann', 'did it']);
   no(go(H, { kind: 'check_result', ticket: 'T1', pass: true }), 'wrong_state');   // there is nothing left to tap
