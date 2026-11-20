@@ -52,11 +52,11 @@ export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE
 
 const refuse = (code, message) => ({ ok: false, code, message });
 const accept = (events) => ({ ok: true, events });
-/* onWord(t, worker): will this ticket close on its worker's word, with nobody asked to check it? Only when its
- * check says there is nothing to judge (human, mode ack), someone other than its worker chose that, and no check
- * on it has failed: what he sent back comes back to him. Nobody marks their own work as needing no check. */
-export const onWord = (t, worker = t.worker) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
-  && !(t.checkBy && (t.checkBy === worker || (t.workedBy || []).includes(t.checkBy))) && !(t.lastCheck && t.lastCheck.pass === false);
+/* onWord(t, humans): will this ticket close on its worker's word, with nobody asked to check it? Only when its
+ * check says there is nothing to judge (human, mode ack), the human himself chose that (humans: his names; no
+ * seat, lead or router can), and no check on it has failed: what he sent back comes back to him. */
+export const onWord = (t, humans) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
+  && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false);
 export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERVED_NAMES.has(v.toLowerCase());
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
 
@@ -444,11 +444,12 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
-      // a ticket with nothing to judge closes on its worker's word, in the same act, when someone else chose that
-      // for it (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished,
-      // with this evidence line as its whole account, and he can reopen it
-      const word = onWord(t, actor.name);
-      if (word && !(req.evidence || '').trim()) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done (evidence)`);
+      // a ticket with nothing to judge closes on its worker's word, in the same act, when he chose that for it
+      // (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished, with
+      // this evidence line as its whole account (so it must hold a letter or a digit), and he can reopen it
+      const word = onWord(t, ctx.humans);
+      // (a filler such as U+3164 counts as a letter and shows as nothing, so what cannot be seen is taken out first)
+      if (word && !/[\p{L}\p{N}]/u.test((req.evidence || '').replace(/\p{Default_Ignorable_Code_Point}/gu, ''))) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done (evidence)`);
       return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
         ...(word ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
     }

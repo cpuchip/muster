@@ -200,6 +200,9 @@ test('mcp: initialize, list tools, call them as the token\'s seat; no token, no 
     assert.equal((await rpc(tok.ann, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
     const list = await rpc(tok.ann, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     for (const name of ['muster_claim', 'muster_ask', 'muster_promote', 'muster_answer', 'muster_reassign', 'muster_project']) assert.ok(list.body.result.tools.some((t) => t.name === name), name);
+    const said = (name) => list.body.result.tools.find((t) => t.name === name).description;
+    assert.match(said('muster_done'), /a ticket he himself marked as having nothing to judge \(human, mode ack, set by him, and never sent back\) closes on your word, so its evidence line is required/);
+    assert.match(said('muster_open'), /Only he can mark a ticket as having nothing to judge at all/);
     const callTool = async (token, name, args) => {
       const r = await rpc(token, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } });
       return { isError: r.body.result.isError, data: JSON.parse(r.body.result.content[0].text) };

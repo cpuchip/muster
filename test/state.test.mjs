@@ -14,7 +14,7 @@ const T0 = 1_000_000_000_000;
 const ASK = { what: 'ship it?', options: ['yes', 'no'], recommend: 'yes', against: 'it is Friday' };
 
 /* a store with project alpha (and beta); go() fills in seq and lease the way the server does, unless given */
-function world({ lead = null, ctx = { hasForeman: true }, leaseMs } = {}) {
+function world({ lead = null, ctx = { hasForeman: true, humans: ['boss'] }, leaseMs } = {}) {
   const S = newStore(leaseMs ? { leaseMs } : {});
   const log = [];
   const go = (actor, req, now = T0, c = ctx) => {
@@ -748,28 +748,14 @@ test('a human check is a judgment or an acknowledgement, and its answers can be 
   assert.deepEqual(S.tickets.get('T1').check, { kind: 'human', mode: 'ack' });
   assert.deepEqual(S.tickets.get('T2').check, { kind: 'human', yes: 'Ship it', no: 'Not yet' });
   assert.deepEqual(S.tickets.get('T3').check, { kind: 'human' });
-  // a ticket nobody is asked to check closes on its worker's word, in the same act, and the record says so
+  // set by the router, "see it" is not his word: the ticket waits for his tap, which is his alone to give
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   no(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' }, reviewer: 'bob' } }), 'role');   // only he takes a ticket out of his own hands
-  const seqBefore = S.tickets.get('T1').seq;
-  const r = ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }));
-  assert.deepEqual(r.events.map((e) => [e.kind, e.how, e.pass, e.self, e.lease]), [['done', undefined, undefined, undefined, undefined], ['check_result', 'none', true, false, null]]);
-  assert.deepEqual(r.events.map((e) => e.seq), [seqBefore, seqBefore + 1], 'each event has its own place in the ticket\'s order');
-  assert.equal(S.tickets.get('T1').seq, seqBefore + 2);
-  const t1 = S.tickets.get('T1');
-  assert.deepEqual([t1.state, t1.closedHow, t1.closedSelf, t1.lease, t1.lastCheck.by, t1.doneNote.evidence], ['checked_done', 'none', false, null, 'ann', 'did it']);
-  no(go(H, { kind: 'check_result', ticket: 'T1', pass: true }), 'wrong_state');   // there is nothing left to tap
-  // a judgment does not: it waits for him, and nobody else may give it
-  ok(go(A, { kind: 'claim', ticket: 'T3' }));
-  assert.deepEqual(ok(go(A, { kind: 'done', ticket: 'T3' })).events.map((e) => e.kind), ['done']);
-  assert.equal(S.tickets.get('T3').state, 'claimed_done');
-  no(go(F, { kind: 'check_result', ticket: 'T3', pass: true, evidence: 'x' }), 'role');
-  // one he makes "only to see" after it was done still waits for his tap, and is still his alone to give
-  ok(go(H, { kind: 'set', ticket: 'T3', fields: { check: { kind: 'human', mode: 'ack' } } }));
-  assert.equal(S.tickets.get('T3').state, 'claimed_done');
-  no(go(F, { kind: 'check_result', ticket: 'T3', pass: true, evidence: 'x' }), 'role');
-  ok(go(H, { kind: 'check_result', ticket: 'T3', pass: true }));
-  assert.equal(S.tickets.get('T3').closedHow, 'human');
+  assert.deepEqual(ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' })).events.map((e) => e.kind), ['done']);
+  assert.equal(S.tickets.get('T1').state, 'claimed_done');
+  no(go(F, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x' }), 'role');
+  ok(go(H, { kind: 'check_result', ticket: 'T1', pass: true }));
+  assert.equal(S.tickets.get('T1').closedHow, 'human');
 });
 
 test('a file is attached by those who write on a ticket, and what the event records is checked', () => {
@@ -795,61 +781,68 @@ test('a file is attached by those who write on a ticket, and what the event reco
   no(go(A, { kind: 'attach', ticket: 'T1', file }), 'bad_request'); // twenty is the most a ticket holds
 });
 
-test('nothing to judge: a ticket closes on its worker\'s word only when someone else chose that, it was never sent back, and the worker says what was done', () => {
-  const { S, go } = world();
+test('nothing to judge: a ticket closes on its worker\'s word only when he chose that, it was never sent back, and the worker says what was done', () => {
+  const { S, go } = world({ lead: 'lee' });
   const kinds = (r) => r.events.map((e) => e.kind);
-  // chosen by the router for a seat: it closes on the seat's word, and needs the seat's line
-  ok(go(F, { kind: 'open', title: 'for ann', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));   // T1
+  const ACK = { kind: 'human', mode: 'ack' };
+  // he marks a ticket as having nothing to judge: it closes on the seat's word, and that word must say something
+  ok(go(H, { kind: 'open', title: 'for ann', project: 'alpha', worker: 'ann', check: ACK }));   // T1
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
-  no(go(A, { kind: 'done', ticket: 'T1' }), 'bad_request');
-  no(go(A, { kind: 'done', ticket: 'T1', evidence: '   ' }), 'bad_request');
+  for (const blank of [undefined, '', '   ', '​', '⁠ㅤ', '---', '- ']) no(go(A, { kind: 'done', ticket: 'T1', evidence: blank }), 'bad_request');
+  const seqBefore = S.tickets.get('T1').seq;
   const r = ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }));
-  assert.deepEqual(kinds(r), ['done', 'check_result']);
-  assert.deepEqual([r.events[1].by, r.events[1].role, r.events[1].evidence, r.events[1].self], ['ann', 'seat', '', false]);
-  // a seat may not choose it for itself
-  no(go(A, { kind: 'open', title: 'mine', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' } }), 'role');
-  // the router chooses it for its own work: its own word on its own work, so it waits for him as before, with or without a line
-  ok(go(F, { kind: 'open', title: 'the router for itself', project: 'alpha', worker: 'fore', check: { kind: 'human', mode: 'ack' } }));   // T2
-  ok(go(F, { kind: 'claim', ticket: 'T2' }));
-  assert.deepEqual(kinds(ok(go(F, { kind: 'done', ticket: 'T2' }))), ['done']);
+  assert.deepEqual(r.events.map((e) => [e.kind, e.how, e.pass, e.self, e.lease]), [['done', undefined, undefined, undefined, undefined], ['check_result', 'none', true, false, null]]);
+  assert.deepEqual([r.events[1].by, r.events[1].role, r.events[1].evidence], ['ann', 'seat', '']);
+  assert.deepEqual(r.events.map((e) => e.seq), [seqBefore, seqBefore + 1], 'each event has its own place in the ticket\'s order');
+  const t1 = S.tickets.get('T1');
+  assert.deepEqual([t1.state, t1.seq, t1.closedHow, t1.closedSelf, t1.lease, t1.lastCheck.by, t1.doneNote.evidence], ['checked_done', seqBefore + 2, 'none', false, null, 'ann', 'did it']);
+  no(go(H, { kind: 'check_result', ticket: 'T1', pass: true }), 'wrong_state');   // there is nothing left to tap
+  // reopened, it is his to judge: the next done waits for him
+  ok(go(H, { kind: 'reopen', ticket: 'T1', note: 'not yet' }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'again' }))), ['done']);
+  // the router marks one the same way: not his word, so it waits for his tap; and no line is demanded of the seat
+  ok(go(F, { kind: 'open', title: 'the router chose', project: 'alpha', worker: 'ann', check: ACK }));   // T2
+  ok(go(A, { kind: 'claim', ticket: 'T2' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T2' }))), ['done']);
   assert.equal(S.tickets.get('T2').state, 'claimed_done');
-  ok(go(H, { kind: 'check_result', ticket: 'T2', pass: true }));
-  assert.equal(S.tickets.get('T2').closedHow, 'human');
-  // he gives a ticket a review; its worker, who steers, swaps that for "nothing to judge" before claiming: its own choice, so no
-  ok(go(H, { kind: 'open', title: 'reviewed', project: 'alpha', worker: 'fore', check: { kind: 'review' }, reviewer: 'bob' }));   // T3
-  ok(go(F, { kind: 'set', ticket: 'T3', fields: { check: { kind: 'human', mode: 'ack' } } }));
-  ok(go(F, { kind: 'claim', ticket: 'T3' }));
-  assert.deepEqual(kinds(ok(go(F, { kind: 'done', ticket: 'T3', evidence: 'x' }))), ['done']);
-  assert.equal(S.tickets.get('T3').state, 'claimed_done');
-  // opened for a seat, then taken over by the one who chose "nothing to judge": no
-  ok(go(F, { kind: 'open', title: 'handed over', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));   // T4
-  ok(go(F, { kind: 'reassign', ticket: 'T4', to: 'fore' }));
-  ok(go(F, { kind: 'claim', ticket: 'T4' }));
-  assert.deepEqual(kinds(ok(go(F, { kind: 'done', ticket: 'T4', evidence: 'x' }))), ['done']);
-  // once it has claimed, a worker who steers cannot change its own check at all
-  ok(go(H, { kind: 'open', title: 'claimed first', project: 'alpha', worker: 'fore', check: { kind: 'review' }, reviewer: 'bob' }));   // T5
-  ok(go(F, { kind: 'claim', ticket: 'T5' }));
-  no(go(F, { kind: 'set', ticket: 'T5', fields: { check: { kind: 'human', mode: 'ack' } } }), 'own_work');
-  // nobody but him turns his judgment into "nothing to judge"
+  // so does a project's lead
+  ok(go(L, { kind: 'open', title: 'the lead chose', project: 'alpha', worker: 'ann', check: ACK }));   // T3
+  ok(go(A, { kind: 'claim', ticket: 'T3' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T3', evidence: 'x1' }))), ['done']);
+  // he gives a ticket a review; the lead swaps that for "see it": not his word
+  ok(go(H, { kind: 'open', title: 'he asked for a review', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' }));   // T4
+  ok(go(L, { kind: 'set', ticket: 'T4', fields: { check: ACK } }));
+  ok(go(A, { kind: 'claim', ticket: 'T4' }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T4', evidence: 'x2' }))), ['done']);
+  assert.equal(S.tickets.get('T4').state, 'claimed_done');
+  // in two steps, by the router while the ticket is claimed: clear the check, then "see it"
+  ok(go(H, { kind: 'open', title: 'cleared first', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' }));   // T5
+  ok(go(A, { kind: 'claim', ticket: 'T5' }));
+  ok(go(F, { kind: 'set', ticket: 'T5', fields: { check: null } }));
+  ok(go(F, { kind: 'set', ticket: 'T5', fields: { check: ACK } }));
+  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T5', evidence: 'x3' }))), ['done']);
+  // a seat may not choose it for itself, and nobody but him turns his judgment into anything else
+  no(go(A, { kind: 'open', title: 'mine', project: 'alpha', worker: 'ann', check: ACK }), 'role');
   ok(go(F, { kind: 'open', title: 'his to judge', project: 'alpha', worker: 'ann', check: { kind: 'human' } }));   // T6
-  no(go(F, { kind: 'set', ticket: 'T6', fields: { check: { kind: 'human', mode: 'ack' } } }), 'role');
-  // what he sent back comes back to him: a failed check ends the closing on a word
+  no(go(F, { kind: 'set', ticket: 'T6', fields: { check: ACK } }), 'role');
+  no(go(L, { kind: 'set', ticket: 'T6', fields: { check: ACK } }), 'role');
+  // what he sent back comes back to him: a failed check ends the closing on a word, even on a ticket he marked
   ok(go(A, { kind: 'claim', ticket: 'T6' })); ok(go(A, { kind: 'done', ticket: 'T6' }));
-  ok(go(H, { kind: 'set', ticket: 'T6', fields: { check: { kind: 'human', mode: 'ack' } } }));
+  ok(go(H, { kind: 'set', ticket: 'T6', fields: { check: ACK } }));
   ok(go(H, { kind: 'check_result', ticket: 'T6', pass: false, evidence: 'not what I asked' }));
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T6', evidence: 'again' }))), ['done']);
   assert.equal(S.tickets.get('T6').state, 'claimed_done');
   ok(go(H, { kind: 'check_result', ticket: 'T6', pass: true }));
-  // a failed review, then flipped to "nothing to judge" by the router: the redo still waits for him
+  // a failed review, then marked by him as nothing to judge: the redo still waits for him
   ok(go(F, { kind: 'open', title: 'review failed', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' }));   // T7
   ok(go(A, { kind: 'claim', ticket: 'T7' })); ok(go(A, { kind: 'done', ticket: 'T7' }));
   ok(go(B, { kind: 'check_result', ticket: 'T7', pass: false, evidence: 'no' }));
-  ok(go(F, { kind: 'set', ticket: 'T7', fields: { check: { kind: 'human', mode: 'ack' } } }));
+  ok(go(H, { kind: 'set', ticket: 'T7', fields: { check: ACK } }));
   assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T7', evidence: 'redo' }))), ['done']);
-  assert.equal(S.tickets.get('T7').state, 'claimed_done');
-  // the one who chose "nothing to judge" worked the ticket for a while and handed it on: it had a hand in the work, so no
-  ok(go(F, { kind: 'open', title: 'worked, then handed on', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));   // T8
-  ok(go(F, { kind: 'reassign', ticket: 'T8', to: 'fore' })); ok(go(F, { kind: 'claim', ticket: 'T8' }));
-  ok(go(F, { kind: 'reassign', ticket: 'T8', to: 'ann' })); ok(go(A, { kind: 'claim', ticket: 'T8' }));
-  assert.deepEqual(kinds(ok(go(A, { kind: 'done', ticket: 'T8', evidence: 'finished it' }))), ['done']);
+  // a board that does not know his name closes nothing on a word
+  const bare = world({ ctx: { hasForeman: true } });
+  ok(bare.go(H, { kind: 'open', title: 'no names', project: 'alpha', worker: 'ann', check: ACK }));
+  ok(bare.go(A, { kind: 'claim', ticket: 'T1' }));
+  assert.deepEqual(kinds(ok(bare.go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }))), ['done']);
 });

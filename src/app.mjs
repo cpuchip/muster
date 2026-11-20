@@ -115,7 +115,7 @@ export function makeApp(cfg = {}, deps = {}) {
   // how large one attached file may be, and how much all of them together may take on the disk
   const maxFileBytes = Math.round(Math.min(Math.max(num(cfg.maxFileMb, 512), 1), 16384) * 1024 * 1024);
   const maxFilesBytes = Math.round(Math.max(num(cfg.maxFilesGb, 20), 0.001) * 1024 * 1024 * 1024);
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes });
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names() });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
@@ -224,8 +224,8 @@ export function makeApp(cfg = {}, deps = {}) {
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
-    // true while the ticket will close (or did close) on its worker's word; one that waits for his tap is not
-    onWord: onWord(t) && t.state !== 'claimed_done' });
+    // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
+    onWord: t.state === 'checked_done' ? t.closedHow === 'none' : t.state !== 'claimed_done' && onWord(t, store.human.names()) });
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 

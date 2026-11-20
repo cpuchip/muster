@@ -126,11 +126,15 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         for (const o of S.tickets.values()) {
           if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
             const text = `${label(o)} can start: ${t.id} is done${e.how === 'none' ? '' : ' and checked'}.`;
-            // a worker that closed a ticket on its own word is told its own next one can start: nobody else's act will
-            if (o.worker && o.worker === e.by && e.how === 'none') out.push({ seat: o.worker, ticket: o.id, kind: 'unblocked', text });
-            else if (o.worker) tell(o.worker, 'unblocked', text, o.id);
-            else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text, o.id);
-            else for (const f of foremen) tell(f, 'unblocked', text, o.id);
+            // whoever closed a ticket on its own word is still told what that released, its own next ticket included:
+            // nobody else's act will tell it
+            const say = (seat) => {
+              if (seat !== e.by) tell(seat, 'unblocked', text, o.id);
+              else if (e.how === 'none' && !out.some((w) => w.seat === seat && w.kind === 'unblocked' && w.ticket === o.id)) out.push({ seat, ticket: o.id, kind: 'unblocked', text });
+            };
+            if (o.worker) say(o.worker);
+            else if (leadOf(S, o.project)) say(leadOf(S, o.project));
+            else for (const f of foremen) say(f);
           }
         }
       }

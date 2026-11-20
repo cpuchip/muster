@@ -47,6 +47,7 @@ function rig(cfg = {}, { foreman = true, fresh = true } = {}) {
   }, { now: () => clock.t, fetch: fetchFake, log: (m) => logs.push(m) });
   const tok = {};
   if (fresh) {
+    app.store.human.signinCode(H.name, clock.t); // he has signed in once, so the board knows his name
     const who = [['ann', 'seat'], ['bob', 'seat'], ['cat', 'seat'], ['drill', 'reporter']];
     if (foreman) who.unshift(['lead', 'foreman']);
     for (const [n, r] of who) tok[n] = app.store.tokens.mint(n, r, clock.t);
@@ -879,12 +880,14 @@ test('a seat walled off by its own rule holds a token that reads only its own ti
   again.close();
 });
 
-test('a ticket nobody is asked to check closes when its worker marks it done: no tap, no page, listed as finished, his to reopen', async () => {
+test('a ticket he marks as having nothing to judge closes when its worker marks it done: no tap, no page, listed as finished, his to reopen', async () => {
   const { app, as, sent, clock } = rig();
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to see', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to judge', worker: 'ann', check: { kind: 'human' } }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'judged, then only to see', worker: 'cat', check: { kind: 'human' } }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on the first', worker: 'cat', blockedBy: ['T1'] }));
+  const ACK = { kind: 'human', mode: 'ack' };
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'for him to see', worker: 'ann', check: ACK }));                       // T1: he chose it
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for him to judge', worker: 'ann', check: { kind: 'human' } }));   // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'judged, then only to see', worker: 'cat', check: { kind: 'human' } }));   // T3
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on the first', worker: 'cat', blockedBy: ['T1'] }));   // T4
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router says see it', worker: 'cat', check: ACK }));      // T5: the router chose it
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   const done = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'restarted it' })).ticket;
   assert.equal(done.state, 'checked_done');                                       // closed in the same act
@@ -896,28 +899,38 @@ test('a ticket nobody is asked to check closes when its worker marks it done: no
   assert.deepEqual(x.waiting.map((t) => t.id), []);                               // and nothing waits for a tap
   assert.deepEqual(x.finished.map((t) => [t.id, t.result]), [['T1', 'restarted it']]);   // it is on his page as finished, with the worker's own line
   assert.match(views.home(x, H), /for him to see.*<span class="pill ok">done · not checked, on its worker&#39;s word<\/span>/s);
-  const told = ok(app.api(as('ann'), 'GET', '/api/inbox')).items;
-  assert.ok(!told.some((i) => i.kind === 'passed'), 'the worker is not told its own word passed');
+  assert.ok(!ok(app.api(as('ann'), 'GET', '/api/inbox')).items.some((i) => i.kind === 'passed'), 'the worker is not told its own word passed');
   assert.deepEqual(ok(app.api(as('cat'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => i.ticket), ['T4'], 'work that waited on it is released');
-  const t1Page = views.ticket({ ...app.card(app.S.tickets.get('T1')), told: app.toldOf('T1') }, app.store.eventsOf('T1'), clock.t, H);
+  const t1Page = ticketPage(app, 'T1', clock.t);
   assert.match(t1Page, /closed on its worker&#39;s word: nobody was asked to check it/);         // the ticket's own page says how it closed
   assert.match(t1Page, /<dt>Closed<\/dt><dd>not checked, on its worker&#39;s word \(ann\)<\/dd>/);
-  const openAck = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'another to see', worker: 'ann', check: { kind: 'human', mode: 'ack' } })).ticket.id;
-  assert.match(views.ticket({ ...app.card(app.S.tickets.get(openAck)), told: app.toldOf(openAck) }, app.store.eventsOf(openAck), clock.t, H), /its worker says so; nobody is asked to check it/);
+  // an open ticket says which it will be: his mark, or the router's
+  const mine = ok(app.api(H, 'POST', '/api/tickets', { title: 'another to see', worker: 'ann', check: ACK })).ticket.id;
+  assert.match(ticketPage(app, mine, clock.t), /<dt>Done when<\/dt><dd>its worker says so; nobody is asked to check it<\/dd>/);
+  assert.match(ticketPage(app, 'T5', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
   assert.match(views.project(app.projectView('alpha'), H), /<option value="ack">the seat says it is done \(nothing for me to judge or tap\)<\/option>/);
   // a judgment still waits for him and still pages
   ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim')); ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done'));
   clock.t += 6 * MIN; await app.tick();
   assert.equal(sent.ntfy.length, 1);
   assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2']);
-  // a ticket already done when he makes it "only to see" keeps waiting for his tap, after what needs deciding
+  // what the router marked "see it" is not his word: it waits for his tap, as it always did, after what needs deciding
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/claim'));
+  assert.equal(ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'did the thing' })).ticket.state, 'claimed_done');
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T5']);
+  // a ticket already done when he makes it "only to see" keeps waiting for his tap
   ok(app.api(as('cat'), 'POST', '/api/tickets/T3/claim')); ok(app.api(as('cat'), 'POST', '/api/tickets/T3/done'));
-  ok(app.api(H, 'POST', '/api/tickets/T3/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
-  assert.deepEqual(ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id), ['T2', 'T3']);
+  ok(app.api(H, 'POST', '/api/tickets/T3/set', { fields: { check: ACK } }));
+  const waits = ok(app.api(H, 'GET', '/api/exceptions')).waiting.map((t) => t.id);
+  assert.equal(waits[0], 'T2'); assert.deepEqual([...waits].sort(), ['T2', 'T3', 'T5']);
   const tapped = ok(app.api(H, 'POST', '/api/tickets/T3/check-result', { pass: true })).ticket;
   assert.deepEqual([tapped.state, tapped.closedHow], ['checked_done', 'human']);
-  // what closed on its worker's word is his to reopen
-  assert.equal(ok(app.api(H, 'POST', '/api/tickets/T1/reopen', { note: 'it is still down' })).ticket.state, 'queued');
+  const t3Page = ticketPage(app, 'T3', clock.t);
+  assert.match(t3Page, /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);         // closed by his tap: the page does not say nobody checked it
+  assert.match(t3Page, /<dt>Closed<\/dt><dd>checked by you/);
+  // what closed on its worker's word is his to reopen, and is then his to judge
+  const again = ok(app.api(H, 'POST', '/api/tickets/T1/reopen', { note: 'it is still down' })).ticket;
+  assert.deepEqual([again.state, again.check], ['queued', { kind: 'human' }]);
   // the week's numbers count it apart from what was checked
   assert.equal(app.stats(clock.t - DAY).closed.none, 1);
 });
@@ -2765,39 +2778,61 @@ test('the house: parked work is all open with its reason whole, newest first; a 
   assert.equal(lineOf(b.app, 'T1'), 'words after an empty mark');
 });
 
-test('nothing to judge, on his page: no page for it, what was skipped shows, the same seat\'s next ticket starts, and a ticket that still waits for his tap says so', async () => {
+test('nothing to judge, on his page: no page for it, what was skipped shows, whoever closed it is told what that released, and a ticket that waits for his tap says so', async () => {
   const { app, as, sent, clock } = rig();
+  const ACK = { kind: 'human', mode: 'ack' };
+  const unblocked = (n) => ok(app.api(as(n), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => i.ticket);
   // something already waits on him and has paged
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'his to judge', worker: 'cat', check: { kind: 'human' } }));   // T1
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim')); ok(app.api(as('cat'), 'POST', '/api/tickets/T1/done'));
   clock.t += 6 * MIN; await app.tick();
   assert.equal(sent.ntfy.length, 1);
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'nothing to judge', worker: 'ann', check: { kind: 'human', mode: 'ack' } }));   // T2
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'her next one', worker: 'ann', blockedBy: ['T2'] }));   // T3
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'nothing to judge', worker: 'ann', check: ACK }));                     // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'her next one', worker: 'ann', blockedBy: ['T2'] }));         // T3
   ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
-  refused(app.api(as('ann'), 'POST', '/api/tickets/T2/done', {}), 400);   // nobody else will look: the line is required
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: 'moved the files', skipped: 'the <b>old</b> folder is still there' }));
+  for (const blank of [undefined, '', '   ', '​', '⁠ㅤ', '---', '- ']) refused(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: blank }), 400);   // nobody else will look: the line must say something
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: 'moved the files', skipped: 'the <b>old</b> folder is still there\nand so is its log' }));
   clock.t += 6 * MIN; await app.tick(); clock.t += 6 * MIN; await app.tick();
   assert.equal(sent.ntfy.length, 1, 'closing on a word asks for no page, even while something else waits on him');
   const page = views.home(app.exceptions(), H);
-  assert.match(houseSection(page, 'Finished in the last two days \\(1\\)'), /<span class="sub">moved the files · Skipped: the &lt;b&gt;old&lt;\/b&gt; folder is still there<\/span>/);   // what the seat skipped is in front of him
+  assert.match(houseSection(page, 'Finished in the last two days \\(1\\)'), /<span class="sub">moved the files · Skipped: the &lt;b&gt;old&lt;\/b&gt; folder is still there<\/span>/);   // what the seat skipped is in front of him, its first line
   assert.deepEqual(ok(app.api(as('ann'), 'GET', '/api/inbox')).items.filter((i) => i.kind === 'unblocked').map((i) => [i.ticket, /T2 is done\.$/.test(i.text)]), [['T3', true]]);   // she is told her own next one can start, and not that T2 was checked
   const t2 = ticketPage(app, 'T2', clock.t);
   assert.doesNotMatch(t2, /Last check/);                                           // no check happened, so none is reported
   assert.match(t2, /<dt>Done when<\/dt><dd>its worker says so; nobody is asked to check it<\/dd>/);
-  // chosen by the router for its own work: it waits for his tap, and the page says so before and after
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router for itself', worker: 'lead', check: { kind: 'human', mode: 'ack' } }));   // T4
+  // the router marks its own work "see it": that is not his word, so it waits for his tap, and the page says so before and after
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the router for itself', worker: 'lead', check: ACK }));      // T4
   assert.match(ticketPage(app, 'T4', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
   ok(app.api(as('lead'), 'POST', '/api/tickets/T4/claim')); ok(app.api(as('lead'), 'POST', '/api/tickets/T4/done', { evidence: 'did it myself' }));
   assert.deepEqual(app.exceptions().waiting.map((t) => t.id), ['T1', 'T4']);
   assert.match(ticketPage(app, 'T4', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
   ok(app.api(H, 'POST', '/api/tickets/T4/check-result', { pass: true }));
   assert.match(ticketPage(app, 'T4', clock.t), /<dt>Last check<\/dt><dd>passed/);   // a check that did happen is still reported
+  // he gave a ticket a review; a lead swaps that for "see it": not his word, so the reviewer is not skipped silently, he is asked
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'he asked for a review', project: 'beta', worker: 'ann', check: { kind: 'review' }, reviewer: 'cat' }));   // T5
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/set', { fields: { check: ACK } }));   // bob leads beta
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T5/claim'));
+  assert.equal(ok(app.api(as('ann'), 'POST', '/api/tickets/T5/done', { evidence: 'did it' })).ticket.state, 'claimed_done');
+  assert.ok(app.exceptions().waiting.some((t) => t.id === 'T5'));
   // a ticket already done when he marks it "nothing to judge" waits for his tap, and says so
-  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: { kind: 'human', mode: 'ack' } } }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/set', { fields: { check: ACK } }));
   assert.match(ticketPage(app, 'T1', clock.t), /<dt>Done when<\/dt><dd>you have seen it<\/dd>/);
+  // the router closes a ticket he marked, and a ticket nobody holds in a project with no lead waited on it: the router is told
+  const own = ok(app.api(H, 'POST', '/api/tickets', { title: 'for the router', worker: 'lead', check: ACK })).ticket.id;
+  const loose = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'nobody holds this', blockedBy: [own] })).ticket.id;
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${own}/claim`));
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${own}/done`, { evidence: 'tidied', quiet: false }));
+  assert.deepEqual(unblocked('lead'), [loose]);
+  // a reviewer who passes a ticket is not sent a wake about its own next one: it is in the act, and that did not change
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'reviewed work', worker: 'ann', check: { kind: 'review' }, reviewer: 'cat' }));
+  const rv = 'T' + (Number(loose.slice(1)) + 1);
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the reviewer\'s own next', worker: 'cat', blockedBy: [rv] }));
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${rv}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${rv}/done`));
+  const before = unblocked('cat').length;
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${rv}/check-result`, { pass: true, evidence: 'read it' }));
+  assert.equal(unblocked('cat').length, before);
   // a quiet done by a steerer on a ticket he marked: both events are quiet, so the record says nobody was told
-  const q = ok(app.api(H, 'POST', '/api/tickets', { title: 'quietly', project: 'alpha', worker: 'lead', check: { kind: 'human', mode: 'ack' } })).ticket.id;
+  const q = ok(app.api(H, 'POST', '/api/tickets', { title: 'quietly', worker: 'lead', check: ACK })).ticket.id;
   ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/claim`));
   ok(app.api(as('lead'), 'POST', `/api/tickets/${q}/done`, { evidence: 'tidied', quiet: true }));
   assert.deepEqual(app.store.eventsOf(q).slice(-2).map((e) => [e.kind, e.quiet]), [['done', true], ['check_result', true]]);
