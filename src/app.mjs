@@ -306,7 +306,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const firstLine = (s) => {
       // a rule line ("---", "* * *") is dropped before list marks are, or its own stars would read as a list
       const pick = (text) => text.split('\n').map((x) => x.replace(/\s+/g, ' ').trim())
-        .filter((x) => x && !/^(`{3,}|~{3,}|(-\s?){3,}$|(\*\s?){3,}$)/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, ''));
+        .filter((x) => x && !/^(`{3,}|~{3,}|(-\s?){3,}$|(\*\s?){3,}$)/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, '')).filter((x) => !/^[-*]$/.test(x)); // a list mark with nothing after it is not words
       const raw = String(s || '');
       let lines = pick(plain(raw));
       if (!lines.length) lines = pick(raw.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*$/gm, '').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
@@ -390,8 +390,9 @@ export function makeApp(cfg = {}, deps = {}) {
       // take them until they are given to another seat
       seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer].some((n) => n && !holders.includes(n)))
         .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer].filter((n) => n && !holders.includes(n)) })),
-      // every held ticket, as before; his page splits it by who can lift the hold. reason is the one plain line of why
-      blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: firstLine(t.blocked), seatless: noSeat(t),
+      // every held ticket, as before; his page splits it by who can lift the hold. reason is why, whole and uncut, as the
+      // board has always shown it: a seat's reason may be addressed to him, and its last line may be the one that is
+      blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: t.blocked || '', seatless: noSeat(t),
         // his: a hold only he can lift. ranOut: an ask expired with no decision; the seat may ask again, or he may lift it
         his: !!t.hold && ['human', 'overturn'].includes(t.hold.kind), ranOut: !!t.hold && t.hold.kind === 'expired' })),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),

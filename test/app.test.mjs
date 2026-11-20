@@ -2484,7 +2484,7 @@ test('the house: it sits under what he decided and what is stuck, a to-do of his
   assert.doesNotMatch(page, /<h2>Parked/);                                         // and it is not counted among what seats parked
   ok(app.api(as('lead'), 'POST', '/api/tickets/T3/block', { reason: '**wait** for the part' }));
   const second = views.home(app.exceptions(), H);
-  assert.match(houseSection(second, 'Parked \\(1\\)'), /<span class="sub">held by lead: wait for the part<\/span>/);   // a lead's or the router's hold is parked work, with its holder named
+  assert.match(houseSection(second, 'Parked \\(1\\)'), /<span class="sub">held by lead: \*\*wait\*\* for the part<\/span>/);   // a lead's or the router's hold is parked work, with its holder named and its reason as written
   clock.t += 3 * 60 * MIN; await app.tick();
   const late = app.exceptions();
   assert.ok(late.stale.some((t) => t.id === 'T4'));
@@ -2566,6 +2566,7 @@ test('the house: the line is plain, is never the opposite of where the ticket st
   assert.equal(says('  ```\n  FAIL 3 failed\n  ```\nAll pass after the fix.'), 'All pass after the fix.');   // an indented fence is still a fence
   assert.equal(says('~~old plan~~ New plan: ship Friday.\nThe flaky one is ~~skipped~~\nThanks'), 'New plan: ship Friday.');   // two strikes are two strikes, not one block
   assert.equal(says('* * *\nafter the rule'), 'after the rule');
+  for (const rule of ['---', '***', '- - -', '** *', '-- -']) assert.equal(says(rule + '\nafter the rule'), 'after the rule', 'a rule line written as ' + rule);
   assert.ok(says(('a' + '́'.repeat(30)).repeat(100)).length <= 603, 'a line of stacked marks is cut by length too');
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'before the file' }));
   clock.t += 10 * MIN;
@@ -2675,4 +2676,59 @@ test('the house: an ask answered or taken back and a check sent back are the lin
   assert.match(views.home(lone.app.exceptions(), H), /Nothing is stuck\./);
   lone.app.store.tokens.revoke('cat');
   assert.doesNotMatch(views.home(lone.app.exceptions(), H), /Nothing is stuck\./);                 // a ticket nobody can take is stuck
+});
+
+test('the house: parked work is all open with its reason whole, newest first; a row moves with its last touch; the line shows its own age past ninety seconds', () => {
+  const { app, as, clock } = houseRig();
+  // five parked, a minute apart; the last one's reason is long, has two lines, and its last line is addressed to him
+  const long = 'The build box is down and I have tried the two things I know. ' + 'x'.repeat(150) + '\nMichael: please restart docker on fermion, I cannot go on.';
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: 'waits for part 0' }));
+  const ids = ['T6'];
+  for (let i = 1; i <= 4; i++) {
+    clock.t += MIN;
+    const id = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'parked ' + i, worker: 'cat' })).ticket.id; ids.push(id);
+    ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/claim`));
+    ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/block`, { reason: i === 4 ? long : 'waits for part ' + i }));
+  }
+  const parked = houseSection(views.home(app.exceptions(), H), 'Parked \\(5\\)');
+  assert.doesNotMatch(parked, /<details/);                                             // five, and none of them folded
+  assert.equal(parked.split('<li>').length - 1, 5);
+  assert.deepEqual([...parked.matchAll(/href="\/t\/(T\d+)"/g)].map((m) => m[1]), [...ids].reverse());   // the newest parked is first
+  assert.ok(parked.includes('Michael: please restart docker on fermion, I cannot go on.'), 'the last line of a long reason is on the page');
+  assert.ok(parked.includes('x'.repeat(150)), 'and nothing in the middle is cut');
+  // a parked ticket whose reviewer loses its seat is drawn once, with the others nobody can take, and keeps its reason
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'orphan with a reason', worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+  const orphan = 'T' + (Number(ids[4].slice(1)) + 1);
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${orphan}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${orphan}/block`, { reason: 'Michael: I need the <b>signing key</b> before I can go on' }));
+  app.store.tokens.revoke('bob');
+  const gone = views.home(app.exceptions(), H);
+  assert.match(houseSection(gone, 'Given to a name the board has no seat for'), /orphan with a reason.*Open it and give it to another seat\. It was parked: Michael: I need the &lt;b&gt;signing key&lt;\/b&gt; before I can go on<\/span>/s);   // whole, and escaped
+  assert.equal(gone.split('orphan with a reason').length - 1, 1, 'drawn once');
+  const nobody = houseSection(gone, 'Given to a name the board has no seat for');
+  assert.ok(nobody.includes('closed today') && nobody.includes('with its reviewer'), 'bob reviewed two more, and they are here too');
+  assert.equal(nobody.split('It was parked').length - 1, 1, 'a ticket that is not parked says nothing of parking');
+
+  // place: T1 spoke first and T5 after it, so T5 leads; then a link is put on T1 and T1 leads, though its words are older
+  const b = houseRig();
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/note', { text: 'ann wrote this' }));
+  b.clock.t += MIN;
+  ok(b.app.api(b.as('cat'), 'POST', '/api/tickets/T5/note', { text: 'cat wrote this' }));
+  const order = () => idsOf(b.app.exceptions().working).filter((id) => id === 'T1' || id === 'T5');
+  assert.deepEqual(order(), ['T5', 'T1']);
+  b.clock.t += 80 * 1000;
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/link', { url: 'https://example.org/a', label: 'a' }));
+  assert.deepEqual(order(), ['T1', 'T5'], 'the last touch of any kind sets the place, not the age of the words');
+  // 140 s after ann's words (a minute, then 80 s): past ninety, so the line carries its own age
+  assert.match(houseSection(views.home(b.app.exceptions(), H), 'In work now \\(\\d\\)'), /<span class="sub">ann, \d+ min ago: ann wrote this<\/span>/);
+  // 80 s after new words: under ninety, so the line stands without an age
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/note', { text: 'fresh words' }));
+  b.clock.t += 80 * 1000;
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/link', { url: 'https://example.org/b', label: 'b' }));
+  assert.match(houseSection(views.home(b.app.exceptions(), H), 'In work now \\(\\d\\)'), /<span class="sub">ann: fresh words<\/span>/);
+  b.clock.t += 11 * 1000;   // 91 s after the words
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/link', { url: 'https://example.org/c', label: 'c' }));
+  assert.match(houseSection(views.home(b.app.exceptions(), H), 'In work now \\(\\d\\)'), /<span class="sub">ann, [^:]+: fresh words<\/span>/);
+  // a list mark with nothing after it is not the line
+  ok(b.app.api(b.as('ann'), 'POST', '/api/tickets/T1/note', { text: '* \nwords after an empty mark' }));
+  assert.equal(lineOf(b.app, 'T1'), 'words after an empty mark');
 });

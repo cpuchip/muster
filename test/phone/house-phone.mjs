@@ -28,8 +28,8 @@ const as = (n) => app.store.tokens.verify(tok[n]);
 const ok = (r) => { if (r.status !== 200) throw new Error(JSON.stringify(r.body)); return r.body; };
 ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
 const open = (title, worker, extra = {}) => ok(app.api(as('lead'), 'POST', '/api/tickets', { title, project: 'alpha', worker, ...extra })).ticket.id;
-// five in work (no fold yet), five parked (three show), five to-dos for him (three show, two fold)
-const work5 = []; for (let i = 0; i < 5; i++) { const id = open('in work ' + i, 'ann'); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { text: 'line for ' + id })); work5.push(id); }
+// eight in work (six show, two fold), five parked (all shown: parked work never folds), five to-dos (three show, two fold)
+const work5 = []; for (let i = 0; i < 8; i++) { const id = open('in work ' + i, 'ann'); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { text: 'line for ' + id })); work5.push(id); }
 for (let i = 0; i < 5; i++) { const id = open('parked ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/block`, { reason: 'waits for part ' + i })); }
 for (let i = 0; i < 5; i++) { const id = open('to do ' + i, 'cat'); ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/claim`)); const a = ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/ask`, { what: 'press key ' + i, options: ['Done', 'Not doing this'], action: true })); ok(app.api(as('lead'), 'POST', `/api/tickets/${id}/promote`, { approval: a.ticket.approval.id, to: 'human' })); }
 const link = `${BASE}/signin?code=${app.store.human.signinCode('michael')}`;
@@ -59,7 +59,8 @@ console.log('screen: ' + await js("JSON.stringify({ w: innerWidth, h: innerHeigh
 check('signed in on the short list', await js('location.pathname') === '/' && await js("!!document.querySelector('main h1')"), await js("(document.querySelector('h1') || {}).textContent || document.title"));
 check('the page is no wider than the screen', await js('document.documentElement.scrollWidth <= innerWidth'), await js("JSON.stringify({ page: document.documentElement.scrollWidth, screen: innerWidth })"));
 const before = await folds();
-check('two folds before, both named: parked and the to-dos', before.length === 2 && before[0][0] === 'house-parked' && before[1][0] === 'todo-more' && !before[0][2] && !before[1][2], JSON.stringify(before));
+check('two folds before, both named: in work and the to-dos', before.length === 2 && before[0][0] === 'house-work' && before[1][0] === 'todo-more' && !before[0][2] && !before[1][2], JSON.stringify(before));
+check('parked work is all on the page, unfolded', await js(`[...document.querySelectorAll('main section')].filter((s) => /^Parked \\(5\\)/.test((s.querySelector('h2') || {}).textContent || '')).map((s) => s.querySelectorAll('li').length + ':' + s.querySelectorAll('details').length).join()`) === '5:0');
 const heads = JSON.parse(await js(`JSON.stringify([...document.querySelectorAll('main h2')].map((h) => h.textContent.trim()))`));
 check('the house is above the to-dos', heads.indexOf('Everything else') >= 0 && heads.indexOf('Everything else') < heads.findIndex((t) => t.startsWith('Yours to do')), JSON.stringify(heads));
 await shot('1-top');
@@ -98,35 +99,35 @@ await shot('2-landed-on-todo');
 
 // 2. a finger on each fold opens it
 const SUM = (k) => `document.querySelector('main details[data-k="${k}"] > summary')`;
-const pg = await finger(SUM('house-parked'));
-check('a finger on the parked fold opens it', (await folds()).find((f) => f[0] === 'house-parked')[2] === true, 'summary ' + Math.round(pg.w) + 'x' + Math.round(pg.h));
+const pg = await finger(SUM('house-work'));
+check('a finger on the in-work fold opens it', (await folds()).find((f) => f[0] === 'house-work')[2] === true, 'summary ' + Math.round(pg.w) + 'x' + Math.round(pg.h));
 const dg = await finger(SUM('todo-more'));
 check('a finger on the to-do fold opens it', (await folds()).find((f) => f[0] === 'todo-more')[2] === true, 'summary ' + Math.round(dg.w) + 'x' + Math.round(dg.h));
 check('both summaries are at least 24 px tall', pg.h >= 24 && dg.h >= 24, pg.h + ' ' + dg.h);
 check('still no wider than the screen with the folds open', await js('document.documentElement.scrollWidth <= innerWidth'));
-await js(SUM('house-parked') + ".scrollIntoView({ block: 'center' })"); await sleep(400);
+await js(SUM('house-work') + ".scrollIntoView({ block: 'center' })"); await sleep(400);
 await shot('3-folds-open');
 const yBefore = await js('Math.round(scrollY)');
 
-// 3. seats write: three more in work makes a NEW fold (house-work); a question for him arrives with a long why
-for (let i = 0; i < 3; i++) { const id = open('late ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); }
+// 3. seats write: four tickets nobody has begun make a NEW fold (house-queued) between the two his finger opened; a question for him arrives with a long why
+for (let i = 0; i < 4; i++) open('late ' + i, 'bob');
 const q = ok(app.api(as('ann'), 'POST', `/api/tickets/${work5[0]}/ask`, { what: 'ship it?', why: 'because '.repeat(60), options: ['Yes', 'No'] })).ticket.approval.id;
 ok(app.api(as('lead'), 'POST', `/api/tickets/${work5[0]}/promote`, { approval: q, to: 'human', recommend: 'Yes', against: 'it cannot be undone' }));
 let after = [];
 for (let i = 0; i < 40; i++) { await sleep(500); after = await folds(); if (after.length === 4) break; }
-check('the page redrew itself and shows the two new folds', after.length === 4 && after[0][0] === 'why-' + q && after[1][0] === 'house-work', JSON.stringify(after));
+check('the page redrew itself and shows the two new folds', after.length === 4 && after[0][0] === 'why-' + q && after[1][0] === 'house-work' && after[2][0] === 'house-queued', JSON.stringify(after));
 const byKey = Object.fromEntries(after.map((f) => [f[0] || f[1], f[2]]));
 check("the new card's own fold is closed", byKey['why-' + q] === false);
-check('the new house fold is closed', byKey['house-work'] === false);
-check('the parked fold his finger opened is still open', byKey['house-parked'] === true);
+check('the new house fold is closed', byKey['house-queued'] === false);
+check('the in-work fold his finger opened is still open', byKey['house-work'] === true);
 check('the to-do fold his finger opened is still open', byKey['todo-more'] === true);
 console.log('scroll before and after the redraw: ' + yBefore + ' -> ' + await js('Math.round(scrollY)') + ' (a new card above pushes the page down; printed, not judged)');
 check('no wider than the screen after the redraw', await js('document.documentElement.scrollWidth <= innerWidth'));
 await shot('4-after-redraw');
 
 // 4. a finger on the new fold opens it, and a finger on a ticket's name in the house opens that ticket
-const wg = await finger(SUM('house-work'));
-check('a finger on the new fold opens it', (await folds()).find((f) => f[0] === 'house-work')[2] === true, 'summary ' + Math.round(wg.w) + 'x' + Math.round(wg.h));
+const wg = await finger(SUM('house-queued'));
+check('a finger on the new fold opens it', (await folds()).find((f) => f[0] === 'house-queued')[2] === true, 'summary ' + Math.round(wg.w) + 'x' + Math.round(wg.h));
 const ROW = `[...document.querySelectorAll('main a')].find((a) => /^\\/t\\//.test(a.getAttribute('href') || '') && a.closest('section') && /In work now/.test((a.closest('section').querySelector('h2, h3') || {}).textContent || ''))`;
 const rowHref = await js(`(${ROW} || { getAttribute: () => '' }).getAttribute('href')`);
 if (!rowHref) { check('a ticket link was found in "In work now"', false, await js("JSON.stringify([...document.querySelectorAll('main section')].map((s) => (s.querySelector('h2, h3') || {}).textContent).slice(0, 12))")); } else {

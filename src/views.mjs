@@ -412,13 +412,15 @@ function house(x, now) {
   const working = (x.working || []).map((t) => ({ ...t, updated: t.touched })); const queued = x.queuedUp || [];
   // a finished row's age is the age of its close, not of a note someone filed on it afterwards
   const finished = (x.finished || []).map((t) => ({ ...t, updated: t.closedAt || t.updated }));
-  const parked = (x.blocked || []).filter((t) => !t.his && !t.ranOut && !t.seatless);
+  // parked work is never folded and its reason never cut: any of them may be the one a seat addressed to him
+  const parked = (x.blocked || []).filter((t) => !t.his && !t.ranOut && !t.seatless)
+    .sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id, 'en', { numeric: true }));
   if (!working.length && !queued.length && !finished.length && !parked.length) return '';
   return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">What the seats are doing.</p></section>
 ${section(`In work now (${working.length})`, fold(working, now, said, 6, 'house-work'))}
 ${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line'), 4, 'house-done'))}
 ${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.worker ? '' : 'no worker yet', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
-${section(`Parked (${parked.length})`, fold(parked, now, heldWhy, 3, 'house-parked'))}`;
+${section(`Parked (${parked.length})`, rows(parked, now, heldWhy))}`;
 }
 
 export function home(x, who) {
@@ -443,7 +445,7 @@ ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his),
 ${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
-${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.`))}
+${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.${t.state === 'blocked' && t.blocked ? ' It was parked: ' + esc(t.blocked) : ''}`))}
 ${section('Could start, and nobody has touched it for over a day', rows(x.idle, now, (t) => (t.worker ? `assigned to ${esc(t.worker)}; told after a day, then its lead, then the router` : t.lead ? `no worker; its lead ${esc(t.lead)} is told, then the router` : 'no worker and no lead; the router is told')))}
 ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}

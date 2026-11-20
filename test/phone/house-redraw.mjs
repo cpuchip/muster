@@ -22,8 +22,8 @@ const as = (n) => app.store.tokens.verify(tok[n]);
 const ok = (r) => { if (r.status !== 200) throw new Error(JSON.stringify(r.body)); return r.body; };
 ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }));
 const open = (title, worker, extra = {}) => ok(app.api(as('lead'), 'POST', '/api/tickets', { title, project: 'alpha', worker, ...extra })).ticket.id;
-// five in work (no fold yet), five parked (three show), five to-dos for him (three show, two fold)
-const work5 = []; for (let i = 0; i < 5; i++) { const id = open('in work ' + i, 'ann'); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { text: 'line for ' + id })); work5.push(id); }
+// eight in work (six show, two fold), five parked (all shown: parked work never folds), five to-dos (three show, two fold)
+const work5 = []; for (let i = 0; i < 8; i++) { const id = open('in work ' + i, 'ann'); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { text: 'line for ' + id })); work5.push(id); }
 for (let i = 0; i < 5; i++) { const id = open('parked ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/block`, { reason: 'waits for part ' + i })); }
 for (let i = 0; i < 5; i++) { const id = open('to do ' + i, 'cat'); ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/claim`)); const a = ok(app.api(as('cat'), 'POST', `/api/tickets/${id}/ask`, { what: 'press key ' + i, options: ['Done', 'Not doing this'], action: true })); ok(app.api(as('lead'), 'POST', `/api/tickets/${id}/promote`, { approval: a.ticket.approval.id, to: 'human' })); }
 const link = `http://127.0.0.1:${PORT}/signin?code=${app.store.human.signinCode('michael')}`;
@@ -52,7 +52,8 @@ await js("document.querySelector('form').submit()"); await sleep(1000);
 check('signed in on the short list', await js('location.pathname') === '/', await js("document.querySelector('h1').textContent"));
 check('no horizontal scroll at 390 px', await js('document.documentElement.scrollWidth <= window.innerWidth'));
 const before = JSON.parse(await folds());
-check('two folds before, both named: parked and the to-dos', before.length === 2 && before[0][0] === 'house-parked' && before[1][0] === 'todo-more', JSON.stringify(before));
+check('two folds before, both named: in work and the to-dos', before.length === 2 && before[0][0] === 'house-work' && before[1][0] === 'todo-more', JSON.stringify(before));
+check('parked work is all on the page, unfolded', await js(`[...document.querySelectorAll('main section')].filter((s) => /^Parked \\(5\\)/.test((s.querySelector('h2') || {}).textContent || '')).map((s) => s.querySelectorAll('li').length + ':' + s.querySelectorAll('details').length).join()`) === '5:0');
 check('the top of the page points to his chores', await js("(document.querySelector('a[href=\"#todo\"]') || {}).textContent") === '5 to do, when you can' && await js("!!document.getElementById('todo')"));
 const order = await js(`JSON.stringify([...document.querySelectorAll('main h2')].map((h) => h.textContent.trim()))`);
 check('the house is above the to-dos', JSON.parse(order).indexOf('Everything else') >= 0 && JSON.parse(order).indexOf('Everything else') < JSON.parse(order).findIndex((t) => t.startsWith('Yours to do')), order);
@@ -60,18 +61,18 @@ const small = await js("[...document.querySelectorAll('main summary, main a')].f
 check('fold summaries and links are tall enough to tap', !/SUMMARY/.test(small), small);
 await js("document.querySelectorAll('main details').forEach((d) => { d.open = true; })"); await sleep(200);
 await shot('before');
-// seats write: two more in work makes seven, so a NEW fold (house-work) appears above the two that are open
-for (let i = 0; i < 3; i++) { const id = open('late ' + i, 'bob'); ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/claim`)); }
+// seats write: four tickets nobody has begun make a NEW fold (house-queued), between the two that are open
+for (let i = 0; i < 4; i++) open('late ' + i, 'bob');
 // and a question for him arrives with a long why: a card at the very top, with a fold of its own
 ok(app.api(as('ann'), 'POST', `/api/tickets/${work5[0]}/ask`, { what: 'ship it?', why: 'because '.repeat(60), options: ['Yes', 'No'] }));
 ok(app.api(as('lead'), 'POST', `/api/tickets/${work5[0]}/promote`, { approval: 'A6', to: 'human', recommend: 'Yes', against: 'it cannot be undone' }));
 let after = null;
 for (let i = 0; i < 40; i++) { await sleep(500); after = JSON.parse(await folds()); if (after.length === 4) break; }
-check('the page redrew itself and shows the two new folds', after.length === 4 && after[0][0] === 'why-A6' && after[1][0] === 'house-work', JSON.stringify(after));
+check('the page redrew itself and shows the two new folds', after.length === 4 && after[0][0] === 'why-A6' && after[1][0] === 'house-work' && after[2][0] === 'house-queued', JSON.stringify(after));
 check('the new card\'s own fold is closed', after[0][2] === false, JSON.stringify(after));
 const byKey = Object.fromEntries(after.map((f) => [f[0] || f[1], f[2]]));
-check('the new fold is closed', byKey['house-work'] === false, JSON.stringify(after));
-check('the parked fold he opened is still open', byKey['house-parked'] === true, JSON.stringify(after));
+check('the new fold is closed', byKey['house-queued'] === false, JSON.stringify(after));
+check('the in-work fold he opened is still open', byKey['house-work'] === true, JSON.stringify(after));
 check('the to-do fold he opened is still open', byKey['todo-more'] === true, JSON.stringify(after));
 check('no script error on the page', errors.length === 0, errors.join(' | '));
 await shot('after');
