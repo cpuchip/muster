@@ -290,8 +290,34 @@ export function makeApp(cfg = {}, deps = {}) {
     const w = waiting();
     const lastSeat = Number(store.meta.get('last_seat_write') || 0) || null;
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
+    /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
+     * few urgent items"). One line per ticket: the first line of the last thing a seat wrote on it, so he reads
+     * what is going on without opening a card or a chat. His own notes are not a seat's news */
+    // struck text is a correction's old half and bold marks are noise in one plain line; a line that was only struck text is skipped
+    const plain = (s) => s.replace(/~~.*?~~/g, '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+    const firstLine = (s) => { const l = String(s || '').split('\n').map(plain).find(Boolean) || ''; return l.length > 140 ? l.slice(0, 137) + '...' : l; };
+    const lastLine = (t) => {
+      const ev = store.eventsOf(t.id);
+      for (let i = ev.length - 1; i >= 0; i--) {
+        const e = ev[i];
+        if (e.role === 'human') continue;
+        if (e.kind === 'note' && firstLine(e.text)) return { by: e.by, text: firstLine(e.text), at: e.at };
+        if (e.kind === 'done' && firstLine(e.evidence)) return { by: e.by, text: firstLine(e.evidence), at: e.at };
+        if (e.kind === 'block' && firstLine(e.reason)) return { by: e.by, text: firstLine(e.reason), at: e.at };
+      }
+      return null;
+    };
+    const newest = (a, b) => b.updated - a.updated;
+    const house = (t) => ({ ...brief(t, at), last: lastLine(t) });
     return {
       at,
+      // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page
+      working: all.filter((t) => t.state === 'claimed' || (t.state === 'claimed_done' && !(t.check && t.check.kind === 'human'))).sort(newest).map(house),
+      // could start: nobody has taken it yet (one that waits on a dead ticket has its own section)
+      queuedUp: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length === 0).sort(newest).map((t) => brief(t, at)),
+      // closed in the last two days, with the worker's own first line of evidence
+      finished: all.filter((t) => t.state === 'checked_done' && at - t.updated < 2 * DAY).sort(newest)
+        .map((t) => ({ ...brief(t, at), result: t.doneNote ? firstLine(t.doneNote.evidence) : '' })),
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
       waiting: w.slice(0, showAtOnce).map((t) => card(t)),

@@ -394,6 +394,25 @@ export function signedOut(message = '') {
 <p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}`, null);
 }
 
+/* a list that shows its first few rows and folds the rest, so a long section never pushes the next one off a phone */
+const fold = (list, now, sub, show = 5) => (!list.length ? '' : rows(list.slice(0, show), now, sub)
+  + (list.length > show ? `<details class="more"><summary>${show ? list.length - show + ' more' : 'Show ' + list.length}</summary>${rows(list.slice(show), now, sub)}</details>` : ''));
+/* the whole house, under what waits on him: what every seat holds now, what is parked and why, what nobody has
+ * taken, and what closed in the last two days. Each row carries one line of the seat's own words, so he need not
+ * open a card or a chat to know what is going on. Nothing in here asks him for anything */
+function house(x, now) {
+  const said = (l) => (l ? `${esc(l.by)}, ${ago(l.at, now)}: ${esc(l.text)}` : 'nothing written on it yet');
+  const working = x.working || []; const queued = x.queuedUp || []; const finished = x.finished || []; const blocked = x.blocked || [];
+  if (!working.length && !queued.length && !finished.length && !blocked.length) return '';
+  // the pill already says who holds it; the line under it says why, and repeats the holder only when it is not the worker
+  const why = (t) => (t.hold && t.hold.kind !== 'worker' ? `${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}` : esc(t.blocked || 'no reason given'));
+  return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">Nothing in this part asks you for anything.</p></section>
+${section(`In work now (${working.length})`, fold(working, now, (t) => said(t.last), 6))}
+${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line'), 4))}
+${section(`Queued, not started (${queued.length})`, fold(queued, now, (t) => (t.worker ? `for ${esc(t.worker)}` : 'no worker yet') + (t.waitsOn.length ? ` · waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''), 3))}
+${section(`Held or blocked (${blocked.length})`, fold(blocked, now, why, 0))}`;
+}
+
 export function home(x, who) {
   const now = x.at;
   const n = x.waitingTotal;
@@ -410,14 +429,14 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
-${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
+${house(x, now)}
+${x.todo && x.todo.length ? `<section class="stack" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
 ${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.`))}
 ${section('Could start, and nobody has touched it for over a day', rows(x.idle, now, (t) => (t.worker ? `assigned to ${esc(t.worker)}; told after a day, then its lead, then the router` : t.lead ? `no worker; its lead ${esc(t.lead)} is told, then the router` : 'no worker and no lead; the router is told')))}
-${section('Held or blocked', rows(x.blocked, now, (t) => `${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}`))}
 ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}
 ${section('Failed this week', rows(x.failed, now))}
