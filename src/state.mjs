@@ -28,8 +28,12 @@ export const DEFAULT_TRIAGE_MS = 4 * 60 * 60 * 1000;
 export const DEFAULT_LEAD_TRIAGE_MS = 60 * 60 * 1000;
 export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 /* An ask must fit a phone screen. */
-export const LIMITS = { title: 200, why: 2000, project: 60, label: 40, labels: 10, note: 4000, url: 500, linkLabel: 100,
-  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 500, evidence: 1000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120 };
+// why, note, reason and evidence raised 2026-11-22 on Michael's word (in chat, asked about the why cap: "Raise the ones
+// that bite"), measured that day over 81 tickets: 14 notes and 14 evidences within 15% of the old caps (a note of 3,992 of
+// 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
+// phone-sized: none came close.
+export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100,
+  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120 };
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/;

@@ -8,6 +8,7 @@
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
 import { createHash } from 'node:crypto';
+import { LIMITS } from './state.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -380,7 +381,7 @@ ${sendBar}${context(t)}</article>`;
 /* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words. */
 const sayBox = (t) => `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
 <label for="say-${esc(t.id)}">Say to ${esc(t.worker || t.lead || 'the router')} about ${esc(t.id)} (this decides nothing)</label>
-<textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="4000"></textarea>
+<textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="${LIMITS.note}"></textarea>
 <button type="submit" class="go">Send to ${esc(t.worker || t.lead || 'the router')}</button><p class="done small" hidden role="status"></p></form>`;
 
 /* the page a sign-in link opens: one button. The code is spent only when the button is pressed. */
@@ -473,7 +474,7 @@ export function projects(x, who) {
 const openForm = (project, worker) => `<form class="card" data-post="/api/tickets" data-check="1"><input type="hidden" name="project" value="${esc(project)}">
 <label for="o-title">Open a ticket${worker ? ' for ' + esc(worker) : ' in ' + esc(project)}</label><input id="o-title" type="text" name="title" required maxlength="200" placeholder="What is to be done">
 ${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<label for="o-worker">For (a seat\'s name; empty for anyone)</label><input id="o-worker" type="text" name="worker" maxlength="64">'}
-<label for="o-why">Why (optional)</label><textarea id="o-why" name="why" rows="2" maxlength="2000"></textarea>
+<label for="o-why">Why (optional)</label><textarea id="o-why" name="why" rows="2" maxlength="${LIMITS.why}"></textarea>
 <label for="o-check">Done when</label><select id="o-check" name="check"><option value="human">I say it is right</option><option value="ack">the seat says it is done (nothing for me to judge or tap)</option><option value="later">its lead or the router sets a check</option></select>
 <button type="submit" class="go">Open it</button></form>`;
 

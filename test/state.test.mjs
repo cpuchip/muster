@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { newStore, submit, decide, replay, isStale, apply, deadBlockers, leadOf, RULES } from '../src/state.mjs';
+import { newStore, submit, decide, replay, isStale, apply, deadBlockers, leadOf, RULES, LIMITS } from '../src/state.mjs';
 
 const H = { name: 'boss', role: 'human' };
 const F = { name: 'fore', role: 'foreman' };
@@ -721,7 +721,7 @@ test('requests that name no actor, no ticket or no known kind are refused, and s
   ok(go(L, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }));
   no(go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1', note: 'x'.repeat(1001) }), 'bad_request');
   ok(go(A, { kind: 'done', ticket: 'T1' }));
-  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x'.repeat(1001) }), 'bad_request');
+  no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'x'.repeat(LIMITS.evidence + 1) }), 'bad_request');
   ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: null } })); // a steerer may clear a check; then nothing can pass the ticket
   no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }), 'no_check');
   ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }));
@@ -900,4 +900,22 @@ test('nothing to judge: a ticket closes on its worker\'s word only when he chose
   ok(bare.go(H, { kind: 'open', title: 'no names', project: 'alpha', worker: 'ann', check: ACK }));
   ok(bare.go(A, { kind: 'claim', ticket: 'T1' }));
   assert.deepEqual(kinds(ok(bare.go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }))), ['done']);
+});
+
+test('the text limits raised 2026-11-22 hold at their edges: why, note, block reason and evidence', () => {
+  assert.deepEqual([LIMITS.why, LIMITS.note, LIMITS.reason, LIMITS.evidence], [8000, 16000, 1000, 4000]);
+  assert.deepEqual([LIMITS.what, LIMITS.askWhy, LIMITS.against, LIMITS.option], [200, 600, 600, 60]); // his asks stay phone-sized
+  const { go } = setup({ kind: 'review' }, {}, { lead: 'lee' });
+  const over = go(F, { kind: 'open', title: 'too long a why', project: 'alpha', why: 'w'.repeat(LIMITS.why + 1) });
+  no(over, 'bad_request'); assert.match(over.message, /why is at most 8000/); // refused for its length, not its project
+  ok(go(F, { kind: 'open', title: 'a long why', project: 'alpha', why: 'w'.repeat(LIMITS.why) }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(A, { kind: 'note', ticket: 'T1', text: 'n'.repeat(LIMITS.note) }));
+  no(go(A, { kind: 'note', ticket: 'T1', text: 'n'.repeat(LIMITS.note + 1) }), 'bad_request');
+  no(go(A, { kind: 'block', ticket: 'T1', reason: 'r'.repeat(LIMITS.reason + 1) }), 'bad_request');
+  ok(go(A, { kind: 'block', ticket: 'T1', reason: 'r'.repeat(LIMITS.reason) }));
+  ok(go(A, { kind: 'unblock', ticket: 'T1' }));
+  no(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence + 1) }), 'bad_request');
+  ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence) }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'e'.repeat(LIMITS.evidence) }));
 });
