@@ -242,7 +242,7 @@ export function makeApp(cfg = {}, deps = {}) {
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
     return { at, held, recent };
   };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -560,7 +560,9 @@ export function makeApp(cfg = {}, deps = {}) {
         const req = { ...body, kind: 'open' };
         const out = told(req, result(act(actor, req)));
         // done is refused while a ticket has no check, so say it now rather than at the end of the work
-        if (out.body.ok && out.body.ticket && !out.body.ticket.check) out.body.warning = `${out.body.ticket.id} has no check, so done is refused until one is set: its worker may add a commit or ci check, and its lead, the router or the human may set any`;
+        if (out.body.ok && out.body.ticket && !out.body.ticket.check) out.body.warning = out.body.ticket.goal
+          ? `${out.body.ticket.id} has a goal and no check, so done is refused until its lead, the router or the human sets a review or human check: someone reads the answers to its limits`
+          : `${out.body.ticket.id} has no check, so done is refused until one is set: its worker may add a commit or ci check, and its lead, the router or the human may set any`;
         return out;
       }
       const t = S.tickets.get(seg[2]);

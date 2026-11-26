@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { verifyBackup, restoreBackup } from '../src/backup.mjs';
 import { openStore } from '../src/store.mjs';
+import { RULES } from '../src/state.mjs';
 
 const PUBLIC = 'http://board.example';
 const ASK = { what: 'go?', options: ['Yes', 'No'], recommend: 'Yes', against: 'it is <b>late</b>' };
@@ -631,7 +632,7 @@ test('http: a seat takes back its own ask; the one who had it is told, his card 
     assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/stats?days=1').body.asks.takenBack, 2);
     // a backup that holds an ask taken back verifies, and says which rules wrote it
     const bk = s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/backup').text;
-    assert.match(bk.split('\n')[0], /"rules":6/);
+    assert.match(bk.split('\n')[0], new RegExp(`"rules":${RULES}`));
     const v = verifyBackup(bk);
     assert.equal(v.ok, true, v.reason);
     assert.equal((bk.match(/"kind":"withdraw_approval"/g) || []).length, 2);

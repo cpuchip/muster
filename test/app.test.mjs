@@ -7,6 +7,8 @@ import { makeApp } from '../src/app.mjs';
 import * as views from '../src/views.mjs';
 import { openStore, sha256 } from '../src/store.mjs';
 import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/backup.mjs';
+import { RULES } from '../src/state.mjs';
+import { handle } from '../src/mcp.mjs';
 
 const H = { name: 'boss', role: 'human' };
 const MIN = 60 * 1000;
@@ -606,8 +608,8 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
   assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
   assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
-  assert.match(verifyBackup(text.replace('"rules":6', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 6/);
-  assert.match(verifyBackup(text.replace('"rules":6', '"rules":7')).reason, /written under rules 7; .*Update this copy/); // an older copy says so plainly
+  assert.match(verifyBackup(text.replace(`"rules":${RULES}`, '"rules":1')).reason, new RegExp(`written under rules 1; this muster reads rules 2 to ${RULES}`));
+  assert.match(verifyBackup(text.replace(`"rules":${RULES}`, `"rules":${RULES + 1}`)).reason, new RegExp(`written under rules ${RULES + 1}; .*Update this copy`)); // an older copy says so plainly
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -1045,20 +1047,21 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   assert.notEqual(stateHash(store.S, 2), stateHash(store.S, 3)); // the field rules 3 added is in one and not the other
   assert.notEqual(stateHash(store.S, 3), stateHash(store.S, 4)); // and the one rules 4 added (asks taken back)
   assert.equal(stateHash(store.S, 4), stateHash(store.S, 6)); // rules 5 and 6 added holdings and days, which hash only when there are some
+  assert.equal(stateHash(store.S, 6), stateHash(store.S, 7)); // and rules 7 a goal, which a ticket holds only when it was given one
   // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
   const now = exportBackup(store, at);
   // a rules-3 file, as the board wrote them until asks could be taken back: header 3, no withdrawn list in the fingerprint
-  const three = now.text.replace('"rules":6', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
+  const three = now.text.replace(`"rules":${RULES}`, '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
   assert.equal(verifyBackup(three).ok, true, verifyBackup(three).reason);
-  assert.match(verifyBackup(now.text.replace('"rules":6', '"rules":3')).reason, /replayed state does not match/);
-  const old = now.text.replace('"rules":6', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
+  assert.match(verifyBackup(now.text.replace(`"rules":${RULES}`, '"rules":3')).reason, /replayed state does not match/);
+  const old = now.text.replace(`"rules":${RULES}`, '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
   const v = verifyBackup(old);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
   assert.equal(restoreBackup(old, fresh).ok, true);
   assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
   // and a rules-2 file whose fingerprint was taken the new way is still caught
-  assert.match(verifyBackup(now.text.replace('"rules":6', '"rules":2')).reason, /replayed state does not match/);
+  assert.match(verifyBackup(now.text.replace(`"rules":${RULES}`, '"rules":2')).reason, /replayed state does not match/);
 });
 
 test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {
@@ -3005,6 +3008,43 @@ test('days: a seat writes its own day and reads only its own; he reads every sea
   assert.equal((page.match(/may I keep the cache/g) || []).length, 1); // an ask shows once, at the top
   assert.match(views.crew(app.exceptions(), H), new RegExp(`href="/days[?]d=${today}#ann">day ${today}`));
   assert.match(views.seat(app.seatView('ann'), H), /<h2>Its days<\/h2>/);
+  const bk = exportBackup(app.store, clock.t);
+  assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
+});
+
+/* --- goal tickets (T144) --------------------------------------------------------------------------------- */
+test('goal tickets on the page: the goal, each limit with its answer, and spent against budget; done by MCP answers by name', () => {
+  const { app, as, clock } = rig();
+  const goal = { text: 'a copy that stops is named', limits: ['no page in quiet hours', 'no test is deleted'], out: 'the drill script', budget: { hours: 4, tokens: 2000000 } };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'copies', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob', goal }));
+  const t = ok(app.api(as('ann'), 'GET', '/api/tickets/T1')).ticket;
+  assert.deepEqual(t.goal.limits.map((l) => l.name), ['L1', 'L2']);
+  assert.equal(t.goalBy, 'lead');
+  let page = ticketPage(app, 'T1', clock.t);
+  assert.match(page, /<span class="lab">Goal, set by lead<\/span><p><b>a copy that stops is named<\/b><\/p>/);
+  assert.match(page, /<li><b>L1<\/b> no page in quiet hours<\/li><li><b>L2<\/b> no test is deleted<\/li>/);
+  assert.match(page, /Out of scope: the drill script/);
+  assert.match(page, /Budget: 4 h, 2,000,000 tokens/);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  const rpc = (args) => { const r = handle(app, as('ann'), { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'muster_done', arguments: { id: 'T1', ...args } } }); return { isError: r.result.isError, body: JSON.parse(r.result.content[0].text) }; };
+  const short = rpc({ evidence: 'named', answers: { L1: 'the quiet test passes' }, spent: { hours: 5 } });
+  assert.equal(short.isError, true); assert.equal(short.body.code, 'unanswered'); assert.match(short.body.message, /L2/);
+  assert.equal(rpc({ evidence: 'named', answers: { L1: 'the quiet test passes', L2: 'only additions under test/' }, spent: { hours: 5, tokens: 2500000 } }).isError, false);
+  page = ticketPage(app, 'T1', clock.t);
+  assert.match(page, /<li><b>L2<\/b> no test is deleted<div class="answer"><span class="lab">ann answers:<\/span> only additions under test\/<\/div><\/li>/);
+  assert.match(page, /Spent 5 h of 4 h, 2,500,000 tokens of 2,000,000 tokens <span class="pill bad">over budget<\/span>/);
+  assert.match(page, /marked done · named · answered 2 limits, spent 5 h/);
+  // his own check card carries the same account, so he judges the limits where he decides
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'his', worker: 'ann', check: { kind: 'human' }, goal: { ...goal, budget: { hours: 2 } } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim', {}));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: 'did it', answers: { L1: 'held', L2: 'held too' }, spent: { hours: 1.25 } }));
+  const home = views.home(app.exceptions(), H);
+  assert.match(home, /<span class="lab">ann answers:<\/span> held too<\/div>/);
+  assert.match(home, /Spent 1\.25 h of 2 h<\/p>/);
+  assert.doesNotMatch(home, /over budget/);
+  // a goal ticket opened with no check is told who sets one, and of which kind
+  const w = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'later', worker: 'ann', goal })).warning;
+  assert.match(w, /has a goal and no check, so done is refused until its lead, the router or the human sets a review or human check/);
   const bk = exportBackup(app.store, clock.t);
   assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
 });

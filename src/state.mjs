@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 6; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set)
+export const RULES = 7; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done)
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -37,11 +37,11 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'check', 'blockedBy', 'parent'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'check', 'blockedBy', 'parent', 'goal'],
   claim: [], heartbeat: ['hours'], note: ['text'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
-  withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped'], check_result: ['pass', 'evidence'],
+  withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
   day_set: ['date', 'lines', 'journals'] };
@@ -56,7 +56,7 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'check', 'worker', 'blockedBy', 'parent']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
 /* who may lift a hold: the higher number lifts the lower one's, never the other way */
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
@@ -74,8 +74,8 @@ const accept = (events) => ({ ok: true, events });
  * check says there is nothing to judge (human, mode ack); the human himself set that check (humans: his names; no
  * seat, lead or router can, and none of them can rewrite the task he marked: see set); its last check
  * did not fail (what he sent back comes back to him); and nobody but its present worker has ever worked on it
- * (work handed on mid-way gets his tap). */
-export const onWord = (t, humans) => !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
+ * (work handed on mid-way gets his tap). Never a ticket with a goal: whether its limits held is judged by someone else. */
+export const onWord = (t, humans) => !t.goal && !!t.check && t.check.kind === 'human' && t.check.mode === 'ack'
   && (humans || []).includes(t.checkBy) && !(t.lastCheck && t.lastCheck.pass === false) && (t.workedBy || []).every((n) => n === t.worker);
 export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERVED_NAMES.has(v.toLowerCase());
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
@@ -122,6 +122,37 @@ function cleanCheck(c, repos) {
   return { kind: c.kind };
 }
 
+/* A goal: the objective in one sentence, the limits that must still hold when it is reached (the answer to work that
+ * reaches the goal by breaking something on the way), what is out of scope, and a budget. The board names the limits
+ * L1, L2... and done on the ticket answers each one by that name. A name is never given to other words: when a goal
+ * is changed, a limit with the same words keeps its name and a new one gets the next number (issued is the last one
+ * given), so a done written against the limits as they stood before cannot be paired with words it never saw. */
+export const GOAL = { text: 300, limits: 8, limit: 300, out: 600, answer: 1000, hours: 1000, tokens: 1e9, spentHours: 10000, spentTokens: 1e12 };
+/* the checks under which someone reads a goal ticket's answers: a peer's review, or the human */
+const READ_CHECKS = new Set(['review', 'human']);
+function cleanGoal(g, prev) {
+  if (!g || typeof g !== 'object' || Array.isArray(g)) return `a goal is {text, limits, out, budget: {hours, tokens}}`;
+  // issued may come back with a goal read from a ticket; the board works it out again, so it is ignored
+  const extra = Object.keys(g).filter((k) => !['text', 'limits', 'out', 'budget', 'issued'].includes(k));
+  if (extra.length) return `a goal holds text, limits, out and budget, not ${extra.map(short).join(', ')}`;
+  if (!text(g.text, GOAL.text, true)) return `a goal is said in 1 to ${GOAL.text} characters`;
+  // a limit is its words; one read back from a ticket ({name, text}) is taken by its words too
+  const words = Array.isArray(g.limits) ? g.limits.map((x) => (x && typeof x === 'object' && !Array.isArray(x) ? x.text : x)) : null;
+  if (!words || words.length < 1 || words.length > GOAL.limits) return `a goal has 1 to ${GOAL.limits} limits: what must still hold when it is reached`;
+  if (!words.every((x) => text(x, GOAL.limit, true))) return `each limit is 1 to ${GOAL.limit} characters`;
+  if (new Set(words.map((x) => x.trim())).size !== words.length) return 'each limit is a different one';
+  if (!optText(g.out, GOAL.out)) return `what is out of scope is at most ${GOAL.out} characters`;
+  const b = g.budget;
+  if (!b || typeof b !== 'object' || Array.isArray(b) || !(Number.isFinite(b.hours) && b.hours > 0 && b.hours <= GOAL.hours)) return `a goal has a budget: hours, more than 0 and at most ${GOAL.hours}`;
+  if (b.tokens !== undefined && b.tokens !== null && !(Number.isInteger(b.tokens) && b.tokens > 0 && b.tokens <= GOAL.tokens)) return 'a budget in tokens is a whole number, or left out';
+  const extraB = Object.keys(b).filter((k) => k !== 'hours' && k !== 'tokens');
+  if (extraB.length) return `a budget holds hours and tokens, not ${extraB.map(short).join(', ')}`;
+  const had = new Map((prev ? prev.limits : []).map((l) => [l.text.trim(), l.name]));
+  let issued = prev ? (Number.isInteger(prev.issued) ? prev.issued : prev.limits.length) : 0;
+  const limits = words.map((x) => ({ name: had.get(x.trim()) || 'L' + (++issued), text: x }));
+  return { text: g.text, limits, issued, out: g.out || '', budget: { hours: b.hours, ...(b.tokens ? { tokens: b.tokens } : {}) } };
+}
+
 /* cleanFields: the settable fields of a ticket, each checked; returns {fields} or {error}. */
 function cleanFields(S, raw, selfId, repos) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'fields must be an object' };
@@ -159,6 +190,17 @@ function cleanFields(S, raw, selfId, repos) {
     if (k === 'parent') {
       if (v !== null && (typeof v !== 'string' || !TICKET.test(v) || !S.tickets.has(v) || v === selfId)) return { error: 'parent is an existing ticket id, or null' };
       out.parent = v;
+    }
+    if (k === 'goal') {
+      if (v === null) out.goal = null;
+      else {
+        // the names given before, from the goal it has or the one taken off it, so none is given to other words
+        const was = S.tickets.get(selfId);
+        const prev = !was ? null : was.goal || (Number.isInteger(was.goalIssued) ? { limits: [], issued: was.goalIssued } : null);
+        const g = cleanGoal(v, prev);
+        if (typeof g === 'string') return { error: g };
+        out.goal = g;
+      }
     }
   }
   return { fields: out };
@@ -223,9 +265,10 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, check, blockedBy, parent } = req;
+    const { title, why, project, labels, owner, worker, reviewer, check, blockedBy, parent, goal } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
-      worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null };
+      worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
+      ...(goal !== undefined && goal !== null ? { goal } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -235,11 +278,14 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a seat may open a ticket in its own sphere: for itself, with a check the board verifies, or none yet
       if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the router assigns others');
       if (f.reviewer !== null) return refuse('role', 'the lead, the router or the human names a reviewer');
+      if (f.goal) return refuse('role', 'the lead, the router or the human sets a goal: its limits are a bar someone else sets');
       if (f.check && f.check.kind !== 'commit' && f.check.kind !== 'ci') return refuse('role', 'a seat may set only a commit or ci check on its own ticket');
       f.worker = actor.name; f.owner = actor.name;
     }
     if (f.reviewer && f.worker && f.reviewer === f.worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
     if (f.reviewer && f.worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket you will work; someone else names it');
+    if (f.goal && f.worker === actor.name) return refuse('own_goal', 'you cannot set the goal of a ticket you will work; someone else sets it');
+    if (f.goal && f.check && !READ_CHECKS.has(f.check.kind)) return refuse('bad_request', 'a goal ticket is checked by someone who reads its answers: a review or the human');
     return accept([{ kind: 'open', ticket: id, seq: 0, ...stamp, fields: f, selfOpened: f.worker === actor.name && actor.role !== 'human' }]);
   }
 
@@ -271,6 +317,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (waiting.length) return refuse('blocked_by', `${t.id} waits on ${waiting.join(', ')}`);
       if (t.reviewer === actor.name) return refuse('reviewer_is_worker', `${actor.name} is ${t.id}'s reviewer and cannot also work it`);
       if (t.reviewer && t.reviewerBy === actor.name) return refuse('own_reviewer', `you named ${t.id}'s reviewer; someone else names it before you work it`);
+      if (t.goal && t.goalBy === actor.name) return refuse('own_goal', `you set ${t.id}'s goal; someone else sets it before you work it`);
       return accept([ev('claim', { lease: nextLease(actor.name) })]);
     }
     case 'heartbeat': {
@@ -330,17 +377,30 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
+      // someone reads a goal ticket's answers, so a check that reads nothing (a push, a CI run) never stands on one,
+      // and neither does a check its worker picked for itself
+      const goalNow = 'goal' in f ? f.goal : t.goal;
+      const checkNow = 'check' in f ? f.check : t.check;
+      if (goalNow && checkNow && !READ_CHECKS.has(checkNow.kind)) return refuse('bad_request', `a goal ticket is checked by someone who reads its answers: a review or the human${'check' in f ? '' : `; ${t.id}'s check is ${checkNow.kind}, so set that with it`}`);
       if (addsOwn && f.check && (f.check.kind === 'commit' || f.check.kind === 'ci')) return accept([ev('set', { fields: f })]);
       if (addsOwn && !steers) return refuse('role', `the worker may add only a commit or ci check to ${t.id}; its lead, the router or the human sets any other`);
       if (('project' in f || 'owner' in f) && !steersAll) return refuse('role', 'the router or the human moves a ticket between projects or owners');
       if ('worker' in f && t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}; use reassign to move work that has started`);
-      if (('check' in f || 'reviewer' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check and its reviewer`);
+      if (('check' in f || 'reviewer' in f || 'goal' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check, its reviewer and its goal`);
+      // the answers were written against the limits as they stand: while the check reads them, and once the ticket is
+      // closed, the goal is the record of what the work was held to
+      if ('goal' in f && t.state === 'claimed_done') return refuse('wrong_state', `${t.id} is done and waits on its check, which reads the answers to its limits as they stand; send it back first to change its goal`);
+      if ('goal' in f && CLOSED.has(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}, and its goal is the record of what it was held to; he reopens it to change that`);
+      if ('goal' in f && t.goal && (ctx.humans || []).includes(t.goalBy) && actor.role !== 'human') return refuse('role', `he set ${t.id}'s goal; only he changes it`);
       if ('check' in f && t.check && t.check.kind === 'human' && actor.role !== 'human') return refuse('role', 'only the human takes a ticket out of his own hands');
       const reviewer = 'reviewer' in f ? f.reviewer : t.reviewer;
       const worker = 'worker' in f ? f.worker : t.worker;
       if (reviewer && worker && reviewer === worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
       if (reviewer && t.workedBy.includes(reviewer)) return refuse('reviewer_is_worker', `${reviewer} worked ${t.id} and cannot review it`);
       if ('reviewer' in f && f.reviewer && worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket assigned to you');
+      if ('goal' in f && worker === actor.name && actor.role !== 'human') return refuse('own_goal', `you cannot set, change or take off the goal of ${t.id}, which is yours to work; someone else does`);
+      const goalBy = 'goal' in f ? (f.goal ? actor.name : null) : t.goalBy;
+      if (goalNow && worker && goalBy === worker) return refuse('own_goal', `${worker} would work ${t.id} against a goal it set; someone else sets the goal of work it does`);
       // he marked THIS task as having nothing to judge, so what the task is stays in his words. A lead or the
       // router moves it, labels it and notes on it; only he rewrites its title or its why
       if (actor.role !== 'human' && ('title' in f || 'why' in f) && t.check && t.check.kind === 'human' && t.check.mode === 'ack' && (ctx.humans || []).includes(t.checkBy)) return refuse('role', `he marked ${t.id} as having nothing to judge, so its title and its why are his: leave a note on it, or ask him`);
@@ -353,6 +413,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held(); // a hold is not escaped by moving the ticket
       if (!validName(req.to)) return refuse('bad_request', 'reassign to a seat name');
       if (req.to === t.reviewer) return refuse('reviewer_is_worker', `${req.to} is ${t.id}'s reviewer`);
+      if (t.goal && req.to === t.goalBy) return refuse('own_goal', `${req.to} set ${t.id}'s goal; someone else works against it`);
       if (req.to === t.worker && t.state === 'queued') return refuse('bad_request', `${t.id} is already ${req.to}'s`);
       return accept([ev('reassign', { to: req.to, from: t.worker })]);
     }
@@ -475,8 +536,32 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
       const stray = strayFields(req);
-      if (stray.length) return refuse('bad_request', `done reads evidence and skipped, so ${stray.join(', ')} would be lost: send what was done as evidence`);
+      if (stray.length) return refuse('bad_request', `done reads evidence and skipped (and on a goal ticket answers and spent), so ${stray.join(', ')} would be lost: send what was done as evidence`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
+      const given = (v) => v !== undefined && v !== null;
+      let goalPart = {};
+      if (!t.goal && (given(req.answers) || given(req.spent))) return refuse('bad_request', `${t.id} has no goal, so answers and spent have nothing to answer: send what was done as evidence`);
+      if (t.goal) {
+        // done on a goal ticket answers every limit by its name, with its evidence, and says what it spent. One left
+        // unanswered is refused by name: reaching the goal by breaking a limit is the failure the limits are there for
+        const names = t.goal.limits.map((l) => l.name);
+        const a = req.answers;
+        const form = `answers: {${names.map((n) => `"${n}": "..."`).join(', ')}}`;
+        if (!a || typeof a !== 'object' || Array.isArray(a)) return refuse('unanswered', `${t.id} has a goal with ${names.length} limit${names.length === 1 ? '' : 's'}; answer each by its name with its evidence, ${form}`);
+        const unknown = Object.keys(a).filter((k) => !names.includes(k));
+        if (unknown.length) return refuse('bad_request', `${t.id}'s goal has no limit ${unknown.map(short).join(', ')}; its limits are ${names.join(', ')}`);
+        for (const n of names) if (given(a[n]) && !(typeof a[n] === 'string' && a[n].length <= GOAL.answer && a[n].isWellFormed())) return refuse('bad_request', `an answer is words, at most ${GOAL.answer} characters, well formed (${n})`);
+        const readable = (s) => typeof s === 'string' && /[\p{L}\p{N}]/u.test(s.replace(/\p{Default_Ignorable_Code_Point}/gu, ''));
+        const missing = t.goal.limits.filter((l) => !readable(a[l.name]));
+        if (missing.length) return refuse('unanswered', `${t.id} is done when every limit is answered with its evidence; ${missing.map((l) => `${l.name} ("${l.text.length > 60 ? l.text.slice(0, 60) + '...' : l.text}")`).join(', ')} ${missing.length === 1 ? 'has' : 'have'} no answer`);
+        const s = req.spent;
+        if (!s || typeof s !== 'object' || Array.isArray(s) || !(Number.isFinite(s.hours) && s.hours >= 0 && s.hours <= GOAL.spentHours)) return refuse('bad_request', `${t.id} has a budget of ${t.goal.budget.hours} hours; say what was spent, spent: {hours${t.goal.budget.tokens ? ', tokens' : ''}}`);
+        if (given(s.tokens) && !(Number.isInteger(s.tokens) && s.tokens >= 0 && s.tokens <= GOAL.spentTokens)) return refuse('bad_request', 'tokens spent is a whole number, or left out where a seat cannot count them');
+        const strayS = Object.keys(s).filter((k) => k !== 'hours' && k !== 'tokens');
+        if (strayS.length) return refuse('bad_request', `spent holds hours and tokens, not ${strayS.map(short).join(', ')}`);
+        // each answer keeps the words of the limit it answered, so a later change to the goal cannot rewrite it
+        goalPart = { answers: t.goal.limits.map((l) => ({ name: l.name, limit: l.text, answer: a[l.name] })), spent: { hours: s.hours + 0, ...(given(s.tokens) ? { tokens: s.tokens + 0 } : {}) } }; // + 0 makes a -0 a 0
+      }
       // a ticket with nothing to judge closes on its worker's word, in the same act, when he chose that for it
       // (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished, with
       // this evidence as its whole account, and he can reopen it. So the line his page will show for it (firstLine)
@@ -484,7 +569,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // such as U+3164 is no account at all
       const word = onWord(t, ctx.humans);
       if (word && !/[\p{L}\p{N}]/u.test(firstLine(req.evidence || '').replace(/\p{Default_Ignorable_Code_Point}/gu, ''))) return refuse('bad_request', `${t.id} closes on your word, with nobody asked to check it: say what was done, in plain words on the first line of the evidence`);
-      return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '' }),
+      return accept([ev('done', { evidence: req.evidence || '', skipped: req.skipped || '', ...goalPart }),
         ...(word ? [{ ...ev('check_result', { pass: true, evidence: '', how: 'none', self: false, lease: null }), seq: t.seq + 1 }] : [])]);
     }
     case 'check_result': {
@@ -642,7 +727,9 @@ export function apply(S, e) {
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
       checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
-      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [] });
+      lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [],
+      // only a ticket opened with a goal carries these, so a record from before goals folds to the state it always did
+      ...(e.fields.goal ? { goalBy: e.by } : {}) });
     const n = Number(e.ticket.slice(1));
     if (n >= S.nextTicket) S.nextTicket = n + 1;
     return;
@@ -661,11 +748,17 @@ export function apply(S, e) {
     case 'note': break;
     case 'attach': t.files = [...(t.files || []), e.file].slice(-LIMITS.files); break;
     case 'link': t.links = [...t.links, { url: e.url, label: e.label, by: e.by, at: e.at }].slice(-30); break;
-    case 'set':
+    case 'set': {
+      const before = t.goal;
       Object.assign(t, e.fields);
       if ('check' in e.fields) t.checkBy = e.fields.check ? e.by : null;
       if ('reviewer' in e.fields) t.reviewerBy = e.fields.reviewer ? e.by : null;
+      if ('goal' in e.fields) {
+        t.goalBy = e.fields.goal ? e.by : null;
+        if (!e.fields.goal && before) t.goalIssued = Number.isInteger(before.issued) ? before.issued : before.limits.length;
+      }
       break;
+    }
     case 'reassign': t.worker = e.to; t.state = 'queued'; t.lease = t.lease ? { ...t.lease, holder: null, expires: null } : null; t.blocked = null; t.hold = null; break;
     case 'request_approval': {
       t.state = 'needs_' + e.approval.to; t.approval = e.approval; t.blocked = null; t.hold = null; pause();
@@ -694,7 +787,7 @@ export function apply(S, e) {
       break;
     case 'block': t.state = 'blocked'; t.blocked = e.reason; t.hold = e.hold; pause(); break;
     case 'unblock': t.state = 'claimed'; t.blocked = null; t.hold = null; t.lease = e.lease; break;
-    case 'done': t.state = 'claimed_done'; t.doneNote = { evidence: e.evidence, skipped: e.skipped, by: e.by, at: e.at }; pause(); break;
+    case 'done': t.state = 'claimed_done'; t.doneNote = { evidence: e.evidence, skipped: e.skipped, by: e.by, at: e.at, ...(e.answers ? { answers: e.answers, spent: e.spent } : {}) }; pause(); break;
     case 'check_result':
       t.lastCheck = { pass: e.pass, by: e.by, evidence: e.evidence, how: e.how, self: !!e.self, at: e.at };
       if (e.pass) { t.state = 'checked_done'; t.lease = null; t.closedHow = e.how; t.closedSelf = !!e.self; } else { t.state = 'claimed'; t.lease = e.lease; }

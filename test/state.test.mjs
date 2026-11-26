@@ -717,10 +717,10 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
 test('a log written under other rules is refused whole, with a plain reason', () => {
   const old = [{ kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: '' } },
     { kind: 'takeover', ticket: 'T1', seq: 1, by: 'bob', role: 'seat', at: T0 }];
-  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 6/);
+  assert.throws(() => replay(old), new RegExp(`written under other rules \\(unversioned\\); this muster reads rules 2 to ${RULES}`));
   assert.throws(() => replay([{ ...old[0], v: 1 }]), /rules 1/);
   assert.throws(() => replay([null]), /other rules/);
-  assert.throws(() => replay([{ ...old[0], v: 7, fields: { title: 'x', project: 'p' } }]), /rules 7/); // newer than this code knows
+  assert.throws(() => replay([{ ...old[0], v: RULES + 1, fields: { title: 'x', project: 'p' } }]), new RegExp(`rules ${RULES + 1}`)); // newer than this code knows
   // rules 3 events (before an ask could be taken back) still fold, and an event this code does not know is refused, not skipped
   assert.deepEqual(replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 3, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 3, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }]).tickets.get('T1').withdrawn, []);
   assert.throws(() => replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 4, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 4, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }, { kind: 'takeover', ticket: 'T1', seq: 1, v: 4, by: 'bob', role: 'seat', at: T0 }]), /unknown event takeover/);
@@ -947,4 +947,144 @@ test('the text limits raised 2026-11-22 hold at their edges: why, note, block re
   no(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence + 1) }), 'bad_request');
   ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence) }));
   ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'e'.repeat(LIMITS.evidence) }));
+});
+
+/* --- goal tickets (T144) --------------------------------------------------------------------------------- */
+const GOAL = { text: 'the board pages him when a copy stops', limits: ['no page in quiet hours', 'no test is deleted or skipped'], out: 'the drill script', budget: { hours: 4, tokens: 2000000 } };
+
+test('goal tickets: a done that leaves a limit unanswered is refused by name; one that answers each is kept limit by limit', () => {
+  const { S, go, log } = setup({ kind: 'review' }, { goal: GOAL });
+  assert.deepEqual(S.tickets.get('T1').goal.limits, [{ name: 'L1', text: 'no page in quiet hours' }, { name: 'L2', text: 'no test is deleted or skipped' }]);
+  assert.equal(S.tickets.get('T1').goalBy, 'fore');
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  const spent = { hours: 3, tokens: 1200 };
+  let r = go(A, { kind: 'done', ticket: 'T1', evidence: 'it pages' });
+  no(r, 'unanswered'); assert.match(r.message, /"L1": "\.\.\.", "L2": "\.\.\."/);
+  r = go(A, { kind: 'done', ticket: 'T1', evidence: 'it pages', answers: { L1: 'the quiet-hours test passes' }, spent });
+  no(r, 'unanswered'); assert.match(r.message, /L2 \("no test is deleted or skipped"\) has no answer/); assert.doesNotMatch(r.message, /L1 \(/);
+  r = go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'yes', L2: 'yes', L3: 'also' }, spent });
+  no(r, 'bad_request'); assert.match(r.message, /no limit L3; its limits are L1, L2/);
+  for (const blank of ['   ', 'ㅤ', '~~', '']) no(go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'yes', L2: blank }, spent }), 'unanswered');
+  no(go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'yes', L2: 7 }, spent }), 'bad_request');
+  no(go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'yes', L2: 'x'.repeat(1001) }, spent }), 'bad_request');
+  no(go(A, { kind: 'done', ticket: 'T1', answers: ['yes', 'yes'], spent }), 'unanswered');
+  const both = { L1: 'the quiet-hours test passes', L2: 'git diff --stat shows only additions under test/' };
+  r = go(A, { kind: 'done', ticket: 'T1', answers: both });
+  no(r, 'bad_request'); assert.match(r.message, /budget of 4 hours; say what was spent, spent: \{hours, tokens\}/);
+  for (const bad of [{ hours: -1 }, { hours: '3' }, { hours: 3, tokens: 1.5 }, { hours: 3, minutes: 5 }, { hours: 10001 }, 3]) no(go(A, { kind: 'done', ticket: 'T1', answers: both, spent: bad }), 'bad_request');
+  assert.equal(S.tickets.get('T1').state, 'claimed');
+  ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'it pages', answers: both, spent }));
+  const d = S.tickets.get('T1').doneNote;
+  assert.deepEqual(d.answers, [{ name: 'L1', limit: 'no page in quiet hours', answer: both.L1 }, { name: 'L2', limit: 'no test is deleted or skipped', answer: both.L2 }]);
+  assert.deepEqual(d.spent, { hours: 3, tokens: 1200 });
+  assert.equal(S.tickets.get('T1').state, 'claimed_done'); // the check is still someone else's
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'read both answers against the diff' }));
+  assert.equal(S.tickets.get('T1').state, 'checked_done');
+  const R = replay(JSON.parse(JSON.stringify(log)));
+  assert.deepEqual(R.tickets.get('T1'), S.tickets.get('T1'));
+});
+
+test('goal: only the lead, the router or the human sets it, never one who worked the ticket, and not while it waits on its check', () => {
+  const { S, go } = world({ lead: 'lee' });
+  no(go(A, { kind: 'open', title: 'mine', project: 'alpha', goal: GOAL }), 'role'); // a seat does not set its own bar
+  const open = (goal) => go(F, { kind: 'open', title: 'x', project: 'alpha', goal });
+  for (const bad of [{ ...GOAL, limits: [] }, { ...GOAL, limits: Array.from({ length: 9 }, (_, i) => 'limit ' + i) }, { ...GOAL, limits: ['x'.repeat(301)] },
+    { ...GOAL, limits: ['same', 'same '] }, { ...GOAL, budget: undefined }, { ...GOAL, budget: { hours: 0 } }, { ...GOAL, budget: { hours: 2, tokens: 1.5 } },
+    { ...GOAL, text: '' }, { ...GOAL, extra: 1 }, { ...GOAL, out: 'x'.repeat(601) }, 'finish it', [GOAL]]) no(open(bad), 'bad_request');
+  ok(go(F, { kind: 'open', title: 'one', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob', goal: GOAL }));
+  ok(go(F, { kind: 'open', title: 'two', project: 'alpha' }));
+  ok(go(L, { kind: 'set', ticket: 'T2', fields: { goal: { ...GOAL, out: undefined, budget: { hours: 1 } } } }));
+  assert.equal(S.tickets.get('T2').goalBy, 'lee'); assert.equal(S.tickets.get('T2').goal.out, ''); assert.deepEqual(S.tickets.get('T2').goal.budget, { hours: 1 });
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { goal: null } }), 'role'); // the worker cannot lower its own bar
+  ok(go(L, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, limits: [...GOAL.limits, 'the record replays'] } } }));
+  ok(go(F, { kind: 'open', title: 'three', project: 'alpha', worker: 'fore', check: { kind: 'review' } }));
+  ok(go(F, { kind: 'claim', ticket: 'T3' }));
+  no(go(F, { kind: 'set', ticket: 'T3', fields: { goal: GOAL } }), 'own_work');
+  ok(go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'a', L2: 'b', L3: 'c' }, spent: { hours: 1 } }));
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { goal: GOAL } }), 'wrong_state');
+  no(go(H, { kind: 'set', ticket: 'T1', fields: { goal: null } }), 'wrong_state');
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: false, evidence: 'L3 is not shown' }));
+  // a goal read back from a ticket ({name, text} limits) sets again as it was
+  ok(go(L, { kind: 'set', ticket: 'T1', fields: { goal: S.tickets.get('T1').goal } }));
+  assert.deepEqual(S.tickets.get('T1').goal.limits.map((l) => l.name), ['L1', 'L2', 'L3']);
+  // the answers given last time keep the words they were given against
+  assert.equal(S.tickets.get('T1').doneNote.answers[2].limit, 'the record replays');
+  // answers and spent on a ticket with no goal answer nothing, and are refused rather than lost
+  ok(go(F, { kind: 'open', title: 'four', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' }));
+  ok(go(A, { kind: 'claim', ticket: 'T4' }));
+  const r = go(A, { kind: 'done', ticket: 'T4', answers: { L1: 'a' } });
+  no(r, 'bad_request'); assert.match(r.message, /T4 has no goal/);
+  no(go(A, { kind: 'done', ticket: 'T4', spent: { hours: 1 } }), 'bad_request');
+  ok(go(A, { kind: 'done', ticket: 'T4', evidence: 'done' }));
+});
+
+test("a goal ticket never closes on its worker's word, even under his nothing-to-judge check", () => {
+  const run = (goal) => {
+    const { S, go } = world();
+    ok(go(H, { kind: 'open', title: 'x', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' }, ...(goal ? { goal } : {}) }));
+    ok(go(A, { kind: 'claim', ticket: 'T1' }));
+    const r = ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it', ...(goal ? { answers: { L1: 'held', L2: 'held' }, spent: { hours: 1 } } : {}) }));
+    return [S.tickets.get('T1').state, r.events.length];
+  };
+  assert.deepEqual(run(null), ['checked_done', 2]); // the same ticket without a goal closes on her word
+  assert.deepEqual(run(GOAL), ['claimed_done', 1]); // with one it waits for his look
+});
+
+test('goal: nobody works against a goal they set or can change; his goal is his; a person reads the answers (the fresh read of T144)', () => {
+  const { S, go } = world({ lead: 'lee' });
+  // the bar is never set by the one held to it, whatever role it also holds
+  no(go(F, { kind: 'open', title: 'x', project: 'alpha', worker: 'fore', goal: GOAL }), 'own_goal');
+  ok(go(F, { kind: 'open', title: 'one', project: 'alpha', worker: 'lee', check: { kind: 'review' }, reviewer: 'bob', goal: GOAL }));
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { goal: null } }), 'own_goal'); // the lead who is its worker cannot take its goal off
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, limits: ['an easier one'] } } }), 'own_goal');
+  ok(go(F, { kind: 'open', title: 'two', project: 'alpha', check: { kind: 'review' } }));
+  ok(go(L, { kind: 'set', ticket: 'T2', fields: { goal: GOAL } }));
+  no(go(L, { kind: 'claim', ticket: 'T2' }), 'own_goal'); // set it, then work it: no
+  no(go(F, { kind: 'reassign', ticket: 'T2', to: 'lee' }), 'own_goal');
+  no(go(F, { kind: 'set', ticket: 'T2', fields: { worker: 'lee' } }), 'own_goal');
+  ok(go(F, { kind: 'set', ticket: 'T2', fields: { worker: 'ann' } }));
+  // a goal he set is changed only by him, so his nothing-to-judge ticket cannot be made to close on its worker's word
+  ok(go(H, { kind: 'open', title: 'his', project: 'alpha', worker: 'ann', check: { kind: 'human', mode: 'ack' }, goal: GOAL }));
+  no(go(L, { kind: 'set', ticket: 'T3', fields: { goal: null } }), 'role');
+  no(go(F, { kind: 'set', ticket: 'T3', fields: { goal: GOAL } }), 'role');
+  ok(go(H, { kind: 'set', ticket: 'T3', fields: { goal: { ...GOAL, budget: { hours: 9 } } } }));
+  // a check that reads nothing (a push, a CI run) or that the worker picked never stands on a goal ticket
+  const commit = { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abcdef1' };
+  no(go(F, { kind: 'open', title: 'x', project: 'alpha', check: commit, goal: GOAL }), 'bad_request');
+  no(go(F, { kind: 'open', title: 'x', project: 'alpha', check: { kind: 'ci', repo: 'o/r', workflow: 'test', commit: 'abcdef1' }, goal: GOAL }), 'bad_request');
+  ok(go(F, { kind: 'open', title: 'three', project: 'alpha', worker: 'ann', goal: GOAL })); // T4: a goal and no check yet
+  ok(go(A, { kind: 'claim', ticket: 'T4' }));
+  const own = go(A, { kind: 'set', ticket: 'T4', fields: { check: commit } });
+  no(own, 'bad_request'); assert.match(own.message, /someone who reads its answers/);
+  no(go(F, { kind: 'set', ticket: 'T4', fields: { check: commit } }), 'bad_request');
+  ok(go(F, { kind: 'open', title: 'four', project: 'alpha', check: commit })); // T5
+  const r = go(F, { kind: 'set', ticket: 'T5', fields: { goal: GOAL } });
+  no(r, 'bad_request'); assert.match(r.message, /T5's check is commit, so set that with it/);
+  ok(go(F, { kind: 'set', ticket: 'T5', fields: { goal: GOAL, check: { kind: 'review' } } }));
+  // a budget holds hours and tokens only, as a goal and a spend do
+  no(go(F, { kind: 'set', ticket: 'T5', fields: { goal: { ...GOAL, budget: { hours: 1, minutes: 30 } } } }), 'bad_request');
+});
+
+test('goal: a limit keeps its name when the goal changes, a new one gets a new name, and a name is never given to other words', () => {
+  const { S, go } = world();
+  ok(go(F, { kind: 'open', title: 'x', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob', goal: { ...GOAL, limits: ['a', 'b'] } }));
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, limits: ['b', 'c'] } } }));
+  assert.deepEqual(S.tickets.get('T1').goal.limits, [{ name: 'L2', text: 'b' }, { name: 'L3', text: 'c' }]);
+  // a done written against the goal as it stood, with the board filling in the seq, cannot pair L1's answer with c
+  const stale = go(A, { kind: 'done', ticket: 'T1', answers: { L1: 'a held', L2: 'b held' }, spent: { hours: 1 } });
+  no(stale, 'bad_request'); assert.match(stale.message, /no limit L1; its limits are L2, L3/);
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: null } }));
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, limits: ['d'] } } }));
+  assert.deepEqual(S.tickets.get('T1').goal.limits, [{ name: 'L4', text: 'd' }]); // taking a goal off does not hand its names out again
+  ok(go(A, { kind: 'done', ticket: 'T1', answers: { L4: 'd held' }, spent: { hours: -0, tokens: -0 } }));
+  assert.ok(Object.is(S.tickets.get('T1').doneNote.spent.hours, 0) && Object.is(S.tickets.get('T1').doneNote.spent.tokens, 0));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'd held' }));
+  // once it is closed its goal is the record of what it was held to
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { goal: null } }), 'wrong_state');
+  no(go(H, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, budget: { hours: 99 } } } }), 'wrong_state');
+  ok(go(H, { kind: 'reopen', ticket: 'T1', note: 'not right' }));
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, limits: ['d', 'e'] } } }));
+  assert.deepEqual(S.tickets.get('T1').goal.limits.map((l) => l.name), ['L4', 'L5']);
 });

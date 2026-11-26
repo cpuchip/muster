@@ -70,6 +70,7 @@ a{color:var(--accent);display:inline-flex;align-items:center;min-height:44px}
 .meta{font-size:14px;color:var(--muted);display:flex;flex-wrap:wrap;gap:0 12px;align-items:center}
 .meta a,.chips a,.chips summary,a.tap{display:inline-flex;align-items:center;min-height:44px}
 .against,.skipped{background:var(--wait-bg);border-radius:8px;padding:12px;overflow-wrap:anywhere}
+ol.limits{margin:0;padding-left:1.4em}ol.limits li{margin:6px 0;overflow-wrap:anywhere}.answer{background:var(--ok-bg);border-radius:8px;padding:8px 10px;margin-top:4px}.answer .lab{color:var(--ok)}
 .lab{display:block;font-size:13px;font-weight:600;color:var(--wait);letter-spacing:.02em}
 .opts{display:flex;flex-direction:column;gap:8px}
 button{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:10px 16px;min-height:48px;cursor:pointer;text-align:left}
@@ -363,6 +364,24 @@ ${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to $
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
 
+/* a goal, with each limit and, once the ticket is done, the answer to it and what was spent against the budget. While it
+ * is done (waiting on its check, or checked) the limits shown are the words each answer was given against */
+const hrs = (h) => `${Math.round(h * 100) / 100} h`;
+function goalBlock(t) {
+  const g = t.goal;
+  const d = ['claimed_done', 'checked_done'].includes(t.state) && t.doneNote && t.doneNote.answers ? t.doneNote : null;
+  const limits = d ? d.answers.map((a) => `<li><b>${esc(a.name)}</b> ${rich(a.limit)}<div class="answer"><span class="lab">${esc(d.by)} answers:</span> ${rich(a.answer)}</div></li>`)
+    : g.limits.map((l) => `<li><b>${esc(l.name)}</b> ${rich(l.text)}</li>`);
+  const b = g.budget;
+  const over = d && d.spent && (d.spent.hours > b.hours || (b.tokens && d.spent.tokens > b.tokens));
+  const tok = (n) => Number(n).toLocaleString('en-US') + ' tokens';
+  const spend = d && d.spent ? `<p>Spent ${hrs(d.spent.hours)} of ${hrs(b.hours)}${d.spent.tokens !== undefined ? ', ' + tok(d.spent.tokens) + (b.tokens ? ' of ' + tok(b.tokens) : '') : b.tokens ? ' (tokens not counted; the budget was ' + tok(b.tokens) + ')' : ''}${over ? ' <span class="pill bad">over budget</span>' : ''}</p>`
+    : `<p class="small muted">Budget: ${hrs(b.hours)}${b.tokens ? ', ' + tok(b.tokens) : ''}</p>`;
+  return `<section class="card goal" aria-label="The goal"><span class="lab">Goal${t.goalBy ? ', set by ' + esc(t.goalBy) : ''}</span><p><b>${rich(g.text)}</b></p>
+<p class="small muted">What must still hold when it is reached:</p><ol class="limits">${limits.join('')}</ol>
+${g.out ? `<p class="small muted">Out of scope: ${rich(g.out)}</p>` : ''}${spend}</section>`;
+}
+
 /* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
 function checkCard(t, now) {
   const d = t.doneNote;
@@ -374,6 +393,7 @@ ${where(t, null, now)}<h3>${esc(t.title)}</h3>
 ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped)}</div>` : ''}
+${t.goal ? goalBlock(t) : ''}
 ${shown(t)}${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
 <textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t)}</div>
 ${sendBar}${context(t)}</article>`;
@@ -654,7 +674,7 @@ export function ticket(t, events, now, who) {
       decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,
       approval_expire: `${n ? 'ask ' + n : 'the ask'} expired with no decision; the ticket is held`, block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
-      done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}`,
+      done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}${e.answers ? ` · answered ${e.answers.length} limit${e.answers.length === 1 ? '' : 's'}, spent ${hrs(e.spent.hours)}` : ''}`,
       check_result: e.how === 'none' ? 'closed on its worker\'s word: nobody was asked to check it' : `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
@@ -675,6 +695,7 @@ ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take 
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
   const body = `<div class="stack"><p class="meta"><span class="num">${esc(t.id)}</span>${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
+${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t) : ''}
 ${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</section>` : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
 ${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
