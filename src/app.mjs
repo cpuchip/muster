@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord, strayFields } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord, strayFields, cannotWork } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -242,7 +242,7 @@ export function makeApp(cfg = {}, deps = {}) {
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
     return { at, held, recent };
   };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -253,7 +253,7 @@ export function makeApp(cfg = {}, deps = {}) {
       mine: all.filter((t) => t.worker === name && OPEN.has(t.state) && t.state !== 'queued').map((t) => brief(t)),
       toReview: all.filter((t) => t.reviewer === name && t.state === 'claimed_done' && t.check && t.check.kind === 'review').map((t) => brief(t)),
       // a seat limited to its own tickets is offered only what was assigned to it, never the open pool
-      claimable: all.filter((t) => t.state === 'queued' && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && t.reviewer !== name && openBlockers(S, t).length === 0).map((t) => brief(t)),
+      claimable: all.filter((t) => t.state === 'queued' && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && !cannotWork(t, name) && openBlockers(S, t).length === 0).map((t) => brief(t)),
     };
     if (leads.length) {
       out.leads = leads;

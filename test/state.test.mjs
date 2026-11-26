@@ -1066,6 +1066,64 @@ test('goal: nobody works against a goal they set or can change; his goal is his;
   no(go(F, { kind: 'set', ticket: 'T5', fields: { goal: { ...GOAL, budget: { hours: 1, minutes: 30 } } } }), 'bad_request');
 });
 
+test('goal: whoever takes a goal off does not work the ticket until someone else sets one, by any road (T157)', () => {
+  const { S, go } = world({ lead: 'lee' });
+  // the router sets a goal; the lead lifts it, which it may, since it is not working the ticket
+  ok(go(F, { kind: 'open', title: 'one', project: 'alpha', check: { kind: 'review' }, reviewer: 'bob', goal: GOAL }));
+  ok(go(L, { kind: 'set', ticket: 'T1', fields: { goal: null } }));
+  assert.deepEqual(S.tickets.get('T1').goalLiftedBy, ['lee']);
+  // then every road to working it is shut: claiming it, being handed it, being named its worker, even by him
+  no(go(L, { kind: 'claim', ticket: 'T1' }), 'own_goal');
+  no(go(F, { kind: 'reassign', ticket: 'T1', to: 'lee' }), 'own_goal');
+  no(go(F, { kind: 'set', ticket: 'T1', fields: { worker: 'lee' } }), 'own_goal');
+  no(go(H, { kind: 'reassign', ticket: 'T1', to: 'lee' }), 'own_goal');
+  // until someone else sets a goal, which holds the lead to it like any worker, as with the setter
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: GOAL } }));
+  assert.equal(S.tickets.get('T1').goalLiftedBy, undefined);
+  ok(go(F, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, budget: { hours: 9 } } } })); // changing a goal is not taking it off
+  assert.equal(S.tickets.get('T1').goalLiftedBy, undefined);
+  ok(go(L, { kind: 'claim', ticket: 'T1' }));
+  // lifting a goal on work already under way, then being handed it
+  ok(go(F, { kind: 'open', title: 'two', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob', goal: GOAL }));
+  ok(go(A, { kind: 'claim', ticket: 'T2' }));
+  ok(go(L, { kind: 'set', ticket: 'T2', fields: { goal: null } }));
+  no(go(F, { kind: 'reassign', ticket: 'T2', to: 'lee' }), 'own_goal');
+  // the router is held the same way
+  ok(go(F, { kind: 'open', title: 'two b', project: 'alpha', check: { kind: 'review' }, goal: GOAL })); // no reviewer, so only the goal bars it
+  ok(go(L, { kind: 'set', ticket: 'T3', fields: { goal: GOAL } })); // the lead's goal now, so the router may lift it
+  ok(go(F, { kind: 'set', ticket: 'T3', fields: { goal: null } }));
+  no(go(F, { kind: 'claim', ticket: 'T3' }), 'own_goal');
+  // the setter who lifts its own goal is barred as it was while the goal stood
+  ok(go(L, { kind: 'open', title: 'three', project: 'alpha', check: { kind: 'review' }, goal: GOAL })); // no reviewer, so only the goal bars it
+  ok(go(L, { kind: 'set', ticket: 'T4', fields: { goal: null } }));
+  no(go(L, { kind: 'claim', ticket: 'T4' }), 'own_goal');
+  // he never works a ticket, so his lifting bars nobody and records nothing
+  ok(go(H, { kind: 'open', title: 'his', project: 'alpha', check: { kind: 'review' }, reviewer: 'bob', goal: GOAL }));
+  ok(go(H, { kind: 'set', ticket: 'T5', fields: { goal: null } }));
+  assert.equal(S.tickets.get('T5').goalLiftedBy, undefined);
+  ok(go(A, { kind: 'claim', ticket: 'T5' }));
+  // clearing a goal that was never there takes nothing off, and bars nobody
+  ok(go(F, { kind: 'open', title: 'five', project: 'alpha', check: { kind: 'review' } }));
+  ok(go(L, { kind: 'set', ticket: 'T6', fields: { goal: null } }));
+  assert.equal(S.tickets.get('T6').goalLiftedBy, undefined);
+  ok(go(L, { kind: 'claim', ticket: 'T6' }));
+  // "someone else" is someone who did not take it off: the lifter setting its own goal, and another lifting that, frees nobody
+  ok(go(F, { kind: 'open', title: 'six', project: 'alpha', check: { kind: 'review' }, goal: GOAL }));
+  ok(go(L, { kind: 'set', ticket: 'T7', fields: { goal: null } }));
+  ok(go(L, { kind: 'set', ticket: 'T7', fields: { goal: GOAL } }));
+  assert.deepEqual(S.tickets.get('T7').goalLiftedBy, ['lee']);
+  ok(go(L, { kind: 'set', ticket: 'T7', fields: { goal: null } })); // twice is still once
+  ok(go(L, { kind: 'set', ticket: 'T7', fields: { goal: GOAL } }));
+  assert.deepEqual(S.tickets.get('T7').goalLiftedBy, ['lee']);
+  ok(go(F, { kind: 'set', ticket: 'T7', fields: { goal: null } }));
+  assert.deepEqual(S.tickets.get('T7').goalLiftedBy, ['lee', 'fore']);
+  no(go(L, { kind: 'claim', ticket: 'T7' }), 'own_goal');
+  no(go(F, { kind: 'claim', ticket: 'T7' }), 'own_goal');
+  ok(go(H, { kind: 'set', ticket: 'T7', fields: { goal: GOAL } })); // he is someone else
+  assert.equal(S.tickets.get('T7').goalLiftedBy, undefined);
+  ok(go(L, { kind: 'claim', ticket: 'T7' }));
+});
+
 test('goal: a limit keeps its name when the goal changes, a new one gets a new name, and a name is never given to other words', () => {
   const { S, go } = world();
   ok(go(F, { kind: 'open', title: 'x', project: 'alpha', worker: 'ann', check: { kind: 'review' }, reviewer: 'bob', goal: { ...GOAL, limits: ['a', 'b'] } }));

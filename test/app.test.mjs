@@ -1048,6 +1048,7 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   assert.notEqual(stateHash(store.S, 3), stateHash(store.S, 4)); // and the one rules 4 added (asks taken back)
   assert.equal(stateHash(store.S, 4), stateHash(store.S, 6)); // rules 5 and 6 added holdings and days, which hash only when there are some
   assert.equal(stateHash(store.S, 6), stateHash(store.S, 7)); // and rules 7 a goal, which a ticket holds only when it was given one
+  assert.equal(stateHash(store.S, 7), stateHash(store.S, 8)); // and rules 8 who took a goal off, held only when someone did
   // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
   const now = exportBackup(store, at);
   // a rules-3 file, as the board wrote them until asks could be taken back: header 3, no withdrawn list in the fingerprint
@@ -1062,6 +1063,53 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
   // and a rules-2 file whose fingerprint was taken the new way is still caught
   assert.match(verifyBackup(now.text.replace(`"rules":${RULES}`, '"rules":2')).reason, /replayed state does not match/);
+});
+
+test('a goal taken off under rules 7 bars nobody when replayed under rules 8, and its backup still verifies (T157)', () => {
+  const at = 1_900_000_000_000;
+  const goal = { text: 'g', limits: [{ name: 'L1', text: 'a' }], out: '', budget: { hours: 1 }, issued: 1 };
+  const log = (v) => [
+    { kind: 'project_set', project: { name: 'p', lead: 'lee' }, by: 'boss', role: 'human', at, v },
+    { kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at, selfOpened: false, v,
+      fields: { title: 'x', why: '', project: 'p', labels: [], owner: 'fore', worker: null, reviewer: null, check: { kind: 'review' }, blockedBy: [], parent: null, goal } },
+    { kind: 'set', ticket: 'T1', seq: 1, by: 'lee', role: 'seat', at, fields: { goal: null }, v },
+  ];
+  // a lift written under rules 7 barred nobody then, and folds the same now
+  const old = openStore(':memory:');
+  old.restoreAll({ tokens: [], drills: [], events: log(7) });
+  assert.equal(old.S.tickets.get('T1').goalLiftedBy, undefined);
+  assert.equal(stateHash(old.S, 7), stateHash(old.S, 8));
+  const now = exportBackup(old, at);
+  const seven = now.text.replace(`"rules":${RULES}`, '"rules":7');
+  assert.equal(verifyBackup(seven).ok, true, verifyBackup(seven).reason);
+  // the same lift under rules 8 bars the lead, and a fingerprint taken the rules-7 way leaves that out
+  const fresh = openStore(':memory:');
+  fresh.restoreAll({ tokens: [], drills: [], events: log(8) });
+  assert.deepEqual(fresh.S.tickets.get('T1').goalLiftedBy, ['lee']);
+  assert.notEqual(stateHash(fresh.S, 7), stateHash(fresh.S, 8));
+});
+
+test('a seat is not offered a ticket it would be refused: a goal it set or took off, a reviewer it named (T157)', () => {
+  const { app, as } = rig();
+  const G = { text: 'g', limits: ['a'], out: '', budget: { hours: 1 } };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', project: 'beta', check: { kind: 'review' }, reviewer: 'ann', goal: G }));
+  const offered = (who = 'bob') => ok(app.api(as(who), 'GET', '/api/me')).claimable.map((t) => t.id);
+  assert.deepEqual(offered(), ['T1']);
+  assert.deepEqual(offered('ann'), []); // its reviewer
+  assert.deepEqual(offered('lead'), []); // who set its goal and named its reviewer
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', project: 'beta', check: { kind: 'review' }, goal: G }));
+  assert.deepEqual(offered('lead'), []); // T2: who set its goal, with no reviewer named
+  assert.deepEqual(offered('ann'), ['T2']);
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/set', { fields: { goal: null } })); // bob leads beta and takes the goal off
+  assert.deepEqual(offered(), ['T2']);
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/claim'), 409, 'own_goal');
+  assert.match(ticketPage(app, 'T1', Date.now()), /A goal was taken off this ticket by bob, and it does not work it until someone who did not take it off sets one/);
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/set', { fields: { goal: G } })); // his own goal now: still barred, and the page still says why
+  assert.deepEqual(offered(), ['T2']);
+  assert.match(ticketPage(app, 'T1', Date.now()), /taken off this ticket by bob/);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { goal: G } }));
+  assert.deepEqual(offered(), ['T1', 'T2']);
+  assert.doesNotMatch(ticketPage(app, 'T1', Date.now()), /taken off by/);
 });
 
 test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {

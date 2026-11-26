@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 7; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done)
+export const RULES = 8; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy)
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -206,6 +206,14 @@ function cleanFields(S, raw, selfId, repos) {
   return { fields: out };
 }
 
+/* A seat that took a ticket's goal off: it does not work that ticket, by claim, reassign or being named its worker,
+ * until someone who did not take it off sets a goal on it (T157). */
+const lifted = (t, name) => !!name && (t.goalLiftedBy || []).includes(name);
+/* Why a seat cannot claim a ticket it is otherwise offered: the bars that claim refuses on, for the seat's own list */
+export function cannotWork(t, name) {
+  return t.reviewer === name || (!!t.reviewer && t.reviewerBy === name) || (!!t.goal && t.goalBy === name) || lifted(t, name);
+}
+
 /* A ticket waits on its blockedBy tickets until each is checked_done. */
 export function openBlockers(S, t) {
   return (t.blockedBy || []).filter((id) => { const b = S.tickets.get(id); return !b || b.state !== 'checked_done'; });
@@ -318,6 +326,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.reviewer === actor.name) return refuse('reviewer_is_worker', `${actor.name} is ${t.id}'s reviewer and cannot also work it`);
       if (t.reviewer && t.reviewerBy === actor.name) return refuse('own_reviewer', `you named ${t.id}'s reviewer; someone else names it before you work it`);
       if (t.goal && t.goalBy === actor.name) return refuse('own_goal', `you set ${t.id}'s goal; someone else sets it before you work it`);
+      if (lifted(t, actor.name)) return refuse('own_goal', `you took ${t.id}'s goal off; someone who did not take it off sets one before you work it`);
       return accept([ev('claim', { lease: nextLease(actor.name) })]);
     }
     case 'heartbeat': {
@@ -401,6 +410,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if ('goal' in f && worker === actor.name && actor.role !== 'human') return refuse('own_goal', `you cannot set, change or take off the goal of ${t.id}, which is yours to work; someone else does`);
       const goalBy = 'goal' in f ? (f.goal ? actor.name : null) : t.goalBy;
       if (goalNow && worker && goalBy === worker) return refuse('own_goal', `${worker} would work ${t.id} against a goal it set; someone else sets the goal of work it does`);
+      if ('worker' in f && f.worker && lifted(t, f.worker)) return refuse('own_goal', `${f.worker} took ${t.id}'s goal off; someone who did not take it off sets one before it works it`);
       // he marked THIS task as having nothing to judge, so what the task is stays in his words. A lead or the
       // router moves it, labels it and notes on it; only he rewrites its title or its why
       if (actor.role !== 'human' && ('title' in f || 'why' in f) && t.check && t.check.kind === 'human' && t.check.mode === 'ack' && (ctx.humans || []).includes(t.checkBy)) return refuse('role', `he marked ${t.id} as having nothing to judge, so its title and its why are his: leave a note on it, or ask him`);
@@ -414,6 +424,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!validName(req.to)) return refuse('bad_request', 'reassign to a seat name');
       if (req.to === t.reviewer) return refuse('reviewer_is_worker', `${req.to} is ${t.id}'s reviewer`);
       if (t.goal && req.to === t.goalBy) return refuse('own_goal', `${req.to} set ${t.id}'s goal; someone else works against it`);
+      if (lifted(t, req.to)) return refuse('own_goal', `${req.to} took ${t.id}'s goal off; someone who did not take it off sets one before it works it`);
       if (req.to === t.worker && t.state === 'queued') return refuse('bad_request', `${t.id} is already ${req.to}'s`);
       return accept([ev('reassign', { to: req.to, from: t.worker })]);
     }
@@ -756,6 +767,13 @@ export function apply(S, e) {
       if ('goal' in e.fields) {
         t.goalBy = e.fields.goal ? e.by : null;
         if (!e.fields.goal && before) t.goalIssued = Number.isInteger(before.issued) ? before.issued : before.limits.length;
+        // whoever takes a goal off does not work the ticket until someone else sets one, as the setter does not while its
+        // goal stands (T157). He works no ticket, so his lifting bars nobody; a lift under rules 7 barred nobody, so it
+        // still does not. "Someone else" is someone who did not take it off, so a lifter that sets its own goal, which a
+        // second seat then lifts, frees nobody
+        const off = t.goalLiftedBy || [];
+        if (e.fields.goal) { if (off.length && !off.includes(e.by)) delete t.goalLiftedBy; }
+        else if (before && e.role !== 'human' && e.v >= 8 && !off.includes(e.by)) t.goalLiftedBy = [...off, e.by];
       }
       break;
     }
