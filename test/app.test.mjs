@@ -2868,3 +2868,18 @@ test('nothing to judge, on his page: no page for it, what was skipped shows, who
   // the page he hands work in from says what will happen, both ways
   assert.match(views.intake(app.intakeNames(), H), /it is listed on your short list as finished, with what was done, and asks nothing more of you\. If the work changed hands part way, it comes to you as a card to see instead\. Reopen it if it is not right\./);
 });
+
+test('the reply says when a new ticket has no check, and names any field its verb did not read', () => {
+  const { app, as } = rig();
+  const o = ok(app.api(as('ann'), 'POST', '/api/tickets', { title: 'mine', description: 'meant as why' }));
+  assert.match(o.warning, /has no check, so done is refused/);
+  assert.deepEqual(o.ignored, ['description']);
+  const id = o.ticket.id;
+  const c = ok(app.api(H, 'POST', '/api/tickets', { title: 'checked', worker: 'ann', check: { kind: 'human', mode: 'judge' } }));
+  assert.equal(c.warning, undefined); assert.equal(c.ignored, undefined);
+  const t = app.S.tickets.get(id);
+  const n = ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`, { seq: t.seq }));
+  assert.equal(n.ignored, undefined);
+  const r = ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { seq: t.seq, lease: t.lease.n, text: 'hi', evidence: 'x' }));
+  assert.deepEqual(r.ignored, ['evidence']);
+});

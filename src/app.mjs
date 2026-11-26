@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord, strayFields } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -500,6 +500,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const forbidden = new Set(['role', 'own_work', 'own_ask', 'own_reviewer', 'no_grant', 'outside_grant', 'held']);
     const status = (r) => (r.code === 'no_ticket' ? 404 : forbidden.has(r.code) ? 403 : r.code === 'bad_request' ? 400 : 409);
     const result = (r) => (r.ok ? { status: 200, body: { ok: true, ticket: r.ticket ? full(r.ticket) : null, events: r.events.map((e) => e.kind) } } : { status: status(r), body: r });
+    // a key the verb does not read was dropped: the reply names it, so a misspelt field is seen at once
+    const told = (req, out) => { const s = out.body.ok ? strayFields(req) : []; if (s.length) out.body.ignored = s; return out; };
 
     // a token limited to its own tickets: every other ticket is, to it, a ticket that does not exist
     const own = actor.scope === 'own';
@@ -522,7 +524,13 @@ export function makeApp(cfg = {}, deps = {}) {
         if (q.get('open') === '1') list = list.filter((t) => OPEN.has(t.state));
         return { status: 200, body: { ok: true, tickets: list.map((t) => brief(t)) } };
       }
-      if (seg.length === 2 && method === 'POST') return result(act(actor, { ...body, kind: 'open' }));
+      if (seg.length === 2 && method === 'POST') {
+        const req = { ...body, kind: 'open' };
+        const out = told(req, result(act(actor, req)));
+        // done is refused while a ticket has no check, so say it now rather than at the end of the work
+        if (out.body.ok && out.body.ticket && !out.body.ticket.check) out.body.warning = `${out.body.ticket.id} has no check, so done is refused until one is set: its worker may add a commit or ci check, and its lead, the router or the human may set any`;
+        return out;
+      }
       const t = S.tickets.get(seg[2]);
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
       if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id),
@@ -546,7 +554,7 @@ export function makeApp(cfg = {}, deps = {}) {
           if (!Number.isFinite(m) || m < 5 || m > 60 * 24 * 30) return bad(400, 'bad_request', 'expiresInMinutes is a number from 5 to 43200, or left out for an ask that never expires');
           req.expiresAt = now() + m * MIN;
         }
-        return result(act(actor, req));
+        return told(req, result(act(actor, req)));
       }
       return bad(404, 'not_found', 'no such ticket action');
     }

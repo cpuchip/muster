@@ -34,6 +34,17 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // phone-sized: none came close.
 export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100,
   what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120 };
+/* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
+ * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
+ * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'check', 'blockedBy', 'parent'],
+  claim: [], heartbeat: ['hours'], note: ['text'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+  request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
+  promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
+  withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped'], check_result: ['pass', 'evidence'],
+  overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'] };
+const COMMON_FIELDS = ['kind', 'ticket', 'seq', 'lease', 'quiet'];
+export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).filter((k) => !COMMON_FIELDS.includes(k) && !FIELDS[req.kind].includes(k)) : []);
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/;
@@ -306,11 +317,17 @@ export function decide(S, actor, req, now, ctx = {}) {
       return accept([ev('attach', { file: { sha256: f.sha256, name: f.name, type: f.type.toLowerCase(), size: f.size, by: actor.name, at: now } })]);
     }
     case 'set': {
-      if (!steers) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
+      // a seat may open a ticket for itself with a commit or ci check (open, above), so the worker of a ticket that has
+      // no check yet may add one of those later: the same power, the forge still judges it, and check_result marks it self
+      const addsOwn = isWorker && !t.check && !!req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields)
+        && Object.keys(req.fields).length === 1 && 'check' in req.fields;
+      if (!steers && !addsOwn) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
+      if (addsOwn && f.check && (f.check.kind === 'commit' || f.check.kind === 'ci')) return accept([ev('set', { fields: f })]);
+      if (addsOwn && !steers) return refuse('role', `the worker may add only a commit or ci check to ${t.id}; its lead, the router or the human sets any other`);
       if (('project' in f || 'owner' in f) && !steersAll) return refuse('role', 'the router or the human moves a ticket between projects or owners');
       if ('worker' in f && t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}; use reassign to move work that has started`);
       if (('check' in f || 'reviewer' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check and its reviewer`);
@@ -453,6 +470,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!leaseOk()) return fenced();
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
+      const stray = strayFields(req);
+      if (stray.length) return refuse('bad_request', `done reads evidence and skipped, so ${stray.join(', ')} would be lost: send what was done as evidence`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
       // a ticket with nothing to judge closes on its worker's word, in the same act, when he chose that for it
       // (onWord). The record says that nobody checked it (how 'none'); it is listed on his page as finished, with
@@ -473,6 +492,8 @@ export function decide(S, actor, req, now, ctx = {}) {
         || ((k === 'commit' || k === 'ci') && actor.role === 'service')
         || (k === 'human' && actor.role === 'human');
       if (!allowed) return refuse('role', `a ${k} check is reported by ${k === 'review' ? 'the assigned reviewer' : k === 'human' ? 'the human' : 'the board'}`);
+      const stray = strayFields(req);
+      if (stray.length) return refuse('bad_request', `a check result reads pass and evidence, so ${stray.join(', ')} would be lost: send what was seen as evidence`);
       if (req.pass !== true && req.pass !== false) return refuse('bad_request', 'pass must be true or false');
       if (!optText(req.evidence, LIMITS.evidence)) return refuse('bad_request', `evidence is at most ${LIMITS.evidence} characters`);
       if (k === 'review' && !(req.evidence || '').trim()) return refuse('bad_request', 'a review says what it saw: evidence is required');

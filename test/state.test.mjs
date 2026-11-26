@@ -434,6 +434,35 @@ test('an overturned decision stops the work until he says go on', () => {
   assert.equal(w.t().state, 'checked_done');
 });
 
+test('the worker of a ticket with no check may add a commit or ci check, nothing else; done and check_result refuse a misnamed field', () => {
+  const { go, t } = world();
+  const CI = { kind: 'ci', repo: 'acme/x', workflow: 'ci', commit: 'abc1234' };
+  ok(go(A, { kind: 'open', title: 'mine', project: 'alpha' })); // a seat opens for itself, with no check yet
+  ok(go(A, { kind: 'claim', ticket: 'T1' }));
+  no(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }), 'no_check');
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }), 'role');
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'human', mode: 'judge' } } }), 'role');
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { check: CI, title: 'renamed' } }), 'role');
+  no(go(B, { kind: 'set', ticket: 'T1', fields: { check: CI } }), 'role'); // not its worker
+  ok(go(A, { kind: 'set', ticket: 'T1', fields: { check: CI } }));
+  assert.equal(t().checkBy, 'ann');
+  no(go(A, { kind: 'set', ticket: 'T1', fields: { check: { ...CI, commit: 'def5678' } } }), 'role'); // only while none is set
+  no(go(A, { kind: 'done', ticket: 'T1', note: 'did it' }), 'bad_request');
+  assert.equal(t().state, 'claimed');
+  ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'did it' }));
+  no(go(SVC, { kind: 'check_result', ticket: 'T1', pass: true, note: 'green' }), 'bad_request');
+  ok(go(SVC, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'green' }));
+  assert.equal(t().lastCheck.self, true); // the record says its own worker chose this check
+});
+
+test('a lead who worked a ticket with no check may add a commit or ci check, and no other', () => {
+  const { go } = world({ lead: 'lee' });
+  ok(go(L, { kind: 'open', title: 'mine', project: 'alpha', worker: 'lee' }));
+  ok(go(L, { kind: 'claim', ticket: 'T1' }));
+  no(go(L, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }), 'own_work');
+  ok(go(L, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'commit', repo: 'acme/x', branch: 'main', commit: 'abc1234' } } }));
+});
+
 test('done needs a check and, for a review, a reviewer; no one who worked a ticket reports, sets or reviews its check', () => {
   const { go, t } = setup(null, { reviewer: null });
   ok(go(F, { kind: 'claim', ticket: 'T1' })); // the foreman works this one itself
