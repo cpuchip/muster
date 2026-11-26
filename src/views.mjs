@@ -219,7 +219,7 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
@@ -577,6 +577,27 @@ export function crew(x, who) {
 <span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>
 ${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
+}
+
+/* who holds which shared card or box: what is held now, overdue first, and what was closed in the last 7 days */
+export function holdings(x, who) {
+  const at = x.at;
+  const claim = (h) => (h.claim ? ` · claim #${esc(h.claim)}` : '');
+  const ext = (h) => (h.extended.length ? ` · extended ${h.extended.length} time${h.extended.length === 1 ? '' : 's'}` : '');
+  const held = x.held.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
+<span class="small muted">${esc(h.id)} · since ${stampOf(h.from)} · until ${stampOf(h.until)}${claim(h)}${ext(h)}</span>
+${h.overdue ? `<span class="pill bad">overdue ${span(at - h.until)}</span>` : `<span class="pill ok">ends in ${span(h.until - at)}</span>`}
+<span class="sub">${rich(h.terms)}</span></li>`).join('');
+  const recent = x.recent.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
+<span class="small muted">${esc(h.id)} · ${stampOf(h.from)} to ${stampOf(h.until)} · released ${stampOf(h.closed.released)} · checked ${stampOf(h.closed.verifiedAt)}${claim(h)}${ext(h)}</span>
+${h.late ? `<span class="pill wait">released ${span(h.closed.released - h.until)} late</span>` : '<span class="pill">in time</span>'}
+<span class="sub">${rich(h.closed.reading)}</span></li>`).join('');
+  const overdue = x.held.filter((h) => h.overdue).length;
+  const body = `<h1>Holdings</h1><p class="muted small" style="margin-bottom:8px">Who holds a shared card or box. The router records a holding when it grants a claim, and closes it when it has checked the release.</p>
+${overdue ? `<p class="warn">${overdue} holding${overdue === 1 ? ' is' : 's are'} past ${overdue === 1 ? 'its' : 'their'} end with no close.</p>` : ''}
+<section><h2>Held now</h2><ul class="rows">${held || '<li class="muted">Nothing is held.</li>'}</ul></section>
+<section><h2>Last 7 days</h2><ul class="rows">${recent || '<li class="muted">Nothing closed in the last 7 days.</li>'}</ul></section>`;
+  return layout('Holdings', '/holdings', body, who);
 }
 
 export function grants(list, now, who, projects = []) {

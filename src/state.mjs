@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 4; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval)
+export const RULES = 5; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close)
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -42,7 +42,8 @@ export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'wo
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped'], check_result: ['pass', 'evidence'],
-  overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'] };
+  overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'],
+  hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'] };
 const COMMON_FIELDS = ['kind', 'ticket', 'seq', 'lease', 'quiet'];
 export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).filter((k) => !COMMON_FIELDS.includes(k) && !FIELDS[req.kind].includes(k)) : []);
 
@@ -63,7 +64,7 @@ export const ACTION_OPTIONS = ['Done', 'Not doing this'];
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
-  return { tickets: new Map(), grants: new Map(), projects: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
+  return { tickets: new Map(), grants: new Map(), projects: new Map(), holdings: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
 }
 
 const refuse = (code, message) => ({ ok: false, code, message });
@@ -207,6 +208,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   const stamp = { v: RULES, by: actor.name, role: actor.role, at: now };
   const steersAll = actor.role === 'foreman' || actor.role === 'human';
   if (req.kind === 'grant_create' || req.kind === 'grant_end') return decideGrant(S, actor, req, now, stamp);
+  if (req.kind === 'hold_grant' || req.kind === 'hold_extend' || req.kind === 'hold_close') return decideHolding(S, actor, req, now, stamp);
   const newLease = (holder, n) => ({ holder, n, expires: now + S.leaseMs });
 
   if (req.kind === 'project_set') {
@@ -549,12 +551,58 @@ function decideGrant(S, actor, req, now, stamp) {
   return accept([{ kind: 'grant_end', grantId: g.id, ...stamp }]);
 }
 
+/* A holding: who holds a shared card or box (a GPU, a box's CPU, a docker window), since when, until when, on what
+ * terms, and how it ended. The router writes one when it grants a claim and closes it when it has checked the release,
+ * so what is held now is one page and not lines in its lane. A holding past its until with no close is overdue. */
+const HOLD = { resource: 80, terms: 600, reading: 600 };
+const BACKFILL_MS = 14 * 24 * HOUR_MS;
+function decideHolding(S, actor, req, now, stamp) {
+  if (actor.role !== 'foreman' && actor.role !== 'human') return refuse('role', 'the router or the human records who holds what');
+  const at = (v, dflt) => (v === undefined || v === null ? dflt : v);
+  if (req.kind === 'hold_grant') {
+    if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+    if (!validName(req.holder)) return refuse('bad_request', 'a holder is a seat name');
+    if (!text(req.terms, HOLD.terms, true)) return refuse('bad_request', `a holding says its terms in 1 to ${HOLD.terms} characters`);
+    const from = at(req.from, now);
+    if (!Number.isFinite(from) || from > now || from < now - BACKFILL_MS) return refuse('bad_request', 'from is a time in the last 14 days, or left out for now');
+    if (!Number.isFinite(req.until) || req.until <= from) return refuse('bad_request', 'until is a time after from: every holding ends');
+    const claim = at(req.claim, null);
+    if (claim !== null && !(Number.isInteger(claim) && claim > 0)) return refuse('bad_request', 'claim is the message id of the claim, or left out');
+    return accept([{ kind: 'hold_grant', holding: { id: 'H' + (S.holdings.size + 1), resource: req.resource.trim(), holder: req.holder, terms: req.terms, from, until: req.until, claim }, ...stamp }]);
+  }
+  const h = typeof req.holding === 'string' ? S.holdings.get(req.holding) : null;
+  if (!h) return refuse('no_holding', `no holding ${short(req.holding)}`);
+  if (h.closed) return refuse('closed', `${h.id} was closed ${new Date(h.closed.verifiedAt).toISOString()}`);
+  if (req.kind === 'hold_extend') {
+    if (!Number.isFinite(req.until) || req.until <= now || req.until <= h.from) return refuse('bad_request', 'an extension ends after now');
+    if (!optText(req.terms, HOLD.terms) || (typeof req.terms === 'string' && !req.terms.trim())) return refuse('bad_request', `new terms are 1 to ${HOLD.terms} characters, or left out to keep them`);
+    return accept([{ kind: 'hold_extend', holding: h.id, until: req.until, ...(req.terms ? { terms: req.terms } : {}), ...stamp }]);
+  }
+  const released = at(req.released, now);
+  if (!Number.isFinite(released) || released > now || released < h.from) return refuse('bad_request', 'released is when the holder let go, between from and now, or left out for now');
+  if (!text(req.reading, HOLD.reading, true)) return refuse('bad_request', 'a close says what was checked: the reading that shows it was released');
+  return accept([{ kind: 'hold_close', holding: h.id, released, reading: req.reading, ...stamp }]);
+}
+
 /* apply(store, event): fold one event into the store. It reads only the event and the store's tickets, grants
  * and projects, never a setting, so live state and replayed state are the same. */
 export function apply(S, e) {
   if (!e || !(e.v >= OLDEST_RULES && e.v <= RULES)) throw new Error(`this log was written under other rules (${e && e.v === undefined ? 'unversioned' : 'rules ' + (e && e.v)}); this muster reads rules ${OLDEST_RULES} to ${RULES}`);
   if (e.kind === 'grant_create') { S.grants.set(e.grant.id, { ...e.grant, ended: false, at: e.at }); return; }
   if (e.kind === 'grant_end') { const g = S.grants.get(e.grantId); if (g) g.ended = true; return; }
+  if (e.kind === 'hold_grant') { S.holdings.set(e.holding.id, { ...e.holding, by: e.by, at: e.at, extended: [], closed: null }); return; }
+  if (e.kind === 'hold_extend') {
+    const h = S.holdings.get(e.holding);
+    if (!h) throw new Error(`apply: no holding ${e.holding}`);
+    h.extended.push({ from: h.until, to: e.until, by: e.by, at: e.at }); h.until = e.until; if (e.terms) h.terms = e.terms;
+    return;
+  }
+  if (e.kind === 'hold_close') {
+    const h = S.holdings.get(e.holding);
+    if (!h) throw new Error(`apply: no holding ${e.holding}`);
+    h.closed = { released: e.released, verifiedAt: e.at, reading: e.reading, by: e.by };
+    return;
+  }
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,

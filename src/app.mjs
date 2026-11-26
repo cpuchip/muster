@@ -227,6 +227,14 @@ export function makeApp(cfg = {}, deps = {}) {
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
     onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
+  /* what is held now (overdue first, then by when it ends) and what closed in the last 7 days, newest first */
+  const holdingsView = (at = now()) => {
+    const all = [...S.holdings.values()];
+    const held = all.filter((h) => !h.closed).map((h) => ({ ...h, overdue: h.until < at })).sort((a, b) => (b.overdue - a.overdue) || (a.until - b.until));
+    const recent = all.filter((h) => h.closed && at - h.closed.verifiedAt < 7 * DAY).sort((a, b) => b.closed.verifiedAt - a.closed.verifiedAt)
+      .map((h) => ({ ...h, late: h.closed.released > h.until }));
+    return { at, held, recent };
+  };
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [] });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
@@ -604,6 +612,21 @@ export function makeApp(cfg = {}, deps = {}) {
       if (seg.length === 4 && seg[3] === 'end' && method === 'POST') return out(act(actor, { kind: 'grant_end', grant: seg[2] }), () => ({ ok: true }));
     }
 
+    if (seg[1] === 'holdings') {
+      const out = (req, okBody) => { const r = act(actor, req); return told(req, r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r }); };
+      if (seg.length === 2 && method === 'GET') {
+        const v = holdingsView();
+        // a token limited to its own work sees only what it holds itself
+        const keep = (h) => !own || h.holder === actor.name;
+        return { status: 200, body: { ok: true, at: v.at, held: v.held.filter(keep), recent: v.recent.filter(keep) } };
+      }
+      if (seg.length === 2 && method === 'POST') return out({ ...body, kind: 'hold_grant' }, (r) => ({ ok: true, holding: S.holdings.get(r.events[0].holding.id) }));
+      if (seg.length === 4 && method === 'POST' && (seg[3] === 'extend' || seg[3] === 'close')) {
+        return out({ ...body, kind: seg[3] === 'extend' ? 'hold_extend' : 'hold_close', holding: seg[2] }, () => ({ ok: true, holding: S.holdings.get(seg[2]) }));
+      }
+      return bad(404, 'not_found', 'no such holdings path');
+    }
+
     if (seg[1] === 'heartbeat' && method === 'POST') {
       if (actor.role !== 'seat' && actor.role !== 'foreman') return bad(403, 'role', 'seats heartbeat');
       store.seats.touch(actor.name, { vendor: body.vendor, box: body.box }, now());
@@ -870,5 +893,5 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, act, api, holdingsView, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

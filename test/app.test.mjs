@@ -605,8 +605,8 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
   assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
   assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
-  assert.match(verifyBackup(text.replace('"rules":4', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 4/);
-  assert.match(verifyBackup(text.replace('"rules":4', '"rules":5')).reason, /written under rules 5; .*Update this copy/); // an older copy says so plainly
+  assert.match(verifyBackup(text.replace('"rules":5', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 5/);
+  assert.match(verifyBackup(text.replace('"rules":5', '"rules":6')).reason, /written under rules 6; .*Update this copy/); // an older copy says so plainly
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -1003,20 +1003,21 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   ] });
   assert.notEqual(stateHash(store.S, 2), stateHash(store.S, 3)); // the field rules 3 added is in one and not the other
   assert.notEqual(stateHash(store.S, 3), stateHash(store.S, 4)); // and the one rules 4 added (asks taken back)
+  assert.equal(stateHash(store.S, 4), stateHash(store.S, 5)); // rules 5 added holdings, which hash only when there are some
   // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
   const now = exportBackup(store, at);
   // a rules-3 file, as the board wrote them until asks could be taken back: header 3, no withdrawn list in the fingerprint
-  const three = now.text.replace('"rules":4', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
+  const three = now.text.replace('"rules":5', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
   assert.equal(verifyBackup(three).ok, true, verifyBackup(three).reason);
-  assert.match(verifyBackup(now.text.replace('"rules":4', '"rules":3')).reason, /replayed state does not match/);
-  const old = now.text.replace('"rules":4', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
+  assert.match(verifyBackup(now.text.replace('"rules":5', '"rules":3')).reason, /replayed state does not match/);
+  const old = now.text.replace('"rules":5', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
   const v = verifyBackup(old);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
   assert.equal(restoreBackup(old, fresh).ok, true);
   assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
   // and a rules-2 file whose fingerprint was taken the new way is still caught
-  assert.match(verifyBackup(now.text.replace('"rules":4', '"rules":2')).reason, /replayed state does not match/);
+  assert.match(verifyBackup(now.text.replace('"rules":5', '"rules":2')).reason, /replayed state does not match/);
 });
 
 test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {
@@ -2882,4 +2883,44 @@ test('the reply says when a new ticket has no check, and names any field its ver
   assert.equal(n.ignored, undefined);
   const r = ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/note`, { seq: t.seq, lease: t.lease.n, text: 'hi', evidence: 'x' }));
   assert.deepEqual(r.ignored, ['evidence']);
+});
+
+test('holdings: the router records who holds what; one past its end is listed first, in red, on his page', () => {
+  const { app, clock, as } = rig();
+  const at = clock.t;
+  const HR = 60 * MIN;
+  const g = (b) => app.api(as('lead'), 'POST', '/api/holdings', b);
+  const no = (r, code) => { assert.ok(r.status >= 400, JSON.stringify(r.body)); assert.equal(r.body.code, code); };
+  no(app.api(as('ann'), 'POST', '/api/holdings', { resource: 'card', holder: 'ann', terms: 't', until: at + DAY }), 'role');
+  no(g({ resource: 'card', holder: 'ann', terms: 't' }), 'bad_request'); // every holding ends
+  no(g({ resource: 'card', holder: 'ann', terms: 't', until: at + DAY, from: at - 15 * DAY }), 'bad_request');
+  no(g({ resource: 'card', holder: 'board', terms: 't', until: at + DAY }), 'bad_request'); // a reserved name holds nothing
+  const h1 = ok(g({ resource: 'lepton 4090', holder: 'ann', terms: 'its own names only', until: at + 2 * HR, claim: 17000, note: 'x' }));
+  assert.deepEqual(h1.ignored, ['note']);
+  ok(g({ resource: 'threadchip CPU', holder: 'bob', terms: 'no prune', from: at - 5 * HR, until: at - HR })); // planted: past its end, never closed
+  let v = ok(app.api(as('ann'), 'GET', '/api/holdings'));
+  assert.deepEqual(v.held.map((h) => [h.id, h.overdue]), [['H2', true], ['H1', false]]);
+  const page = views.holdings(app.holdingsView(), H);
+  const first = page.split('<h2>Held now</h2>')[1].split('</li>')[0];
+  assert.match(first, /threadchip CPU/); assert.match(first, /pill bad">overdue 60 min/);
+  assert.match(page, /<p class="warn">1 holding is past its end with no close/);
+  // its own token sees only what it holds
+  const cat = app.store.tokens.verify(app.store.tokens.mint('dot', 'seat', at, { scope: 'own' }));
+  assert.deepEqual(ok(app.api(cat, 'GET', '/api/holdings')).held, []);
+  // extended, it is no longer overdue; closed, it moves to the last 7 days with the reading that showed it was let go
+  ok(app.api(as('lead'), 'POST', '/api/holdings/H2/extend', { until: at + HR }));
+  no(app.api(as('lead'), 'POST', '/api/holdings/H1/close', { released: at }), 'bad_request'); // a close says what was checked
+  no(app.api(as('lead'), 'POST', '/api/holdings/H1/close', { released: at - 3 * HR, reading: 'x' }), 'bad_request'); // before it began
+  clock.t += 3 * HR;
+  ok(app.api(as('lead'), 'POST', '/api/holdings/H1/close', { released: at + 2.5 * HR, reading: '0 containers; 63 GiB free' }));
+  no(app.api(as('lead'), 'POST', '/api/holdings/H1/close', { reading: 'again' }), 'closed');
+  no(app.api(as('lead'), 'POST', '/api/holdings/H1/extend', { until: clock.t + HR }), 'closed');
+  v = ok(app.api(H, 'GET', '/api/holdings'));
+  assert.deepEqual(v.held.map((h) => [h.id, h.overdue]), [['H2', true]]); // its extension ran out too
+  assert.deepEqual(v.recent.map((h) => [h.id, h.late, h.closed.reading]), [['H1', true, '0 containers; 63 GiB free']]);
+  assert.equal(app.S.holdings.get('H2').extended.length, 1);
+  // the record replays to the same holdings, and a backup of it verifies
+  const bk = exportBackup(app.store, clock.t);
+  assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
+  assert.notEqual(stateHash(app.S, 5), stateHash({ ...app.S, holdings: new Map() }, 5)); // holdings are in the fingerprint
 });

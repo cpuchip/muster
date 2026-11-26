@@ -717,10 +717,10 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
 test('a log written under other rules is refused whole, with a plain reason', () => {
   const old = [{ kind: 'open', ticket: 'T1', seq: 0, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: '' } },
     { kind: 'takeover', ticket: 'T1', seq: 1, by: 'bob', role: 'seat', at: T0 }];
-  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 4/);
+  assert.throws(() => replay(old), /written under other rules \(unversioned\); this muster reads rules 2 to 5/);
   assert.throws(() => replay([{ ...old[0], v: 1 }]), /rules 1/);
   assert.throws(() => replay([null]), /other rules/);
-  assert.throws(() => replay([{ ...old[0], v: 5, fields: { title: 'x', project: 'p' } }]), /rules 5/); // newer than this code knows
+  assert.throws(() => replay([{ ...old[0], v: 6, fields: { title: 'x', project: 'p' } }]), /rules 6/); // newer than this code knows
   // rules 3 events (before an ask could be taken back) still fold, and an event this code does not know is refused, not skipped
   assert.deepEqual(replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 3, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 3, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }]).tickets.get('T1').withdrawn, []);
   assert.throws(() => replay([{ kind: 'project_set', project: { name: 'p', lead: null }, v: 4, by: 'boss', role: 'human', at: T0 }, { kind: 'open', ticket: 'T1', seq: 0, v: 4, by: 'fore', role: 'foreman', at: T0, fields: { title: 'x', project: 'p', check: null, reviewer: null, worker: null } }, { kind: 'takeover', ticket: 'T1', seq: 1, v: 4, by: 'bob', role: 'seat', at: T0 }]), /unknown event takeover/);
