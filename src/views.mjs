@@ -92,6 +92,7 @@ form.card label{margin-top:4px}
 .chips .when{display:inline-block;overflow-wrap:anywhere}
 dd a.tap{display:flex}
 summary{cursor:pointer;color:var(--accent)}
+ul.day{margin:4px 0 0;padding-left:20px}ul.day li{margin:2px 0;overflow-wrap:anywhere}
 ul.rows{list-style:none;margin:0;padding:0;background:var(--surface);border:1px solid var(--line);border-radius:12px}
 ul.rows li{padding:4px 16px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:0 12px;align-items:center;min-width:0;min-height:48px}
 ul.rows li:first-child{border-top:0}
@@ -502,6 +503,7 @@ export function seat(v, who) {
 <span>${[v.vendor, v.box].filter(Boolean).map(esc).join(' on ')}</span><span>seen ${ago(v.lastSeen, now)}</span><span>woken ${v.wakes} time${v.wakes === 1 ? '' : 's'} this week</span>
 ${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p></div>
 ${section('What it holds', rows(v.holds, now, (t) => (t.approval ? `asks: ${esc(t.approval.what)}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
+${v.days && v.days.length ? `<section class="stack"><h2>Its days</h2>${v.days.map((d) => dayCard(d)).join('')}</section>` : ''}
 ${section('Reviews it owes', rows(v.reviews, now))}
 ${section('Closed lately', rows(v.closed, now))}
 ${section('What the board told it lately', wakeList(v.wakeLog, now, 'seat'))}
@@ -573,10 +575,31 @@ ${section(ended.length > most ? `Closed (latest ${most} of ${ended.length})` : '
 
 export function crew(x, who) {
   const now = x.at;
-  const body = `<h1>Crew</h1><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>
+  const body = `<h1>Crew</h1><p><a class="tap" href="/days">Daily pages</a></p><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>${s.lastDay ? `<a href="${dayLink(s.lastDay, s.name)}">day ${esc(s.lastDay)}</a>` : ''}
 <span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>
 ${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
+}
+
+/* a seat's day: its lines by kind, then each journal entry folded, with the tickets it worked */
+const DAY_HEAD = [['bet', 'Bets'], ['choice', 'Choices'], ['unsure', 'Unsure'], ['ask', 'Asks for you']];
+const dayLink = (d, seat) => `/days?d=${enc(d)}#${enc(seat)}`;
+function dayCard(d, withAsks = true) {
+  const groups = DAY_HEAD.filter(([k]) => withAsks || k !== 'ask').map(([k, head]) => [head, d.lines.filter((l) => l.kind === k)]).filter(([, ls]) => ls.length);
+  return `<article class="card" id="${esc(d.seat)}"><div class="meta"><b style="color:var(--ink)">${sLink(d.seat)}</b><span>${esc(d.date)}</span><span>written ${stampOf(d.at)}</span></div>
+${groups.map(([head, ls]) => `<div><b>${head}</b><ul class="day">${ls.map((l) => `<li>${rich(l.text)}</li>`).join('')}</ul></div>`).join('')}
+${d.journals.map((j, i) => `<details data-k="j-${esc(d.seat)}-${esc(d.date)}-${i}"><summary>${esc(j.title)}</summary>${j.tickets.length ? `<p class="small muted">worked ${j.tickets.map((t) => tLink(t)).join(', ')}</p>` : ''}<div>${rich(j.text)}</div></details>`).join('')}</article>`;
+}
+
+/* one date across every seat that wrote it: what they ask of him first, then each seat's day */
+export function days(x, who) {
+  if (!x.date) return layout('Days', '/crew', '<h1>Days</h1><p class="muted">No seat has written a day yet.</p>', who);
+  const asks = x.days.flatMap((d) => d.lines.filter((l) => l.kind === 'ask').map((l) => `<li><span class="t">${rich(l.text)}</span><span class="small muted">${sLink(d.seat)}</span></li>`));
+  const nav = x.dates.map((d) => (d === x.date ? `<b>${esc(d)}</b>` : `<a href="/days?d=${enc(d)}">${esc(d)}</a>`)).join(' · ');
+  const body = `<h1>Days</h1><p class="small muted">${nav}</p>
+${asks.length ? `<section><h2>Asks for you</h2><ul class="rows">${asks.join('')}</ul></section>` : ''}
+<section class="stack"><h2>${esc(x.date)}: ${x.days.length} seat${x.days.length === 1 ? '' : 's'}</h2>${x.days.map((d) => dayCard(d, false)).join('')}</section>`;
+  return layout('Days', '/crew', body, who);
 }
 
 /* who holds which shared card or box: what is held now, overdue first, and what was closed in the last 7 days */

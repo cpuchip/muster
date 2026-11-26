@@ -31,8 +31,8 @@ const ADDED = { 3: ['files'], 4: ['withdrawn'] };
 export function stateHash(S, rules = RULES) {
   const drop = Object.entries(ADDED).filter(([v]) => Number(v) > rules).flatMap(([, fields]) => fields);
   const tickets = drop.length ? new Map([...S.tickets].map(([id, t]) => { const c = { ...t }; for (const k of drop) delete c[k]; return [id, c]; })) : S.tickets;
-  // holdings join the hash only when there are some, so a record from before them hashes as it always did
-  return hash(canonical({ tickets, grants: S.grants, projects: S.projects, ...(S.holdings && S.holdings.size ? { holdings: S.holdings } : {}) }));
+  // holdings and days join the hash only when there are some, so a record from before them hashes as it always did
+  return hash(canonical({ tickets, grants: S.grants, projects: S.projects, ...(S.holdings && S.holdings.size ? { holdings: S.holdings } : {}), ...(S.days && S.days.size ? { days: S.days } : {}) }));
 }
 export const logHash = (events) => { const h = createHash('sha256'); for (const e of events) h.update(JSON.stringify(e) + '\n'); return h.digest('hex'); };
 export const sideHash = (tokens, drills) => hash(canonical({ tokens, drills }));

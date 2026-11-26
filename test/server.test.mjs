@@ -631,7 +631,7 @@ test('http: a seat takes back its own ask; the one who had it is told, his card 
     assert.equal(s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/stats?days=1').body.asks.takenBack, 2);
     // a backup that holds an ask taken back verifies, and says which rules wrote it
     const bk = s.app.api({ name: 'boss', role: 'human' }, 'GET', '/api/backup').text;
-    assert.match(bk.split('\n')[0], /"rules":5/);
+    assert.match(bk.split('\n')[0], /"rules":6/);
     const v = verifyBackup(bk);
     assert.equal(v.ok, true, v.reason);
     assert.equal((bk.match(/"kind":"withdraw_approval"/g) || []).length, 2);

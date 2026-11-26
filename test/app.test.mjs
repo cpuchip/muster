@@ -605,8 +605,8 @@ test('backup: the nightly file verifies, a damaged one does not, and a restore r
   const tokenChanged = text.replace('"name":"ann","role":"seat"', '"name":"ann","role":"foreman"');
   assert.match(verifyBackup(tokenChanged).reason, /token and drill lines/);
   assert.equal(verifyBackup(tokenChanged.replace('"muster_backup":3', '"muster_backup":1')).ok, false);
-  assert.match(verifyBackup(text.replace('"rules":5', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 5/);
-  assert.match(verifyBackup(text.replace('"rules":5', '"rules":6')).reason, /written under rules 6; .*Update this copy/); // an older copy says so plainly
+  assert.match(verifyBackup(text.replace('"rules":6', '"rules":1')).reason, /written under rules 1; this muster reads rules 2 to 6/);
+  assert.match(verifyBackup(text.replace('"rules":6', '"rules":7')).reason, /written under rules 7; .*Update this copy/); // an older copy says so plainly
   // a trailer whose count is wrong is named as such
   assert.match(verifyBackup(text.replace(/"trailer":\{"events":\d+/, '"trailer":{"events":999')).reason, /trailer says 999 events/);
   // a log that is whole but folds to another state (a board of another version wrote it) is named as such
@@ -1003,21 +1003,21 @@ test('a backup from earlier rules still verifies and restores (found by the dril
   ] });
   assert.notEqual(stateHash(store.S, 2), stateHash(store.S, 3)); // the field rules 3 added is in one and not the other
   assert.notEqual(stateHash(store.S, 3), stateHash(store.S, 4)); // and the one rules 4 added (asks taken back)
-  assert.equal(stateHash(store.S, 4), stateHash(store.S, 5)); // rules 5 added holdings, which hash only when there are some
+  assert.equal(stateHash(store.S, 4), stateHash(store.S, 6)); // rules 5 and 6 added holdings and days, which hash only when there are some
   // the file as a rules-2 muster wrote it: its header says 2 and its state fingerprint has no files in it
   const now = exportBackup(store, at);
   // a rules-3 file, as the board wrote them until asks could be taken back: header 3, no withdrawn list in the fingerprint
-  const three = now.text.replace('"rules":5', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
+  const three = now.text.replace('"rules":6', '"rules":3').replace(now.trailer.state_sha256, stateHash(store.S, 3));
   assert.equal(verifyBackup(three).ok, true, verifyBackup(three).reason);
-  assert.match(verifyBackup(now.text.replace('"rules":5', '"rules":3')).reason, /replayed state does not match/);
-  const old = now.text.replace('"rules":5', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
+  assert.match(verifyBackup(now.text.replace('"rules":6', '"rules":3')).reason, /replayed state does not match/);
+  const old = now.text.replace('"rules":6', '"rules":2').replace(now.trailer.state_sha256, stateHash(store.S, 2));
   const v = verifyBackup(old);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
   assert.equal(restoreBackup(old, fresh).ok, true);
   assert.equal(fresh.S.tickets.get('T1').worker, 'ann');
   // and a rules-2 file whose fingerprint was taken the new way is still caught
-  assert.match(verifyBackup(now.text.replace('"rules":5', '"rules":2')).reason, /replayed state does not match/);
+  assert.match(verifyBackup(now.text.replace('"rules":6', '"rules":2')).reason, /replayed state does not match/);
 });
 
 test('attached files are backed up, checked and restored with the record; losing one is never silent', async () => {
@@ -2923,4 +2923,47 @@ test('holdings: the router records who holds what; one past its end is listed fi
   const bk = exportBackup(app.store, clock.t);
   assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
   assert.notEqual(stateHash(app.S, 5), stateHash({ ...app.S, holdings: new Map() }, 5)); // holdings are in the fingerprint
+});
+
+test('days: a seat writes its own day and reads only its own; he reads every seat, asks first, journals with their tickets', () => {
+  const { app, clock, as } = rig();
+  const today = new Date(clock.t).toISOString().slice(0, 10);
+  const back = (n) => new Date(clock.t - n * DAY).toISOString().slice(0, 10);
+  const T = ok(app.api(H, 'POST', '/api/tickets', { title: 'worked', worker: 'ann' })).ticket.id;
+  const put = (who, date, b) => app.api(as(who), 'PUT', `/api/days/${date}`, b);
+  const no = (r, code) => { assert.ok(r.status >= 400, JSON.stringify(r.body)); assert.equal(r.body.code, code); };
+  const day = { lines: [{ kind: 'bet', text: `predicted 34 of 34 on ${T}; it landed 28` }, { kind: 'ask', text: 'may I keep the cache?' }],
+    journals: [{ title: 'The cache', text: 'we measured **twice**', tickets: [T] }] };
+  const w = ok(put('ann', today, { ...day, mood: 'x' }));
+  assert.deepEqual(w.ignored, ['mood']);
+  assert.equal(w.day.seat, 'ann');
+  no(put('ann', back(-1), day), 'bad_request'); // not tomorrow
+  no(put('ann', back(4), day), 'bad_request'); // nor further back than 3 days
+  ok(put('ann', back(3), { lines: [{ kind: 'choice', text: 'chose serial over parallel because the trial differed' }] }));
+  no(put('ann', today, { lines: [{ kind: 'mood', text: 'x' }] }), 'bad_request');
+  no(put('ann', today, { journals: [{ title: 't', text: 'x', tickets: ['T999'] }] }), 'bad_request'); // a ticket this board has
+  no(put('ann', today, {}), 'bad_request');
+  no(put('ann', '2026-02-30', day), 'bad_request');
+  ok(put('bob', today, { lines: [{ kind: 'unsure', text: 'the 4231 owner' }] }));
+  // each seat sees only its own
+  assert.deepEqual(ok(app.api(as('bob'), 'GET', `/api/days/${today}`)).days.map((d) => d.seat), ['bob']);
+  assert.deepEqual(ok(app.api(as('lead'), 'GET', `/api/days/${today}`)).days, []); // the router too
+  assert.deepEqual(ok(app.api(as('ann'), 'GET', '/api/days')).dates.map((d) => d.date), [today, back(3)]);
+  assert.deepEqual(ok(app.api(H, 'GET', `/api/days/${today}`)).days.map((d) => d.seat), ['ann', 'bob']);
+  // one call replaces the day
+  ok(put('bob', today, { lines: [{ kind: 'unsure', text: 'still the 4231 owner' }] }));
+  assert.equal(app.S.days.get('bob/' + today).lines[0].text, 'still the 4231 owner');
+  // his page: the asks first, each seat's day after, the journal folded with its ticket
+  views.setRefs(app.refHref);
+  const page = views.days(app.daysView(today), H);
+  assert.ok(page.indexOf('Asks for you') < page.indexOf('id="ann"'));
+  assert.match(page, /may I keep the cache\?<\/span><span class="small muted"><a href="\/s\/ann">ann<\/a>/);
+  assert.match(page, new RegExp(`predicted 34 of 34 on <a class="ref" href="[^"]*${T}[^"]*">${T}</a>`));
+  assert.match(page, new RegExp(`<summary>The cache</summary><p class="small muted">worked <a href="/t/${T}">${T}</a>`));
+  assert.match(page, /we measured <b>twice<\/b>/);
+  assert.equal((page.match(/may I keep the cache/g) || []).length, 1); // an ask shows once, at the top
+  assert.match(views.crew(app.exceptions(), H), new RegExp(`href="/days[?]d=${today}#ann">day ${today}`));
+  assert.match(views.seat(app.seatView('ann'), H), /<h2>Its days<\/h2>/);
+  const bk = exportBackup(app.store, clock.t);
+  assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
 });

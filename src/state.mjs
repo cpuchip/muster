@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 5; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close)
+export const RULES = 6; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set)
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -43,7 +43,8 @@ export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'wo
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'],
-  hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'] };
+  hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
+  day_set: ['date', 'lines', 'journals'] };
 const COMMON_FIELDS = ['kind', 'ticket', 'seq', 'lease', 'quiet'];
 export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).filter((k) => !COMMON_FIELDS.includes(k) && !FIELDS[req.kind].includes(k)) : []);
 
@@ -64,7 +65,7 @@ export const ACTION_OPTIONS = ['Done', 'Not doing this'];
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
-  return { tickets: new Map(), grants: new Map(), projects: new Map(), holdings: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
+  return { tickets: new Map(), grants: new Map(), projects: new Map(), holdings: new Map(), days: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
 }
 
 const refuse = (code, message) => ({ ok: false, code, message });
@@ -209,6 +210,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   const steersAll = actor.role === 'foreman' || actor.role === 'human';
   if (req.kind === 'grant_create' || req.kind === 'grant_end') return decideGrant(S, actor, req, now, stamp);
   if (req.kind === 'hold_grant' || req.kind === 'hold_extend' || req.kind === 'hold_close') return decideHolding(S, actor, req, now, stamp);
+  if (req.kind === 'day_set') return decideDay(S, actor, req, now, stamp);
   const newLease = (holder, n) => ({ holder, n, expires: now + S.leaseMs });
 
   if (req.kind === 'project_set') {
@@ -584,12 +586,45 @@ function decideHolding(S, actor, req, now, stamp) {
   return accept([{ kind: 'hold_close', holding: h.id, released, reading: req.reading, ...stamp }]);
 }
 
+/* A seat's day: a few short lines (a bet and how it landed, a choice and why, what it is unsure of, an ask for the
+ * human) and that day's journal entries whole, each naming the tickets it worked. Written by the seat about itself, in
+ * one call that replaces the day, for today or the 3 days before (UTC). Read by the seat itself and the human only. */
+export const DAY_KINDS = ['bet', 'choice', 'unsure', 'ask'];
+const DAY = { lines: 12, line: 400, journals: 4, title: 120, journal: 16000, tickets: 12, back: 3 };
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const utcDate = (ms) => new Date(ms).toISOString().slice(0, 10);
+function decideDay(S, actor, req, now, stamp) {
+  if (actor.role !== 'seat' && actor.role !== 'foreman') return refuse('role', 'a seat writes its own day');
+  if (typeof req.date !== 'string' || !DATE.test(req.date) || utcDate(Date.parse(req.date + 'T00:00:00Z')) !== req.date) return refuse('bad_request', 'a day is a date, YYYY-MM-DD');
+  const today = utcDate(now), first = utcDate(now - DAY.back * 24 * HOUR_MS);
+  if (req.date > today || req.date < first) return refuse('bad_request', `a day is written for ${first} to ${today} (UTC)`);
+  const lines = req.lines ?? [], journals = req.journals ?? [];
+  if (!Array.isArray(lines) || lines.length > DAY.lines) return refuse('bad_request', `lines is a list of at most ${DAY.lines}`);
+  if (!Array.isArray(journals) || journals.length > DAY.journals) return refuse('bad_request', `journals is a list of at most ${DAY.journals}`);
+  if (!lines.length && !journals.length) return refuse('bad_request', 'a day holds at least one line or one journal entry');
+  const L = [];
+  for (const l of lines) {
+    if (!l || typeof l !== 'object' || !DAY_KINDS.includes(l.kind)) return refuse('bad_request', `each line has a kind (${DAY_KINDS.join(', ')}) and its text`);
+    if (!text(l.text, DAY.line, true)) return refuse('bad_request', `a line is 1 to ${DAY.line} characters`);
+    L.push({ kind: l.kind, text: l.text });
+  }
+  const J = [];
+  for (const j of journals) {
+    if (!j || typeof j !== 'object' || !text(j.title, DAY.title, true) || !text(j.text, DAY.journal, true)) return refuse('bad_request', `a journal entry has a title (1 to ${DAY.title}) and its text (1 to ${DAY.journal} characters)`);
+    const tk = j.tickets ?? [];
+    if (!Array.isArray(tk) || tk.length > DAY.tickets || !tk.every((x) => typeof x === 'string' && S.tickets.has(x))) return refuse('bad_request', `a journal's tickets are up to ${DAY.tickets} ticket ids on this board`);
+    J.push({ title: j.title, text: j.text, tickets: [...new Set(tk)] });
+  }
+  return accept([{ kind: 'day_set', seat: actor.name, date: req.date, lines: L, journals: J, ...stamp }]);
+}
+
 /* apply(store, event): fold one event into the store. It reads only the event and the store's tickets, grants
  * and projects, never a setting, so live state and replayed state are the same. */
 export function apply(S, e) {
   if (!e || !(e.v >= OLDEST_RULES && e.v <= RULES)) throw new Error(`this log was written under other rules (${e && e.v === undefined ? 'unversioned' : 'rules ' + (e && e.v)}); this muster reads rules ${OLDEST_RULES} to ${RULES}`);
   if (e.kind === 'grant_create') { S.grants.set(e.grant.id, { ...e.grant, ended: false, at: e.at }); return; }
   if (e.kind === 'grant_end') { const g = S.grants.get(e.grantId); if (g) g.ended = true; return; }
+  if (e.kind === 'day_set') { S.days.set(e.seat + '/' + e.date, { seat: e.seat, date: e.date, lines: e.lines, journals: e.journals, at: e.at }); return; }
   if (e.kind === 'hold_grant') { S.holdings.set(e.holding.id, { ...e.holding, by: e.by, at: e.at, extended: [], closed: null }); return; }
   if (e.kind === 'hold_extend') {
     const h = S.holdings.get(e.holding);

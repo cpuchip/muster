@@ -227,6 +227,13 @@ export function makeApp(cfg = {}, deps = {}) {
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
     onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
+  /* one date across every seat that wrote it, and the dates near it that have days */
+  const daysView = (date) => {
+    const all = [...S.days.values()];
+    const dates = [...new Set(all.map((d) => d.date))].sort().reverse();
+    const d = typeof date === 'string' && dates.includes(date) ? date : dates[0] || null;
+    return { at: now(), date: d, dates: dates.slice(0, 14), days: all.filter((x) => x.date === d).sort((a, b) => a.seat.localeCompare(b.seat)) };
+  };
   /* what is held now (overdue first, then by when it ends) and what closed in the last 7 days, newest first */
   const holdingsView = (at = now()) => {
     const all = [...S.holdings.values()];
@@ -398,7 +405,8 @@ export function makeApp(cfg = {}, deps = {}) {
         return { name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.last_seen || null,
           live: !!s && at - s.last_seen < 10 * MIN, holdsToken: holders.includes(name), wakes: woken.get(name) || 0,
           leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
-          open: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)) };
+          open: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
+          lastDay: [...S.days.values()].filter((d) => d.seat === name).map((d) => d.date).sort().pop() || null };
       }),
     };
   }
@@ -423,6 +431,7 @@ export function makeApp(cfg = {}, deps = {}) {
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
       reviews: all.filter((t) => t.reviewer === name && t.state === 'claimed_done').map((t) => brief(t, at)),
       closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)),
+      days: [...S.days.values()].filter((d) => d.seat === name).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7),
       wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
   }
 
@@ -610,6 +619,26 @@ export function makeApp(cfg = {}, deps = {}) {
       if (seg.length === 2 && method === 'GET') return { status: 200, body: { ok: true, grants: [...S.grants.values()] } };
       if (seg.length === 2 && method === 'POST') return out(act(actor, { kind: 'grant_create', kindName: body.kind, scope: body.scope, ends: body.ends }), (r) => ({ ok: true, grant: r.events[0].grant }));
       if (seg.length === 4 && seg[3] === 'end' && method === 'POST') return out(act(actor, { kind: 'grant_end', grant: seg[2] }), () => ({ ok: true }));
+    }
+
+    if (seg[1] === 'days') {
+      // a seat reads and writes only its own days; the human reads every seat's
+      const mineOnly = actor.role !== 'human';
+      if (seg.length === 2 && method === 'GET') {
+        const list = [...S.days.values()].filter((d) => !mineOnly || d.seat === actor.name);
+        const dates = [...new Set(list.map((d) => d.date))].sort().reverse();
+        return { status: 200, body: { ok: true, dates: dates.map((date) => ({ date, seats: list.filter((d) => d.date === date).map((d) => d.seat).sort() })) } };
+      }
+      if (seg.length === 3 && method === 'GET') {
+        const v = daysView(seg[2]);
+        return { status: 200, body: { ok: true, date: v.date, days: v.days.filter((d) => !mineOnly || d.seat === actor.name) } };
+      }
+      if (seg.length === 3 && (method === 'PUT' || method === 'POST')) {
+        const req = { ...body, kind: 'day_set', date: seg[2] };
+        const r = act(actor, req);
+        return told(req, r.ok ? { status: 200, body: { ok: true, day: S.days.get(actor.name + '/' + seg[2]) } } : { status: status(r), body: r });
+      }
+      return bad(404, 'not_found', 'no such days path');
     }
 
     if (seg[1] === 'holdings') {
@@ -893,5 +922,5 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, holdingsView, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, act, api, holdingsView, daysView, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

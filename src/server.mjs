@@ -237,6 +237,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!v) return send(res, 404, views.signedOut(path.startsWith('/p/') ? 'No such project.' : 'No such seat.'));
       return send(res, 200, path.startsWith('/p/') ? views.project(v, actor) : views.seat(v, actor));
     }
+    if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), actor));
     if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), actor));
     if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
     if (path === '/tickets') {
