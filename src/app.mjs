@@ -295,6 +295,21 @@ export function makeApp(cfg = {}, deps = {}) {
       else if (!lastRestore.pass) problems.push('the last restore drill failed');
       else if (at - lastRestore.at > 8 * DAY) problems.push('no restore drill in the last 8 days');
     }
+    // each copy is a reporter token, and says how often it runs (every, in hours; 24 when it does not say). One
+    // that stops is a gap the board-wide lines above miss while another copy still reports.
+    const each = store.drills.lastEach('restore');
+    const copies = store.tokens.list().filter((r) => !r.revoked && r.role === 'reporter').map((r) => {
+      const d = each.get(r.name);
+      const every = d && Number.isInteger(d.detail.every) ? d.detail.every : 24;
+      return { name: r.name, since: r.created, at: d ? d.at : null, pass: d ? d.pass : null, every, graceMs: every * HOUR + Math.max(2 * HOUR, every * HOUR / 2) };
+    });
+    if (cfg.backupDir && lastRestore) {
+      for (const c of copies) {
+        if (c.at === null) { if (at - c.since > 2 * DAY) problems.push(`the copy ${c.name} has never reported a restore drill`); continue; }
+        if (!c.pass && lastRestore.detail.by !== c.name) problems.push(`the copy ${c.name}'s last restore drill failed`);
+        if (at - c.at > c.graceMs) problems.push(`the copy ${c.name} has reported no restore drill in ${Math.round(c.graceMs / HOUR)} hours`);
+      }
+    }
     const projects = new Map();
     for (const p of S.projects.values()) projects.set(p.name, { name: p.name, lead: p.lead, open: 0, waiting: 0, done: 0, total: 0 });
     for (const t of all) {
@@ -395,7 +410,7 @@ export function makeApp(cfg = {}, deps = {}) {
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
       failed: all.filter((t) => t.state === 'failed' && at - t.updated < 7 * DAY).map((t) => brief(t, at)),
       reviews: { passed: reviewsPassed, failed: reviewsFailed, selfChecked, onTheirWord },
-      backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir },
+      backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir, copies: copies.map(({ graceMs, ...c }) => c) },
       files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),
       // every seat that holds a token is listed, seen or not. holdsToken marks the names a ticket can be given to:
@@ -691,7 +706,10 @@ export function makeApp(cfg = {}, deps = {}) {
       if (body.kind !== 'restore') return bad(400, 'bad_request', 'kind must be restore');
       let detail = {};
       try { detail = JSON.parse(JSON.stringify(body.detail ?? {}).slice(0, 2000)); } catch { detail = { note: 'detail too large to keep' }; }
-      store.drills.record('restore', body.pass === true, { ...(detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {}), by: actor.name }, now());
+      if (body.every !== undefined && !(Number.isInteger(body.every) && body.every >= 1 && body.every <= 168)) return bad(400, 'bad_request', 'every is how often this copy runs, in whole hours from 1 to 168');
+      const kept = { ...(detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {}), by: actor.name };
+      if (body.every !== undefined) kept.every = body.every; else delete kept.every;
+      store.drills.record('restore', body.pass === true, kept, now());
       if (body.pass !== true) problem('restore', 'A backup restore drill failed');
       return { status: 200, body: { ok: true } };
     }
@@ -915,7 +933,7 @@ export function makeApp(cfg = {}, deps = {}) {
         const x = exceptions().backup.problems;
         const first = Number(store.meta.get('first_backup_at') || 0);
         // a drill that was never set up is the commonest way to have no backup: say so after two days
-        for (const p of x) if (/no backup in|no restore drill in/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) problem(p, 'Backups need a look: ' + p);
+        for (const p of x) if (/no backup in|no restore drill in|has never reported a restore drill/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) problem(p, 'Backups need a look: ' + p);
       }
       await deliver();
     } finally { ticking = false; }

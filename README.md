@@ -243,8 +243,13 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   replaying it (`muster verify`, which needs no settings and no database), reports the result to the board, and
   prunes old copies. If it cannot reach the board at all it pages the human directly (`MUSTER_NTFY_URL`), because
   a board that is down cannot say so itself.
+- More than one machine may keep a copy, each with its own reporter token. Each says how often it runs
+  (`MUSTER_EVERY_HOURS`, default 24; under 24 it keeps one file per run in `hourly/`, the last 48), so the board
+  can tell when one copy stops while another still reports.
 - The human's page shows a problem, and his phone is paged once, if a backup fails, if there has been no backup in
-  26 hours, or if there has been no passing drill in 8 days (or none at all two days after the first backup).
+  26 hours, or if there has been no passing drill in 8 days (or none at all two days after the first backup). Each
+  copy is watched too: one that has not reported for its interval plus half again (at least two hours more), one
+  whose last drill failed, and one set up two days ago that has never reported.
 - Attached files are part of the backup. The board writes each one once, by its sha256, into `backupDir/files`;
   the drill pulls the ones the second machine lacks and `muster verify <file> --files <dir>` proves every file a
   backup names is there with the right bytes.

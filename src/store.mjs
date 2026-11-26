@@ -221,6 +221,16 @@ export function openStore(path = ':memory:', opts = {}) {
       try { detail = JSON.parse(r.detail); } catch { detail = {}; }
       return { at: r.at, pass: !!r.pass, detail };
     },
+    /* the last drill of a kind from each name that reported one (detail.by): each copy's latest word */
+    lastEach: (kind) => {
+      const m = new Map();
+      const rows = db.prepare("SELECT at, pass, detail FROM drills WHERE id IN (SELECT max(id) FROM drills WHERE kind = ? AND json_valid(detail) GROUP BY json_extract(detail, '$.by'))").all(kind);
+      for (const r of rows) {
+        const detail = JSON.parse(r.detail);
+        if (typeof detail.by === 'string') m.set(detail.by, { at: r.at, pass: !!r.pass, detail });
+      }
+      return m;
+    },
     dump: () => db.prepare('SELECT at, kind, pass, detail FROM drills ORDER BY id').all(),
     load(rows) {
       const ins = db.prepare('INSERT INTO drills (at, kind, pass, detail) VALUES (?, ?, ?, ?)');

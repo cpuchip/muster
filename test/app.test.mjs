@@ -11,6 +11,7 @@ import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/bac
 const H = { name: 'boss', role: 'human' };
 const MIN = 60 * 1000;
 const DAY = 24 * 60 * MIN;
+const HOUR = 60 * MIN;
 const ASK = { what: 'publish to the public site?', options: ['Yes', 'No'], recommend: 'Yes', against: 'it cannot be unpublished' };
 
 /* a board with fakes for the hub, the pager and the forge. The foreman's token is named `lead` here; project
@@ -699,6 +700,46 @@ test('backups that nobody drills, and a drill that fails, each page him once', a
   clock.t += 10 * MIN; await app.tick();
   assert.deepEqual(titles().slice(1), ['A backup restore drill failed']);
   assert.ok(ok(app.api(H, 'GET', '/api/exceptions')).backup.problems.includes('the last restore drill failed'));
+});
+
+test('each copy says how often it runs, and one that stops is named while another still reports', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-cp-'));
+  const { app, as, sent, clock } = rig({ backupDir: dir, backupHourUtc: 0 });
+  const hourly = app.store.tokens.verify(app.store.tokens.mint('hourly', 'reporter', clock.t));
+  const titles = () => sent.ntfy.map((n) => n.headers.Title);
+  const problems = () => ok(app.api(H, 'GET', '/api/exceptions')).backup.problems;
+  await app.tick();
+  for (const every of [0, 169, 1.5, '1']) refused(app.api(hourly, 'POST', '/api/drills', { kind: 'restore', pass: true, every }), 400);
+  ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: true, detail: { every: 1 } })); // only the top level says it
+  ok(app.api(hourly, 'POST', '/api/drills', { kind: 'restore', pass: true, every: 1 }));
+  const copies = ok(app.api(H, 'GET', '/api/exceptions')).backup.copies;
+  assert.deepEqual(copies.map((c) => [c.name, c.every, c.pass]), [['drill', 24, true], ['hourly', 1, true]]);
+  assert.match(views.home(ok(app.api(H, 'GET', '/api/exceptions')), H), /Copies: drill [^,]+, hourly [^.]+\(every 1 h\)/);
+  clock.t += 2 * HOUR; await app.tick();
+  assert.deepEqual(problems(), []);
+  clock.t += 2 * HOUR; await app.tick();
+  // the daily copy reported four hours ago and is fine; the hourly one has missed three runs, and he is paged once
+  assert.deepEqual(problems(), ['the copy hourly has reported no restore drill in 3 hours']);
+  assert.deepEqual(titles(), ['Backups need a look: the copy hourly has reported no restore drill in 3 hours']);
+  clock.t += 10 * MIN; await app.tick();
+  assert.equal(titles().length, 1);
+  // a copy that fails while another passes after it is still named
+  ok(app.api(hourly, 'POST', '/api/drills', { kind: 'restore', pass: false, every: 1 }));
+  ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: true }));
+  assert.deepEqual(problems(), ['the copy hourly\'s last restore drill failed']);
+  // a copy set up and never run is named after two days, and a copy whose token is taken away is no copy
+  const third = app.store.tokens.mint('third', 'reporter', clock.t);
+  ok(app.api(hourly, 'POST', '/api/drills', { kind: 'restore', pass: true, every: 1 }));
+  assert.deepEqual(problems(), []);
+  clock.t += 2 * DAY + HOUR;
+  ok(app.api(as('drill'), 'POST', '/api/drills', { kind: 'restore', pass: true }));
+  ok(app.api(hourly, 'POST', '/api/drills', { kind: 'restore', pass: true, every: 1 }));
+  await app.tick();
+  assert.deepEqual(problems(), ['the copy third has never reported a restore drill']);
+  assert.match(sent.ntfy.at(-1).body, /Backups need a look: the copy third has never reported a restore drill/); // with the failed drill, in one page
+  app.store.db.prepare('UPDATE tokens SET revoked = 1 WHERE name = ?').run('third');
+  assert.deepEqual(problems(), []);
+  assert.ok(third.startsWith('mst_'));
 });
 
 test('a store reopened from disk folds to the same state', () => {

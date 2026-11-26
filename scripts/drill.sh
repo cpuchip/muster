@@ -9,6 +9,11 @@
 # here with the right bytes), tells the board whether that passed, and
 # prunes old copies (14 daily, then one per week for 8 weeks). A copy that was never replayed is not a backup.
 #
+# MUSTER_EVERY_HOURS (default 24) is how often this machine runs it, and the board is told, so a copy that stops is
+# named on the board and pages the human even while another copy still reports. Under 24, each run keeps its own
+# file, hourly/muster-<day>T<hour>.jsonl, and the last MUSTER_KEEP_HOURLY (default 48) are kept. A daily run and an
+# hourly one may share MUSTER_BACKUPS: they share the attached files and prune only their own copies.
+#
 # The token never appears on a command line (where any user of the box could read it in the process list): curl
 # reads the header from its standard input.
 set -euo pipefail
@@ -17,14 +22,22 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 [ -r "$MUSTER_TOKEN_FILE" ] || { echo "drill: cannot read $MUSTER_TOKEN_FILE" >&2; exit 1; }
 dir="${MUSTER_BACKUPS:-$HOME/muster-backups}"
 mkdir -p "$dir"; chmod 700 "$dir"
+every="${MUSTER_EVERY_HOURS:-24}"; keep="${MUSTER_KEEP_HOURLY:-48}"
+case "$every$keep" in *[!0-9]*) echo "drill: MUSTER_EVERY_HOURS and MUSTER_KEEP_HOURLY are whole numbers" >&2; exit 1 ;; esac
+[ "$every" -ge 1 ] && [ "$every" -le 168 ] && [ "$keep" -ge 1 ] || { echo "drill: MUSTER_EVERY_HOURS is 1 to 168, MUSTER_KEEP_HOURLY at least 1" >&2; exit 1; }
 day="$(date -u +%Y-%m-%d)"
-file="$dir/muster-$day.jsonl"
+if [ "$every" -lt 24 ]; then
+  mkdir -p "$dir/hourly"; chmod 700 "$dir/hourly"
+  file="$dir/hourly/muster-$(date -u +%Y-%m-%dT%H).jsonl"
+else
+  file="$dir/muster-$day.jsonl"
+fi
 
 auth() { printf 'Authorization: Bearer %s\n' "$(tr -d '\r\n' < "$MUSTER_TOKEN_FILE")"; }
 
 report() { # pass(true|false) detail-json
   auth | curl -fsS -m 20 -H @- -X POST "$MUSTER_URL/api/drills" -H 'Content-Type: application/json' \
-    -d "{\"kind\":\"restore\",\"pass\":$1,\"detail\":$2}" >/dev/null || echo "drill: could not report to the board" >&2
+    -d "{\"kind\":\"restore\",\"pass\":$1,\"every\":$every,\"detail\":$2}" >/dev/null || echo "drill: could not report to the board" >&2
 }
 
 # A board that is down cannot say so itself. If the record cannot be fetched, this machine pages the human
@@ -55,7 +68,8 @@ if list="$(auth | curl -fsS -m 60 -H @- "$MUSTER_URL/api/backup/files")"; then
     # a kept copy is trusted by its bytes, not its name: one that no longer hashes to its name is fetched again
     if [ -s "$dir/files/$sha" ] && [ "$(sha256sum < "$dir/files/$sha" | cut -d' ' -f1)" = "$sha" ]; then continue; fi
     # a file may be a video of a gigabyte: two hours, and a stalled transfer gives up after a minute of nothing
-    auth | curl -fsS -m 7200 --speed-limit 1024 --speed-time 60 -H @- "$MUSTER_URL/api/backup/files/$sha" -o "$dir/files/$sha.tmp" && mv "$dir/files/$sha.tmp" "$dir/files/$sha" || rm -f "$dir/files/$sha.tmp"
+    # the temporary name carries this run's pid, so a daily and an hourly run fetching one file never collide
+    auth | curl -fsS -m 7200 --speed-limit 1024 --speed-time 60 -H @- "$MUSTER_URL/api/backup/files/$sha" -o "$dir/files/$sha.tmp.$$" && mv "$dir/files/$sha.tmp.$$" "$dir/files/$sha" || rm -f "$dir/files/$sha.tmp.$$"
   done
 fi
 
@@ -66,10 +80,15 @@ else
   exit 1
 fi
 
-# keep 14 daily copies, then Sundays for 8 weeks
-ls "$dir"/muster-*.jsonl 2>/dev/null | sort -r | awk 'NR>14' | while read -r f; do
-  d="$(basename "$f" .jsonl)"; d="${d#muster-}"
-  age=$(( ( $(date -u +%s) - $(date -u -d "$d" +%s) ) / 86400 ))
-  if [ "$(date -u -d "$d" +%u)" != 7 ] || [ "$age" -gt 70 ]; then rm -f "$f"; fi
-done
+if [ "$every" -lt 24 ]; then
+  # keep the last $keep of this machine's more-than-daily copies
+  ls "$dir"/hourly/muster-*.jsonl 2>/dev/null | sort -r | awk -v k="$keep" 'NR>k' | while read -r f; do rm -f "$f"; done
+else
+  # keep 14 daily copies, then Sundays for 8 weeks
+  ls "$dir"/muster-*.jsonl 2>/dev/null | sort -r | awk 'NR>14' | while read -r f; do
+    d="$(basename "$f" .jsonl)"; d="${d#muster-}"
+    age=$(( ( $(date -u +%s) - $(date -u -d "$d" +%s) ) / 86400 ))
+    if [ "$(date -u -d "$d" +%u)" != 7 ] || [ "$age" -gt 70 ]; then rm -f "$f"; fi
+  done
+fi
 echo "drill ok: $file"
