@@ -7,7 +7,8 @@
 # It pulls the whole record from the board with a reporter token, keeps it as today's file, proves the file is
 # whole by replaying it (muster verify: every fingerprint must match, and every attached file it names must be
 # here with the right bytes), tells the board whether that passed, and
-# prunes old copies (14 daily, then one per week for 8 weeks). A copy that was never replayed is not a backup.
+# prunes old copies (14 daily, then one per week for 8 weeks; MUSTER_KEEP_DAILY sets the 14). A copy that was never
+# replayed is not a backup.
 #
 # MUSTER_EVERY_HOURS (default 24) is how often this machine runs it, and the board is told, so a copy that stops is
 # named on the board and pages the human even while another copy still reports. Under 24, each run keeps its own
@@ -22,9 +23,9 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 [ -r "$MUSTER_TOKEN_FILE" ] || { echo "drill: cannot read $MUSTER_TOKEN_FILE" >&2; exit 1; }
 dir="${MUSTER_BACKUPS:-$HOME/muster-backups}"
 mkdir -p "$dir"; chmod 700 "$dir"
-every="${MUSTER_EVERY_HOURS:-24}"; keep="${MUSTER_KEEP_HOURLY:-48}"
-case "$every$keep" in *[!0-9]*) echo "drill: MUSTER_EVERY_HOURS and MUSTER_KEEP_HOURLY are whole numbers" >&2; exit 1 ;; esac
-[ "$every" -ge 1 ] && [ "$every" -le 168 ] && [ "$keep" -ge 1 ] || { echo "drill: MUSTER_EVERY_HOURS is 1 to 168, MUSTER_KEEP_HOURLY at least 1" >&2; exit 1; }
+every="${MUSTER_EVERY_HOURS:-24}"; keep="${MUSTER_KEEP_HOURLY:-48}"; keepd="${MUSTER_KEEP_DAILY:-14}"
+case "$every$keep$keepd" in *[!0-9]*|'') echo "drill: MUSTER_EVERY_HOURS, MUSTER_KEEP_HOURLY and MUSTER_KEEP_DAILY are whole numbers" >&2; exit 1 ;; esac
+[ "$every" -ge 1 ] && [ "$every" -le 168 ] && [ "$keep" -ge 1 ] && [ "$keepd" -ge 1 ] || { echo "drill: MUSTER_EVERY_HOURS is 1 to 168, MUSTER_KEEP_HOURLY and MUSTER_KEEP_DAILY at least 1" >&2; exit 1; }
 day="$(date -u +%Y-%m-%d)"
 if [ "$every" -lt 24 ]; then
   mkdir -p "$dir/hourly"; chmod 700 "$dir/hourly"
@@ -84,8 +85,8 @@ if [ "$every" -lt 24 ]; then
   # keep the last $keep of this machine's more-than-daily copies
   ls "$dir"/hourly/muster-*.jsonl 2>/dev/null | sort -r | awk -v k="$keep" 'NR>k' | while read -r f; do rm -f "$f"; done
 else
-  # keep 14 daily copies, then Sundays for 8 weeks
-  ls "$dir"/muster-*.jsonl 2>/dev/null | sort -r | awk 'NR>14' | while read -r f; do
+  # keep $keepd daily copies (14 unless set), then Sundays for 8 weeks
+  ls "$dir"/muster-*.jsonl 2>/dev/null | sort -r | awk -v k="$keepd" 'NR>k' | while read -r f; do
     d="$(basename "$f" .jsonl)"; d="${d#muster-}"
     age=$(( ( $(date -u +%s) - $(date -u -d "$d" +%s) ) / 86400 ))
     if [ "$(date -u -d "$d" +%u)" != 7 ] || [ "$age" -gt 70 ]; then rm -f "$f"; fi

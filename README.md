@@ -315,7 +315,8 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
 - The board writes one each night into `backupDir` and keeps 14.
 - A second machine runs `scripts/drill.sh` daily: it pulls the record with a reporter token, proves it whole by
   replaying it (`muster verify`, which needs no settings and no database), reports the result to the board, and
-  prunes old copies. If it cannot reach the board at all it pages the human directly (`MUSTER_NTFY_URL`), because
+  prunes old copies (`MUSTER_KEEP_DAILY` daily copies, default 14, then Sundays for 8 weeks). If it cannot reach
+  the board at all it pages the human directly (`MUSTER_NTFY_URL`), because
   a board that is down cannot say so itself.
 - More than one machine may keep a copy, each with its own reporter token. Each says how often it runs
   (`MUSTER_EVERY_HOURS`, default 24; under 24 it keeps one file per run in `hourly/`, the last 48), so the board
