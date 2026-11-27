@@ -318,6 +318,10 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   prunes old copies (`MUSTER_KEEP_DAILY` daily copies, default 14, then Sundays for 8 weeks). If it cannot reach
   the board at all it pages the human directly (`MUSTER_NTFY_URL`), because
   a board that is down cannot say so itself.
+- A copy can also go off site: `scripts/offsite.mjs` runs after the day's drill, encrypts the copy with age to two or
+  more public keys (so the far side can read none of it and a second machine can restore it), sends it to a forced
+  ssh command that only stores (put, list, get, prune; it never overwrites), reads it back to prove it, and reports
+  to the board with its own reporter token. Its header lists the settings.
 - More than one machine may keep a copy, each with its own reporter token. Each says how often it runs
   (`MUSTER_EVERY_HOURS`, default 24; under 24 it keeps one file per run in `hourly/`, the last 48), so the board
   can tell when one copy stops while another still reports.
