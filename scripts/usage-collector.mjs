@@ -20,6 +20,8 @@
  * the local python (python3 by default); USAGE_SKIP names seats whose logs are not read (church by default; "none"
  * reads every seat, and an empty value is refused); USAGE_ROOT points this box's read at another folder of logs (for
  * tests). MUSTER_TOKEN_FILE names the token file (default ~/.muster/collector-token); the token is never printed.
+ * USAGE_TEAMS names the house's teams file, lines of `- <team> (lead <seat>): <seat>, <seat>`; this box's numbers carry
+ * the teams, so the board can count a seat toward its team's project. Other lines in it are not read.
  * Exit 0: every box read and posted. 3: some box was not read or not posted. 1 or 2: nothing was posted.
  */
 import { spawn, execFileSync } from 'node:child_process';
@@ -27,6 +29,7 @@ import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MAX_POST } from '../src/usage.mjs';
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -104,6 +107,23 @@ function run(box, cmd, argv) {
   });
 }
 
+/* the house's teams, from the lines shaped for them; nothing else in the file leaves the box */
+function teamsOf(file) {
+  if (!file) return null;
+  if (!existsSync(file)) die(`no teams file at ${file}`, 2);
+  const teams = [];
+  for (const l of readFileSync(file, 'utf8').split('\n')) {
+    const m = /^- ([A-Za-z0-9][A-Za-z0-9._-]{0,39}) \(lead ([A-Za-z0-9][A-Za-z0-9._-]{0,63})\): (.+)$/.exec(l.trim());
+    if (!m) continue;
+    // a skipped seat is never counted, so it does not travel as a team member either
+    const members = m[3].split(',').map((x) => x.trim()).filter((x) => SEAT.test(x) && !skipSet.has(x));
+    if (teams.length < 50) teams.push({ team: m[1], lead: skipSet.has(m[2]) ? null : m[2], members: members.slice(0, 100) });
+  }
+  return teams;
+}
+const skipSet = new Set(skipRaw === 'none' ? [] : skipRaw.split(','));
+const teams = teamsOf(process.env.USAGE_TEAMS || '');
+
 const rargs = (box) => ['-I', '-', '--box', box, '--skip', skipRaw];
 const jobs = [];
 const local = process.env.USAGE_LOCAL ?? '';
@@ -119,7 +139,7 @@ for (const pair of (process.env.USAGE_REMOTES || '').split(',').map((s) => s.tri
 }
 if (!jobs.length) die('no boxes: set USAGE_LOCAL or USAGE_REMOTES', 2);
 const results = await Promise.all(jobs);
-const boxes = results.filter((r) => r.data).map((r) => r.data);
+const boxes = results.filter((r) => r.data).map((r) => (teams && r.box === local ? { ...r.data, teams } : r.data));
 const failed = results.filter((r) => r.error);
 const out1 = (b) => {
   const out = Object.values(b.labels).reduce((s, d) => s + Object.values(d).reduce((t, v) => t + v[1], 0), 0);
@@ -147,7 +167,7 @@ const said = [];
 let bad = failed.length > 0;
 for (const b of boxes) {
   const body = JSON.stringify({ boxes: [b] });
-  if (body.length > 250 * 1024) { said.push(`${b.box} not posted: ${Math.round(body.length / 1024)} KB is over what the board takes`); bad = true; continue; }
+  if (Buffer.byteLength(body) > MAX_POST) { said.push(`${b.box} not posted: ${Math.round(Buffer.byteLength(body) / 1024)} KB is over what the board takes`); bad = true; continue; }
   try {
     const res = await fetch(url + '/api/usage', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000) });
     const reply = await res.json().catch(() => ({}));

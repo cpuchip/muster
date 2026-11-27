@@ -8,7 +8,10 @@ Runs on the box whose logs it reads, standard library only, so it can be piped o
 The collector sends the session ids the lanes record as a first line, __NAMES__ = '<base64 JSON {id: seat}>', ahead
 of this script on standard input (a command line is too short for them); --names does the same for a test.
 
-Of each assistant message it keeps only the token counts (input, output, cache read, cache write) and the time.
+Of each assistant message it keeps only the token counts (input, output, cache read, cache write) and the time, and
+for its price the model the API names, the cache writes split by how long they are kept, the web searches, and whether
+it ran fast, in the US only, or with a prompt over 100,000 tokens. Of the harness's own entries it counts two: the one
+that ends each turn, and each compaction with the size it records. A model name is kept only if it has a model's shape.
 
 Naming a session, in this order:
 1. The session ids the lanes record (the collector reads them from the lanes and their history). A session named
@@ -26,7 +29,7 @@ A subagent's log counts toward the session that started it; one whose session is
 logged more than once (once per block, or copied into a resumed session) is counted once, by its message id and
 request id, taking the largest of each count among its copies, under the session it was first seen in (logs are
 read oldest first). A line that cannot be read is counted as unreadable and skipped; nothing from it is printed.
-It prints one JSON object of names, dates and numbers, and on any failure exits 1 and prints nothing.
+It prints one JSON object of names, model names, dates and numbers, and on any failure exits 1 and prints nothing.
 """
 import argparse, base64, json, os, re, sys, time
 from datetime import datetime, timezone
@@ -35,6 +38,33 @@ DAY = 86400
 LANE = re.compile(r'Your lane: \.mind/sessions/([A-Za-z0-9_.-]{1,64})\.md')
 SENT = re.compile(r'sent as ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}) ->')
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
+MODEL = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
+LONG = 100000  # a prompt longer than this is priced higher on some models
+
+
+def model_of(m):
+    """the model a message names, without a context-size suffix such as [1m]; anything else is other-model"""
+    m = m.split('[', 1)[0] if isinstance(m, str) else ''
+    return m if MODEL.match(m) else 'other-model'
+
+
+LONG_PRICED = ('claude-haiku-5-5',)  # the models priced by prompt length (the published list, 2026-11-27)
+
+
+def price_key(model, fast, us, vals):
+    # vals: input, output, cache read, 5-minute write, 1-hour write; +long only where the list prices by prompt length,
+    # so the other models keep one key each and the board's eight a day go to real models
+    long = model.startswith(LONG_PRICED) and vals[0] + vals[2] + vals[3] + vals[4] > LONG
+    return model + ('+fast' if fast else '') + ('+us' if us else '') + ('+long' if long else '')
+
+
+def split_writes(vals, pv):
+    """the price counts made to agree with the message's own: in, out and read are its counts, and its cache writes are
+    split so the two kinds add up to its total (an inconsistent or missing split, or two copies of a message logged
+    differently, would not)"""
+    total = vals[3]
+    w1 = min(max(pv[4], 0), total)
+    return [vals[0], vals[1], vals[2], total - w1, w1, pv[5], pv[6]]
 
 
 def day_start(t):
@@ -102,7 +132,7 @@ def name_of(path, skip, want_sends=True):
 def reduce(root, days, now, skip, names):
     since = day_start(now) - (days - 1) * DAY
     mains, subs = [], []
-    out = {'files': 0, 'bytes': 0, 'repeated': 0, 'unreadable': 0, 'unreadableFiles': 0, 'orphans': 0}
+    out = {'files': 0, 'bytes': 0, 'repeated': 0, 'unreadable': 0, 'unreadableFiles': 0, 'orphans': 0, 'unplaced': 0}
     how = {'lanes': 0, 'entry': 0, 'sends': 0, 'unnamed': 0}
     for dirpath, _dirs, files in os.walk(root):
         for f in files:
@@ -121,44 +151,79 @@ def reduce(root, days, now, skip, names):
                 mains.append((mt, p, parts[1][:-6]))
             elif len(parts) >= 4 and 'subagents' in parts[2:]:
                 subs.append((mt, p, parts[1], parts[0]))  # <project>/<session>/subagents/...: the session that started it
-    entries = {}  # (message id, request id) -> [label, day, sid, counts]
-    loose = []  # messages with no id: [label, day, sid, counts]
+    entries = {}  # (message id, request id) -> [label, day, sid, counts, model, fast, us, price counts]
+    loose = []  # messages with no id, the same shape
+    marks = {}  # the harness's own entries by uuid: ('turn' or a compaction's model, label, day, size)
     skipped = {}
     label_of = {}
 
-    def count(path, label, sid):
+    def when(o):
+        ts = o.get('timestamp')
+        if not isinstance(ts, str):
+            return None
+        at = datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp()
+        return None if at < since or at > now else datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d')
+
+    def count(path, label, sid, main):
+        # the model of the last message before a compaction is the one compacted, and the compaction is taken to run as that
+        # message ran (fast, US-only); each compaction gets its own price key, so a long-prompt price is chosen for it alone
+        last_model, last_fast, last_us = 'other-model', False, False
         with open(path, encoding='utf-8', errors='replace') as fh:
             for line in fh:
-                if '"usage"' not in line:
+                usage = '"usage"' in line
+                if not usage and not (main and ('"turn_duration"' in line or '"compact_boundary"' in line)):
                     continue
                 try:
                     o = json.loads(line)
-                    if o.get('type') != 'assistant':
+                    t = o.get('type')
+                    if t == 'system' and main and o.get('subtype') in ('turn_duration', 'compact_boundary'):
+                        # written by the harness, never by a message: a message quoting these words is a user or assistant line
+                        uid, d = o.get('uuid'), when(o)
+                        if not isinstance(uid, str) or not d:
+                            continue
+                        if o['subtype'] == 'turn_duration':
+                            marks.setdefault(uid, ('turn', label, d, 0))
+                        else:
+                            size = (o.get('compactMetadata') or {}).get('preTokens')
+                            size = int(size) if isinstance(size, int) and 0 <= size <= 10 ** 9 else 0
+                            marks.setdefault(uid, ('compact:' + price_key(last_model, last_fast, last_us, [size, 0, 0, 0, 0]), label, d, size))
+                        continue
+                    if t != 'assistant':
                         continue
                     msg = o.get('message')
                     u = msg.get('usage') if isinstance(msg, dict) else None
-                    ts = o.get('timestamp')
-                    if not isinstance(u, dict) or not isinstance(ts, str):
+                    if not isinstance(u, dict):
                         continue
-                    at = datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp()
-                    if at < since or at > now:
+                    model = model_of(msg.get('model'))
+                    if msg.get('model') == '<synthetic>':
+                        continue  # written by the harness in place of a reply; no call was made
+                    last_model, last_fast, last_us = model, u.get('speed') == 'fast', u.get('inference_geo') == 'us'
+                    d = when(o)
+                    if not d:
                         continue
                     vals = [int(u.get(k) or 0) for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')]
-                    if any(v < 0 or v > 10 ** 12 for v in vals):
+                    cc = u.get('cache_creation') if isinstance(u.get('cache_creation'), dict) else {}
+                    w5, w1 = cc.get('ephemeral_5m_input_tokens'), cc.get('ephemeral_1h_input_tokens')
+                    if w5 is None and w1 is None:
+                        w5, w1 = vals[3], 0  # no split logged: the API's default, five minutes
+                    web = (u.get('server_tool_use') or {}).get('web_search_requests') if isinstance(u.get('server_tool_use'), dict) else 0
+                    pv = [vals[0], vals[1], vals[2], int(w5 or 0), int(w1 or 0), 1, int(web or 0)]
+                    if any(v < 0 or v > 10 ** 12 for v in vals + pv):
                         raise ValueError
-                    d = datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d')
                     key = (msg.get('id'), o.get('requestId'))
+                    row = [label, d, sid, vals, model, u.get('speed') == 'fast', u.get('inference_geo') == 'us', pv]
                 except Exception:
                     out['unreadable'] += 1
                     continue
                 if not key[0]:
-                    loose.append([label, d, sid, vals])
+                    loose.append(row)
                 elif key in entries:
                     out['repeated'] += 1
                     e = entries[key]
                     e[3] = [max(a, b) for a, b in zip(e[3], vals)]
+                    e[7] = [max(a, b) for a, b in zip(e[7], pv)]
                 else:
-                    entries[key] = [label, d, sid, vals]
+                    entries[key] = row
 
     for mt, p, sid in sorted(mains):
         mapped = names.get(sid)
@@ -177,7 +242,7 @@ def reduce(root, days, now, skip, names):
             label_of[sid] = named or 'unnamed'
             out['files'] += 1
             out['bytes'] += os.path.getsize(p)
-            count(p, named or 'unnamed', sid)
+            count(p, named or 'unnamed', sid, True)
         except OSError:
             out['unreadableFiles'] += 1
     for mt, p, sid, proj in sorted(subs):
@@ -203,28 +268,66 @@ def reduce(root, days, now, skip, names):
         try:
             out['files'] += 1
             out['bytes'] += os.path.getsize(p)
-            count(p, parent, sid)
+            count(p, parent, sid, False)
         except OSError:
             out['unreadableFiles'] += 1
-    labels, sessions = {}, {}
-    for label, d, sid, vals in list(entries.values()) + loose:
+    labels, sessions, priced, turns, compacts = {}, {}, {}, {}, {}
+
+    def put(table, label, d, key, v):
+        row = table.setdefault(label, {}).setdefault(d, {}).setdefault(key, [0] * len(v))
+        for i, x in enumerate(v):
+            row[i] += x
+
+    for label, d, sid, vals, model, fast, us, pv in list(entries.values()) + loose:
         row = labels.setdefault(label, {}).setdefault(d, [0, 0, 0, 0, 0])
         for i, v in enumerate(vals):
             row[i] += v
         row[4] += 1
+        pv = split_writes(vals, pv)
+        put(priced, label, d, price_key(model, fast, us, pv), pv)
         sessions.setdefault(label, set()).add(sid)
+    for kind, label, d, size in marks.values():
+        if label not in labels:
+            out['unplaced'] += 1  # a seat with no message of its own in the window: counted here, named on the page
+            continue
+        if kind == 'turn':
+            turns.setdefault(label, {})[d] = turns.get(label, {}).get(d, 0) + 1
+        else:
+            put(compacts, label, d, kind.split(':', 1)[1], [1, size])
+
+    def fold(table, most, size_of):
+        # the board takes up to `most` keys per seat and day: past that the smallest are counted together as
+        # other-model, which the board names and never prices
+        for days in table.values():
+            for keyed in days.values():
+                if len(keyed) > most:
+                    order = sorted((k for k in keyed if k != 'other-model'), key=lambda k: (-size_of(keyed[k]), k))
+                    rest = [keyed.pop(k) for k in order[most - 1:]] + ([keyed.pop('other-model')] if 'other-model' in keyed else [])
+                    keyed['other-model'] = [sum(col) for col in zip(*rest)]
+
     if len(labels) > 150:
         # the board takes up to 150 names from a box: the smallest by output are counted together
         order = sorted(labels, key=lambda k: -sum(v[1] for v in labels[k].values()))
-        more = {}
+        more, more_turns = {}, {}
         for k in order[149:]:
             for d, v in labels.pop(k).items():
                 row = more.setdefault(d, [0, 0, 0, 0, 0])
                 for i, x in enumerate(v):
                     row[i] += x
+            for table in (priced, compacts):
+                for d, keyed in table.pop(k, {}).items():
+                    for key, v in keyed.items():
+                        put(table, 'more-names', d, key, v)
+            for d, n in turns.pop(k, {}).items():
+                more_turns[d] = more_turns.get(d, 0) + n
             sessions.setdefault('more-names', set()).update(sessions.pop(k, set()))
         labels['more-names'] = more
-    return {'since': since * 1000, 'labels': labels, 'sessions': {k: len(v) for k, v in sessions.items()}, 'skipped': skipped, 'named': how, **out}
+        if more_turns:
+            turns['more-names'] = more_turns
+    fold(priced, 8, lambda v: v[1] + v[2])
+    fold(compacts, 4, lambda v: v[1])
+    return {'since': since * 1000, 'labels': labels, 'priced': priced, 'turns': turns, 'compacts': compacts,
+            'sessions': {k: len(v) for k, v in sessions.items()}, 'skipped': skipped, 'named': how, **out}
 
 
 def main():
@@ -247,11 +350,11 @@ def main():
     now = a.now if a.now is not None else time.time()
     t0 = time.time()
     if not os.path.isdir(a.root):
-        r = {'since': (day_start(now) - (a.days - 1) * DAY) * 1000, 'labels': {}, 'sessions': {}, 'skipped': {}, 'files': 0, 'bytes': 0,
+        r = {'since': (day_start(now) - (a.days - 1) * DAY) * 1000, 'labels': {}, 'priced': {}, 'turns': {}, 'compacts': {}, 'sessions': {}, 'skipped': {}, 'files': 0, 'bytes': 0,
              'repeated': 0, 'unreadable': 0, 'unreadableFiles': 0, 'orphans': 0, 'named': {'lanes': 0, 'entry': 0, 'sends': 0, 'unnamed': 0}, 'noLogs': True}
     else:
         r = reduce(a.root, a.days, now, skip, names)
-    r.update({'v': 1, 'box': a.box, 'at': int(now * 1000), 'seconds': round(time.time() - t0, 1)})
+    r.update({'v': 2, 'box': a.box, 'at': int(now * 1000), 'seconds': round(time.time() - t0, 1)})
     sys.stdout.write(json.dumps(r, separators=(',', ':')) + '\n')
 
 

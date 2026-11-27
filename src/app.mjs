@@ -994,6 +994,21 @@ export function makeApp(cfg = {}, deps = {}) {
     const talk = hub ? hub.names.filter((n) => !n.startsWith('#') && !(hub.services || []).includes(n)) : [];
     return [...new Set([...seatNames(), ...talk])].filter((n) => !humans.includes(n));
   };
-  const usageOf = () => usageView(store.usage.all(), knownSeats(), now());
+  /* the project a seat's cost counts toward on the tokens page: its team's, when a team the boxes carry has a board
+   * project of the same name; else the project it is worker or owner on the most tickets of (a tie goes to one it
+   * leads, then by name); else none. how says which rule placed it, for the page. */
+  const projectOf = (name, teams) => {
+    const named = new Map([...S.projects.keys()].map((p) => [p.toLowerCase(), p]));
+    for (const t of teams) {
+      if (named.has(t.team.toLowerCase()) && (t.lead === name || t.members.includes(name))) return { name: named.get(t.team.toLowerCase()), how: 'team' };
+    }
+    const n = new Map();
+    for (const t of S.tickets.values()) if (t.project && (t.worker === name || t.owner === name)) n.set(t.project, (n.get(t.project) || 0) + 1);
+    if (!n.size) return null;
+    const leads = (p) => (S.projects.get(p)?.lead === name ? 1 : 0);
+    const [best] = [...n].sort((a, b) => b[1] - a[1] || leads(b[0]) - leads(a[0]) || a[0].localeCompare(b[0]));
+    return { name: best[0], how: 'tickets' };
+  };
+  const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
   return { store, S, act, api, holdingsView, daysView, hubOf, usageOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

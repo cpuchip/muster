@@ -9,6 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import { LIMITS } from './state.mjs';
+import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -724,8 +725,48 @@ function dayTable(dates, days) {
     return `<tr style="border-top:1px solid var(--line)"><td style="padding:4px 6px;white-space:nowrap">${esc(d.slice(5))}${i === dates.length - 1 ? ' so far' : ''}</td>${[1, 3, 0, 2, 4].map((k) => `<td style="text-align:right;padding:4px 6px">${k === 4 ? v[k] : tok(v[k])}</td>`).join('')}</tr>`;
   }).reverse().join('')}</tbody></table></div>`;
 }
+const usd = (n) => (n === null || n === undefined ? '' : n < 100 ? '$' + n.toFixed(2) : '$' + Math.round(n).toLocaleString('en-US'));
+const pct = (later, earlier) => {
+  if (!earlier) return '';
+  const ch = Math.round(100 * (later - earlier) / earlier);
+  return Math.abs(ch) < 3 ? 'about the same as' : ch < 0 ? `down ${-ch}% from` : `up ${ch}% from`;
+};
+function costTable(head, rows) {
+  const th = head.map((h, i) => `<th style="text-align:${i ? 'right' : 'left'};padding:4px 6px;color:var(--muted);font-weight:600">${h}</th>`).join('');
+  return `<div style="overflow-x:auto"><table class="small" style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums"><thead><tr>${th}</tr></thead><tbody>${rows.map((r) => `<tr style="border-top:1px solid var(--line)">${r.map((c, i) => `<td style="text-align:${i ? 'right' : 'left'};padding:4px 6px;${i ? 'white-space:nowrap' : ''}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+function costSection(x) {
+  const c = x.house.cost;
+  if (!c || (!c.total && !Object.keys(x.unpriced || {}).length)) return x.oldShape && x.oldShape.length ? `<section><h2>Cost at API prices</h2><p class="calm">No box has sent the counts a price needs yet.</p></section>` : '';
+  const last = esc(x.dates[x.dates.length - 1].slice(5));
+  const h = x.house;
+  const trend = h.week ? pct(c.later, c.earlier) : '';
+  const sentence = h.week ? `${usd(c.later)} in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${usd(c.earlier)})` : ''}.` : `${usd(c.total)} in these ${x.dates.length} days.`;
+  const turnLine = c.nTurns ? ` Over the ${x.dates.length} days, ${usd(c.perTurn)} a turn across ${c.nTurns.toLocaleString('en-US')} turns${h.turnless && h.turnless.length ? `, counting only the names whose logs mark their turns (${h.turnless.length <= 4 ? `not ${esc(h.turnless.join(', '))}` : `${h.turnless.length} names with dollars and no turns recorded are left out of it`})` : ''}.` : '';
+  const perTurn = (k) => (k.perTurn === null ? '' : usd(k.perTurn));
+  const projects = (x.projects || []).map((p) => [`<b>${esc(p.name)}</b> <span class="muted">${esc(p.seats.map((s) => (p.how[s] === 'team' ? s : s + '*')).join(', '))}</span>`,
+    h.week ? usd(p.cost.later) : '', usd(p.cost.total), p.cost.nTurns ? p.cost.nTurns.toLocaleString('en-US') : '', perTurn(p.cost)]);
+  const seats = x.seats.filter((r) => r.cost.total || Object.keys(r.unpriced).length).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name))
+    .map((r) => [`<b>${esc(r.name)}</b>`, h.week ? usd(r.cost.later) : '', usd(r.cost.total), r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', perTurn(r.cost)]);
+  const cols = [h.week ? `${h.week} days` : '', `${x.dates.length} days`, 'turns', 'per turn'];
+  const unpriced = Object.entries(x.unpriced || {});
+  const unestimated = Object.entries(x.unestimated || {});
+  const why = (k) => (k === 'other-model' ? 'other-model, models past eight on a seat\'s day or a name not shaped like a model' : k);
+  const whyC = (k) => (k === 'other-model' ? 'other-model, a compaction with no message before it in its log, or past four models on a seat\'s day' : k);
+  const days = c.split.map((v, i) => [esc(x.dates[i].slice(5)) + (i === x.dates.length - 1 ? ' so far' : ''), usd(v[0]), v[1] ? usd(v[1]) : '', c.turns[i] ? String(c.turns[i]) : '']).reverse();
+  return `<section><h2>Cost at API prices</h2>
+<p>${sentence} ${last} so far: ${usd(c.days[c.days.length - 1])}.${turnLine}</p>
+${bars(c.days, { w: 720, h: 90, label: 'cost per day at API prices; the list below has every number', fmt: usd })}
+<p class="small muted">What the API would charge for the same tokens at its published list (${esc(PRICE_SOURCE)}, read ${esc(PRICE_READ)}), not what a plan costs. A turn is one stretch of work from a prompt or a wake to the seat going idle, counted when Claude Code writes its end, so a turn cut off before its end is not counted and the cost per turn can read a little high. Each message is priced from its own counts. Compactions, ${usd(c.compactions)} of the ${x.dates.length} days, are an estimate: the log has no usage for the call, so each is priced at the size it records and the model's input price, which against Claude Code's own counter on fermion's long sessions came to about four fifths of what it counted beyond the messages (measured 2026-11-27). Calls the log does not hold at all are not counted.</p>
+${unpriced.length ? `<p class="warn">Not priced: ${unpriced.map(([k, n]) => `${esc(why(k))} (${nOf(n, 'message', 'messages')})`).join(', ')}. The list has no price for these, so they are left out of the dollars; their tokens are counted below.</p>` : ''}
+${unestimated.length ? `<p class="warn">Compactions not estimated, with no model the list prices to estimate them at: ${unestimated.map(([k, n]) => `${esc(whyC(k))} (${nOf(n, 'compaction', 'compactions')})`).join(', ')}.</p>` : ''}
+${x.oldShape && x.oldShape.length ? `<p class="warn">${esc(x.oldShape.join(', '))} sent ${x.oldShape.length === 1 ? 'its' : 'their'} numbers without what a price needs, so ${x.oldShape.length === 1 ? 'its' : 'their'} tokens count and ${x.oldShape.length === 1 ? 'its' : 'their'} dollars do not.</p>` : ''}
+<details class="more"><summary>Each day</summary>${costTable(['day', 'messages', 'compactions', 'turns'], days)}</details>
+${projects.length ? `<h3>Projects</h3>${costTable(['project and its seats', ...cols], projects)}<p class="small muted">A seat counts toward its team's project. A seat marked * is in no team that has a project of the same name, so it counts toward the project it is worker or owner on the most tickets of (a tie goes to one it leads).${x.noProject && x.noProject.length ? ` In no project: ${esc(x.noProject.join(', '))}.` : ''}</p>` : ''}
+${seats.length ? `<h3>Seats</h3>${costTable(['seat', ...cols], seats)}` : ''}</section>`;
+}
 export function usage(x, who) {
-  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code logs on each box. Only names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
+  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code logs on each box, and what they would cost at API prices. Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
   if (!x.at) return layout('Tokens', '/usage', `${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p>`, who);
   const now = x.at;
   const boxes = x.boxes.map((b) => `${esc(b.box)} ${stampOf(b.at)}`).join(' · ');
@@ -741,13 +782,15 @@ export function usage(x, who) {
   const readOf = (b) => {
     const n = b.named;
     const how = n ? [n.lanes && `${n.lanes} by the lanes' ids`, n.entry && `${n.entry} by their start`, n.sends && `${n.sends} by their sends`, n.unnamed && `${n.unnamed} unnamed`].filter(Boolean).join(', ') : '';
-    const odd = [b.unreadable && `${b.unreadable} unreadable line${b.unreadable === 1 ? '' : 's'}`, b.unreadableFiles && `${b.unreadableFiles} unreadable log${b.unreadableFiles === 1 ? '' : 's'}`, b.orphans && `${b.orphans} subagent${b.orphans === 1 ? '' : 's'} with no session, not read`].filter(Boolean).join(', ');
+    const odd = [b.unreadable && `${b.unreadable} unreadable line${b.unreadable === 1 ? '' : 's'}`, b.unreadableFiles && `${b.unreadableFiles} unreadable log${b.unreadableFiles === 1 ? '' : 's'}`, b.orphans && `${b.orphans} subagent${b.orphans === 1 ? '' : 's'} with no session, not read`,
+      b.unplaced && `${b.unplaced} turn${b.unplaced === 1 ? '' : 's'} or compaction${b.unplaced === 1 ? '' : 's'} of a seat with no message in these days, not counted`].filter(Boolean).join(', ');
     return `<li><span class="t"><b>${esc(b.box)}</b> ${stampOf(b.at)}</span><span class="sub">${b.files} logs in ${b.seconds} s${how ? `; sessions named ${esc(how)}` : ''}${odd ? `; ${esc(odd)}` : ''}</span></li>`;
   };
   const body = `${head}
 <p class="small">Read ${boxes}.</p>
 ${stale.length ? `<p class="warn">${stale.map((b) => `${esc(b.box)} was last read ${span(b.staleMs)} ago`).join('; ')}, so its numbers may be out of date.</p>` : ''}
 ${gone.length ? `<p class="warn">Left out of every count, not read for more than three days: ${gone.map((b) => `${esc(b.box)} (last read ${stampOf(b.at)})`).join(', ')}.</p>` : ''}
+${costSection(x)}
 <section><h2>The house</h2>
 <p>${h.week ? `${tok(h.later[1])} output tokens in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${tok(h.earlier[1])})` : ''}.` : 'The two weeks are compared once every box has two whole weeks read.'} ${last} so far: ${tok(h.days[h.days.length - 1][1])}.</p>
 ${bars(h.days.map((v) => v[1]), { w: 720, h: 120, label: 'house output per day; the list below has every number' })}

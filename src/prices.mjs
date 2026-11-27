@@ -1,0 +1,72 @@
+/* prices.mjs: what the API would charge for the tokens a seat used, at the published list prices.
+ *
+ * Dollars per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output. Copied from the
+ * pricing page named in SOURCE on the day in READ; a change there is a change here, by hand, with the date. A model
+ * this table does not know is never guessed at: its tokens are counted and the page names it as not priced.
+ */
+export const SOURCE = 'platform.claude.com/docs/en/about-claude/pricing';
+export const READ = '2026-11-27';
+export const WEB_SEARCH = 0.01; // dollars per search
+const T = (input, w5, w1, read, output) => ({ input, w5, w1, read, output });
+const LIST = {
+  'claude-fable-5-2': T(8, 10, 16, 0.20, 40),
+  'claude-mythos-5-2': T(8, 10, 16, 0.20, 40),
+  'claude-fable-5-1': T(10, 12.5, 20, 0.25, 50),
+  'claude-mythos-5-1': T(10, 12.5, 20, 0.25, 50),
+  'claude-fable-5': T(10, 12.5, 20, 1, 50),
+  'claude-mythos-5': T(10, 12.5, 20, 1, 50),
+  'claude-opus-5-5': T(4, 5, 8, 0.20, 20),
+  'claude-opus-5': T(5, 6.25, 10, 0.50, 25),
+  'claude-opus-4-8': T(5, 6.25, 10, 0.50, 25),
+  'claude-opus-4-7': T(5, 6.25, 10, 0.50, 25),
+  'claude-opus-4-6': T(5, 6.25, 10, 0.50, 25),
+  'claude-opus-4-5': T(5, 6.25, 10, 0.50, 25),
+  'claude-sonnet-5-5': T(2, 2.5, 4, 0.10, 10),
+  'claude-sonnet-5': T(2, 2.5, 4, 0.20, 10),
+  'claude-sonnet-4-6': T(3, 3.75, 6, 0.30, 15),
+  'claude-sonnet-4-5': T(3, 3.75, 6, 0.30, 15),
+  'claude-haiku-4-5': T(1, 1.25, 2, 0.10, 5),
+  'claude-opus-4-1': T(15, 18.75, 30, 1.50, 75),
+  'claude-opus-4': T(15, 18.75, 30, 1.50, 75),
+  'claude-sonnet-4': T(3, 3.75, 6, 0.30, 15),
+};
+export const LONG_PROMPT = 100000; // a prompt longer than this pays the dearer prices on a model in LONG
+// Haiku 5.5 is priced by the request's prompt length: over 100,000 tokens, every count of that request is dearer
+const LONG = { 'claude-haiku-5-5': [T(0.10, 0.125, 0.20, 0.01, 0.50), T(0.50, 0.625, 1, 0.05, 2.50)] };
+// fast mode doubles every count on the models that have it; US-only inference is 1.1 times on 4.6 and later
+const FAST = new Set(['claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8']);
+const NO_US = new Set(['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-1', 'claude-opus-4', 'claude-sonnet-4']);
+
+/* a model name as the logs give it, to the name the list uses: a date suffix dropped (claude-haiku-4-5-20251001) */
+export const listName = (model) => String(model).replace(/-\d{8}$/, '');
+
+/* the rates for one price key (model, and +fast, +us, +long as the request ran), or null when the list has no price */
+export function rates(key) {
+  const [model, ...flags] = String(key).split('+');
+  const m = listName(model);
+  const long = flags.includes('long');
+  let r = LONG[m] ? LONG[m][long ? 1 : 0] : LIST[m];
+  if (!r) return null;
+  let x = 1;
+  if (flags.includes('fast')) { if (!FAST.has(m)) return null; x *= 2; }
+  if (flags.includes('us')) { if (NO_US.has(m)) return null; x *= 1.1; }
+  if (flags.some((f) => !['fast', 'us', 'long'].includes(f))) return null;
+  return { input: r.input * x, w5: r.w5 * x, w1: r.w1 * x, read: r.read * x, output: r.output * x };
+}
+
+/* dollars for counts [input, output, cache read, 5-minute write, 1-hour write, messages, web searches] at a key's
+ * rates, or null when it has none */
+export function dollars(key, v) {
+  const r = rates(key);
+  if (!r) return null;
+  return (v[0] * r.input + v[1] * r.output + v[2] * r.read + v[3] * r.w5 + v[4] * r.w1) / 1e6 + v[6] * WEB_SEARCH;
+}
+
+/* a compaction's estimate: the size it records (the context it summarized), at its price key's input price. The reducer
+ * gives each compaction its own key (the model before it, run as that message ran, +long for that one compaction past
+ * the long-prompt size where the list prices by length), so sizes summed under one key are each priced right. The log
+ * has no usage for the call itself, so this is an estimate, and the page says so. */
+export function compactDollars(key, size) {
+  const r = rates(key);
+  return r ? size * r.input / 1e6 : null;
+}

@@ -288,6 +288,24 @@ numbers leave a box.
 - `GET /api/usage` gives the same view to any seat, the router and the human; a token limited to its own tickets
   does not read it.
 
+The page also says what the same tokens would cost at the API's published list prices (not what a plan costs): each
+seat per day, the house per day with its weeks compared, cost per turn, and per project.
+
+- Beside each day's counts the reducer sends, per model as the API names it, the counts a price needs: input, output,
+  cache reads, 5-minute and 1-hour cache writes, messages and web searches, under a key marked `+fast`, `+us` (US-only
+  inference) or `+long` (a prompt over 100,000 tokens, only on a model priced by prompt length). It counts the turns
+  the harness ends (its own `turn_duration` entries) and each compaction with the size it records, under the key of the
+  message before it. The board refuses a box whose price counts do not add up to its day counts.
+- `src/prices.mjs` holds the list with the day it was read. A model it does not know is never guessed at: its tokens
+  count and the page names it as not priced. Compactions have no usage in the log, so each is estimated at its recorded
+  size and its key's input price, shown apart from the messages. Cost per turn counts only the names whose logs mark
+  their turns.
+- A seat's project is its team's (`USAGE_TEAMS` names a teams file of lines `- <team> (lead <seat>): <seat>, ...`; the
+  collector sends the teams with its own box, skipped seats left out), when the board has a project of the team's
+  name; else the project the seat is worker or owner on the most tickets of, a tie going to one it leads; else none.
+- A collector token may post up to 5 MB on this route, enough for one box at every limit the board checks; every other
+  route and caller keeps the usual limit.
+
 ## Backup and recovery
 
 The event log is the record; everything else is rebuilt from it. A backup is the log as JSON lines with three

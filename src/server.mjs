@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
+import { MAX_POST } from './usage.mjs';
 
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
@@ -192,7 +193,9 @@ export function makeServer(cfg = {}, deps = {}) {
       if (via === 'cookie' && !sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'a signed-in browser may only act from the board\'s own pages' });
       // only the two routes that carry files take a large body
       const big = path === '/api/intake' || /^\/api\/tickets\/[^/]+\/attach$/.test(path);
-      try { const raw = await readBody(req, big ? MAX_UPLOAD : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
+      // and the token counts, one box at a time, from a collector token only
+      const counts = path === '/api/usage' && actor && actor.role === 'collector';
+      try { const raw = await readBody(req, big ? MAX_UPLOAD : counts ? MAX_POST : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
         return send(res, err.status || 400, { ok: false, code: 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
       }
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });

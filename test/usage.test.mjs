@@ -87,7 +87,7 @@ test('the reducer: each seat by the lanes\' ids, its start entry or its own send
   const raw = execFileSync(PY, ['-I', REDUCER, '--box', 'test', '--root', root, '--now', String(NOW / 1000), '--names', b64(NAMES)], { encoding: 'utf8' });
   assert.doesNotMatch(raw, /SECRET|hello|filler|PRIVATE|hunter2|mallory/);
   const r = JSON.parse(raw);
-  assert.equal(r.v, 1);
+  assert.equal(r.v, 2);
   assert.equal(r.box, 'test');
   assert.equal(r.since, Date.UTC(2030, 0, 20) - 14 * DAY, 'fourteen whole days and today');
   assert.deepEqual(r.labels.ann, { [D(2)]: [4, 41, 400, 4000, 3], [D(1)]: [2, 20, 200, 2000, 1] }, 'm1 once, m3 and m9 from the subagents, m2 the next day; not mallory');
@@ -119,7 +119,8 @@ test('a posted box is checked whole, each bad shape refused for its own reason, 
   assert.equal(c.box.extra, undefined);
   assert.deepEqual(c.box.labels, goodBox().labels);
   const bad = (over, says) => { const r = checkBox(goodBox(over), NOW); assert.equal(r.ok, false, JSON.stringify(over)); assert.match(r.message, says); };
-  bad({ v: 2 }, /v: 1/);
+  bad({ v: 3 }, /v: 1 or v: 2/);
+  bad({ v: 2 }, /priced is by seat, then day/);
   bad({ box: '<b>' }, /box is a short name/);
   bad({ at: NOW + DAY }, /not in the future/);
   bad({ since: Date.UTC(2030, 0, 20) - 14 * DAY + 1 }, /start of a UTC day/);
