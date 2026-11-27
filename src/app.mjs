@@ -16,6 +16,7 @@ import { makeVerifier } from './checks.mjs';
 import { exportBackup, filesOf } from './backup.mjs';
 import { statsOf } from './stats.mjs';
 import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
+import { checkPost, usageView } from './usage.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -518,8 +519,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
-    // a collector token posts the hub's counts and does nothing else
-    if (actor.role === 'collector' && !(seg[1] === 'hub' && seg.length === 2 && method === 'POST')) return bad(403, 'role', 'a collector token only posts the hub counts');
+    // a collector token posts the hub's counts and the token counts, and does nothing else
+    if (actor.role === 'collector' && !((seg[1] === 'hub' || seg[1] === 'usage') && seg.length === 2 && method === 'POST')) return bad(403, 'role', 'a collector token only posts the hub counts and the token counts');
     const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
       // the attached files, for the machine that keeps the second copy: the list, then each file by its sha256
@@ -692,6 +693,25 @@ export function makeApp(cfg = {}, deps = {}) {
         const w = q.get('window') || '24h';
         if (!Object.hasOwn(WINDOWS, w)) return bad(400, 'bad_request', `window is one of ${Object.keys(WINDOWS).join(', ')}`);
         return { status: 200, body: { ok: true, ...hubView(store.hub.get(), WINDOWS[w], now()) } };
+      }
+    }
+
+    if (seg[1] === 'usage' && seg.length === 2) {
+      if (method === 'POST') {
+        if (actor.role !== 'collector') return bad(403, 'role', 'the token counts are posted by the collector');
+        const c = checkPost(body, now(), Array.isArray(cfg.usageNever) ? cfg.usageNever : []);
+        if (!c.ok) return bad(400, 'bad_request', c.message);
+        // each box on its own: an older count for a box never replaces a newer one, and the others still land
+        const stored = [], older = [];
+        for (const b of c.boxes) {
+          const prev = store.usage.get(b.box);
+          if (prev && prev.at > b.at) older.push(b.box); else { store.usage.put(b, now()); stored.push(b.box); }
+        }
+        return { status: 200, body: { ok: true, stored, older } };
+      }
+      if (method === 'GET') {
+        if (own) return bad(403, 'role', 'a token limited to its own tickets does not read the token counts');
+        return { status: 200, body: { ok: true, ...usageOf() } };
       }
     }
 
@@ -965,5 +985,15 @@ export function makeApp(cfg = {}, deps = {}) {
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
   const hubOf = (w) => hubView(store.hub.get(), Object.hasOwn(WINDOWS, w) ? WINDOWS[w] : WINDOWS['24h'], now());
-  return { store, S, act, api, holdingsView, daysView, hubOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  /* who counts as a seat on the tokens page: a name with a seat's or the router's token, or one that talks on the hub
+   * (not a channel, not the board or the hub themselves, not the human) */
+  const knownSeats = () => {
+    const hub = store.hub.get();
+    let humans = [];
+    try { humans = JSON.parse(store.meta.get('humans') || '[]'); } catch { humans = []; }
+    const talk = hub ? hub.names.filter((n) => !n.startsWith('#') && !(hub.services || []).includes(n)) : [];
+    return [...new Set([...seatNames(), ...talk])].filter((n) => !humans.includes(n));
+  };
+  const usageOf = () => usageView(store.usage.all(), knownSeats(), now());
+  return { store, S, act, api, holdingsView, daysView, hubOf, usageOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

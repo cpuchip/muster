@@ -2,7 +2,8 @@
  *
  * The events table is the record. Tickets and grants are never stored: they are folded from events at start
  * (state.mjs replay) and kept in memory. Tokens, sign-in sessions, the seat list, the wake inbox, drill
- * results and the hub's latest counts sit beside the log; of those only tokens and drills travel in a backup.
+ * results, the hub's latest counts and each box's token counts sit beside the log; of those only tokens and drills
+ * travel in a backup.
  *
  * One process owns the database, and decide-then-append runs synchronously, so two requests can never both
  * win the same ticket: the second is decided against the state the first left.
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS drills (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTE
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS hub (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). It is not backed up: it is a sensor,
@@ -316,5 +318,16 @@ export function openStore(path = ':memory:', opts = {}) {
     get() { const r = db.prepare('SELECT body, received FROM hub WHERE one = 1').get(); return r ? { ...JSON.parse(r.body), received: r.received } : null; },
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, close: () => db.close() };
+  /* each box's token counts (src/usage.mjs): the latest for each box, replaced whole by its next. Counted again from
+   * the session logs every day, so they are a view of those logs and not part of the record. */
+  const usage = {
+    put(b, now = Date.now()) {
+      db.prepare('INSERT INTO usage (box, at, received, body) VALUES (?, ?, ?, ?) ON CONFLICT(box) DO UPDATE SET at = excluded.at, received = excluded.received, body = excluded.body')
+        .run(b.box, b.at, now, JSON.stringify(b));
+    },
+    get(box) { const r = db.prepare('SELECT body, received FROM usage WHERE box = ?').get(box); return r ? { ...JSON.parse(r.body), received: r.received } : null; },
+    all: () => db.prepare('SELECT body, received FROM usage ORDER BY box').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, close: () => db.close() };
 }

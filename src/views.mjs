@@ -221,7 +221,7 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
@@ -703,6 +703,62 @@ ${x.pairs.length ? `<section><h2>Who talked to whom</h2>${hubGraph(x)}<p class="
 ${last.length ? `<details class="more"><summary>${nOf(last.length, 'reply', 'replies')} not answered back</summary><p class="small muted">Each was the last word in an exchange: its recipient had written first. The room's norm is that silence acknowledges, so these are usually fine.</p><ul class="rows">${last.map(item).join('')}</ul></details>` : ''}</section>
 <p class="small muted">A direct message counts as answered when its recipient acks it, or sends its sender a message or an ack within ${span(x.answerMs)} after it. A message that only reports often needs no answer, so a mark here is something to look at. ${(x.services || []).length ? `Messages to or from ${esc(x.services.join(' and '))} are never marked, since they ask for no reply. ` : ''}Left out of every window, over the whole 7 days: ${left || 'nothing'}.</p>`;
   return layout('Hub', '/hub', body, who);
+}
+
+/* the tokens page: tokens each seat used per day, from the session logs on each box, as numbers only */
+const tok = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : n >= 1e3 ? Math.round(n / 1e3) + ' k' : String(n));
+const KIND_WORDS = ['input', 'output', 'cache read', 'cache write', 'messages'];
+function bars(values, { w, h, label, today = true, fmt = tok }) {
+  const max = Math.max(1, ...values);
+  const n = values.length, gap = 2, bw = (w - gap * (n - 1)) / n;
+  const f = (v) => v.toFixed(1);
+  return `<svg viewBox="0 0 ${w} ${h + 1}" width="100%" role="img" aria-label="${esc(label)}" style="display:block;max-width:100%;height:auto"><rect x="0" y="${h}" width="${w}" height="1" style="fill:var(--line)"/>${values.map((v, i) => {
+    const bh = v ? Math.max(1.5, (h - 2) * v / max) : 0;
+    const last = today && i === n - 1;
+    return `<rect x="${f(i * (bw + gap))}" y="${f(h - bh)}" width="${f(bw)}" height="${f(bh)}" rx="1.5" style="fill:var(--accent);opacity:${last ? 0.45 : 0.85}"><title>${fmt(v)}</title></rect>`;
+  }).join('')}</svg>`;
+}
+function dayTable(dates, days) {
+  return `<p class="small muted" style="margin:4px 0">out is output, in is input; write and read are the cache's.</p><div style="overflow-x:auto"><table class="small" style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap"><thead><tr>${['day', 'out', 'write', 'in', 'read', 'msgs'].map((h, i) => `<th style="text-align:${i ? 'right' : 'left'};padding:4px 6px;color:var(--muted);font-weight:600">${h}</th>`).join('')}</tr></thead><tbody>${dates.map((d, i) => {
+    const v = days[i];
+    return `<tr style="border-top:1px solid var(--line)"><td style="padding:4px 6px;white-space:nowrap">${esc(d.slice(5))}${i === dates.length - 1 ? ' so far' : ''}</td>${[1, 3, 0, 2, 4].map((k) => `<td style="text-align:right;padding:4px 6px">${k === 4 ? v[k] : tok(v[k])}</td>`).join('')}</tr>`;
+  }).reverse().join('')}</tbody></table></div>`;
+}
+export function usage(x, who) {
+  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code logs on each box. Only names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
+  if (!x.at) return layout('Tokens', '/usage', `${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p>`, who);
+  const now = x.at;
+  const boxes = x.boxes.map((b) => `${esc(b.box)} ${stampOf(b.at)}`).join(' · ');
+  const stale = x.boxes.filter((b) => b.staleMs && !b.leftOut);
+  const gone = x.boxes.filter((b) => b.leftOut);
+  const last = esc(x.dates[x.dates.length - 1].slice(5));
+  const h = x.house;
+  const ch = h.week && h.earlier[1] ? Math.round(100 * (h.later[1] - h.earlier[1]) / h.earlier[1]) : null;
+  const trend = ch === null ? '' : Math.abs(ch) < 3 ? 'about the same as' : ch < 0 ? `down ${-ch}% from` : `up ${ch}% from`;
+  const seatRow = (r) => `<li><span class="t"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.boxes.join(', '))} · ${r.total[4]} messages${r.sessions > 1 ? ` in ${r.sessions} sessions` : ''}</span></span><span class="pill">${tok(r.total[1])} out</span>
+<span class="sub" style="min-width:0"><span style="display:block;max-width:240px">${bars(r.days.map((v) => v[1]), { w: 240, h: 28, label: `${r.name}: output per day` })}</span><details class="more"><summary>Each day</summary>${dayTable(x.dates, r.days)}</details></span></li>`;
+  const notWhy = { skipped: 'not counted, by the house rule; its known logs are not read past the line that names it', 'no logs': 'no numbers in these days on a box the board reads' };
+  const readOf = (b) => {
+    const n = b.named;
+    const how = n ? [n.lanes && `${n.lanes} by the lanes' ids`, n.entry && `${n.entry} by their start`, n.sends && `${n.sends} by their sends`, n.unnamed && `${n.unnamed} unnamed`].filter(Boolean).join(', ') : '';
+    const odd = [b.unreadable && `${b.unreadable} unreadable line${b.unreadable === 1 ? '' : 's'}`, b.unreadableFiles && `${b.unreadableFiles} unreadable log${b.unreadableFiles === 1 ? '' : 's'}`, b.orphans && `${b.orphans} subagent${b.orphans === 1 ? '' : 's'} with no session, not read`].filter(Boolean).join(', ');
+    return `<li><span class="t"><b>${esc(b.box)}</b> ${stampOf(b.at)}</span><span class="sub">${b.files} logs in ${b.seconds} s${how ? `; sessions named ${esc(how)}` : ''}${odd ? `; ${esc(odd)}` : ''}</span></li>`;
+  };
+  const body = `${head}
+<p class="small">Read ${boxes}.</p>
+${stale.length ? `<p class="warn">${stale.map((b) => `${esc(b.box)} was last read ${span(b.staleMs)} ago`).join('; ')}, so its numbers may be out of date.</p>` : ''}
+${gone.length ? `<p class="warn">Left out of every count, not read for more than three days: ${gone.map((b) => `${esc(b.box)} (last read ${stampOf(b.at)})`).join(', ')}.</p>` : ''}
+<section><h2>The house</h2>
+<p>${h.week ? `${tok(h.later[1])} output tokens in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${tok(h.earlier[1])})` : ''}.` : 'The two weeks are compared once every box has two whole weeks read.'} ${last} so far: ${tok(h.days[h.days.length - 1][1])}.</p>
+${bars(h.days.map((v) => v[1]), { w: 720, h: 120, label: 'house output per day; the list below has every number' })}
+<p class="small muted">Output per day, ${esc(x.dates[0].slice(5))} to ${last}; the paler last bar is a day still being counted. Every name counts toward the house, seats and others.</p>
+<details class="more"><summary>Each day, every kind</summary>${dayTable(x.dates, h.days)}</details></section>
+<section><h2>Seats</h2><ul class="rows">${x.seats.map(seatRow).join('') || '<li class="muted">No seat has numbers yet.</li>'}</ul></section>
+${x.others.length ? `<section><h2>Other names</h2><details class="more"><summary>${nOf(x.others.length, 'name', 'names')} the board does not know as a seat (no board token, and no talk on the hub this week): worker runs named for their task, sessions that never named their seat, and quiet seats</summary><ul class="rows">${x.others.map(seatRow).join('')}</ul></details></section>` : ''}
+${x.notCounted.length ? `<section><h2>Not counted</h2><ul class="rows">${x.notCounted.map((n) => `<li><span class="t"><b>${esc(n.name)}</b></span><span class="small muted">${esc(notWhy[n.why] || n.why)}</span></li>`).join('')}</ul></section>` : ''}
+<section><h2>How each box was read</h2><details class="more"><summary>${nOf(x.boxes.length, 'box', 'boxes')}</summary><ul class="rows">${x.boxes.map(readOf).join('')}</ul></details></section>
+<p class="small muted">Days are UTC days. A message logged more than once is counted once. A subagent counts toward the seat that started it. A session is named by the session ids the lanes record, or else by the lane its start says it claimed, or else by the name it sends as on the hub.</p>`;
+  return layout('Tokens', '/usage', body, who);
 }
 
 export function grants(list, now, who, projects = []) {

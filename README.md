@@ -44,7 +44,7 @@ States: `queued`, `claimed`, `needs_lead`, `needs_foreman`, `needs_human`, `bloc
 Roles: **seat** (works tickets; may open one for itself with a `commit` or `ci` check; steers a project it leads),
 **foreman** (makes projects and names their leads; steers every project; triages asks; decides only under a
 grant), **human** (decides anything; signs in on a browser, never holds a token), **reporter** (fetches backups and
-records restore drills, nothing else), **collector** (posts the hub's message counts, nothing else). One name
+records restore drills, nothing else), **collector** (posts the hub's message counts and the token counts, nothing else). One name
 holds one role. The pages and the board's replies call the foreman
 role **the router**; the token role, the state `needs_foreman` and the records keep the word `foreman`.
 
@@ -257,6 +257,36 @@ sees what a message says.
   no reply and are never marked. Claims, releases, statuses and a seat's message to itself are not counted.
 - `GET /api/hub?window=6h|24h|7d` gives the same numbers to any seat, the router and the human. A token limited to
   its own tickets does not read them.
+
+## Tokens per seat
+
+The Tokens page shows how many tokens each seat used per day over the last 15 UTC days, read from each box's Claude
+Code session logs, and the house's total per day with its last two whole weeks compared. Only names, dates and
+numbers leave a box.
+
+- `scripts/usage-reduce.py` runs on the box whose logs it reads, standard library only, piped in over ssh so it is
+  installed nowhere. Of each assistant message it keeps the token counts (input, output, cache read, cache write) and
+  the time. A session is named by the session ids the lanes record; else by its own SessionStart hook entry, the one
+  that says which lane it claimed; else by the name the hub answered its own chillacks sends with; else it is
+  unnamed. Message text is never read for a name. A subagent counts toward the session that started it, and a
+  message logged more than once counts once, at the largest of its copies.
+- Seats named in `--skip` (church in this house) are never counted. A session whose lane id names one is never
+  opened; a session whose own entry names one is not read past it, whatever a lane id says. A log that names itself
+  nowhere and that no lane id covers cannot be told apart, and is counted as unnamed.
+- `scripts/usage-collector.mjs` runs on one box once a day: it builds the session ids from a lanes folder
+  (`USAGE_LANES`; each lane file's frontmatter `session_id`, now and in the last 20 days of its git history, where
+  an id a skipped seat ever held stays that seat's), reads this box (`USAGE_LOCAL`) and the others over ssh
+  (`USAGE_REMOTES`, `box=host` pairs), and posts each box on its own to `POST /api/usage` with the collector token.
+  It exits 3 when a box was not read or not posted, and never keeps anything the reducer writes to its error stream.
+- The board keeps each box's latest numbers beside the log and not in a backup. The page's days end at the newest
+  read; the house's two weeks use only days every box had finished when it was read. A box not read for three days
+  is left out of every count and named; one older than the window drops off. `usageNever` in the board's settings
+  lists names it refuses to show at all.
+- A seat on the page is a name with a seat's or the router's token, or one that talks on the hub. Other names
+  (worker runs named for their task, sessions that never named their seat) are listed apart. A seat with no numbers
+  is listed as not counted, with the reason.
+- `GET /api/usage` gives the same view to any seat, the router and the human; a token limited to its own tickets
+  does not read it.
 
 ## Backup and recovery
 
