@@ -5,7 +5,8 @@
  * Restoring is replaying. verify() proves a file is whole without touching a database, which is what a restore
  * drill on another machine runs. The hashes catch damage, not forgery: whoever can write the backup file can
  * write its hashes too, so the file is kept where only the board and the backup machine can write it, and a
- * restore brings back only the three token roles (never a human session, never the board's own actor).
+ * restore brings back only the three token roles (never a human session, never the board's own actor, never a
+ * collector token, which is not backed up).
  */
 import { createHash } from 'node:crypto';
 import { sha256OfFile } from './store.mjs';

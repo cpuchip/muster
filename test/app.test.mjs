@@ -646,6 +646,7 @@ test('a backup cannot smuggle in a token the board never mints, and a restore is
   const parsed = verifyBackup(good.text).parsed;
   for (const row of [{ hash: sha256('mst_evil'), name: 'boss', role: 'human', created: 1, revoked: null },
     { hash: sha256('mst_evil'), name: 'board', role: 'service', created: 1, revoked: null },
+    { hash: sha256('mst_evil'), name: 'counter', role: 'collector', created: 1, revoked: null }, // never backed up, so never restored
     { hash: 'short', name: 'x', role: 'seat', created: 1, revoked: null }]) {
     // the forger rewrites the fingerprint too, so only the role check stands in the way
     const fake = { ...app.store, tokens: { ...app.store.tokens, dump: () => [...parsed.tokens, row] } };

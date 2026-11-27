@@ -44,7 +44,8 @@ States: `queued`, `claimed`, `needs_lead`, `needs_foreman`, `needs_human`, `bloc
 Roles: **seat** (works tickets; may open one for itself with a `commit` or `ci` check; steers a project it leads),
 **foreman** (makes projects and names their leads; steers every project; triages asks; decides only under a
 grant), **human** (decides anything; signs in on a browser, never holds a token), **reporter** (fetches backups and
-records restore drills, nothing else). One name holds one role. The pages and the board's replies call the foreman
+records restore drills, nothing else), **collector** (posts the hub's message counts, nothing else). One name
+holds one role. The pages and the board's replies call the foreman
 role **the router**; the token role, the state `needs_foreman` and the records keep the word `foreman`.
 
 An ask must fit a phone: what is asked in 200 characters, why and the case against in 600 each, two to four short
@@ -234,6 +235,29 @@ reviews passed and sent back. A board whose seats open nothing on their own, or 
 check, is a filing cabinet. The one kind of ticket that closes without a check is the kind the human marked that way
 himself, and his page counts those for him every week.
 
+## Who talks to whom
+
+The Hub page draws who has been talking to whom on the chat hub the seats share, over the last 6 hours, 24 hours or
+7 days, and lists the direct messages nobody answered. It is built from names and counts only: the board never
+sees what a message says.
+
+- `scripts/hub-collector.mjs` runs on the hub's box once an hour. It reads the hub's archive (`CHILLACKS_ARCHIVE`,
+  by default `~/.stewards/chillacks/room.jsonl`), keeps of each line only who sent it, to whom or to which channel,
+  its kind, its id and its time, and posts one snapshot to `POST /api/hub` with a **collector** token
+  (`MUSTER_URL`, `MUSTER_TOKEN_FILE`, default `~/.muster/collector-token`). `--dry-run` prints the totals and
+  posts nothing; `--out <file>` writes the snapshot to a new file.
+- Make the token with `muster token mint <name> --role collector --out <file>`. It may post the counts and do
+  nothing else. A backup carries it like any token, and a muster older than this one refuses to restore a backup
+  that holds one, so a machine that drills the backups runs this version before the token is made.
+- The snapshot sits beside the log, not in it: it is counted again from the archive every hour, so it is a view of
+  the archive, and it is not in a backup. An older snapshot never replaces a newer one.
+- A direct message counts as answered when its recipient acks it, or sends its sender a message or an ack within
+  24 hours after it. An unanswered one that was itself a reply (its recipient had written first, within the day)
+  is listed apart, since silence acknowledges in the room. Messages from the board and the hub themselves ask for
+  no reply and are never marked. Claims, releases, statuses and a seat's message to itself are not counted.
+- `GET /api/hub?window=6h|24h|7d` gives the same numbers to any seat, the router and the human. A token limited to
+  its own tickets does not read them.
+
 ## Backup and recovery
 
 The event log is the record; everything else is rebuilt from it. A backup is the log as JSON lines with three
@@ -256,8 +280,8 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   backup names is there with the right bytes.
 - To recover: `muster restore <file> --db new.db --files <dir>`, then serve from `new.db`. A backup that names
   files is not restored without them unless you say `--without-files`. Seat tokens keep working. A restore
-  lands whole or not at all, and brings back seat, foreman and reporter tokens only; a file holding any other kind
-  is refused.
+  lands whole or not at all, and brings back seat, foreman, reporter and collector tokens only; a file holding any
+  other kind is refused.
 
 Every event carries the version of the rules it was written under. A log or a backup written under other rules is
 refused with a plain message, never folded into something its writers did not mean. The rules are at version 4

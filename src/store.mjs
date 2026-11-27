@@ -1,8 +1,8 @@
 /* store.mjs: the event log on disk (SQLite), and the caches beside it.
  *
  * The events table is the record. Tickets and grants are never stored: they are folded from events at start
- * (state.mjs replay) and kept in memory. Tokens, sign-in sessions, the seat list, the wake inbox and drill
- * results sit beside the log; of those only tokens and drills travel in a backup.
+ * (state.mjs replay) and kept in memory. Tokens, sign-in sessions, the seat list, the wake inbox, drill
+ * results and the hub's latest counts sit beside the log; of those only tokens and drills travel in a backup.
  *
  * One process owns the database, and decide-then-append runs synchronously, so two requests can never both
  * win the same ticket: the second is decided against the state the first left.
@@ -25,9 +25,13 @@ CREATE INDEX IF NOT EXISTS inbox_seat ON inbox(seat, acked, id);
 CREATE TABLE IF NOT EXISTS drills (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, pass INTEGER NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS hub (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
-export const TOKEN_ROLES = ['seat', 'foreman', 'reporter'];
+/* collector: posts the hub's message counts and nothing else (src/hub.mjs). It is not backed up: it is a sensor,
+ * made again after a restore, and leaving it out keeps a backup one that an older muster can restore. */
+export const TOKEN_ROLES = ['seat', 'foreman', 'reporter', 'collector'];
+const BACKUP_ROLES = ['seat', 'foreman', 'reporter'];
 /* the sha256 of a file on disk, read a piece at a time so a large file is never held whole */
 export function sha256OfFile(path) {
   const h = createHash('sha256'); const buf = Buffer.allocUnsafe(1024 * 1024); const fd = openSync(path, 'r');
@@ -104,7 +108,7 @@ export function openStore(path = ':memory:', opts = {}) {
   const tokens = {
     mint(name, role, now = Date.now(), opts = {}) {
       if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
-      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman or reporter');
+      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman, reporter or collector');
       if (humanNames().includes(name)) throw new Error(`${name} is the human's name`);
       const other = db.prepare('SELECT role FROM tokens WHERE name = ? AND revoked IS NULL AND role != ?').get(name, role);
       if (other) throw new Error(`${name} already holds a ${other.role} token; one name, one role`);
@@ -126,11 +130,11 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     list: () => db.prepare('SELECT name, role, created, revoked, scope FROM tokens ORDER BY name').all(),
     names: (role) => db.prepare('SELECT DISTINCT name FROM tokens WHERE role = ? AND revoked IS NULL').all(role).map((r) => r.name),
-    dump: () => db.prepare('SELECT hash, name, role, created, revoked, scope FROM tokens ORDER BY created, hash').all(),
-    /* load: for restore. A backup can only bring back the three token roles; anything else is refused whole. */
+    dump: () => db.prepare(`SELECT hash, name, role, created, revoked, scope FROM tokens WHERE role IN (${BACKUP_ROLES.map((r) => `'${r}'`).join(', ')}) ORDER BY created, hash`).all(),
+    /* load: for restore. A backup can only bring back the three token roles it carries; anything else is refused whole. */
     load(rows) {
       for (const r of rows) {
-        if (!r || !TOKEN_ROLES.includes(r.role) || !validName(r.name) || !/^[0-9a-f]{64}$/.test(String(r.hash)) || !Number.isFinite(r.created)) {
+        if (!r || !BACKUP_ROLES.includes(r.role) || !validName(r.name) || !/^[0-9a-f]{64}$/.test(String(r.hash)) || !Number.isFinite(r.created)) {
           throw new Error('the backup holds a token line that is not a seat, foreman or reporter token');
         }
       }
@@ -302,5 +306,15 @@ export function openStore(path = ':memory:', opts = {}) {
     },
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, close: () => db.close() };
+  /* the hub's message counts: one snapshot, replaced whole by the next. Counted from the hub's archive every hour,
+   * so it is a view of that archive and not part of the record. */
+  const hub = {
+    put(snap, now = Date.now()) {
+      db.prepare('INSERT INTO hub (one, at, received, body) VALUES (1, ?, ?, ?) ON CONFLICT(one) DO UPDATE SET at = excluded.at, received = excluded.received, body = excluded.body')
+        .run(snap.at, now, JSON.stringify(snap));
+    },
+    get() { const r = db.prepare('SELECT body, received FROM hub WHERE one = 1').get(); return r ? { ...JSON.parse(r.body), received: r.received } : null; },
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, close: () => db.close() };
 }

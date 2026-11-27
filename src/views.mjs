@@ -221,7 +221,7 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
@@ -641,6 +641,68 @@ ${overdue ? `<p class="warn">${overdue} holding${overdue === 1 ? ' is' : 's are'
 <section><h2>Held now</h2><ul class="rows">${held || '<li class="muted">Nothing is held.</li>'}</ul></section>
 <section><h2>Last 7 days</h2><ul class="rows">${recent || '<li class="muted">Nothing closed in the last 7 days.</li>'}</ul></section>`;
   return layout('Holdings', '/holdings', body, who);
+}
+
+/* the hub page: who has been talking to whom on the hub, by name and count, and the direct messages nobody answered */
+const HUB_WINDOWS = [['6h', 6 * 3600000, '6 hours'], ['24h', 24 * 3600000, '24 hours'], ['7d', 7 * 24 * 3600000, '7 days']];
+const nOf = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function hubGraph(x) {
+  const W = 720, Hh = 600, cx = 360, cy = 300, R = 205;
+  const nodes = x.nodes;
+  if (!nodes.length) return '';
+  const pos = new Map(nodes.map((n, i) => { const a = -Math.PI / 2 + (2 * Math.PI * i) / nodes.length; return [n.name, { a, x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) }]; }));
+  const maxT = Math.max(1, ...x.pairs.map((p) => p.total));
+  const maxN = Math.max(1, ...nodes.map((n) => n.sent + n.got));
+  const f = (v) => v.toFixed(1);
+  const lines = [...x.pairs].sort((p, q) => p.total - q.total).map((p) => {
+    const a = pos.get(p.a), b = pos.get(p.b);
+    const w = 1 + 7 * Math.log1p(p.total) / Math.log1p(maxT);
+    return `<line x1="${f(a.x)}" y1="${f(a.y)}" x2="${f(b.x)}" y2="${f(b.y)}" style="stroke:var(${p.open ? '--wait' : '--accent'});stroke-width:${f(w)};stroke-opacity:${p.open ? 0.9 : 0.5};stroke-linecap:round"><title>${esc(p.a)} and ${esc(p.b)}: ${p.total}${p.open ? `, ${p.open} unanswered` : ''}</title></line>`;
+  }).join('');
+  const dots = nodes.map((n) => {
+    const p = pos.get(n.name);
+    const r = 4 + 9 * Math.sqrt((n.sent + n.got) / maxN);
+    const c = Math.cos(p.a), s = Math.sin(p.a);
+    const anchor = c > 0.3 ? 'start' : c < -0.3 ? 'end' : 'middle';
+    const lx = cx + (R + r + 8) * c, ly = cy + (R + r + 8) * s + (anchor === 'middle' ? (s > 0 ? 14 : -6) : 5);
+    return `<g><circle cx="${f(p.x)}" cy="${f(p.y)}" r="${f(r)}" style="fill:var(--surface);stroke:var(${n.open ? '--wait' : '--accent'});stroke-width:${n.open ? 3 : 2}"/>`
+      + `<text x="${f(lx)}" y="${f(ly)}" text-anchor="${anchor}" style="fill:var(--ink);font:13px var(--sans)">${esc(n.name.length > 20 ? n.name.slice(0, 19) + '…' : n.name)}</text>`
+      + `<title>${esc(n.name)}: sent ${n.sent}, received ${n.got}${n.open ? `, ${n.open} unanswered to it` : ''}</title></g>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${Hh}" width="100%" role="img" aria-label="Who talked to whom: ${nOf(nodes.length, 'name', 'names')}, ${nOf(x.pairs.length, 'pair', 'pairs')}; the list below has every number" style="display:block;max-width:100%;height:auto">${lines}${dots}</svg>`;
+}
+export function hub(x, who) {
+  const now = x.at || 0;
+  const nav = HUB_WINDOWS.map(([k, ms, l]) => (ms === x.window ? `<b>${l}</b>` : `<a href="/hub?w=${k}">${l}</a>`)).join(' · ');
+  const head = `<div class="stack" style="gap:8px"><h1>Hub</h1><p class="muted small">Who has been talking to whom on the hub, by name and count, and the direct messages nobody answered. The board never sees what a message says.</p><p class="small">${nav}</p></div>`;
+  if (!x.at) return layout('Hub', '/hub', `${head}<p class="calm">The collector has not posted any counts yet.</p>`, who);
+  const t = x.totals;
+  const side = (from, to, c) => {
+    if (to.startsWith('#')) return c.ch ? `${esc(from)} in ${esc(to)}: ${nOf(c.ch, 'message', 'messages')}` : '';
+    const parts = [c.dm ? nOf(c.dm, 'message', 'messages') : '', c.ack ? nOf(c.ack, 'ack', 'acks') : ''].filter(Boolean).join(', ');
+    return parts ? `${esc(from)} to ${esc(to)}: ${parts}` : '';
+  };
+  const pairRow = (p) => {
+    const s = [side(p.a, p.b, p.ab), side(p.b, p.a, p.ba)].filter(Boolean).join(' · ');
+    return `<li><span class="t"><b>${esc(p.a)}</b> and <b>${esc(p.b)}</b></span>${p.open ? `<span class="pill wait">${p.open} unanswered</span>` : ''}<span class="pill">${p.total}</span><span class="sub">${s}${p.last ? ` · ${nOf(p.last, 'reply', 'replies')} not answered back` : ''}</span></li>`;
+  };
+  const top = x.pairs.slice(0, 25).map(pairRow).join('');
+  const rest = x.pairs.slice(25);
+  const more = rest.length ? `<details class="more"><summary>${nOf(rest.length, 'more pair', 'more pairs')}</summary><ul class="rows">${rest.map(pairRow).join('')}</ul></details>` : '';
+  const item = (o) => `<li><span class="t">${o.id !== null ? `<span class="num">#${esc(o.id)}</span> ` : ''}<b>${esc(o.from)}</b> to <b>${esc(o.to)}</b></span>
+<span class="small muted">sent ${stampOf(o.at)}, ${esc(ago(o.at, now))}</span>${o.pastWindow ? `<span class="pill bad">no answer in ${span(x.answerMs)}</span>` : o.fresh ? '<span class="pill">just sent</span>' : '<span class="pill wait">no answer yet</span>'}</li>`;
+  const open = x.open.filter((o) => !o.reply).map(item).join('');
+  const last = x.open.filter((o) => o.reply);
+  const left = Object.entries(x.skipped || {}).map(([k, n]) => `${esc(k)} ${n}`).join(', ');
+  const body = `${head}
+<p class="small">Counted from the hub's archive at ${stampOf(x.at)}, since ${stampOf(x.since)}: ${nOf(t.dm, 'direct message', 'direct messages')}, ${nOf(t.ack, 'ack', 'acks')} and ${nOf(t.ch, 'channel message', 'channel messages')}.</p>
+${x.staleMs ? `<p class="warn">The collector last posted ${span(x.staleMs)} ago, so these counts may be out of date.</p>` : ''}
+${x.pairs.length ? `<section><h2>Who talked to whom</h2>${hubGraph(x)}<p class="small muted">A line's width follows how many messages the pair sent each other; amber marks a pair, or a name, with a direct message that opened an exchange and has had no answer for an hour or more.</p></section>
+<section><h2>Pairs</h2><ul class="rows">${top}</ul>${more}</section>` : '<p class="calm">Nobody talked on the hub in this window.</p>'}
+<section><h2>Unanswered</h2><ul class="rows">${open || '<li class="muted">Every direct message that opened an exchange in this window was answered.</li>'}</ul>
+${last.length ? `<details class="more"><summary>${nOf(last.length, 'reply', 'replies')} not answered back</summary><p class="small muted">Each was the last word in an exchange: its recipient had written first. The room's norm is that silence acknowledges, so these are usually fine.</p><ul class="rows">${last.map(item).join('')}</ul></details>` : ''}</section>
+<p class="small muted">A direct message counts as answered when its recipient acks it, or sends its sender a message or an ack within ${span(x.answerMs)} after it. A message that only reports often needs no answer, so a mark here is something to look at. ${(x.services || []).length ? `Messages to or from ${esc(x.services.join(' and '))} are never marked, since they ask for no reply. ` : ''}Left out of every window, over the whole 7 days: ${left || 'nothing'}.</p>`;
+  return layout('Hub', '/hub', body, who);
 }
 
 export function grants(list, now, who, projects = []) {

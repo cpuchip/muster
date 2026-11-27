@@ -15,6 +15,7 @@ import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
 import { exportBackup, filesOf } from './backup.mjs';
 import { statsOf } from './stats.mjs';
+import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -440,7 +441,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const all = [...S.tickets.values()];
     const s = exceptions().seats.find((x) => x.name === name);
     const touches = all.some((t) => t.worker === name || t.reviewer === name || t.workedBy.includes(name));
-    if (!s && !touches && !store.tokens.list().some((r) => r.name === name)) return null;
+    if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector')) return null;
     return { at, name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.lastSeen || null, live: !!s?.live, wakes: s?.wakes || 0,
       leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
@@ -468,6 +469,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const no = (status, code, message) => ({ ok: false, status, body: { ok: false, code, message } });
     if (!actor) return no(401, 'no_auth', 'send a seat token as a Bearer token, or sign in');
     if (actor.role === 'reporter') return no(403, 'role', 'a reporter token only fetches backups and reports drills');
+    if (actor.role !== 'seat' && actor.role !== 'foreman' && actor.role !== 'human') return no(403, 'role', 'seats, the router and the human attach files');
     const t = S.tickets.get(id);
     const own = actor.scope === 'own';
     if (!t || (own && !(t.worker === actor.name || t.reviewer === actor.name || t.owner === actor.name || t.workedBy.includes(actor.name)))) return no(404, 'no_ticket', 'no such ticket');
@@ -487,7 +489,7 @@ export function makeApp(cfg = {}, deps = {}) {
   }
   /* who may be named on an intake: every seat and foreman with a token, and any box the config maps to its seat */
   function intakeNames() {
-    const seats = [...new Set(store.tokens.list().filter((r) => !r.revoked && r.role !== 'reporter').map((r) => r.name))].sort();
+    const seats = [...new Set(store.tokens.list().filter((r) => !r.revoked && (r.role === 'seat' || r.role === 'foreman')).map((r) => r.name))].sort();
     const boxes = cfg.boxes && typeof cfg.boxes === 'object' && !Array.isArray(cfg.boxes) ? cfg.boxes : {};
     // the box a seat lives on: what the seat itself last reported with its heartbeat, else what the config says
     const told = new Map(store.seats.list().map((s) => [s.name, s.box]));
@@ -516,6 +518,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
+    // a collector token posts the hub's counts and does nothing else
+    if (actor.role === 'collector' && !(seg[1] === 'hub' && seg.length === 2 && method === 'POST')) return bad(403, 'role', 'a collector token only posts the hub counts');
     const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
       // the attached files, for the machine that keeps the second copy: the list, then each file by its sha256
@@ -671,6 +675,24 @@ export function makeApp(cfg = {}, deps = {}) {
         return out({ ...body, kind: seg[3] === 'extend' ? 'hold_extend' : 'hold_close', holding: seg[2] }, () => ({ ok: true, holding: S.holdings.get(seg[2]) }));
       }
       return bad(404, 'not_found', 'no such holdings path');
+    }
+
+    if (seg[1] === 'hub' && seg.length === 2) {
+      if (method === 'POST') {
+        if (actor.role !== 'collector') return bad(403, 'role', 'the hub counts are posted by the collector');
+        const c = checkSnapshot(body, now());
+        if (!c.ok) return bad(400, 'bad_request', c.message);
+        const prev = store.hub.get();
+        if (prev && prev.at > c.snap.at) return bad(409, 'stale', `the board holds counts to ${new Date(prev.at).toISOString()}, later than these`);
+        store.hub.put(c.snap, now());
+        return { status: 200, body: { ok: true, at: c.snap.at, hours: c.snap.hours.length, open: c.snap.open.length } };
+      }
+      if (method === 'GET') {
+        if (own) return bad(403, 'role', 'a token limited to its own tickets does not read the hub counts');
+        const w = q.get('window') || '24h';
+        if (!Object.hasOwn(WINDOWS, w)) return bad(400, 'bad_request', `window is one of ${Object.keys(WINDOWS).join(', ')}`);
+        return { status: 200, body: { ok: true, ...hubView(store.hub.get(), WINDOWS[w], now()) } };
+      }
     }
 
     if (seg[1] === 'heartbeat' && method === 'POST') {
@@ -942,5 +964,6 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
-  return { store, S, act, api, holdingsView, daysView, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  const hubOf = (w) => hubView(store.hub.get(), Object.hasOwn(WINDOWS, w) ? WINDOWS[w] : WINDOWS['24h'], now());
+  return { store, S, act, api, holdingsView, daysView, hubOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }
