@@ -159,4 +159,4 @@ for (const b of boxes) {
   }
 }
 console.log(`${line}; posted${said.length ? ', ' + said.join('; ') : ''}`);
-process.exit(bad ? 3 : 0);
+process.exitCode = bad ? 3 : 0; // not process.exit: on Windows that can abort while the post's socket is still closing
