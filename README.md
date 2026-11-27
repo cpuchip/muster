@@ -303,6 +303,7 @@ seat per day, the house per day with its weeks compared, cost per turn, and per 
 - A seat's project is its team's (`USAGE_TEAMS` names a teams file of lines `- <team> (lead <seat>): <seat>, ...`; the
   collector sends the teams with its own box, skipped seats left out), when the board has a project of the team's
   name; else the project the seat is worker or owner on the most tickets of, a tie going to one it leads; else none.
+  A name a team lists counts toward its project even in a week the board does not know it as a seat.
 - A collector token may post up to 5 MB on this route, enough for one box at every limit the board checks; every other
   route and caller keeps the usual limit.
 

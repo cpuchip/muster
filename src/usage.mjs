@@ -224,12 +224,15 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   const houseDays = dates.map((d) => house.get(d));
   const whole = houseDays.slice(0, cut);
   const sum = (list) => list.reduce((a, v) => add(a, v), zero());
-  // a project's cost is its seats' cost; each seat is in one project or none
+  // a project's cost is its seats' cost; each seat is in one project or none. A name a team lists is one of the house's
+  // seats even when the board does not know it as one this week (no token, quiet on the hub), so it counts too
   const seatRows = shaped.filter((r) => r.seat);
   const teamList = [...teams.values()].map(({ at, ...t }) => t);
+  const teamNames = new Set(teamList.flatMap((t) => [t.lead, ...t.members]).filter(Boolean));
+  const placed = shaped.filter((r) => r.seat || teamNames.has(r.name));
   const byProject = new Map();
   const noProject = [];
-  for (const r of seatRows) {
+  for (const r of placed) {
     const p = projectOf ? projectOf(r.name, teamList) : null;
     if (!p) { noProject.push(r.name); continue; }
     if (!byProject.has(p.name)) byProject.set(p.name, { name: p.name, seats: [], how: {}, cost: dates.map(() => [0, 0]), turns: new Map(dates.map((d) => [d, 0])) });
@@ -247,7 +250,7 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   };
   const projects = [...byProject.values()].map((g) => {
     const cost = costOf(new Map(dates.map((d, i) => [d, g.cost[i]])), g.turns);
-    const pt = perTurnOf(seatRows.filter((r) => g.seats.includes(r.name)));
+    const pt = perTurnOf(placed.filter((r) => g.seats.includes(r.name)));
     return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn }, turnless: pt.turnless };
   }).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name));
   const houseCostOf = costOf(houseCost, houseTurns);

@@ -219,23 +219,24 @@ test('through the board: a seat\'s project is its team\'s, else where it holds m
   for (const [name, l] of [['Abacus', 'ann'], ['Starhold', 'dee'], ['Docs', 'dee'], ['Zeta', 'eve']]) assert.equal(app.act(lead, { kind: 'project_set', name, lead: l }).ok, true, name);
   const open = (project, worker) => { const r = app.api(lead, 'POST', '/api/tickets', { title: 't ' + project, why: 'w', project, worker, check: { kind: 'human' } }); assert.equal(r.status, 200, JSON.stringify(r.body)); };
   open('Starhold', 'bob'); open('Starhold', 'bob'); open('Abacus', 'bob'); open('Docs', 'dee'); open('Starhold', 'dee'); open('Docs', 'eve'); open('Zeta', 'eve');
-  const box = v2({ labels: { ann: { [D(1)]: [1e6, 1e6, 0, 0, 2] }, bob: { [D(1)]: [0, 1e6, 0, 0, 1] }, dee: { [D(1)]: [0, 1e6, 0, 0, 1] }, eve: { [D(1)]: [0, 1, 0, 0, 1] } },
-    priced: { ann: { [D(1)]: { 'claude-opus-5-5': [1e6, 0, 0, 0, 0, 1, 0], 'claude-sonnet-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, bob: { [D(1)]: { 'claude-opus-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, dee: { [D(1)]: { 'claude-opus-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, eve: { [D(1)]: { 'claude-new-9': [0, 1, 0, 0, 0, 1, 0] } } },
-    turns: { ann: { [D(1)]: 4 } }, compacts: { ann: { [D(1)]: { 'claude-opus-5-5': [1, 100000] } } }, teams: [{ team: 'abacus', lead: 'zed', members: ['ann', 'bob'] }] });
+  const box = v2({ labels: { ann: { [D(1)]: [1e6, 1e6, 0, 0, 2] }, bob: { [D(1)]: [0, 1e6, 0, 0, 1] }, dee: { [D(1)]: [0, 1e6, 0, 0, 1] }, eve: { [D(1)]: [0, 1, 0, 0, 1] }, quill: { [D(9)]: [0, 1, 0, 0, 1] } },
+    priced: { ann: { [D(1)]: { 'claude-opus-5-5': [1e6, 0, 0, 0, 0, 1, 0], 'claude-sonnet-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, bob: { [D(1)]: { 'claude-opus-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, dee: { [D(1)]: { 'claude-opus-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, eve: { [D(1)]: { 'claude-new-9': [0, 1, 0, 0, 0, 1, 0] } }, quill: { [D(9)]: { 'claude-new-9': [0, 1, 0, 0, 0, 1, 0] } } },
+    turns: { ann: { [D(1)]: 4 } }, compacts: { ann: { [D(1)]: { 'claude-opus-5-5': [1, 100000] } } }, teams: [{ team: 'abacus', lead: 'zed', members: ['ann', 'bob', 'quill'] }] });
   const r = app.api(c, 'POST', '/api/usage', { boxes: [box] });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const v = app.usageOf();
-  assert.deepEqual(v.projects.map((p) => [p.name, p.seats]).sort(), [['Abacus', ['ann', 'bob']], ['Docs', ['dee']], ['Zeta', ['eve']]],
-    'bob by his team though most of his tickets are Starhold\'s; dee leads Docs and Starhold, one ticket each, so the tie goes by name; eve has one in Docs and one in Zeta, which she leads');
+  assert.deepEqual(v.projects.map((p) => [p.name, p.seats]).sort(), [['Abacus', ['ann', 'bob', 'quill']], ['Docs', ['dee']], ['Zeta', ['eve']]],
+    'bob by his team though most of his tickets are Starhold\'s; quill by the team though the board does not know it as a seat; dee leads Docs and Starhold, one ticket each, so the tie goes by name; eve has one in Docs and one in Zeta, which she leads');
+  assert.equal(v.others.some((r) => r.name === 'quill'), true, 'quill stays among the other names on the tokens list');
   const page = views.usage(v, H);
   assert.match(page, /<h2>Cost at API prices<\/h2>/);
   assert.match(page, /\$54\.40 in the 7 whole days to 01-19\. 01-20 so far: \$0\.00\. Over the 15 days, \$3\.60 a turn across 4 turns, counting only the names whose logs mark their turns \(not bob, dee\)\./,
     '$14.40 ann (with a $0.40 compaction) over her 4 turns; bob\'s and dee\'s $20 each have no turns to spread over; the week before had nothing to compare');
   assert.match(page, /platform\.claude\.com\/docs\/en\/about-claude\/pricing, read 2026-11-27/);
   assert.match(page, /Compactions, \$0\.40 of the 15 days, are an estimate/);
-  assert.match(page, /<b>Abacus<\/b> <span class="muted">ann, bob<\/span>/);
+  assert.match(page, /<b>Abacus<\/b> <span class="muted">ann, bob, quill<\/span>/);
   assert.match(page, /<b>Docs<\/b> <span class="muted">dee\*<\/span>/);
-  assert.match(page, /Not priced: claude-new-9 \(1 message\)\. The list has no price for these, so they are left out of the dollars; their tokens are counted below\./);
+  assert.match(page, /Not priced: claude-new-9 \(2 messages\)\. The list has no price for these, so they are left out of the dollars; their tokens are counted below\./);
   assert.doesNotMatch(page, /without what a price needs|Compactions not estimated/);
   // a compaction with no model to price it at is named, never dropped in silence
   const box2 = { ...box, at: NOW + 1000, compacts: { ann: { [D(1)]: { 'claude-opus-5-5': [1, 100000], 'other-model': [2, 5000] } } } };
