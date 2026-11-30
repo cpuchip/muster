@@ -746,7 +746,7 @@ function costSection(x) {
   const perTurn = (k) => (k.perTurn === null ? '' : usd(k.perTurn));
   const projects = (x.projects || []).map((p) => [`<b>${esc(p.name)}</b> <span class="muted">${esc(p.seats.map((s) => (p.how[s] === 'team' ? s : s + '*')).join(', '))}</span>`,
     h.week ? usd(p.cost.later) : '', usd(p.cost.total), p.cost.nTurns ? p.cost.nTurns.toLocaleString('en-US') : '', perTurn(p.cost)]);
-  const seats = x.seats.filter((r) => r.cost.total || Object.keys(r.unpriced).length).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name))
+  const seats = x.seats.filter((r) => r.cost.total).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name))
     .map((r) => [`<b>${esc(r.name)}</b>`, h.week ? usd(r.cost.later) : '', usd(r.cost.total), r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', perTurn(r.cost)]);
   const cols = [h.week ? `${h.week} days` : '', `${x.dates.length} days`, 'turns', 'per turn'];
   const unpriced = Object.entries(x.unpriced || {});
@@ -766,7 +766,7 @@ ${projects.length ? `<h3>Projects</h3>${costTable(['project and its seats', ...c
 ${seats.length ? `<h3>Seats</h3>${costTable(['seat', ...cols], seats)}` : ''}</section>`;
 }
 export function usage(x, who) {
-  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code logs on each box, and what they would cost at API prices. Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
+  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code, Codex or agy logs on each box, and what the Claude tokens would cost at API prices (Codex and agy run on flat plans and are counted, not priced). Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
   if (!x.at) return layout('Tokens', '/usage', `${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p>`, who);
   const now = x.at;
   const boxes = x.boxes.map((b) => `${esc(b.box)} ${stampOf(b.at)}`).join(' · ');
@@ -776,7 +776,7 @@ export function usage(x, who) {
   const h = x.house;
   const ch = h.week && h.earlier[1] ? Math.round(100 * (h.later[1] - h.earlier[1]) / h.earlier[1]) : null;
   const trend = ch === null ? '' : Math.abs(ch) < 3 ? 'about the same as' : ch < 0 ? `down ${-ch}% from` : `up ${ch}% from`;
-  const seatRow = (r) => `<li><span class="t"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.boxes.join(', '))} · ${r.total[4]} messages${r.sessions > 1 ? ` in ${r.sessions} sessions` : ''}</span></span><span class="pill">${tok(r.total[1])} out</span>
+  const seatRow = (r) => `<li><span class="t"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.boxes.join(', '))} · ${r.total[4]} messages${r.sessions > 1 ? ` in ${r.sessions} sessions` : ''}${r.cost && r.cost.turns && r.cost.turns.some((n) => n) ? ` · ${nOf(r.cost.turns.reduce((a, n) => a + n, 0), 'turn', 'turns')}` : ''}${r.unpriced && Object.keys(r.unpriced).length && !(r.cost && r.cost.total) ? ` · ${esc(Object.keys(r.unpriced).join(', '))}, not priced` : ''}</span></span><span class="pill">${tok(r.total[1])} out</span>
 <span class="sub" style="min-width:0"><span style="display:block;max-width:240px">${bars(r.days.map((v) => v[1]), { w: 240, h: 28, label: `${r.name}: output per day` })}</span><details class="more"><summary>Each day</summary>${dayTable(x.dates, r.days)}</details></span></li>`;
   const notWhy = { skipped: 'not counted, by the house rule; its known logs are not read past the line that names it', 'no logs': 'no numbers in these days on a box the board reads' };
   const readOf = (b) => {

@@ -306,3 +306,21 @@ test('the collector sends the house\'s teams with its own box, from their lines 
   try { execFileSync(process.execPath, [COLLECTOR, '--dry-run'], { env: { ...env, USAGE_TEAMS: join(root, 'nope.md') }, stdio: 'pipe' }); } catch (e) { code = e.status; }
   assert.equal(code, 2, 'a teams file that is not there is refused');
 });
+
+test('a codex or agy seat: its turns are shown and its models named, and its unpriced turns never lower the cost per turn', () => {
+  const box = checkBox(v2({ sessions: { ann: 1, 'codex-a': 1 }, labels: { ann: { [D(1)]: [1e6, 1e6, 0, 0, 2] }, 'codex-a': { [D(1)]: [5000, 300, 90000, 0, 7] } },
+    priced: { ann: { [D(1)]: { 'claude-opus-5-5': [1e6, 0, 0, 0, 0, 1, 0], 'claude-sonnet-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, 'codex-a': { [D(1)]: { 'gpt-x': [5000, 300, 90000, 0, 0, 7, 0] } } },
+    turns: { ann: { [D(1)]: 4 }, 'codex-a': { [D(1)]: 6 } } }), NOW);
+  assert.equal(box.ok, true, box.message);
+  const v = usageView([box.box], ['ann', 'codex-a'], NOW);
+  const ann = v.seats.find((r) => r.name === 'ann'), cx = v.seats.find((r) => r.name === 'codex-a');
+  assert.equal(cx.cost.total, 0);
+  assert.equal(v.house.cost.nTurns, 4, 'the turns the cost per turn is over are the priced seat\'s');
+  near(v.house.cost.perTurn, ann.cost.total / 4, 'cost per turn');
+  const page = views.usage(v, null);
+  assert.match(page, /codex-a<\/b> <span class="small muted">boxa · 7 messages · 6 turns · gpt-x, not priced/);
+  assert.match(page, /ann<\/b> <span class="small muted">boxa · 2 messages · 4 turns</);
+  const seatsTable = (page.split('<h3>Seats</h3>')[1] || '').split('</section>')[0];
+  assert.ok(seatsTable.includes('ann'), 'the cost table is there');
+  assert.ok(!seatsTable.includes('codex-a'), 'an unpriced seat is not listed among the dollars');
+});

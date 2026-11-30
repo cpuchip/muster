@@ -29,6 +29,10 @@ A subagent's log counts toward the session that started it; one whose session is
 logged more than once (once per block, or copied into a resumed session) is counted once, by its message id and
 request id, taking the largest of each count among its copies, under the session it was first seen in (logs are
 read oldest first). A line that cannot be read is counted as unreadable and skipped; nothing from it is printed.
+
+Codex and agy seats are read too, from ~/.codex/sessions and ~/.gemini/antigravity-cli/brain (see others()): token
+counts, the model, and turns, nothing else. Their prices are not on the board's list, so the page shows their tokens and
+turns without a cost.
 It prints one JSON object of names, model names, dates and numbers, and on any failure exits 1 and prints nothing.
 """
 import argparse, base64, json, os, re, sys, time
@@ -129,7 +133,183 @@ def name_of(path, skip, want_sends=True):
     return None, None
 
 
-def reduce(root, days, now, skip, names):
+UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+THREAD = re.compile(r'\bthread ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b')
+STATE_FILE = re.compile(r'^(?:agy|codex)-([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\.json$')
+SEAT_LOG = re.compile(r'^(codex-[A-Za-z0-9_-]{1,58})-bridge\.log$')
+BRIDGE_LOG = re.compile(r'^bridge-([A-Za-z0-9][A-Za-z0-9_-]{0,58})\.log(?:\.[a-z]{1,8})?$')  # codex-bridge's, named for its seat
+
+
+def bridge_names(stewards):
+    """{session id: seat} from the chillacks bridges on this box, under <stewards>/<dir>/logs/: an agy bridge's state file
+    (agy-<seat>.json, its conversation), a Codex bridge's (codex-<seat>.json, its thread), and a Codex bridge's log, of
+    which only the words "thread <uuid>" are read"""
+    found = {}
+    if not stewards or not os.path.isdir(stewards):
+        return found
+    shared = os.path.join(stewards, 'logs')  # on the Linux boxes run-bridge.sh sends each bridge's log to <seat>-bridge.log here
+    if os.path.isdir(shared):
+        for f in sorted(os.listdir(shared)):
+            m = SEAT_LOG.match(f)
+            if not m:
+                continue
+            try:
+                with open(os.path.join(shared, f), encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        if 'thread ' in line:
+                            for t in THREAD.findall(line):
+                                found.setdefault(t, m.group(1))
+            except Exception:
+                continue
+    for d in sorted(os.listdir(stewards)):
+        logs = os.path.join(stewards, d, 'logs')
+        if not os.path.isdir(logs):
+            continue
+        for f in sorted(os.listdir(logs)):
+            p = os.path.join(logs, f)
+            try:
+                m = STATE_FILE.match(f)
+                if m and NAME.match(m.group(1)):
+                    with open(p, encoding='utf-8') as fh:
+                        s = json.load(fh)
+                    sid = s.get('conversation') or s.get('thread') if isinstance(s, dict) else None
+                    if isinstance(sid, str) and UUID.match(sid):
+                        found[sid] = m.group(1)
+                    continue
+                m = BRIDGE_LOG.match(f)
+                if m:
+                    with open(p, encoding='utf-8', errors='replace') as fh:
+                        for line in fh:
+                            if 'thread ' in line:
+                                for t in THREAD.findall(line):
+                                    found.setdefault(t, m.group(1))
+            except Exception:
+                continue
+    return found
+
+
+def others(roots, since, now, names, skip, skipped, fam):
+    """Codex and agy sessions on this box, as rows shaped like the Claude messages and turn marks. Of a Codex session it
+    reads its id, the model each turn ran, the running token totals and each finished turn; of an agy conversation, each
+    response's token counts and model and each input it was given. A session is named by the lanes' ids, then by the
+    bridges (bridge_names), else it is codex-unnamed or agy-unnamed. Nothing else in either log is kept."""
+    codex_root, agy_root, stewards = roots
+    by_bridge = bridge_names(stewards)
+    rows, marks = [], {}
+
+    def day(ts):
+        if not isinstance(ts, str):
+            return None
+        at = datetime.fromisoformat(ts.replace('Z', '+00:00')).timestamp()
+        return None if at < since or at > now else datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d')
+
+    def label(family, sid):
+        n = names.get(sid) or by_bridge.get(sid) or family + '-unnamed'
+        return n if NAME.match(n) else family + '-unnamed'
+
+    if codex_root and os.path.isdir(codex_root):
+        files = []
+        for dirpath, _dirs, fs in os.walk(codex_root):
+            for f in fs:
+                if f.startswith('rollout-') and f.endswith('.jsonl'):
+                    p = os.path.join(dirpath, f)
+                    try:
+                        if os.path.getmtime(p) >= since:
+                            files.append((f, p))  # the name starts with the session's start time, so they sort in order
+                    except OSError:
+                        fam['codexUnreadable'] += 1
+        best, done = {}, set()  # a session's largest totals so far; its finished turns
+        for f, p in sorted(files):
+            sid, lab, model = None, None, 'other-model'
+            try:
+                with open(p, encoding='utf-8', errors='replace') as fh:
+                    fam['codex'] += 1
+                    for line in fh:
+                        if not ('"session_meta"' in line or '"turn_context"' in line or '"token_count"' in line or '"task_complete"' in line):
+                            continue
+                        try:
+                            o = json.loads(line)
+                            pl = o.get('payload') if isinstance(o.get('payload'), dict) else {}
+                            t = o.get('type')
+                            if t == 'session_meta':
+                                if sid is None and isinstance(pl.get('id'), str) and UUID.match(pl['id']):
+                                    sid, lab = pl['id'], label('codex', pl['id'])
+                                    if lab in skip:
+                                        skipped[lab] = skipped.get(lab, 0) + 1
+                                        break
+                                continue
+                            if sid is None:
+                                continue
+                            if t == 'turn_context':
+                                model = model_of(pl.get('model'))
+                            elif pl.get('type') == 'token_count' and isinstance(pl.get('info'), dict):
+                                tot = pl['info'].get('total_token_usage')
+                                if not isinstance(tot, dict):
+                                    continue
+                                vec = [int(tot.get(k) or 0) for k in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'cache_write_input_tokens')]
+                                if any(v < 0 or v > 10 ** 12 for v in vec):
+                                    raise ValueError
+                                prev = best.get(sid, [0, 0, 0, 0])
+                                delta = [max(0, a - b) for a, b in zip(vec, prev)]
+                                best[sid] = [max(a, b) for a, b in zip(vec, prev)]  # a resumed copy repeats old totals: they add nothing
+                                d = day(o.get('timestamp'))
+                                if not d or not any(delta):
+                                    continue
+                                inp = max(0, delta[0] - delta[1] - delta[3])  # Codex's input count includes its cached part
+                                vals = [inp, delta[2], delta[1], delta[3]]
+                                rows.append([lab, d, sid, vals, model, False, False, [inp, delta[2], delta[1], delta[3], 0, 1, 0]])
+                            elif pl.get('type') == 'task_complete':
+                                tid, d = pl.get('turn_id'), day(o.get('timestamp'))
+                                if isinstance(tid, str) and d and (sid, tid) not in done:
+                                    done.add((sid, tid))
+                                    marks['codex:%s:%s' % (sid, tid)] = ('turn', lab, d, 0)
+                        except Exception:
+                            fam['codexUnreadable'] += 1
+            except OSError:
+                fam['codexUnreadable'] += 1
+    if agy_root and os.path.isdir(agy_root):
+        for conv in sorted(os.listdir(agy_root)):
+            p = os.path.join(agy_root, conv, '.system_generated', 'logs', 'transcript.jsonl')
+            if not UUID.match(conv) or not os.path.isfile(p):
+                continue
+            try:
+                if os.path.getmtime(p) < since:
+                    continue
+                lab = label('agy', conv)
+                if lab in skip:
+                    skipped[lab] = skipped.get(lab, 0) + 1
+                    continue
+                seen = set()
+                with open(p, encoding='utf-8', errors='replace') as fh:
+                    fam['agy'] += 1
+                    for line in fh:
+                        if not ('"PLANNER_RESPONSE"' in line or '"USER_INPUT"' in line):
+                            continue
+                        try:
+                            o = json.loads(line)
+                            t, idx = o.get('type'), o.get('step_index')
+                            if t not in ('PLANNER_RESPONSE', 'USER_INPUT') or not isinstance(idx, int) or (t, idx) in seen:
+                                continue
+                            seen.add((t, idx))
+                            d = day(o.get('created_at'))
+                            if not d:
+                                continue
+                            if t == 'USER_INPUT':
+                                marks['agy:%s:%d' % (conv, idx)] = ('turn', lab, d, 0)
+                                continue
+                            vals = [int(o.get(k) or 0) for k in ('input_tokens', 'output_tokens', 'cache_read_tokens')] + [0]
+                            if any(v < 0 or v > 10 ** 12 for v in vals):
+                                raise ValueError
+                            # agy's input count leaves out its cache reads, as Claude's does
+                            rows.append([lab, d, conv, vals, model_of(o.get('model')), False, False, vals + [0, 1, 0]])
+                        except Exception:
+                            fam['agyUnreadable'] += 1
+            except OSError:
+                fam['agyUnreadable'] += 1
+    return rows, marks
+
+
+def reduce(root, days, now, skip, names, other_roots=None):
     since = day_start(now) - (days - 1) * DAY
     mains, subs = [], []
     out = {'files': 0, 'bytes': 0, 'repeated': 0, 'unreadable': 0, 'unreadableFiles': 0, 'orphans': 0, 'unplaced': 0}
@@ -271,6 +451,12 @@ def reduce(root, days, now, skip, names):
             count(p, parent, sid, False)
         except OSError:
             out['unreadableFiles'] += 1
+    fam = {'codex': 0, 'agy': 0, 'codexUnreadable': 0, 'agyUnreadable': 0}
+    if other_roots:
+        rows, more_marks = others(other_roots, since, now, names, skip, skipped, fam)
+        loose.extend(rows)
+        for k, v in more_marks.items():
+            marks.setdefault(k, v)
     labels, sessions, priced, turns, compacts = {}, {}, {}, {}, {}
 
     def put(table, label, d, key, v):
@@ -327,13 +513,18 @@ def reduce(root, days, now, skip, names):
     fold(priced, 8, lambda v: v[1] + v[2])
     fold(compacts, 4, lambda v: v[1])
     return {'since': since * 1000, 'labels': labels, 'priced': priced, 'turns': turns, 'compacts': compacts,
-            'sessions': {k: len(v) for k, v in sessions.items()}, 'skipped': skipped, 'named': how, **out}
+            'sessions': {k: len(v) for k, v in sessions.items()}, 'skipped': skipped, 'named': how, 'families': fam, **out}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--box', required=True)
-    ap.add_argument('--root', default=os.path.join(os.path.expanduser('~'), '.claude', 'projects'))
+    ap.add_argument('--root', default=None, help='the Claude Code logs; default ~/.claude/projects')
+    # Codex and agy are read from their own homes only when --root is left at its default, so a test that points --root
+    # at a folder of its own never reads the machine's real logs; each takes "none" to leave that family out
+    ap.add_argument('--codex-root', default=None, help='Codex session logs; default ~/.codex/sessions')
+    ap.add_argument('--agy-root', default=None, help='agy conversations; default ~/.gemini/antigravity-cli/brain')
+    ap.add_argument('--stewards', default=None, help='where the chillacks bridges keep their state; default ~/.stewards')
     ap.add_argument('--days', type=int, default=15, help='today and the whole days before it')
     ap.add_argument('--skip', default='church', help='seats whose logs are not read, comma separated; none for nobody')
     ap.add_argument('--names', default='', help='base64 of a JSON object {session id: seat}, from the lanes')
@@ -349,11 +540,24 @@ def main():
     names = {str(k): v for k, v in names.items() if isinstance(v, str) and NAME.match(v)}
     now = a.now if a.now is not None else time.time()
     t0 = time.time()
-    if not os.path.isdir(a.root):
+    home = os.path.expanduser('~')
+    real = a.root is None
+    root = os.path.join(home, '.claude', 'projects') if real else a.root
+
+    def pick(given, default):
+        if given == 'none':
+            return None
+        return given if given is not None else (default if real else None)
+
+    other = (pick(a.codex_root, os.path.join(home, '.codex', 'sessions')),
+             pick(a.agy_root, os.path.join(home, '.gemini', 'antigravity-cli', 'brain')),
+             pick(a.stewards, os.path.join(home, '.stewards')))
+    other = other if (other[0] or other[1]) else None
+    if not os.path.isdir(root) and not other:
         r = {'since': (day_start(now) - (a.days - 1) * DAY) * 1000, 'labels': {}, 'priced': {}, 'turns': {}, 'compacts': {}, 'sessions': {}, 'skipped': {}, 'files': 0, 'bytes': 0,
              'repeated': 0, 'unreadable': 0, 'unreadableFiles': 0, 'orphans': 0, 'named': {'lanes': 0, 'entry': 0, 'sends': 0, 'unnamed': 0}, 'noLogs': True}
     else:
-        r = reduce(a.root, a.days, now, skip, names)
+        r = reduce(root, a.days, now, skip, names, other)
     r.update({'v': 2, 'box': a.box, 'at': int(now * 1000), 'seconds': round(time.time() - t0, 1)})
     sys.stdout.write(json.dumps(r, separators=(',', ':')) + '\n')
 

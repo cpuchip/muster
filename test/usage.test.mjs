@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, utimesSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -420,4 +420,59 @@ test('a lane whose session_id sits low in its frontmatter still gives every id i
   const b = JSON.parse(readFileSync(out, 'utf8'))[0].boxes[0];
   assert.deepEqual(Object.keys(b.labels), ['ann'], 'the middle id, from the history');
   assert.deepEqual(b.named, { lanes: 1, entry: 0, sends: 0, unnamed: 0 });
+});
+
+test('codex and agy seats: tokens from running totals counted once, cached input apart, turns, named by lanes or the bridges, and no text out', () => {
+  BASE = NOW;
+  const root = mkdtempSync(join(tmpdir(), 'usage-cx-'));
+  const claude = join(root, 'claude'), cx = join(root, 'codex'), ag = join(root, 'agy'), st = join(root, 'stewards');
+  mkdirSync(claude);
+  const U = (n) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+  const line = (ts, type, payload) => JSON.stringify({ timestamp: ts, type, payload });
+  const meta = (id) => line(at(1, 9), 'session_meta', { id, base_instructions: { text: 'SECRET-WORDS' } });
+  const ctx = (ts, model) => line(ts, 'turn_context', { model, turn_id: 't' });
+  const tok = (ts, i, c, o) => line(ts, 'event_msg', { type: 'token_count', info: { total_token_usage: { input_tokens: i, cached_input_tokens: c, output_tokens: o, cache_write_input_tokens: 0 } } });
+  const done = (ts, id) => line(ts, 'event_msg', { type: 'task_complete', turn_id: id, last_agent_message: 'SECRET-WORDS' });
+  const day = join(cx, '2030', '01', '19');
+  mkdirSync(day, { recursive: true });
+  // seat A (named by a state file): two token events, one turn; then a resumed copy repeating the old totals and adding one more
+  writeFileSync(join(day, `rollout-2030-01-19T09-00-00-${U(1)}.jsonl`), [meta(U(1)), ctx(at(1, 9), 'gpt-x'), tok(at(1, 10), 1000, 800, 50), tok(at(1, 10), 1000, 800, 50), tok(at(1, 11), 3000, 2500, 120), done(at(1, 11), 'turn1'), '{"type":"event_msg","payload":{"type":"token_count" broken SECRET-WORDS'].join('\n') + '\n');
+  writeFileSync(join(day, `rollout-2030-01-19T12-00-00-${U(1)}.jsonl`), [meta(U(1)), ctx(at(1, 12), 'gpt-x'), tok(at(1, 12), 3000, 2500, 120), done(at(1, 11), 'turn1'), tok(at(0, 9), 4000, 3000, 200), done(at(0, 9), 'turn2')].join('\n') + '\n');
+  // seat B named by its bridge log; C by a lane id; D by nothing
+  writeFileSync(join(day, `rollout-2030-01-19T13-00-00-${U(2)}.jsonl`), [meta(U(2)), ctx(at(1, 13), 'gpt-x'), tok(at(1, 13), 500, 0, 10)].join('\n') + '\n');
+  writeFileSync(join(day, `rollout-2030-01-19T14-00-00-${U(3)}.jsonl`), [meta(U(3)), ctx(at(1, 13), 'gpt-x'), tok(at(1, 13), 700, 100, 20)].join('\n') + '\n');
+  writeFileSync(join(day, `rollout-2030-01-19T15-00-00-${U(4)}.jsonl`), [meta(U(4)), ctx(at(1, 13), 'gpt-x'), tok(at(1, 13), 90, 0, 9)].join('\n') + '\n');
+  // agy: one conversation named by its bridge's state file, one in a skipped seat's lane
+  const conv = (id, rows) => { const d = join(ag, id, '.system_generated', 'logs'); mkdirSync(d, { recursive: true }); writeFileSync(join(d, 'transcript.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); };
+  conv(U(5), [{ step_index: 0, type: 'USER_INPUT', created_at: at(0, 8), content: 'SECRET-WORDS' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(0, 8), model: 'gem-y', input_tokens: 600, cache_read_tokens: 4000, output_tokens: 70, thinking: 'SECRET-WORDS' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(0, 8), model: 'gem-y', input_tokens: 600, cache_read_tokens: 4000, output_tokens: 70 },
+    { step_index: 2, type: 'USER_INPUT', created_at: at(0, 9), content: 'x' }]);
+  conv(U(6), [{ step_index: 1, type: 'PLANNER_RESPONSE', created_at: at(0, 8), model: 'gem-y', input_tokens: 5, cache_read_tokens: 0, output_tokens: 5 }]);
+  mkdirSync(join(st, 'chillacks', 'logs'), { recursive: true });
+  mkdirSync(join(st, 'logs'), { recursive: true });
+  writeFileSync(join(st, 'chillacks', 'logs', 'codex-codex-a.json'), JSON.stringify({ thread: U(1), beat: 1 }));
+  writeFileSync(join(st, 'chillacks', 'logs', 'agy-agy-a.json'), JSON.stringify({ conversation: U(5), pid: 1 }));
+  writeFileSync(join(st, 'logs', 'codex-b-bridge.log'), `codex-bridge: bound to thread ${U(2)} (SECRET-WORDS)\n`);
+  for (const f of readdirSync(day)) touch(join(day, f), NOW - 3600000);
+  for (const id of [U(5), U(6)]) touch(join(ag, id, '.system_generated', 'logs', 'transcript.jsonl'), NOW - 3600000);
+  const r = JSON.parse(execFileSync(PY, ['-I', REDUCER, '--box', 'test', '--root', claude, '--codex-root', cx, '--agy-root', ag, '--stewards', st,
+    '--now', String(NOW / 1000), '--names', b64({ [U(3)]: 'codex-c', [U(6)]: 'church' })], { encoding: 'utf8' }));
+  assert.ok(!JSON.stringify(r).includes('SECRET'), 'only names and numbers leave the box');
+  // A: 4000 in of which 3000 cached, 200 out, over three token events across two days; the copy's repeats add nothing
+  assert.deepEqual(r.labels['codex-a'], { [D(1)]: [500, 120, 2500, 0, 2], [D(0)]: [500, 80, 500, 0, 1] });
+  assert.deepEqual(r.turns['codex-a'], { [D(1)]: 1, [D(0)]: 1 }, 'a turn copied into the resumed file is counted once');
+  assert.deepEqual(r.labels['codex-b'], { [D(1)]: [500, 10, 0, 0, 1] }, 'named by its bridge log');
+  assert.deepEqual(r.labels['codex-c'], { [D(1)]: [600, 20, 100, 0, 1] }, 'named by a lane id');
+  assert.deepEqual(r.labels['codex-unnamed'], { [D(1)]: [90, 9, 0, 0, 1] });
+  assert.deepEqual(r.labels['agy-a'], { [D(0)]: [600, 70, 4000, 0, 1] }, 'a response logged twice counts once');
+  assert.deepEqual(r.turns['agy-a'], { [D(0)]: 2 });
+  assert.equal(r.labels.church, undefined, 'a skipped seat is never counted');
+  assert.equal(r.skipped.church, 1);
+  assert.deepEqual(Object.keys(r.priced['codex-a'][D(1)]), ['gpt-x']);
+  assert.deepEqual(r.families, { codex: 5, agy: 1, codexUnreadable: 1, agyUnreadable: 0 });
+  // a test's own --root never reads the machine's real codex or agy logs
+  const alone = JSON.parse(execFileSync(PY, ['-I', REDUCER, '--box', 'test', '--root', claude, '--now', String(NOW / 1000)], { encoding: 'utf8' }));
+  assert.deepEqual(alone.labels, {});
+  assert.deepEqual(alone.families, { codex: 0, agy: 0, codexUnreadable: 0, agyUnreadable: 0 });
 });

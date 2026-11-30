@@ -243,18 +243,20 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   }
   // cost per turn over a group counts only the names whose logs mark their turns: a name with dollars and no turns
   // (a run whose harness writes no end-of-turn entry) would otherwise be spread over other names' turns
+  // and only the names with dollars: a Codex or agy seat's turns carry no price, and would read as free turns
   const perTurnOf = (rows) => {
-    const marked = rows.filter((r) => r.cost.nTurns > 0);
+    const marked = rows.filter((r) => r.cost.nTurns > 0 && r.cost.total > 0);
     const n = marked.reduce((a, r) => a + r.cost.nTurns, 0);
-    return { perTurn: n ? marked.reduce((a, r) => a + r.cost.total, 0) / n : null, turnless: rows.filter((r) => !r.cost.nTurns && r.cost.total > 0).map((r) => r.name).sort() };
+    return { perTurn: n ? marked.reduce((a, r) => a + r.cost.total, 0) / n : null, n, turnless: rows.filter((r) => !r.cost.nTurns && r.cost.total > 0).map((r) => r.name).sort() };
   };
   const projects = [...byProject.values()].map((g) => {
     const cost = costOf(new Map(dates.map((d, i) => [d, g.cost[i]])), g.turns);
     const pt = perTurnOf(placed.filter((r) => g.seats.includes(r.name)));
-    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn }, turnless: pt.turnless };
+    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn, nTurns: pt.n }, turnless: pt.turnless };
   }).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name));
   const houseCostOf = costOf(houseCost, houseTurns);
   const housePt = perTurnOf(shaped);
+  houseCostOf.nTurns = housePt.n; // the turns the cost per turn is over
   return {
     at: read, oldest, dates, kinds: KINDS, boxes: boxList,
     house: { days: houseDays, total: sum(houseDays), whole: cut, week, lastWhole: cut ? dates[cut - 1] : null,
