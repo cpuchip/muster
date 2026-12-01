@@ -203,6 +203,7 @@ export function openStore(path = ':memory:', opts = {}) {
     /* what the board told about one ticket (oldest first) and what it told one seat (newest first): the pages
      * that show who was told what and when read these */
     ofTicket: (ticket) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up, nudged FROM inbox WHERE ticket = ? ORDER BY id').all(ticket),
+    toldSince: (since) => db.prepare('SELECT DISTINCT seat FROM inbox WHERE nudged > 0 AND nudged >= ?').all(since).map((r) => r.seat),
     ofSeat: (seat, limit = 10) => db.prepare('SELECT id, seat, ticket, kind, text, at, delivered, acked, gave_up, nudged FROM inbox WHERE seat = ? ORDER BY id DESC LIMIT ?').all(seat, limit),
     /* wakes the room took at or before a time that nobody has looked at yet: has the seat done anything since? */
     unsettled: (before) => db.prepare('SELECT id, seat, ticket, kind, at, delivered FROM inbox WHERE nudged IS NULL AND gave_up IS NULL AND delivered IS NOT NULL AND delivered <= ? ORDER BY id').all(before),

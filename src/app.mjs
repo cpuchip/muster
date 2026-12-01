@@ -977,8 +977,13 @@ export function makeApp(cfg = {}, deps = {}) {
       // router there is nobody to tell, so nothing is marked either. While anyone else keeps writing on the
       // ticket the half hour starts again: someone is on it. A fault in this sweep must not stop the wakes that
       // follow it from going out, and each row is marked as it is decided, so a fault repeats nothing
+      // Narrowed on Michael's word (2026-12-01, "Make the board nudge change"), after the count that put a fifth of the
+      // router's week in these lines, most of them about a reviewer working through its queue: a seat the board has
+      // heard from in that time is awake, and nobody is told; a silent seat is told about at most once a day, every
+      // silent ticket of its in that one message. His own words to a seat (said, his files) are told as before.
       if (unansweredMs && foremen().length) try {
         let all = null;
+        const toldToday = new Set(store.inbox.toldSince(at - DAY));
         const seenAt = new Map(store.seats.list().map((x) => [x.name, x.last_seen]));
         const settle = (r, v) => store.inbox.settle([[r.id, v]]);
         for (const r of store.inbox.unsettled(at - unansweredMs)) {
@@ -1016,6 +1021,8 @@ export function makeApp(cfg = {}, deps = {}) {
             // what the board has heard from the seat in the time it could act, and no further back
             const busy = all.some((e) => e.by === r.seat && e.at > from && e.kind !== 'heartbeat');
             const called = (seenAt.get(r.seat) || 0) > from; // any call a seat makes to the board is noted
+            if (!words && (busy || called)) { settle(r, 0); continue; } // awake: the ticket waits its turn
+            if (!words && toldToday.has(r.seat)) continue; // looked at again once a day has passed
             const sentAgo = Math.round((at - r.delivered) / MIN); const freeAgo = Math.round((at - from) / MIN);
             const text = `${r.seat} was sent a wake about ${t.id} (${t.project}) "${t.title}" (${r.kind}) ${sentAgo} min ago${freeAgo < sentAgo ? `, could act on it from ${freeAgo} min ago,` : ''} and has written nothing on it since. `
               + (busy ? 'It has written elsewhere on the board in that time, so it is awake and busy.'

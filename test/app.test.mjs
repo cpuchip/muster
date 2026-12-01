@@ -2117,7 +2117,7 @@ test('sent and nothing since: the router is told once, half an hour after a wake
   assert.match(ticketPage(app, 'T1', clock.t), /the router was told <span class="at">2030-01-01 12:31Z<\/span> that nothing followed/);
 });
 
-test('sent and nothing since: a seat that is busy elsewhere reads apart from one that may be signed out', async () => {
+test('sent and nothing since: a seat that is busy elsewhere is awake, and nobody is told (Michael, 2026-12-01)', async () => {
   const { app, as, clock } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for bob', worker: 'bob' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'other', worker: 'bob' }));
@@ -2125,9 +2125,48 @@ test('sent and nothing since: a seat that is busy elsewhere reads apart from one
   clock.t += 5 * MIN;
   ok(app.api(as('bob'), 'POST', '/api/tickets/T2/claim')); // bob is at work, on the other ticket
   clock.t += 26 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []);
+  // and T1's wake is settled, not looked at for ever
+  const marks = app.store.db.prepare("SELECT nudged FROM inbox WHERE ticket = 'T1' AND seat = 'bob'").all().map((x) => x.nudged);
+  assert.ok(marks.length >= 1 && marks.every((x) => x === 0));
+  // a seat that only called the board (a keepalive or a read) is awake too
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for cat', worker: 'cat' }));
+  await app.tick(); clock.t += 10 * MIN;
+  ok(app.api(as('cat'), 'POST', '/api/heartbeat', {}));
+  clock.t += 25 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as), []);
+});
+
+test('sent and nothing since: a silent seat is told about once a day, all its silent tickets in that one message', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first', worker: 'ann' }));
+  await app.tick();
+  clock.t += 31 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T1']);
+  // a second ticket for the same silent seat, two hours later: not told again the same day
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second', worker: 'ann' }));
+  await app.tick();
+  clock.t += 2 * 60 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T1']);
+  // a day after the first line, the one still silent is told
+  clock.t += 23 * 60 * MIN; await app.tick();
+  assert.deepEqual(unanswered(app, as).map((i) => i.ticket), ['T1', 'T2']);
+  clock.t += 60 * MIN; await app.tick(); await app.tick();
+  assert.equal(unanswered(app, as).length, 2); // and T1 is still the one line it was
+});
+
+test('sent and nothing since: his own words to a seat are told even when the seat is awake', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'his note', worker: 'bob' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/claim'));
+  await app.tick(); clock.t += MIN;
+  ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'can you add a hat?' }));
+  await app.tick(); clock.t += 4 * MIN; await app.tick();
+  ok(app.api(as('bob'), 'POST', '/api/heartbeat', {}));
+  clock.t += 31 * MIN; await app.tick();
   const got = unanswered(app, as);
-  assert.deepEqual(got.map((i) => i.ticket), ['T1']); // T2 was acted on; T1 was not
-  assert.match(got[0].text, /has written nothing on it since\. It has written elsewhere on the board in that time, so it is awake and busy\.$/);
+  assert.deepEqual(got.map((i) => i.ticket), ['T1']);
+  assert.match(got[0].text, /\(said\)/);
 });
 
 test('sent and nothing since: any word on the ticket counts as acting, a keepalive does not', async () => {
@@ -2314,8 +2353,9 @@ test('sent and nothing since: the line says what the board has heard from the se
   ok(app.api(as('bob'), 'POST', '/api/inbox/ack', { upTo: ok(app.api(as('bob'), 'GET', '/api/inbox')).items.at(-1).id })); // bob read its inbox
   clock.t += 26 * MIN; await app.tick();
   const by = Object.fromEntries(unanswered(app, as).map((i) => [i.ticket, i.text]));
-  assert.match(by.T1, /It has written nothing anywhere on the board in that time, but it has called the board \(a keepalive or a read\), so it is taking turns\.$/);
-  assert.match(by.T2, /but it has called the board/);
+  // ann and bob called the board, so they are awake and nobody is told (Michael, 2026-12-01); cat is silent
+  assert.equal(by.T1, undefined);
+  assert.equal(by.T2, undefined);
   assert.match(by.T3, /The board has heard nothing from it in that time: no event and no call\. It may be signed out/);
 });
 
