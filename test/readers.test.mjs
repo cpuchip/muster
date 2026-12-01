@@ -75,7 +75,7 @@ test('readers are rules 9: a record with them verifies, and a fingerprint taken 
   const s = openStore(':memory:');
   s.restoreAll({ tokens: [], drills: [], events: log });
   assert.deepEqual(s.S.tickets.get('T1').readers, ['cat']);
-  assert.equal(RULES, 9);
+  assert.ok(RULES >= 9, "readers arrived in rules 9");
   assert.notEqual(stateHash(s.S, 8), stateHash(s.S, 9));
   const b = exportBackup(s, at);
   assert.equal(verifyBackup(b.text).ok, true, verifyBackup(b.text).reason);

@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 9; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check
+export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads (a reader's or the reviewer's note on an open ticket with readers is sealed; a reader marks its read; the human opens the reads, reads_open), and a reviewer notes on a closed ticket
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -38,7 +38,7 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'check', 'blockedBy', 'parent', 'goal'],
-  claim: [], heartbeat: ['hours'], note: ['text'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+  claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: [], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
@@ -353,7 +353,9 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'link': {
       // a second reader writes notes only, and its read often comes after the check passed, so a closed ticket takes it
       const readerNote = req.kind === 'note' && (t.readers || []).includes(actor.name);
-      if (!OPEN.has(t.state) && !steers && !readerNote) return refuse('closed', `${t.id} is ${t.state}`);
+      // the reviewer's word on a closed ticket too: a second read may land after its check (2026-12-01, T214)
+      const reviewerNote = req.kind === 'note' && t.reviewer === actor.name && actor.role !== 'human';
+      if (!OPEN.has(t.state) && !steers && !readerNote && !reviewerNote) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
       // the council project is where the leads settle the board's own business: any project's lead writes there
       const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
@@ -362,7 +364,12 @@ export function decide(S, actor, req, now, ctx = {}) {
       let extra;
       if (req.kind === 'note') {
         if (!text(req.text, LIMITS.note, true)) return refuse('bad_request', `a note is 1 to ${LIMITS.note} characters`);
-        extra = { text: req.text };
+        if (req.read !== undefined && req.read !== null && req.read !== true) return refuse('bad_request', 'read is true or left out');
+        if (req.read === true && !readerNote) return refuse('role', 'only a second reader marks a note as its read');
+        // blind reads: while the ticket is open and has readers, what a reader or the reviewer writes is sealed, so no
+        // one of them reads another's before writing its own; the board opens them all at once (app.mjs readsOpen)
+        const sealed = OPEN.has(t.state) && (t.readers || []).length > 0 && (readerNote || (t.reviewer === actor.name && actor.role !== 'human'));
+        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}) };
       } else {
         if (!text(req.url, LIMITS.url, true) || !/^https?:\/\/[^\s]+$/.test(req.url)) return refuse('bad_request', 'a link is an http or https address');
         if (!optText(req.label, LIMITS.linkLabel)) return refuse('bad_request', 'a link label is a short string');
@@ -647,6 +654,12 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'say why, in words');
       return accept([ev(req.kind, { reason: req.reason })]);
     }
+    case 'reads_open': {
+      // he opens the sealed reads himself: they are his to see whenever, and his to show when he wants
+      if (actor.role !== 'human') return refuse('role', 'only the human opens sealed reads early; they open by themselves when every reader and the reviewer is in, or the ticket closes, or 48 hours after the work was done');
+      if (!(t.readers || []).length) return refuse('bad_request', `${t.id} has no second readers`);
+      return accept([ev('reads_open', {})]);
+    }
     default:
       return refuse('bad_kind', 'unknown request kind');
   }
@@ -774,6 +787,7 @@ export function apply(S, e) {
       break;
     case 'heartbeat': t.lease = { ...t.lease, expires: e.expires }; break;
     case 'note': break;
+    case 'reads_open': break;
     case 'attach': t.files = [...(t.files || []), e.file].slice(-LIMITS.files); break;
     case 'link': t.links = [...t.links, { url: e.url, label: e.label, by: e.by, at: e.at }].slice(-30); break;
     case 'set': {

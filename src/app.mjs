@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, decide, onWord, strayFields, cannotWork } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -27,7 +27,7 @@ const VERBS = {
   claim: 'claim', heartbeat: 'heartbeat', note: 'note', link: 'link', set: 'set', reassign: 'reassign',
   ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', answer: 'answer', withdraw: 'withdraw_approval',
   decide: 'decide_approval', overturn: 'overturn', reopen: 'reopen', block: 'block', unblock: 'unblock', done: 'done',
-  'check-result': 'check_result', fail: 'fail', cancel: 'cancel',
+  'check-result': 'check_result', fail: 'fail', cancel: 'cancel', 'open-reads': 'reads_open',
 };
 /* a setting that is not a positive number falls back to its default, so a typo cannot make a lease that never ends */
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);
@@ -195,13 +195,32 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!urgentTold.has(k)) { urgentTold.add(k); if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); } }
   }
 
+  /* blind reads (rules 10, T214): a sealed note stays sealed until the reads open. They open when every named reader
+   * has marked a read and the reviewer has reported, or the ticket is closed, or 48 hours after the work was said done,
+   * or when he opens them. Before that only its author and the human see its text; everyone sees that it is there. */
+  const READS_WAIT = 48 * HOUR;
+  const readsOpen = (t, evs, at = now()) => {
+    if (CLOSED.has(t.state) || evs.some((e) => e.kind === 'reads_open')) return true;
+    const readers = t.readers || [];
+    const read = readers.length > 0 && readers.every((r) => evs.some((e) => e.kind === 'note' && e.by === r && e.read === true));
+    const reviewed = !(t.check && t.check.kind === 'review' && t.reviewer) || evs.some((e) => e.kind === 'check_result' && e.by === t.reviewer);
+    if (read && reviewed) return true;
+    const done = evs.findLast((e) => e.kind === 'done');
+    return !!done && at - done.at >= READS_WAIT;
+  };
+  const sealedFor = (actor, t, evs) => {
+    if (!evs.some((e) => e.sealed) || readsOpen(t, evs) || (actor && actor.role === 'human')) return evs;
+    return evs.map((e) => (e.sealed && (!actor || e.by !== actor.name) ? { ...e, text: null } : e));
+  };
+  const shown = (t, evs) => { const open = readsOpen(t, evs); return (e) => !(e.sealed && !open); };
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
    * to him (the ask, or the worker saying it was done), so a follow-up and its reply are read where he decides */
   const talkOf = (t) => {
     const ev = store.eventsOf(t.id);
     let from = 0;
     for (let i = ev.length - 1; i >= 0; i--) if (ev[i].kind === 'request_approval' || ev[i].kind === 'done') { from = i; break; }
-    return ev.slice(from + 1).filter((e) => e.kind === 'note').slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
+    const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
+    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
   };
   const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t) });
 
@@ -347,13 +366,14 @@ export function makeApp(cfg = {}, deps = {}) {
       const hit = lastLines.get(t.id);
       if (hit && hit.seq === t.seq) return hit;
       const ev = store.eventsOf(t.id);
+      const ok = shown(t, ev);
       let last = null; let touched = null;
       for (let i = ev.length - 1; i >= 0 && !last; i--) {
         const e = ev[i];
         if (e.kind === 'heartbeat') continue;
         if (touched === null) touched = e.at;
         if (PASSED_OVER.has(e.kind)) continue;
-        if (e.kind === 'note') { const l = e.role === 'human' ? '' : firstLine(e.text); if (l) last = { by: e.by, you: false, text: l, at: e.at }; continue; }
+        if (e.kind === 'note') { const l = e.role === 'human' || !ok(e) ? '' : firstLine(e.text); if (l) last = { by: e.by, you: false, text: l, at: e.at }; continue; }
         const [lead, bare, field] = e.kind === 'check_result' ? (e.pass ? ['passed its check: ', 'passed its check', 'evidence'] : ['sent back: ', 'sent it back', 'evidence'])
           : SAID[e.kind] || [null, e.kind.replace(/_/g, ' ')];
         const l = lead && field ? firstLine(e[field]) : '';
@@ -575,7 +595,7 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       const t = S.tickets.get(seg[2]);
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
-      if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: store.eventsOf(t.id),
+      if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: sealedFor(actor, t, store.eventsOf(t.id)), readsOpen: (t.readers || []).length ? readsOpen(t, store.eventsOf(t.id)) : null,
         // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
         told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {

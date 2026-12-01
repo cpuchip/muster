@@ -14,7 +14,7 @@ export const TOOLS = [
     { title: str, why: str, project: str, worker: str, reviewer: str, readers: { type: 'array', items: str }, check: { type: 'object' }, goal: { type: 'object' }, blockedBy: { type: 'array', items: str }, labels: { type: 'array', items: str }, quiet }, ['title']),
   tool('muster_claim', 'Claim a queued ticket. Starts your lease. A ticket that already has a worker is never taken; the router reassigns it.', { id: str }, ['id']),
   tool('muster_heartbeat', 'Renew the lease on every ticket you hold. Call it at the end of a turn.', { vendor: str, box: str }),
-  tool('muster_note', 'Add a progress note to a ticket you work, review, lead or were named a second reader on; a project lead may also note on a council-project ticket.', { id: str, text: str }, ['id', 'text']),
+  tool('muster_note', 'Add a progress note to a ticket you work, review, lead or were named a second reader on; a project lead may also note on a council-project ticket. On a ticket with second readers, what a reader or the reviewer writes is sealed (others see only that it is there) until the reads open: when every reader has marked its read (read: true, a reader only) and the reviewer has reported, or the ticket closes, or 48 hours after it was done. Write your own read before you go looking for anyone else\'s.', { id: str, text: str, read: { type: 'boolean' } }, ['id', 'text']),
   tool('muster_hold', 'Before a long wait (a build, a soak): keep your claim on one ticket for this many hours without it going stale.', { id: str, hours: { type: 'integer' } }, ['id', 'hours']),
   tool('muster_link', 'Attach a link (a commit, a PR, a page) to a ticket.', { id: str, url: str, label: str }, ['id', 'url']),
   tool('muster_ask', 'Ask for a decision on your ticket. It goes to your project\'s lead first, then the router, then the human; each answers it or passes it up. It must fit a phone: what up to 200 characters, 2 to 4 short options. Give your recommendation and the strongest reason against it. The ticket waits, without going stale; silence is never a yes.',
@@ -55,7 +55,7 @@ function call(app, actor, name, a) {
     case 'muster_open': return app.api(actor, 'POST', '/api/tickets', a);
     case 'muster_claim': return P('claim');
     case 'muster_heartbeat': return app.api(actor, 'POST', '/api/heartbeat', { vendor: a.vendor, box: a.box });
-    case 'muster_note': return P('note', { text: a.text });
+    case 'muster_note': return P('note', { text: a.text, ...(a.read === true ? { read: true } : {}) });
     case 'muster_hold': return P('heartbeat', { hours: a.hours });
     case 'muster_link': return P('link', { url: a.url, label: a.label });
     case 'muster_todo': return P('ask', { action: true, what: a.what, why: a.why });
