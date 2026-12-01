@@ -144,9 +144,10 @@ export function makeApp(cfg = {}, deps = {}) {
     const f = req.kind === 'set' && req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields) ? req.fields : null;
     const tk = typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
     // a set that repeats the name a ticket already carries names nobody new, so it is not asked about
-    const named = (req.kind === 'open' ? [['worker', req.worker], ['reviewer', req.reviewer]]
-      : f ? [['worker', f.worker], ['reviewer', f.reviewer]] : req.kind === 'reassign' ? [['worker', req.to]] : [])
-      .filter(([k, n]) => typeof n === 'string' && n && !(f && tk && tk[k] === n));
+    const readers = (list) => (Array.isArray(list) ? list : []).map((n) => ['reader', n]);
+    const named = (req.kind === 'open' ? [['worker', req.worker], ['reviewer', req.reviewer], ...readers(req.readers)]
+      : f ? [['worker', f.worker], ['reviewer', f.reviewer], ...readers(f.readers)] : req.kind === 'reassign' ? [['worker', req.to]] : [])
+      .filter(([k, n]) => typeof n === 'string' && n && !(f && tk && (k === 'reader' ? (tk.readers || []).includes(n) : tk[k] === n)));
     if (!named.length) return null;
     // only those who may give a ticket to a seat are told a name is no seat; anyone else meets the rules' own
     // refusal, so the answer does not tell a seat which names exist
@@ -160,7 +161,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const t = now();
     const lost = noSeat(actor, req);
     if (lost) {
-      return { ok: false, code: 'no_seat', message: `the board has no seat named ${String(lost[1]).slice(0, 64)}, so it could never ${lost[0] === 'reviewer' ? 'pass or fail' : 'claim'} this ticket; name a seat that holds a board token (GET /api/seats marks them holdsToken)` };
+      return { ok: false, code: 'no_seat', message: `the board has no seat named ${String(lost[1]).slice(0, 64)}, so it could never ${lost[0] === 'reviewer' ? 'pass or fail' : lost[0] === 'reader' ? 'write on' : 'claim'} this ticket; name a seat that holds a board token (GET /api/seats marks them holdsToken)` };
     }
     if (quietNow) {
       // a quiet write wakes no seat and pages nobody: for backfills and bulk moves, by those who steer
@@ -244,7 +245,7 @@ export function makeApp(cfg = {}, deps = {}) {
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
     return { at, held, recent };
   };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -254,6 +255,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const out = {
       mine: all.filter((t) => t.worker === name && OPEN.has(t.state) && t.state !== 'queued').map((t) => brief(t)),
       toReview: all.filter((t) => t.reviewer === name && t.state === 'claimed_done' && t.check && t.check.kind === 'review').map((t) => brief(t)),
+      toRead: all.filter((t) => (t.readers || []).includes(name) && OPEN.has(t.state)).map((t) => brief(t)),
       // a seat limited to its own tickets is offered only what was assigned to it, never the open pool
       claimable: all.filter((t) => t.state === 'queued' && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && !cannotWork(t, name) && openBlockers(S, t).length === 0).map((t) => brief(t)),
     };
@@ -473,7 +475,7 @@ export function makeApp(cfg = {}, deps = {}) {
     if (actor.role !== 'seat' && actor.role !== 'foreman' && actor.role !== 'human') return no(403, 'role', 'seats, the router and the human attach files');
     const t = S.tickets.get(id);
     const own = actor.scope === 'own';
-    if (!t || (own && !(t.worker === actor.name || t.reviewer === actor.name || t.owner === actor.name || t.workedBy.includes(actor.name)))) return no(404, 'no_ticket', 'no such ticket');
+    if (!t || (own && !(t.worker === actor.name || t.reviewer === actor.name || (t.readers || []).includes(actor.name) || t.owner === actor.name || t.workedBy.includes(actor.name)))) return no(404, 'no_ticket', 'no such ticket');
     if (!Number.isInteger(size) || size < 1) return no(411, 'bad_request', 'send the file as the body, with its Content-Length');
     const r = decide(S, actor, { kind: 'attach', ticket: t.id, seq: t.seq, file: { name: 'x', type: 'application/octet-stream', size, sha256: '0'.repeat(64) } }, now(), ctx());
     if (!r.ok) return no(r.code === 'too_large' ? 413 : r.code === 'role' ? 403 : r.code === 'bad_request' ? 400 : 409, r.code, r.message);
@@ -542,7 +544,7 @@ export function makeApp(cfg = {}, deps = {}) {
 
     // a token limited to its own tickets: every other ticket is, to it, a ticket that does not exist
     const own = actor.scope === 'own';
-    const mine = (t) => t.worker === actor.name || t.reviewer === actor.name || t.owner === actor.name || t.workedBy.includes(actor.name);
+    const mine = (t) => t.worker === actor.name || t.reviewer === actor.name || (t.readers || []).includes(actor.name) || t.owner === actor.name || t.workedBy.includes(actor.name);
 
     if (seg[1] === 'me' && method === 'GET') return { status: 200, body: { ok: true, name: actor.name, role: actor.role, projects: projectsList(), ...readyFor(actor) } };
 

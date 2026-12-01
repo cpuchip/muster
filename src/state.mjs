@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 8; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy)
+export const RULES = 9; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -33,11 +33,11 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
 // phone-sized: none came close.
 export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100,
-  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120 };
+  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5 };
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'check', 'blockedBy', 'parent', 'goal'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'check', 'blockedBy', 'parent', 'goal'],
   claim: [], heartbeat: ['hours'], note: ['text'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -56,7 +56,7 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
 /* who may lift a hold: the higher number lifts the lower one's, never the other way */
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
@@ -174,6 +174,11 @@ function cleanFields(S, raw, selfId, repos) {
       if (v !== null && !(k === 'owner' ? (typeof v === 'string' && NAME.test(v)) : validName(v))) return { error: `${k} is a seat name, or null` };
       out[k] = v;
     }
+    if (k === 'readers') {
+      // second readers: seats asked for their read of the work, who write on the ticket and never pass its check
+      if (!Array.isArray(v) || v.length > LIMITS.readers || !v.every((x) => validName(x))) return { error: `readers is a list of up to ${LIMITS.readers} seat names` };
+      out.readers = [...new Set(v)];
+    }
     if (k === 'check') {
       if (v === null) out.check = null;
       else { const c = cleanCheck(v, repos); if (typeof c === 'string') return { error: c }; out.check = c; }
@@ -273,10 +278,10 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, check, blockedBy, parent, goal } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, check, blockedBy, parent, goal } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
-      ...(goal !== undefined && goal !== null ? { goal } : {}) };
+      ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -286,6 +291,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a seat may open a ticket in its own sphere: for itself, with a check the board verifies, or none yet
       if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the router assigns others');
       if (f.reviewer !== null) return refuse('role', 'the lead, the router or the human names a reviewer');
+      if (f.readers && f.readers.length) return refuse('role', 'the lead, the router or the human names second readers');
       if (f.goal) return refuse('role', 'the lead, the router or the human sets a goal: its limits are a bar someone else sets');
       if (f.check && f.check.kind !== 'commit' && f.check.kind !== 'ci') return refuse('role', 'a seat may set only a commit or ci check on its own ticket');
       f.worker = actor.name; f.owner = actor.name;
@@ -346,7 +352,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
       // the council project is where the leads settle the board's own business: any project's lead writes there
       const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
-      if (!steers && !isWorker && t.reviewer !== actor.name && !council) return refuse('role', 'only the worker, the reviewer, the lead, the router or the human writes on a ticket');
+      const reader = (t.readers || []).includes(actor.name);
+      if (!steers && !isWorker && t.reviewer !== actor.name && !reader && !council) return refuse('role', 'only the worker, the reviewer, a second reader, the lead, the router or the human writes on a ticket');
       if (isWorker && t.state === 'claimed' && !leaseOk()) return fenced();
       let extra;
       if (req.kind === 'note') {
@@ -365,7 +372,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a file put on a ticket: the bytes live beside the log; the event records what they were
       if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not attach files');
-      if (!steers && !isWorker && t.reviewer !== actor.name) return refuse('role', 'only the worker, the reviewer, the lead, the router or the human attaches a file');
+      if (!steers && !isWorker && t.reviewer !== actor.name && !(t.readers || []).includes(actor.name)) return refuse('role', 'only the worker, the reviewer, a second reader, the lead, the router or the human attaches a file');
       const f = req.file;
       if (!f || typeof f !== 'object' || Array.isArray(f) || !text(f.name, LIMITS.fileName, true) || !text(f.type, 80, true) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type)
         || !Number.isInteger(f.size) || f.size < 1 || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {

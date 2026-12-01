@@ -28,6 +28,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   switch (e.kind) {
     case 'open':
       if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
+      for (const r of t.readers || []) tell(r, 'read', `${label(t)}: you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
       break;
     case 'attach':
       // a file from the human reaches the seat that holds the work, with where to fetch it
@@ -49,6 +50,11 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       }
       if (e.fields && 'reviewer' in e.fields && e.fields.reviewer && t.state === 'claimed_done' && t.check && t.check.kind === 'review') {
         tell(e.fields.reviewer, 'review', `${label(t)} is ready for your review.`);
+      }
+      // a newly named second reader: asked for its read, which is a note on the ticket; it never passes the check
+      if (e.fields && Array.isArray(e.fields.readers)) {
+        const had = (before && before.readers) || [];
+        for (const r of e.fields.readers) if (!had.includes(r)) tell(r, 'read', `${label(t)}: you are asked for a second read${t.state === 'claimed_done' ? '; the work is done' : ''}. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
       }
       break;
     case 'reassign':
@@ -118,6 +124,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       break;
     case 'done':
       if (t.check && t.check.kind === 'review' && t.reviewer) tell(t.reviewer, 'review', `${label(t)} is ready for your review.`);
+      for (const r of t.readers || []) if (r !== t.reviewer) tell(r, 'read', `${label(t)} is done and ready for your second read. Write what you see as a note on ${t.id}.`);
       break;
     case 'check_result':
       if (!e.pass) {
