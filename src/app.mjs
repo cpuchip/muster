@@ -199,18 +199,33 @@ export function makeApp(cfg = {}, deps = {}) {
    * has marked a read and the reviewer has reported, or the ticket is closed, or 48 hours after the work was said done,
    * or when he opens them. Before that only its author and the human see its text; everyone sees that it is there. */
   const READS_WAIT = 48 * HOUR;
-  const readsOpen = (t, evs, at = now()) => {
-    if (CLOSED.has(t.state) || evs.some((e) => e.kind === 'reads_open')) return true;
+  // why the reads should open now, or null. Only this round counts: what came after the ticket was made blind and after
+  // its readers were last named, so an old verdict or an old read never opens a new round
+  const opensNow = (t, evs, at = now()) => {
+    if (CLOSED.has(t.state)) return 'closed';
     const readers = t.readers || [];
-    const read = readers.length > 0 && readers.every((r) => evs.some((e) => e.kind === 'note' && e.by === r && e.read === true));
-    const reviewed = !(t.check && t.check.kind === 'review' && t.reviewer) || evs.some((e) => e.kind === 'check_result' && e.by === t.reviewer);
-    if (read && reviewed) return true;
-    const done = evs.findLast((e) => e.kind === 'done');
-    return !!done && at - done.at >= READS_WAIT;
+    if (!readers.length) return 'no readers left';
+    let since = 0;
+    for (const e of evs) if ((e.kind === 'open' || e.kind === 'set') && e.fields && (e.fields.blind === true || 'readers' in e.fields)) since = e.at;
+    const round = evs.filter((e) => e.at >= since);
+    const read = readers.every((r) => round.some((e) => e.kind === 'note' && e.by === r && e.read === true));
+    const reviewed = !(t.check && t.check.kind === 'review' && t.reviewer) || round.some((e) => e.kind === 'check_result' && e.by === t.reviewer);
+    if (read && reviewed) return 'all in';
+    const done = round.find((e) => e.kind === 'done');
+    return done && at - done.at >= READS_WAIT ? '48 hours after done' : null;
   };
+  // open for good once the board writes reads_open (tick); until the tick runs, a condition that holds opens them already
+  const readsOpen = (t, evs, at = now()) => t.blind !== true || !!t.readsOpened || !!opensNow(t, evs, at);
   const sealedFor = (actor, t, evs) => {
-    if (!evs.some((e) => e.sealed) || readsOpen(t, evs) || (actor && actor.role === 'human')) return evs;
-    return evs.map((e) => (e.sealed && (!actor || e.by !== actor.name) ? { ...e, text: null } : e));
+    if ((actor && actor.role === 'human') || readsOpen(t, evs)) return evs;
+    const me = actor ? actor.name : null;
+    const reader = !!me && (t.readers || []).includes(me);
+    return evs.map((e) => {
+      // a reader's read: sealed from all but its author. The reviewer's notes and verdict: sealed from the readers only
+      if (e.sealed && e.by !== me && (e.read === true || reader)) return { ...e, text: null };
+      if (reader && e.kind === 'check_result' && e.by === t.reviewer) return { ...e, evidence: null };
+      return e;
+    });
   };
   const shown = (t, evs) => { const open = readsOpen(t, evs); return (e) => !(e.sealed && !open); };
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
@@ -264,7 +279,7 @@ export function makeApp(cfg = {}, deps = {}) {
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
     return { at, held, recent };
   };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -595,9 +610,16 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       const t = S.tickets.get(seg[2]);
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
-      if (seg.length === 3 && method === 'GET') return { status: 200, body: { ok: true, ticket: full(t), events: sealedFor(actor, t, store.eventsOf(t.id)), readsOpen: (t.readers || []).length ? readsOpen(t, store.eventsOf(t.id)) : null,
+      if (seg.length === 3 && method === 'GET') {
+        const evs = store.eventsOf(t.id);
+        const closedToMe = t.blind === true && !readsOpen(t, evs) && actor.role !== 'human' && (t.readers || []).includes(actor.name);
+        const tk = full(t);
+        // the reviewer's verdict waits for a reader too: a fail's evidence is its read of the work
+        if (closedToMe && tk.lastCheck) tk.lastCheck = { ...tk.lastCheck, evidence: null };
+        return { status: 200, body: { ok: true, ticket: tk, events: sealedFor(actor, t, evs), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
         // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
         told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
+      }
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
         const f = (t.files || []).find((x) => x.sha256 === seg[4]);
         const w = f ? store.blobs.where(f.sha256) : null;
@@ -873,6 +895,8 @@ export function makeApp(cfg = {}, deps = {}) {
     try {
       const at = now();
       for (const t of [...S.tickets.values()]) {
+        // blind reads open for good the first time a condition holds, so nothing shown is ever sealed again
+        if (t.blind === true && !t.readsOpened) { const why = opensNow(t, store.eventsOf(t.id), at); if (why) act(BOARD, { kind: 'reads_open', ticket: t.id, why }); }
         const a = t.approval;
         if (a && (t.state === 'needs_human' || t.state === 'needs_foreman' || t.state === 'needs_lead') && a.expires !== null && at >= a.expires) {
           act(BOARD, { kind: 'approval_expire', ticket: t.id });

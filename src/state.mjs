@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads (a reader's or the reviewer's note on an open ticket with readers is sealed; a reader marks its read; the human opens the reads, reads_open), and a reviewer notes on a closed ticket
+export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket, until its reads open, a reader's marked read and the reviewer's notes are sealed and neither attaches a file; reads_open, by the human or by the board when every reader and the reviewer is in, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -37,8 +37,8 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'check', 'blockedBy', 'parent', 'goal'],
-  claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: [], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal'],
+  claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
@@ -56,7 +56,7 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
 /* who may lift a hold: the higher number lifts the lower one's, never the other way */
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
@@ -180,6 +180,11 @@ function cleanFields(S, raw, selfId, repos) {
       if (!Array.isArray(v) || v.length > LIMITS.readers || !v.every((x) => validName(x))) return { error: `readers is a list of up to ${LIMITS.readers} seat names, or null` };
       out.readers = [...new Set(v)];
     }
+    if (k === 'blind') {
+      // blind reads are chosen per ticket: most work needs no such rigor (Michael, 2026-12-01)
+      if (v !== true && v !== false) return { error: 'blind is true or false' };
+      out.blind = v;
+    }
     if (k === 'check') {
       if (v === null) out.check = null;
       else { const c = cleanCheck(v, repos); if (typeof c === 'string') return { error: c }; out.check = c; }
@@ -279,10 +284,10 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, check, blockedBy, parent, goal } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
-      ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}) };
+      ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -293,6 +298,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the router assigns others');
       if (f.reviewer !== null) return refuse('role', 'the lead, the router or the human names a reviewer');
       if (f.readers && f.readers.length) return refuse('role', 'the lead, the router or the human names second readers');
+      if (f.blind) return refuse('role', 'the lead, the router or the human makes a ticket\'s reads blind');
       if (f.goal) return refuse('role', 'the lead, the router or the human sets a goal: its limits are a bar someone else sets');
       if (f.check && f.check.kind !== 'commit' && f.check.kind !== 'ci') return refuse('role', 'a seat may set only a commit or ci check on its own ticket');
       f.worker = actor.name; f.owner = actor.name;
@@ -308,7 +314,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   if (typeof req.ticket !== 'string') return refuse('no_ticket', 'no ticket named');
   const t = S.tickets.get(req.ticket);
   if (!t) return refuse('no_ticket', `no ticket ${short(req.ticket)}`);
-  const clock = req.kind === 'approval_expire' || (req.kind === 'promote' && actor.role === 'service');
+  const clock = req.kind === 'approval_expire' || ((req.kind === 'promote' || req.kind === 'reads_open') && actor.role === 'service');
   if (!clock && req.seq !== t.seq) return refuse('stale_seq', `ticket ${t.id} is at seq ${t.seq}; read it again`);
   const ev = (kind, extra = {}) => ({ kind, ticket: t.id, seq: t.seq, ...stamp, ...extra });
   // an ordinary renewal never shortens a longer hold the worker already asked for
@@ -368,7 +374,10 @@ export function decide(S, actor, req, now, ctx = {}) {
         if (req.read === true && !readerNote) return refuse('role', 'only a second reader marks a note as its read');
         // blind reads: while the ticket is open and has readers, what a reader or the reviewer writes is sealed, so no
         // one of them reads another's before writing its own; the board opens them all at once (app.mjs readsOpen)
-        const sealed = OPEN.has(t.state) && (t.readers || []).length > 0 && (readerNote || (t.reviewer === actor.name && actor.role !== 'human'));
+        // a reader's other notes stay open (a lead who reads may still steer the worker); the reviewer's notes are sealed
+        // from the readers only (app.mjs sealedFor): the worker keeps the reviewer's word
+        const sealed = t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length > 0
+          && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
         extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}) };
       } else {
         if (!text(req.url, LIMITS.url, true) || !/^https?:\/\/[^\s]+$/.test(req.url)) return refuse('bad_request', 'a link is an http or https address');
@@ -385,6 +394,9 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!OPEN.has(t.state) && !steers && !(t.readers || []).includes(actor.name)) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not attach files');
       if (!steers && !isWorker && t.reviewer !== actor.name && !(t.readers || []).includes(actor.name)) return refuse('role', 'only the worker, the reviewer, a second reader, the lead, the router or the human attaches a file');
+      if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && actor.role !== 'human' && ((t.readers || []).includes(actor.name) || t.reviewer === actor.name)) {
+        return refuse('blind', `${t.id}'s reads are blind until they open: put your read in a note now, and attach files after they open`);
+      }
       const f = req.file;
       if (!f || typeof f !== 'object' || Array.isArray(f) || !text(f.name, LIMITS.fileName, true) || !text(f.type, 80, true) || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(f.type)
         || !Number.isInteger(f.size) || f.size < 1 || typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
@@ -656,9 +668,10 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'reads_open': {
       // he opens the sealed reads himself: they are his to see whenever, and his to show when he wants
-      if (actor.role !== 'human') return refuse('role', 'only the human opens sealed reads early; they open by themselves when every reader and the reviewer is in, or the ticket closes, or 48 hours after the work was done');
-      if (!(t.readers || []).length) return refuse('bad_request', `${t.id} has no second readers`);
-      return accept([ev('reads_open', {})]);
+      if (actor.role !== 'human' && actor.role !== 'service') return refuse('role', 'only the human opens sealed reads early; they open by themselves when every reader and the reviewer is in, or the ticket closes, or 48 hours after the work was done');
+      if (t.blind !== true || t.readsOpened) return refuse('bad_request', `${t.id} has no sealed reads to open`);
+      if (req.why !== undefined && !text(req.why, 40, true)) return refuse('bad_request', 'why is a few words');
+      return accept([ev('reads_open', actor.role === 'service' && req.why ? { why: req.why } : {})]);
     }
     default:
       return refuse('bad_kind', 'unknown request kind');
@@ -787,12 +800,14 @@ export function apply(S, e) {
       break;
     case 'heartbeat': t.lease = { ...t.lease, expires: e.expires }; break;
     case 'note': break;
-    case 'reads_open': break;
+    case 'reads_open': t.readsOpened = true; break;
     case 'attach': t.files = [...(t.files || []), e.file].slice(-LIMITS.files); break;
     case 'link': t.links = [...t.links, { url: e.url, label: e.label, by: e.by, at: e.at }].slice(-30); break;
     case 'set': {
       const before = t.goal;
+      const wasBlind = t.blind === true;
       Object.assign(t, e.fields);
+      if (e.fields.blind === true && !wasBlind) t.readsOpened = false; // made blind again: a new round of sealed reads
       if ('check' in e.fields) t.checkBy = e.fields.check ? e.by : null;
       if ('reviewer' in e.fields) t.reviewerBy = e.fields.reviewer ? e.by : null;
       if ('goal' in e.fields) {
