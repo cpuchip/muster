@@ -199,35 +199,48 @@ export function makeApp(cfg = {}, deps = {}) {
    * has marked a read and the reviewer has reported, or the ticket is closed, or 48 hours after the work was said done,
    * or when he opens them. Before that only its author and the human see its text; everyone sees that it is there. */
   const READS_WAIT = 48 * HOUR;
-  // why the reads should open now, or null. Only this round counts: what came after the ticket was made blind and after
-  // its readers were last named, so an old verdict or an old read never opens a new round
+  // where this round began, by its place in the log: the ticket was opened blind, or a set made it blind from not blind
+  const roundStart = (evs) => {
+    let start = 0; let blind = false;
+    evs.forEach((e, i) => {
+      if (e.kind === 'open') { blind = !!(e.fields && e.fields.blind === true); if (blind) start = i; }
+      else if (e.kind === 'set' && e.fields && 'blind' in e.fields) { const now = e.fields.blind === true; if (now && !blind) start = i; blind = now; }
+    });
+    return start;
+  };
+  // why the reads should open now, or null. Only this round counts, and a round with nothing sealed has nothing to open
   const opensNow = (t, evs, at = now()) => {
+    const start = roundStart(evs);
+    const round = evs.slice(start);
+    if (!round.some((e) => e.sealed)) return null;
     if (CLOSED.has(t.state)) return 'closed';
     const readers = t.readers || [];
     if (!readers.length) return 'no readers left';
-    let since = 0;
-    for (const e of evs) if ((e.kind === 'open' || e.kind === 'set') && e.fields && (e.fields.blind === true || 'readers' in e.fields)) since = e.at;
-    const round = evs.filter((e) => e.at >= since);
-    const read = readers.every((r) => round.some((e) => e.kind === 'note' && e.by === r && e.read === true));
-    const reviewed = !(t.check && t.check.kind === 'review' && t.reviewer) || round.some((e) => e.kind === 'check_result' && e.by === t.reviewer);
-    if (read && reviewed) return 'all in';
+    const marked = (who) => round.some((e) => e.kind === 'note' && e.by === who && e.read === true);
+    const reviewer = t.check && t.check.kind === 'review' && t.reviewer;
+    if (readers.every(marked) && (!reviewer || marked(t.reviewer))) return 'all in';
+    // 48 hours from this round's done, or from the round's start when the work was already done before it
     const done = round.find((e) => e.kind === 'done');
-    return done && at - done.at >= READS_WAIT ? '48 hours after done' : null;
+    const base = done ? done.at : evs.slice(0, start).some((e) => e.kind === 'done') ? evs[start].at : null;
+    return base !== null && at - base >= READS_WAIT ? '48 hours after done' : null;
   };
   // open for good once the board writes reads_open (tick); until the tick runs, a condition that holds opens them already
   const readsOpen = (t, evs, at = now()) => t.blind !== true || !!t.readsOpened || !!opensNow(t, evs, at);
+  // only this round's sealed notes stay sealed: what an earlier round showed is never sealed again
   const sealedFor = (actor, t, evs) => {
     if ((actor && actor.role === 'human') || readsOpen(t, evs)) return evs;
     const me = actor ? actor.name : null;
     const reader = !!me && (t.readers || []).includes(me);
-    return evs.map((e) => {
-      // a reader's read: sealed from all but its author. The reviewer's notes and verdict: sealed from the readers only
-      if (e.sealed && e.by !== me && (e.read === true || reader)) return { ...e, text: null };
-      if (reader && e.kind === 'check_result' && e.by === t.reviewer) return { ...e, evidence: null };
-      return e;
-    });
+    const start = roundStart(evs);
+    // a reader's read: sealed from all but its author. Whatever the reviewer writes, its read too: from the readers only,
+    // since the worker is not one of the reviewers kept apart and keeps the reviewer's word
+    return evs.map((e, i) => (i >= start && e.sealed && e.by !== me && ((e.read === true && e.by !== t.reviewer) || reader) ? { ...e, text: null } : e));
   };
-  const shown = (t, evs) => { const open = readsOpen(t, evs); return (e) => !(e.sealed && !open); };
+  const shown = (t, evs) => {
+    if (readsOpen(t, evs)) return () => true;
+    const hide = new Set(evs.slice(roundStart(evs)).filter((e) => e.sealed));
+    return (e) => !hide.has(e);
+  };
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
    * to him (the ask, or the worker saying it was done), so a follow-up and its reply are read where he decides */
   const talkOf = (t) => {
@@ -612,11 +625,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
       if (seg.length === 3 && method === 'GET') {
         const evs = store.eventsOf(t.id);
-        const closedToMe = t.blind === true && !readsOpen(t, evs) && actor.role !== 'human' && (t.readers || []).includes(actor.name);
-        const tk = full(t);
-        // the reviewer's verdict waits for a reader too: a fail's evidence is its read of the work
-        if (closedToMe && tk.lastCheck) tk.lastCheck = { ...tk.lastCheck, evidence: null };
-        return { status: 200, body: { ok: true, ticket: tk, events: sealedFor(actor, t, evs), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
+        return { status: 200, body: { ok: true, ticket: full(t), events: sealedFor(actor, t, evs), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
         // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
         told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
       }

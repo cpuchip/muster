@@ -46,73 +46,106 @@ test('blind is a choice: readers alone seal nothing; only the lead, the router o
   refused(app.api(H, 'POST', '/api/tickets/T1/open-reads'), 400, 'bad_request');
 });
 
-test('on a blind ticket: a read is sealed from all but its author; the reviewer is sealed from the readers only; all open together', async () => {
+test('on a blind ticket: reads first, sealed from one another; the verdict comes only after they open', async () => {
   const { app, as } = rig();
   blindOne(app, as);
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'SECRET-CAT read', read: true }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'cat: a plain note, not its read' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'SECRET-BOB review note' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'SECRET-BOB working note' }));
   assert.deepEqual(words(app, as('cat')), ['SECRET-CAT read', 'cat: a plain note, not its read', null]);
   assert.deepEqual(words(app, as('dan')), [null, 'cat: a plain note, not its read', null]);
-  assert.deepEqual(words(app, as('bob')), [null, 'cat: a plain note, not its read', 'SECRET-BOB review note']);
-  assert.deepEqual(words(app, as('ann')), [null, 'cat: a plain note, not its read', 'SECRET-BOB review note'], 'the worker keeps the reviewer\'s word');
-  assert.deepEqual(words(app, H), ['SECRET-CAT read', 'cat: a plain note, not its read', 'SECRET-BOB review note']);
+  assert.deepEqual(words(app, as('bob')), [null, 'cat: a plain note, not its read', 'SECRET-BOB working note']);
+  assert.deepEqual(words(app, as('ann')), [null, 'cat: a plain note, not its read', 'SECRET-BOB working note'], 'the worker keeps the reviewer\'s word');
+  assert.deepEqual(words(app, H), ['SECRET-CAT read', 'cat: a plain note, not its read', 'SECRET-BOB working note']);
   assert.ok(!JSON.stringify(app.exceptions()).includes('SECRET-'), 'nothing sealed on the overview');
-  // a reader attaches nothing while the reads are sealed
+  // while sealed: no files from a reader or the reviewer, no link from the reviewer, and no verdict yet
   const file = { name: 'r.md', type: 'text/markdown', data: Buffer.from('my read as a file').toString('base64') };
   refused(app.api(as('cat'), 'POST', '/api/tickets/T1/attach', file), 409, 'blind');
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/attach', file), 409, 'blind');
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/link', { url: 'https://example.com/my-findings' }), 409, 'blind');
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/attach', file)); // the worker's files are not a read
-  // the reviewer fails it: the worker reads why, the readers do not yet
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'SECRET-VERDICT the zero case' }));
-  assert.equal(get(app, as('ann')).ticket.lastCheck.evidence, 'SECRET-VERDICT the zero case');
-  assert.equal(get(app, as('dan')).ticket.lastCheck.evidence, null);
-  assert.equal(get(app, as('dan')).events.find((e) => e.kind === 'check_result').evidence, null);
-  // dan reads: every reader and the reviewer is in, so all open, and the board writes it down for good
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'too soon' }), 409, 'blind');
+  // the reviewer marks its read; dan reads; all are in
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'SECRET-BOB review: the zero case', read: true }));
+  assert.equal(words(app, as('ann'))[3], 'SECRET-BOB review: the zero case', 'a reviewer\'s read is sealed from readers only... ');
+  assert.equal(words(app, as('dan'))[3], null);
   ok(app.api(as('dan'), 'POST', '/api/tickets/T1/note', { text: 'dan read', read: true }));
   assert.equal(get(app, as('eve')).readsOpen, true);
   await app.tick();
   assert.equal(app.S.tickets.get('T1').readsOpened, true);
-  assert.deepEqual(words(app, as('eve')), ['SECRET-CAT read', 'cat: a plain note, not its read', 'SECRET-BOB review note', 'dan read']);
+  assert.deepEqual(app.store.eventsOf('T1').filter((e) => e.kind === 'reads_open').map((e) => e.why), ['all in']);
+  assert.ok(words(app, as('eve')).every((x) => x !== null));
+  // now the verdict, which everyone may read
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'the zero case' }));
+  assert.equal(get(app, as('cat')).ticket.lastCheck.evidence, 'the zero case');
   // opened stays open: a new reader named seals nothing again
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { readers: ['cat', 'dan', 'eve'] } }));
+  await app.tick();
   assert.ok(words(app, as('ann')).every((x) => x !== null));
-  assert.deepEqual(app.store.eventsOf('T1').filter((e) => e.kind === 'reads_open').map((e) => e.why), ['all in']);
 });
 
-test('the reads open at the close, 48 hours after done, with no reader left, or by his hand; a new round only when made blind again', async () => {
+test('the round: made blind before readers is not opened early; dropping a reader keeps the reads; an old round stays open', async () => {
+  const { app, as, clock } = rig();
+  // blind first, readers later: nothing sealed yet, so the board opens nothing
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', worker: 'ann', reviewer: 'bob', blind: true, check: { kind: 'review' } }));
+  clock.t += 60_000; await app.tick();
+  assert.equal(app.S.tickets.get('T1').readsOpened, undefined);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { readers: ['cat', 'dan'] } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'cat read', read: true }));
+  clock.t += 60_000; await app.tick();
+  assert.equal(words(app, as('dan'))[0], null, 'sealed: readers named after blind still read blind');
+  // dan never answers and is taken off: cat's read still counts
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'bob read', read: true }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { readers: ['cat'] } }));
+  clock.t += 60_000; await app.tick();
+  assert.equal(app.store.eventsOf('T1').find((e) => e.kind === 'reads_open').why, 'all in');
+  // a new round: what round one showed is never sealed again; round two's read is
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { blind: false } }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { blind: true } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'cat, round two', read: true }));
+  assert.deepEqual(words(app, as('eve')), ['cat read', 'bob read', null]);
+});
+
+test('the reads open at the close, 48 hours after done (or after a round that began on done work), with no reader left, or by his hand', async () => {
   const { app, as, clock } = rig();
   blindOne(app, as);
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'cat read', read: true }));
-  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/note', { text: 'x', read: true }), 403, 'role');
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'x', read: true }), 403, 'role');
   refused(app.api(as('lead'), 'POST', '/api/tickets/T1/open-reads'), 403, 'role');
   clock.t += 47 * HOUR; await app.tick();
   assert.equal(words(app, as('dan'))[0], null, 'not yet at 47 hours');
   clock.t += HOUR; await app.tick();
   assert.equal(words(app, as('dan'))[0], 'cat read');
   assert.equal(app.store.eventsOf('T1').find((e) => e.kind === 'reads_open').why, '48 hours after done');
-  // made blind again: a new round, and an old read does not open it
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { blind: false } }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { blind: true } }));
-  assert.equal(app.S.tickets.get('T1').readsOpened, false);
-  ok(app.api(as('dan'), 'POST', '/api/tickets/T1/note', { text: 'dan, round two', read: true }));
-  assert.equal(words(app, as('cat'))[1], null, 'cat\'s round-one read does not count for round two');
-  ok(app.api(H, 'POST', '/api/tickets/T1/open-reads'));
-  assert.equal(words(app, as('cat'))[1], 'dan, round two');
-  // no reader left: the tick opens what was sealed
-  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], blind: true, check: { kind: 'review' } }));
-  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/note', { text: 'a read', read: true }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { readers: null } }));
-  await app.tick();
-  assert.equal(words(app, as('eve'), 'T2')[0], 'a read');
-  // closed: open, and the reviewer may still write on it
+  // a ticket done first and made blind after: 48 hours from the round's start
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', project: 'alpha', worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/done', { evidence: 'x' }));
+  clock.t += 10 * HOUR;
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { readers: ['cat'], blind: true } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/note', { text: 'late read', read: true }));
+  clock.t += 47 * HOUR; await app.tick();
+  assert.equal(words(app, as('eve'), 'T2')[0], null);
+  clock.t += HOUR; await app.tick();
+  assert.equal(words(app, as('eve'), 'T2')[0], 'late read');
+  // he opens them, with his reason kept
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], blind: true, check: { kind: 'review' } }));
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/claim'));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/note', { text: 'review, sealed while open' }));
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: 'x' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'ok' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/note', { text: 'a reviewer note after the close' }));
-  assert.deepEqual(words(app, as('cat'), 'T3'), ['review, sealed while open', 'a reviewer note after the close']);
-  refused(app.api(as('ann'), 'POST', '/api/tickets/T3/note', { text: 'the worker after the close' }), 409, 'closed');
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/note', { text: 'early read', read: true }));
+  ok(app.api(H, 'POST', '/api/tickets/T3/open-reads', { why: 'I want them now' }));
+  assert.equal(words(app, as('eve'), 'T3')[0], 'early read');
+  assert.equal(app.store.eventsOf('T3').find((e) => e.kind === 'reads_open').why, 'I want them now');
+  // no reader left: the tick opens what was sealed
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'four', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], blind: true, check: { kind: 'review' } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T4/note', { text: 'a read', read: true }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T4/set', { fields: { readers: null } }));
+  await app.tick();
+  assert.equal(words(app, as('eve'), 'T4')[0], 'a read');
+  // closed (by the human, since the reviewer waits): open, and the reviewer may still write on it
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'five', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], blind: true, check: { kind: 'review' } }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/note', { text: 'review, sealed while open' }));
+  ok(app.api(H, 'POST', '/api/tickets/T5/cancel', { reason: 'not needed' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/note', { text: 'a reviewer note after the close' }));
+  assert.deepEqual(words(app, as('cat'), 'T5'), ['review, sealed while open', 'a reviewer note after the close']);
 });
 
 test('a lead who reads still steers in the open; the MCP carries read and the seal; his page; rules 10 records verify', () => {

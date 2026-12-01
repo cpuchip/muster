@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket, until its reads open, a reader's marked read and the reviewer's notes are sealed and neither attaches a file; reads_open, by the human or by the board when every reader and the reviewer is in, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket
+export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -371,7 +371,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (req.kind === 'note') {
         if (!text(req.text, LIMITS.note, true)) return refuse('bad_request', `a note is 1 to ${LIMITS.note} characters`);
         if (req.read !== undefined && req.read !== null && req.read !== true) return refuse('bad_request', 'read is true or left out');
-        if (req.read === true && !readerNote) return refuse('role', 'only a second reader marks a note as its read');
+        const reviewerRead = t.reviewer === actor.name && actor.role !== 'human';
+        if (req.read === true && !readerNote && !reviewerRead) return refuse('role', 'only a second reader or the reviewer marks a note as its read');
         // blind reads: while the ticket is open and has readers, what a reader or the reviewer writes is sealed, so no
         // one of them reads another's before writing its own; the board opens them all at once (app.mjs readsOpen)
         // a reader's other notes stay open (a lead who reads may still steer the worker); the reviewer's notes are sealed
@@ -380,6 +381,9 @@ export function decide(S, actor, req, now, ctx = {}) {
           && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
         extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}) };
       } else {
+        if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length && t.reviewer === actor.name && actor.role !== 'human') {
+          return refuse('blind', `${t.id}'s reads are blind until they open: put your review in a note now, and links after they open`);
+        }
         if (!text(req.url, LIMITS.url, true) || !/^https?:\/\/[^\s]+$/.test(req.url)) return refuse('bad_request', 'a link is an http or https address');
         if (!optText(req.label, LIMITS.linkLabel)) return refuse('bad_request', 'a link label is a short string');
         extra = { url: req.url, label: req.label || '' };
@@ -628,6 +632,11 @@ export function decide(S, actor, req, now, ctx = {}) {
         || ((k === 'commit' || k === 'ci') && actor.role === 'service')
         || (k === 'human' && actor.role === 'human');
       if (!allowed) return refuse('role', `a ${k} check is reported by ${k === 'review' ? 'the assigned reviewer' : k === 'human' ? 'the human' : 'the board'}`);
+      // on a blind ticket the reads come first and the verdict after, so no verdict is ever shown to a reader before its
+      // own read (rather than hiding a verdict in every list, wake and reply that carries it)
+      if (k === 'review' && t.blind === true && !t.readsOpened && (t.readers || []).length) {
+        return refuse('blind', `${t.id}'s reads are blind: write your review as a note marked read; your verdict comes once the reads open`);
+      }
       const stray = strayFields(req);
       if (stray.length) return refuse('bad_request', `a check result reads pass and evidence, so ${stray.join(', ')} would be lost: send what was seen as evidence`);
       if (req.pass !== true && req.pass !== false) return refuse('bad_request', 'pass must be true or false');
@@ -671,7 +680,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (actor.role !== 'human' && actor.role !== 'service') return refuse('role', 'only the human opens sealed reads early; they open by themselves when every reader and the reviewer is in, or the ticket closes, or 48 hours after the work was done');
       if (t.blind !== true || t.readsOpened) return refuse('bad_request', `${t.id} has no sealed reads to open`);
       if (req.why !== undefined && !text(req.why, 40, true)) return refuse('bad_request', 'why is a few words');
-      return accept([ev('reads_open', actor.role === 'service' && req.why ? { why: req.why } : {})]);
+      return accept([ev('reads_open', req.why ? { why: req.why } : {})]);
     }
     default:
       return refuse('bad_kind', 'unknown request kind');
