@@ -124,7 +124,10 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       break;
     case 'done':
       if (t.check && t.check.kind === 'review' && t.reviewer) tell(t.reviewer, 'review', `${label(t)} is ready for your review.`);
-      for (const r of t.readers || []) if (r !== t.reviewer) tell(r, 'read', `${label(t)} is done and ready for your second read. Write what you see as a note on ${t.id}.`);
+      for (const r of t.readers || []) {
+        if (r === t.reviewer && t.check && t.check.kind === 'review') continue; // the review wake already reached it
+        tell(r, 'read', `${label(t)} is done and ready for your second read. Write what you see as a note on ${t.id}.`);
+      }
       break;
     case 'check_result':
       if (!e.pass) {

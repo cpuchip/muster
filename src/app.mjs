@@ -368,7 +368,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const byTouched = (a, b) => (b.touched - a.touched) || num(a, b);
     const closedAt = (t) => (t.lastCheck && t.lastCheck.pass ? t.lastCheck.at : t.updated);
     // a ticket given to a name with no token has its own section, which asks him to give it to another seat: it is not house news
-    const noSeat = (t) => [t.worker, t.reviewer].some((n) => n && !holders.includes(n));
+    const noSeat = (t) => [t.worker, t.reviewer, ...(t.readers || [])].some((n) => n && !holders.includes(n));
     return {
       at,
       // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page.
@@ -403,8 +403,8 @@ export function makeApp(cfg = {}, deps = {}) {
       idle: all.filter((t) => isIdle(S, t, at)).map((t) => brief(t, at)),
       // open tickets whose worker or reviewer holds no seat (a token taken away, a ticket reopened): nobody can
       // take them until they are given to another seat
-      seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer].some((n) => n && !holders.includes(n)))
-        .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer].filter((n) => n && !holders.includes(n)) })),
+      seatless: all.filter((t) => OPEN.has(t.state) && [t.worker, t.reviewer, ...(t.readers || [])].some((n) => n && !holders.includes(n)))
+        .map((t) => ({ ...brief(t, at), noSeat: [t.worker, t.reviewer, ...(t.readers || [])].filter((n) => n && !holders.includes(n)) })),
       // every held ticket, as before; his page splits it by who can lift the hold. reason is why, whole and uncut, as the
       // board has always shown it: a seat's reason may be addressed to him, and its last line may be the one that is
       blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: t.blocked || '', seatless: noSeat(t),
@@ -443,12 +443,13 @@ export function makeApp(cfg = {}, deps = {}) {
     const at = now();
     const all = [...S.tickets.values()];
     const s = exceptions().seats.find((x) => x.name === name);
-    const touches = all.some((t) => t.worker === name || t.reviewer === name || t.workedBy.includes(name));
+    const touches = all.some((t) => t.worker === name || t.reviewer === name || (t.readers || []).includes(name) || t.workedBy.includes(name));
     if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector')) return null;
     return { at, name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.lastSeen || null, live: !!s?.live, wakes: s?.wakes || 0,
       leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
       reviews: all.filter((t) => t.reviewer === name && t.state === 'claimed_done').map((t) => brief(t, at)),
+      reads: all.filter((t) => (t.readers || []).includes(name) && OPEN.has(t.state)).map((t) => brief(t, at)),
       closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)),
       days: [...S.days.values()].filter((d) => d.seat === name).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7),
       wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };

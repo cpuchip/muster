@@ -176,7 +176,8 @@ function cleanFields(S, raw, selfId, repos) {
     }
     if (k === 'readers') {
       // second readers: seats asked for their read of the work, who write on the ticket and never pass its check
-      if (!Array.isArray(v) || v.length > LIMITS.readers || !v.every((x) => validName(x))) return { error: `readers is a list of up to ${LIMITS.readers} seat names` };
+      if (v === null) { out.readers = []; continue; }
+      if (!Array.isArray(v) || v.length > LIMITS.readers || !v.every((x) => validName(x))) return { error: `readers is a list of up to ${LIMITS.readers} seat names, or null` };
       out.readers = [...new Set(v)];
     }
     if (k === 'check') {
@@ -216,7 +217,7 @@ function cleanFields(S, raw, selfId, repos) {
 const lifted = (t, name) => !!name && (t.goalLiftedBy || []).includes(name);
 /* Why a seat cannot claim a ticket it is otherwise offered: the bars that claim refuses on, for the seat's own list */
 export function cannotWork(t, name) {
-  return t.reviewer === name || (!!t.reviewer && t.reviewerBy === name) || (!!t.goal && t.goalBy === name) || lifted(t, name);
+  return t.reviewer === name || (t.readers || []).includes(name) || (!!t.reviewer && t.reviewerBy === name) || (!!t.goal && t.goalBy === name) || lifted(t, name);
 }
 
 /* A ticket waits on its blockedBy tickets until each is checked_done. */
@@ -297,6 +298,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       f.worker = actor.name; f.owner = actor.name;
     }
     if (f.reviewer && f.worker && f.reviewer === f.worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
+    if (f.worker && (f.readers || []).includes(f.worker)) return refuse('reader_is_worker', 'a ticket\'s worker cannot also be its second reader');
     if (f.reviewer && f.worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket you will work; someone else names it');
     if (f.goal && f.worker === actor.name) return refuse('own_goal', 'you cannot set the goal of a ticket you will work; someone else sets it');
     if (f.goal && f.check && !READ_CHECKS.has(f.check.kind)) return refuse('bad_request', 'a goal ticket is checked by someone who reads its answers: a review or the human');
@@ -330,6 +332,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const waiting = openBlockers(S, t);
       if (waiting.length) return refuse('blocked_by', `${t.id} waits on ${waiting.join(', ')}`);
       if (t.reviewer === actor.name) return refuse('reviewer_is_worker', `${actor.name} is ${t.id}'s reviewer and cannot also work it`);
+      if ((t.readers || []).includes(actor.name)) return refuse('reader_is_worker', `${actor.name} is a second reader of ${t.id} and cannot also work it`);
       if (t.reviewer && t.reviewerBy === actor.name) return refuse('own_reviewer', `you named ${t.id}'s reviewer; someone else names it before you work it`);
       if (t.goal && t.goalBy === actor.name) return refuse('own_goal', `you set ${t.id}'s goal; someone else sets it before you work it`);
       if (lifted(t, actor.name)) return refuse('own_goal', `you took ${t.id}'s goal off; someone who did not take it off sets one before you work it`);
@@ -348,12 +351,13 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'note':
     case 'link': {
-      if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
+      // a second reader writes notes only, and its read often comes after the check passed, so a closed ticket takes it
+      const readerNote = req.kind === 'note' && (t.readers || []).includes(actor.name);
+      if (!OPEN.has(t.state) && !steers && !readerNote) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
       // the council project is where the leads settle the board's own business: any project's lead writes there
       const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
-      const reader = (t.readers || []).includes(actor.name);
-      if (!steers && !isWorker && t.reviewer !== actor.name && !reader && !council) return refuse('role', 'only the worker, the reviewer, a second reader, the lead, the router or the human writes on a ticket');
+      if (!steers && !isWorker && t.reviewer !== actor.name && !readerNote && !council) return refuse('role', req.kind === 'link' && (t.readers || []).includes(actor.name) ? 'a second reader writes notes and attaches files; links are the worker\'s, the reviewer\'s and the steerers\'' : 'only the worker, the reviewer, a second reader, the lead, the router or the human writes on a ticket');
       if (isWorker && t.state === 'claimed' && !leaseOk()) return fenced();
       let extra;
       if (req.kind === 'note') {
@@ -369,8 +373,9 @@ export function decide(S, actor, req, now, ctx = {}) {
       return accept(out);
     }
     case 'attach': {
-      // a file put on a ticket: the bytes live beside the log; the event records what they were
-      if (!OPEN.has(t.state) && !steers) return refuse('closed', `${t.id} is ${t.state}`);
+      // a file put on a ticket: the bytes live beside the log; the event records what they were. A second reader's file
+      // may come after the ticket closed, as its note may
+      if (!OPEN.has(t.state) && !steers && !(t.readers || []).includes(actor.name)) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not attach files');
       if (!steers && !isWorker && t.reviewer !== actor.name && !(t.readers || []).includes(actor.name)) return refuse('role', 'only the worker, the reviewer, a second reader, the lead, the router or the human attaches a file');
       const f = req.file;
@@ -413,6 +418,10 @@ export function decide(S, actor, req, now, ctx = {}) {
       const worker = 'worker' in f ? f.worker : t.worker;
       if (reviewer && worker && reviewer === worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
       if (reviewer && t.workedBy.includes(reviewer)) return refuse('reviewer_is_worker', `${reviewer} worked ${t.id} and cannot review it`);
+      const readersNow = 'readers' in f ? f.readers : (t.readers || []);
+      if (worker && readersNow.includes(worker)) return refuse('reader_is_worker', `${worker} would work ${t.id} and read it as its second reader; a reader reads work it did not do`);
+      const workedReader = 'readers' in f ? f.readers.find((r) => t.workedBy.includes(r)) : null;
+      if (workedReader) return refuse('reader_is_worker', `${workedReader} worked ${t.id} and cannot be its second reader`);
       if ('reviewer' in f && f.reviewer && worker === actor.name && actor.role !== 'human') return refuse('own_reviewer', 'you cannot name the reviewer of a ticket assigned to you');
       if ('goal' in f && worker === actor.name && actor.role !== 'human') return refuse('own_goal', `you cannot set, change or take off the goal of ${t.id}, which is yours to work; someone else does`);
       const goalBy = 'goal' in f ? (f.goal ? actor.name : null) : t.goalBy;
@@ -430,6 +439,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held(); // a hold is not escaped by moving the ticket
       if (!validName(req.to)) return refuse('bad_request', 'reassign to a seat name');
       if (req.to === t.reviewer) return refuse('reviewer_is_worker', `${req.to} is ${t.id}'s reviewer`);
+      if ((t.readers || []).includes(req.to)) return refuse('reader_is_worker', `${req.to} is a second reader of ${t.id}`);
       if (t.goal && req.to === t.goalBy) return refuse('own_goal', `${req.to} set ${t.id}'s goal; someone else works against it`);
       if (lifted(t, req.to)) return refuse('own_goal', `${req.to} took ${t.id}'s goal off; someone who did not take it off sets one before it works it`);
       if (req.to === t.worker && t.state === 'queued') return refuse('bad_request', `${t.id} is already ${req.to}'s`);

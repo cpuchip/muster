@@ -84,3 +84,45 @@ test('readers are rules 9: a record with them verifies, and a fingerprint taken 
   plain.restoreAll({ tokens: [], drills: [], events: [log[0], { ...log[1], v: 8, fields: { ...log[1].fields, readers: undefined } }] });
   assert.equal(stateHash(plain.S, 8), stateHash(plain.S, 9));
 });
+
+test('the fresh reader\'s findings: a read after the check passed, no links, a reader never works it, a reviewer-reader told, null clears', () => {
+  const { app, as } = rig();
+  // 1: the read comes after the reviewer passed it, and after a close on the worker's word
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], check: { kind: 'review' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'commit abc' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  assert.equal(app.S.tickets.get('T1').state, 'checked_done');
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'my read, after the close' }));
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'the worker after the close' }), 409, 'closed');
+  refused(app.api(as('dan'), 'POST', '/api/tickets/T1/note', { text: 'not a reader' }), 409, 'closed');
+  // 2: a reader named on a closed ticket can then write its read
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { readers: ['cat', 'dan'] } }));
+  ok(app.api(as('dan'), 'POST', '/api/tickets/T1/note', { text: 'named late, read late' }));
+  // 4: notes, never links
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T1/link', { url: 'https://example.com/x' }), 409, 'closed');
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two', project: 'alpha', readers: ['cat'] }));
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T2/link', { url: 'https://example.com/x' }), 403, 'role');
+  // 3: a reader never works what it reads, and a seat that worked it is never its reader
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'), 409, 'reader_is_worker');
+  assert.ok(!ok(app.api(as('cat'), 'GET', '/api/me')).claimable.some((t) => t.id === 'T2'), 'not offered to it either');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T2/reassign', { to: 'cat' }), 409, 'reader_is_worker');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { worker: 'cat' } }), 409, 'reader_is_worker');
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', project: 'alpha', worker: 'dan', readers: ['dan'] }), 409, 'reader_is_worker');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { readers: ['ann'] } }), 409, 'reader_is_worker');
+  // a seat that worked a ticket and was moved off it is still not its reader
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'moved', project: 'alpha', worker: 'eve' }));
+  ok(app.api(as('eve'), 'POST', '/api/tickets/T3/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/reassign', { to: 'dan' }));
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { readers: ['eve'] } }), 409, 'reader_is_worker');
+  // 5: a reviewer who is also a reader is told at done when the check is not a review
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'four', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['bob'], check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T4/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T4/done', { evidence: 'x' }));
+  assert.ok(inbox(app, as, 'bob').some((i) => i.ticket === 'T4' && i.kind === 'read' && /done and ready/.test(i.text)));
+  // 7: null clears readers, as it clears a reviewer; the seat page lists a seat's reads
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { readers: null } }));
+  assert.deepEqual(app.S.tickets.get('T2').readers, []);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { readers: ['dan'] } }));
+  assert.deepEqual(app.seatView('dan').reads.map((t) => t.id), ['T2']);
+});
