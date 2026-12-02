@@ -18,7 +18,7 @@ const enc = (s) => encodeURIComponent(String(s ?? ''));
  * link goes to its ticket, at the ask. Not inside `code`, a path or a longer word. */
 let refHref = () => null;
 export const setRefs = (f) => { refHref = typeof f === 'function' ? f : () => null; };
-const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TA][1-9]\d{0,5})(?![\w-])/g, (m, pre, id) => { const h = refHref(id); return h ? `${pre}<a class="ref" href="${esc(h)}">${id}</a>` : m; });
+const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TAD][1-9]\d{0,5})(?![\w-])/g, (m, pre, id) => { const h = refHref(id); return h ? `${pre}<a class="ref" href="${esc(h)}">${id}</a>` : m; });
 /* text people wrote, shown as they laid it out: line breaks and blank lines stay, a line that starts "- " or
  * "* " gets a bullet, **bold** and `code` are read, and a ticket or ask that is named is linked. Nothing else
  * is markup, and everything is escaped first. */

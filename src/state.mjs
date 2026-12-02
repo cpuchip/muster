@@ -471,7 +471,9 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'request_approval': {
       // from claimed; or from a ticket blocked by an expired ask, where asking again is the way on
       const reask = t.state === 'blocked' && !!t.hold && t.hold.kind === 'expired' && isWorker;
-      if (t.state !== 'claimed' && !reask) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed`);
+      // a ticket parked waiting on him can become an ask straight from blocked (2026-12-02), unless he holds it himself
+      const fromBlock = t.state === 'blocked' && !(t.hold && ['human', 'overturn', 'expired'].includes(t.hold.kind));
+      if (t.state !== 'claimed' && !reask && !fromBlock) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed or blocked`);
       if (actor.role === 'service') return refuse('role', 'the board does not ask');
       if (!(isWorker || steers)) return refuse('role', 'the worker, the lead, the router or the human asks');
       if (isWorker && !leaseOk()) return fenced();

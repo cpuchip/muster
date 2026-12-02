@@ -3165,3 +3165,18 @@ test('a block that names him is listed as blocked on him, and the seat is told t
   assert.deepEqual(on, ['T1', 'T2']);
   assert.match(views.home(app.exceptions(), H), /Blocked on you: a seat parked it waiting on you/);
 });
+
+test('a blocked ticket becomes an ask or a to-do straight from blocked, unless he holds it himself', async () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'key', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/block', { reason: 'Waits on boss making the key.' }));
+  const d = ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'Make the upload key', why: 'Steps in note 3.' })).ticket;
+  assert.equal(d.state, 'needs_human'); assert.match(d.approval.id, /^D/); assert.equal(d.blocked, null);
+  // one he holds himself stays his to lift
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'held', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim', {}));
+  ok(app.api(H, 'POST', '/api/tickets/T2/block', { reason: 'wait for me' })); // his own block is a hold only he lifts
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', { what: 'go?', options: ['Yes', 'No'], recommend: 'Yes', against: 'x' }), 409, 'wrong_state');
+});
+
