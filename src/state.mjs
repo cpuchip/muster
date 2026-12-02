@@ -61,7 +61,7 @@ const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewe
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
 
-export const ACTION_OPTIONS = ['Done', 'Not doing this'];
+export const ACTION_OPTIONS = ['Done', 'Not doing this', 'Find another way']; // the third: Michael, 2026-12-02
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
@@ -471,8 +471,9 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'request_approval': {
       // from claimed; or from a ticket blocked by an expired ask, where asking again is the way on
       const reask = t.state === 'blocked' && !!t.hold && t.hold.kind === 'expired' && isWorker;
-      // a ticket parked waiting on him can become an ask straight from blocked (2026-12-02), unless he holds it himself
-      const fromBlock = t.state === 'blocked' && !(t.hold && ['human', 'overturn', 'expired'].includes(t.hold.kind));
+      // a ticket parked waiting on him can become an ask straight from blocked (2026-12-02), by someone who could lift
+      // the block anyway: the ask clears it, so a hold above the asker would be escaped (the fresh reader's finding)
+      const fromBlock = t.state === 'blocked' && !(t.hold && (['human', 'overturn', 'expired'].includes(t.hold.kind) || rank < HOLD_NEEDS[t.hold.kind]));
       if (t.state !== 'claimed' && !reask && !fromBlock) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed or blocked`);
       if (actor.role === 'service') return refuse('role', 'the board does not ask');
       if (!(isWorker || steers)) return refuse('role', 'the worker, the lead, the router or the human asks');
@@ -483,7 +484,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const action = req.action === true;
       if (req.action !== undefined && req.action !== null && typeof req.action !== 'boolean') return refuse('bad_request', 'action is true or left out');
       const o = action && (req.options === undefined || req.options === null) ? [...ACTION_OPTIONS] : req.options;
-      if (action && (o.length !== 2 || (req.grantKind ?? null) !== null)) return refuse('bad_request', 'something for the human to do has two answers (done, or not doing it) and is never decided under a grant');
+      if (action && (!Array.isArray(o) || o.length < 2 || o.length > 3 || (req.grantKind ?? null) !== null)) return refuse('bad_request', 'something for the human to do has two or three answers (done, not doing it, find another way) and is never decided under a grant');
       if (!Array.isArray(o) || o.length < 2 || o.length > LIMITS.options || !o.every((x) => text(x, LIMITS.option, true)) || new Set(o).size !== o.length) {
         return refuse('bad_request', `an ask has 2 to ${LIMITS.options} different short options`);
       }

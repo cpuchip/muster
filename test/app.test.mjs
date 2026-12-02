@@ -1228,13 +1228,13 @@ test('yours to do, not to decide: it climbs like an ask, needs no recommendation
   ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
   // malformed ones are refused: a grant kind, three answers, a non-boolean
   refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts on the TV', grantKind: 'spend' }), 400, 'bad_request');
-  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts', options: ['a', 'b', 'c'] }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts', options: ['a', 'b', 'c', 'd'] }), 400, 'bad_request');
   refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: 'yes', what: 'Watch both cuts', options: ['a', 'b'] }), 400, 'bad_request');
   // an ordinary ask still needs its options
   refused(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { what: 'Watch both cuts' }), 400, 'bad_request');
   // asked with nothing but what and why: it goes to the project's lead first, like any ask
   const a = ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts on the TV and say which reads better', why: 'Only your eyes can judge it.' })).ticket;
-  assert.equal(a.state, 'needs_lead'); assert.equal(a.approval.action, true); assert.deepEqual(a.approval.options, ['Done', 'Not doing this']);
+  assert.equal(a.state, 'needs_lead'); assert.equal(a.approval.action, true); assert.deepEqual(a.approval.options, ['Done', 'Not doing this', 'Find another way']);
   // the lead passes it up with no recommendation and no case against, and so does the foreman
   ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id }));
   const up = ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id })).ticket;
@@ -3178,5 +3178,36 @@ test('a blocked ticket becomes an ask or a to-do straight from blocked, unless h
   ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim', {}));
   ok(app.api(H, 'POST', '/api/tickets/T2/block', { reason: 'wait for me' })); // his own block is a hold only he lifts
   refused(app.api(as('lead'), 'POST', '/api/tickets/T2/ask', { what: 'go?', options: ['Yes', 'No'], recommend: 'Yes', against: 'x' }), 409, 'wrong_state');
+  // a hold above the asker is not escaped by asking: the router stops ann's ticket, and ann cannot ask her way out
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'stopped', worker: 'ann' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/claim', {}));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/block', { reason: 'stop: wrong approach' }));
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T3/ask', { what: 'may I go on?', options: ['Yes', 'No'] }), 409, 'wrong_state');
+  assert.equal(app.S.tickets.get('T3').state, 'blocked');
+});
+
+test('a to-do card shows what waits on it, and when he marks it done those tickets hear it at once', async () => {
+  const { app, as, sent, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the token file', worker: 'ann' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'needs the token', worker: 'bob', blockedBy: ['T1'] }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim', {}));
+  const d = ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'Put the token file in place' })).ticket;
+  assert.deepEqual(d.approval.options, ['Done', 'Not doing this', 'Find another way']);
+  const c = app.exceptions().todo[0];
+  assert.deepEqual(c.waitingOnThis.map((u) => u.id), ['T2']);
+  assert.match(views.home(app.exceptions(), H), /Waiting on this: <a href="\/t\/T2">T2<\/a> needs the token/);
+  await app.tick(); await app.deliver();
+  const n = sent.dm.length;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: d.approval.id, choice: 'Done', note: 'it is in' }));
+  clock.t += 10 * MIN; await app.tick(); await app.deliver();
+  const got = sent.dm.slice(n);
+  assert.ok(got.some((m) => m.to === 'bob' && /T2 .*waits on T1: boss did "Put the token file in place"/.test(m.text) && /it is in/.test(m.text)));
+  assert.ok(got.some((m) => m.to === 'ann' && /Done/.test(m.text)));
+  // "Find another way" goes back to the worker like any answer, and frees nothing
+  const d2 = ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'Make the key' })).ticket;
+  const m = sent.dm.length;
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: d2.approval.id, choice: 'Find another way', note: 'use the deploy key' }));
+  clock.t += 10 * MIN; await app.tick(); await app.deliver();
+  assert.ok(!sent.dm.slice(m).some((x) => x.to === 'bob'));
 });
 

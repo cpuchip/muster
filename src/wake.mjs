@@ -5,7 +5,7 @@
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
-import { openBlockers, leadOf } from './state.mjs';
+import { openBlockers, leadOf, OPEN } from './state.mjs';
 
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
 
@@ -88,6 +88,14 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       const note = e.note ? ` Note: "${e.note}"` : '';
       const who = e.under ? `${e.by} decided under grant ${e.under}` : `${e.by} decided`;
       tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : ' Your lease is fresh; carry on.'}`);
+      // his to-do done: every open ticket that waits on this one hears it now, not only when this one closes
+      if (before && before.approval && before.approval.action && e.choice === 'Done') {
+        for (const u of S.tickets.values()) {
+          if (u.id === t.id || !OPEN.has(u.state) || !(u.blockedBy || []).includes(t.id)) continue;
+          const to = u.worker || leadOf(S, u.project);
+          if (to) tell(to, 'unblocked', `${label(u)} waits on ${t.id}: ${e.by} did "${what}" (${e.approval}).${note} Check whether yours can go on.`, u.id);
+        }
+      }
       // when he steps in on an ask that had not reached him, whoever held it is told it is off their list
       if (e.role === 'human' && before && (before.state === 'needs_lead' || before.state === 'needs_foreman')) {
         const off = `${label(t)}: ${e.by} stepped in and decided "${what}": "${e.choice}". It is off your list.`;

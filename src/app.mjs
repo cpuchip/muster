@@ -263,7 +263,9 @@ export function makeApp(cfg = {}, deps = {}) {
     const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
     return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
   };
-  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t) });
+  // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
+  const waitingOn = (t) => [...S.tickets.values()].filter((u) => OPEN.has(u.state) && (u.blockedBy || []).includes(t.id)).map((u) => ({ id: u.id, title: u.title, state: u.state }));
+  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t) });
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
