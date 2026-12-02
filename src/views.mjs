@@ -465,6 +465,7 @@ ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.appro
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
+${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
 ${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}

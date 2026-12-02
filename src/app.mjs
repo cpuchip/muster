@@ -124,6 +124,19 @@ export function makeApp(cfg = {}, deps = {}) {
   /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
    * oldest first within a project */
   const isTodo = (t) => t.state === 'needs_human' && !!t.approval && t.approval.action === true;
+  // a block whose reason says it waits on him (his name, or "his word", "his go", "his read" and the like): his page
+  // lists it, and the seat is told to make it an ask or a to-do so it reaches his short list (Michael, 2026-12-02:
+  // "there seems to be issues blocked on me but are not on my short list")
+  // phrases, not his bare name: "Michael emailed ESA" or "the changes Michael agreed" wait on someone else, and
+  // "Nothing here waits on you" waits on no one (checked against the 24 blocked tickets on 2026-12-02: 13 flagged, all his)
+  const namesHim = (reason) => {
+    const s = String(reason || '');
+    const N = store.human.names().filter(Boolean).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') || 'the human';
+    const pats = [`\\b(waits?|waiting) (on|for) (${N}|him|you)\\b`, `\\b(parked|held|waits?) on (${N}'s|his)\\b`,
+      `\\b(${N}'s|his) (go|word|read|reads|answer|answers|call|decision|pick|yes)\\b`, `\\bwith (${N}|him) to (read|decide|answer)\\b`,
+      '\\buntil he (picks|says|decides|reads)\\b', `\\bon (${N}|him) (putting|picking|to)\\b`, `\\bthen on (${N}'s|his)\\b`];
+    return pats.some((p) => [...s.matchAll(new RegExp(p, 'gi'))].some((m) => !/\bnothing\b[^.]{0,20}$/i.test(s.slice(Math.max(0, m.index - 25), m.index))));
+  };
   // what is his to do, not to decide: kept apart from the short list, oldest first
   // a card keeps its place when something is said on it: it is ordered by when it came to him, not by its last event
   const cameAt = (t) => (t.approval ? t.approval.stageAt : t.doneNote ? t.doneNote.at : t.updated);
@@ -457,7 +470,8 @@ export function makeApp(cfg = {}, deps = {}) {
       // board has always shown it: a seat's reason may be addressed to him, and its last line may be the one that is
       blocked: all.filter((t) => t.state === 'blocked').map((t) => ({ ...brief(t, at), reason: t.blocked || '', seatless: noSeat(t),
         // his: a hold only he can lift. ranOut: an ask expired with no decision; the seat may ask again, or he may lift it
-        his: !!t.hold && ['human', 'overturn'].includes(t.hold.kind), ranOut: !!t.hold && t.hold.kind === 'expired' })),
+        his: !!t.hold && ['human', 'overturn'].includes(t.hold.kind), ranOut: !!t.hold && t.hold.kind === 'expired',
+        onHim: !(t.hold && ['human', 'overturn', 'expired'].includes(t.hold.kind)) && namesHim(t.blocked) })),
       deadBlocked: all.filter((t) => t.state === 'queued' && deadBlockers(S, t).length > 0).map((t) => brief(t, at)),
       unchecked: all.filter((t) => t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated > DAY).map((t) => brief(t, at)),
       failed: all.filter((t) => t.state === 'failed' && at - t.updated < 7 * DAY).map((t) => brief(t, at)),
@@ -647,7 +661,11 @@ export function makeApp(cfg = {}, deps = {}) {
           if (!Number.isFinite(m) || m < 5 || m > 60 * 24 * 30) return bad(400, 'bad_request', 'expiresInMinutes is a number from 5 to 43200, or left out for an ask that never expires');
           req.expiresAt = now() + m * MIN;
         }
-        return told(req, result(act(actor, req)));
+        const out = told(req, result(act(actor, req)));
+        if (out.body.ok && req.kind === 'block' && actor.role !== 'human' && namesHim(req.reason)) {
+          out.body.hint = `This block says it waits on ${store.human.names()[0] || 'the human'}. A block does not reach his short list. If it needs his answer, ask (POST /api/tickets/${t.id}/ask with options); if it needs his hands (a key, a file, a setting), ask with action: true, a to-do. He sees blocked tickets that name him under "Blocked on you", but nothing there pages him.`;
+        }
+        return out;
       }
       return bad(404, 'not_found', 'no such ticket action');
     }

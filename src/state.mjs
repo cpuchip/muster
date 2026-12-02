@@ -51,7 +51,7 @@ export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/;
 const TICKET = /^T[1-9][0-9]{0,8}$/;
-const APPROVAL = /^A[1-9][0-9]{0,8}$/;
+const APPROVAL = /^[AD][1-9][0-9]{0,8}$/;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*$/;
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
@@ -498,7 +498,9 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (to === 'human' && !action && (recommend === null || !against.trim())) {
         return refuse('bad_request', 'an ask that goes to the human carries a recommendation and the strongest reason against it');
       }
-      return accept([ev('request_approval', { approval: { id: 'A' + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
+      // a to-do is numbered D, an ask A, from the one counter (Michael, 2026-12-02: "We need TD or D for my Todos or
+      // Dos"); the id lives in the event, so a replay under older code reads it as written
+      return accept([ev('request_approval', { approval: { id: (action ? 'D' : 'A') + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
         options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}) } })]);
     }
     case 'promote': {

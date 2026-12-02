@@ -631,7 +631,7 @@ test('the one who asked takes an unanswered ask back, with a reason; no one else
   assert.equal(t().state, 'claimed'); assert.equal(t().withdrawn.length, 2);
   // something only he can do is taken back the same way
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'watch the two cuts', action: true }));
-  ok(back(A, 'A3', 'the second cut is gone'));
+  ok(back(A, 'D3', 'the second cut is gone')); // a to-do is numbered D
   // an ask made by a steerer on someone's ticket: the steerer takes it back and the worker's lease is renewed
   ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }));
   assert.equal(t().state, 'needs_human');

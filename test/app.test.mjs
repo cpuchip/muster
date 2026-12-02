@@ -2636,7 +2636,7 @@ test('the house: it sits under what he decided and what is stuck, a to-do of his
   const { app, as, clock } = houseRig();
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/link', { url: 'https://example.org/context', label: 'the context' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'press the key', why: 'w'.repeat(400), options: ['Done', 'Not doing this'], action: true }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1', to: 'human' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'D1', to: 'human' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T5/ask', { what: 'go?', options: ['Yes', 'No'] }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T5/promote', { approval: 'A2', to: 'human', recommend: 'Yes', against: 'it cannot be undone' }));
   ok(app.api(H, 'POST', '/api/tickets/T5/decide', { approval: 'A2', choice: 'Yes' }));
@@ -2650,7 +2650,7 @@ test('the house: it sits under what he decided and what is stuck, a to-do of his
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'decided, then what only he can lift, then the house, then his chores');
   assert.ok(page.indexOf('<a class="tap" href="#todo">1 to do, when you can</a>') > 0 && page.indexOf('href="#todo"') < order[0], 'his chores are named at the top, with a way down');
   assert.match(page, /<section class="stack" id="todo" aria-label="Yours to do">/);
-  assert.match(page, /<details data-k="why-A1"><summary>the rest<\/summary>/);      // every fold on his page has a name
+  assert.match(page, /<details data-k="why-D1"><summary>the rest<\/summary>/);      // every fold on his page has a name
   assert.match(page, /<details data-k="links-T1"><summary>1 link<\/summary>/);
   assert.deepEqual(x.working.find((t) => t.id === 'T5').last, { by: 'boss', you: true, text: 'decided: Yes', at: clock.t });   // his decision is where T5 stands
   assert.match(houseSection(page, 'In work now \\(\\d\\)'), /<span class="sub">you: decided: Yes<\/span>/);   // and the page calls him "you", as everywhere else
@@ -3136,4 +3136,32 @@ test('goal tickets on the page: the goal, each limit with its answer, and spent 
   assert.match(w, /has a goal and no check, so done is refused until its lead, the router or the human sets a review or human check/);
   const bk = exportBackup(app.store, clock.t);
   assert.equal(verifyBackup(bk.text).ok, true, verifyBackup(bk.text).reason);
+});
+
+/* --- his to-dos are numbered D, and a block that waits on him is seen (Michael, 2026-12-02) ------------------------ */
+test('a to-do is numbered D and an ask A, from one counter, and he decides a D like an A', async () => {
+  const { app, as } = rig();
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'needs him', worker: 'ann' })).ticket;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`, {}));
+  const d = ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Put the key file in place' })).ticket.approval;
+  assert.match(d.id, /^D[0-9]+$/);
+  ok(app.api(H, 'POST', `/api/tickets/${t.id}/decide`, { approval: d.id, choice: 'Done' }));
+  const a = ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/ask`, { what: 'Ship it?', options: ['Yes', 'No'], recommend: 'Yes', against: 'It is not tested on the laptop.' })).ticket.approval;
+  assert.match(a.id, /^A[0-9]+$/);
+  assert.equal(Number(a.id.slice(1)), Number(d.id.slice(1)) + 1); // one counter
+});
+
+test('a block that names him is listed as blocked on him, and the seat is told to ask instead', async () => {
+  const { app, as } = rig();
+  for (const title of ['photos', 'his go', 'plain', 'not his', 'named only']) ok(app.api(as('lead'), 'POST', '/api/tickets', { title, worker: 'ann' }));
+  for (const id of ['T1', 'T2', 'T3', 'T4', 'T5']) ok(app.api(as('ann'), 'POST', `/api/tickets/${id}/claim`, {}));
+  const b1 = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/block', { reason: 'Waits on boss: photos of the mount.' }));
+  const b2 = ok(app.api(as('ann'), 'POST', '/api/tickets/T2/block', { reason: 'A run needs his go.' }));
+  const b3 = ok(app.api(as('ann'), 'POST', '/api/tickets/T3/block', { reason: 'Waits on T9 landing first.' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T4/block', { reason: 'Live. Nothing here waits on you.' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T5/block', { reason: 'Waits on ESA: boss emailed them.' }));
+  assert.match(b1.hint, /does not reach his short list/); assert.match(b2.hint, /ask/); assert.equal(b3.hint, undefined);
+  const on = app.exceptions().blocked.filter((t) => t.onHim).map((t) => t.id);
+  assert.deepEqual(on, ['T1', 'T2']);
+  assert.match(views.home(app.exceptions(), H), /Blocked on you: a seat parked it waiting on you/);
 });
