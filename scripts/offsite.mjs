@@ -89,7 +89,9 @@ function stanzas(file) {
   const n = readSync(fd, b, 0, b.length, 0); closeSync(fd);
   const head = b.subarray(0, n).toString('latin1');
   const end = head.indexOf('\n---');
-  return (end < 0 ? '' : head.slice(0, end)).split('\n').filter((l) => l.startsWith('-> X25519 ')).length;
+  // classic X25519 keys and age's post-quantum ones (age -pq, mlkem768x25519; moved to on 2026-12-04, Michael's yes to
+  // the PQ audit); two PQ stanzas take about 3 KB of the 8 KB read
+  return (end < 0 ? '' : head.slice(0, end)).split('\n').filter((l) => l.startsWith('-> X25519 ') || l.startsWith('-> mlkem768x25519 ')).length;
 }
 
 async function main() {

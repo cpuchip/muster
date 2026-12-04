@@ -19,10 +19,11 @@ const DAY = '2030-01-02';
 const at = (d) => ({ OFFSITE_NOW: `${d}T06:10:00Z` });
 const H = { name: 'boss', role: 'human' };
 
-const keygen = (file) => { const k = spawnSync(`${AGE}-keygen`, ['-o', file], { encoding: 'utf8' }); return /age1[0-9a-z]+/.exec(k.stderr + k.stdout)[0]; };
+const keygen = (file, pq = false) => { const k = spawnSync(`${AGE}-keygen`, [...(pq ? ['-pq'] : []), '-o', file], { encoding: 'utf8' }); return /age1[0-9a-z]+/.exec(k.stderr + k.stdout)[0]; };
+const havePq = haveAge && spawnSync(`${AGE}-keygen`, ['-pq', '-o', join(mkdtempSync(join(tmpdir(), 'pq-')), 'k.txt')]).status === 0;
 
 // a board whose record names three attached files, its copy as drill.sh leaves it, two keys, a far side and a board
-async function rig() {
+async function rig({ pq = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'offsite-'));
   const backups = join(dir, 'backups'); const files = join(backups, 'files'); const far = join(dir, 'far');
   mkdirSync(files, { recursive: true }); mkdirSync(far);
@@ -40,7 +41,7 @@ async function rig() {
   }
   const record = (d) => writeFileSync(join(backups, `muster-${d}.jsonl`), exportBackup(app.store, t0).text);
   record(DAY);
-  const pub = keygen(join(dir, 'id.txt')); const pub2 = keygen(join(dir, 'id2.txt'));
+  const pub = keygen(join(dir, 'id.txt'), pq); const pub2 = keygen(join(dir, 'id2.txt'), pq);
   writeFileSync(join(dir, 'recipients.txt'), `${pub}\n${pub2}\n`);
   writeFileSync(join(dir, 'token'), 'mst_test\n');
   const drills = [];
@@ -66,6 +67,21 @@ async function rig() {
   const done = () => { server.close(); rmSync(dir, { recursive: true, force: true }); };
   return { dir, backups, files, far, state, drills, run, record, farFiles, last, done };
 }
+
+test('offsite: post-quantum keys (age -pq, 2026-12-04) send, count their stanzas and read back like classic ones', { skip: skip || (!havePq && 'this age has no -pq') }, async () => {
+  const r = await rig({ pq: true });
+  try {
+    const a = await r.run();
+    assert.equal(a.code, 0, a.err + a.out);
+    for (const f of [...r.farFiles().map((n) => join(r.far, 'files', n)), join(r.far, `muster-${DAY}.tar.age`)]) {
+      const head = readFileSync(f).subarray(0, 8192).toString('latin1');
+      assert.equal(head.split('\n').filter((l) => l.startsWith('-> mlkem768x25519 ')).length, 2, 'each file opens with either PQ key');
+    }
+    const o = r.last().detail.offsite;
+    assert.deepEqual([o.files, o.sent, o.recipients, o.readBack], [3, 3, 2, 3]);
+    assert.equal(spawnSync(AGE, ['-d', '-i', join(r.dir, 'id2.txt'), '-o', join(r.dir, 'pq-2.tar'), join(r.far, `muster-${DAY}.tar.age`)]).status, 0);
+  } finally { r.done(); }
+});
 
 test('offsite: a night sends each file once and the bundle, all to both keys, reads them back, and tells the board', { skip }, async () => {
   const r = await rig();
