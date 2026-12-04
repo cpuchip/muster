@@ -156,6 +156,61 @@ test('T243: his browser opens an epic at /t/E1, and the E of a ticket that is no
   } finally { await s.close(); }
 });
 
+/* --- T246: typed links between tickets --------------------------------------------------------- */
+
+test('T246: a ticket relates to others and may duplicate one, named by T or E, set by those who set fields', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', project: 'alpha' })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the epic', project: 'alpha', epic: true })); // T2
+  const t3 = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'three', project: 'alpha', relates: ['T1', 'E2', 'T1'], duplicates: 'E2' })).ticket;
+  assert.deepEqual(t3.relates, ['T1', 'T2']); assert.equal(t3.duplicates, 'T2');
+  assert.deepEqual(app.store.eventsOf('T3')[0].fields.relates, ['T1', 'T2']); // the record keeps the T ids
+  // a seat opening for itself may name them, as it may name what blocks it
+  assert.deepEqual(ok(app.api(as('ann'), 'POST', '/api/tickets', { title: 'mine', project: 'alpha', relates: ['T1'] })).ticket.relates, ['T1']); // T4
+  // refused plainly: itself, the E of a ticket that is not an epic, one that does not exist, a malformed list
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: ['T3'] } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { duplicates: 'T3' } }), 400, 'bad_request');
+  assert.match(refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: ['E1'] } }), 400, 'bad_request').message, /T1 is not an epic/);
+  assert.match(refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { duplicates: 'E1' } }), 400, 'bad_request').message, /T1 is not an epic/);
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: ['T99'] } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: 'T1' } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: Array.from({ length: 21 }, () => 'T1') } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { duplicates: ['T1'] } }), 400, 'bad_request');
+  // set as any field: the lead, the router or the human; not the worker of it
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { worker: 'ann' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/claim'));
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T3/set', { fields: { relates: ['T1'] } }), 403, 'role');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { relates: [], duplicates: null } }));
+  assert.deepEqual(app.S.tickets.get('T3').relates, []); assert.equal(app.S.tickets.get('T3').duplicates, null);
+});
+
+test('T246: the ticket page shows every link both ways (blocks is blockedBy read from the blocker), and a card shows them in short', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the blocker', project: 'alpha', worker: 'ann', check: { kind: 'human' } })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the epic', project: 'alpha', epic: true })); // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'waits on it', project: 'alpha', blockedBy: ['T1'], parent: 'E2' })); // T3
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a cousin', project: 'alpha', relates: ['T1'] })); // T4
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a copy', project: 'alpha', duplicates: 'T1' })); // T5
+  const p1 = page(app, 'T1');
+  assert.match(p1, /<dt>Blocks<\/dt><dd><a href="\/t\/T3">T3<\/a> waits on it/);
+  assert.match(p1, /<dt>Relates to<\/dt><dd><a href="\/t\/T4">T4<\/a> a cousin/); // T4 named T1: it shows on T1 too
+  assert.match(p1, /<dt>Duplicated by<\/dt><dd><a href="\/t\/T5">T5<\/a> a copy/);
+  const p3 = page(app, 'T3');
+  assert.match(p3, /<dt>Blocked by<\/dt><dd><a href="\/t\/T1">T1<\/a> the blocker/);
+  assert.match(page(app, 'T4'), /<dt>Relates to<\/dt><dd><a href="\/t\/T1">T1<\/a> the blocker/);
+  assert.match(page(app, 'T5'), /<dt>Duplicates<\/dt><dd><a href="\/t\/T1">T1<\/a> the blocker/);
+  // his card for T1, in short: what it blocks, what it relates to, what duplicates it
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'did it' }));
+  const card = home(app).match(/<article class="card yours"[^>]*data-path="\/api\/tickets\/T1\/check-result">[\s\S]*?<\/article>/)[0];
+  assert.match(card, /<span class="tlinks[^"]*">blocks <a href="\/t\/T3">T3<\/a> · relates <a href="\/t\/T4">T4<\/a> · duplicated by <a href="\/t\/T5">T5<\/a><\/span>/);
+  // and the card of a child names its epic
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/set', { fields: { blockedBy: [], worker: 'cat', check: { kind: 'human' } } }));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T3/done', { evidence: 'x' }));
+  assert.match(home(app).match(/<article class="card yours"[^>]*data-path="\/api\/tickets\/T3\/check-result">[\s\S]*?<\/article>/)[0], /<span class="tlinks[^"]*">part of <a href="\/t\/T2">E2<\/a><\/span>/);
+});
+
 /* --- T244: the ask on every card --------------------------------------------------------------- */
 
 test('T244: a card for his check says which ask the work answered, the latest one decided; none, nothing', () => {

@@ -92,6 +92,7 @@ form.card label{margin-top:4px}
 .chips{display:flex;flex-wrap:wrap;gap:0 16px;font-size:14px;align-items:flex-start}
 .chips details{min-width:0}.chips details a{display:flex;overflow-wrap:anywhere}
 .chips .when{display:inline-block;overflow-wrap:anywhere}
+.chips .tlinks{display:inline-block;overflow-wrap:anywhere;padding:10px 0}.chips .tlinks a{display:inline;min-height:0;font-weight:600;padding:8px 2px;margin:-8px -2px}
 dd a.tap{display:flex}
 summary{cursor:pointer;color:var(--accent)}
 ul.day{margin:4px 0 0;padding-left:20px}ul.day li{margin:2px 0;overflow-wrap:anywhere}
@@ -314,9 +315,16 @@ function checkWords(t) {
 }
 
 /* the context row: the ticket's history, what it links, and what done means. Real links, with or without script. */
+/* the tickets a ticket is linked to, in short, for a card (T246): part of, blocked by, blocks, relates, duplicates,
+ * duplicated by, each by the name it is read by. Nothing when it has none */
+const LINK_KINDS = [['parentTicket', 'part of'], ['blockedByTickets', 'blocked by'], ['blocks', 'blocks'], ['relates', 'relates'], ['duplicatesTicket', 'duplicates'], ['duplicatedBy', 'duplicated by']];
+const ticketLinks = (t) => {
+  const parts = LINK_KINDS.map(([k, words]) => { const v = t[k]; const list = Array.isArray(v) ? v : v ? [v] : []; return list.length ? `${words} ${list.map((u) => tLink(u.id, esc(u.name || u.id))).join(', ')}` : ''; }).filter(Boolean);
+  return parts.length ? `<span class="tlinks muted">${parts.join(' · ')}</span>` : '';
+};
 function context(t) {
   const links = (t.links || []).map((l) => `<a href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('');
-  return `<div class="chips">${tLink(t.id, `Ticket ${esc(t.id)}${t.eventCount ? ': ' + t.eventCount + ' events' : ''}`)}
+  return `<div class="chips">${tLink(t.id, `Ticket ${esc(t.id)}${t.eventCount ? ': ' + t.eventCount + ' events' : ''}`)}${ticketLinks(t)}
 ${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link${t.links.length === 1 ? '' : 's'}</summary>${links}</details>` : ''}
 <span class="when muted">Done when: ${checkWords(t)}</span></div>`;
 }
@@ -841,6 +849,13 @@ function childrenBlock(t, now) {
 <ul class="rows">${order.map((k) => `<li><span class="t">${tLink(k.id, esc(k.name || k.id))} ${esc(k.title)}</span>${pill(k)}</li>`).join('')}</ul></section>`;
 }
 
+/* every ticket this one is linked to, by kind, on its page (T243, T246): each with its title and, once closed, how */
+const LINK_LINES = [['parentTicket', 'Parent'], ['blockedByTickets', 'Blocked by'], ['blocks', 'Blocks'], ['relates', 'Relates to'], ['duplicatesTicket', 'Duplicates'], ['duplicatedBy', 'Duplicated by']];
+const linkLines = (t) => LINK_LINES.map(([k, head]) => {
+  const v = t[k]; const list = Array.isArray(v) ? v : v ? [v] : [];
+  return list.length ? `<dt>${head}</dt><dd>${list.map((u) => `${tLink(u.id, esc(u.name || u.id))} ${esc(u.title)}${ENDED.includes(u.state) ? ` <span class="small muted">(${esc(STATE_WORDS[u.state])})</span>` : ''}`).join('<br>')}</dd>` : '';
+}).join('');
+
 export function ticket(t, events, now, who) {
   const cardAsk = t.state === 'needs_human' && t.approval ? t.approval.id : null;
   const line = (e) => {
@@ -887,7 +902,7 @@ ${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</sectio
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
 ${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
 ${childrenBlock(t, now)}${filesBlock(t)}
-<section class="card"><dl class="kv">${t.parentTicket ? `<dt>Parent</dt><dd>${tLink(t.parentTicket.id, esc(t.parentTicket.name))} ${esc(t.parentTicket.title)}</dd>` : ''}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
+<section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}

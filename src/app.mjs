@@ -266,10 +266,24 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
   const waitingOn = (t) => [...S.tickets.values()].filter((u) => OPEN.has(u.state) && (u.blockedBy || []).includes(t.id)).map((u) => ({ id: u.id, title: u.title, state: u.state }));
-  // the tickets under it (its children, whatever it is), and the one above it, for a card and a ticket's page
-  const childrenOf = (t) => [...S.tickets.values()].filter((u) => u.parent === t.id).map((u) => ({ id: u.id, name: epicName(u), title: u.title, state: u.state, worker: u.worker }));
-  const parentOf = (t) => { const p = t.parent ? S.tickets.get(t.parent) : null; return p ? { id: p.id, name: epicName(p), title: p.title, state: p.state } : null; };
-  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t), children: childrenOf(t), parentTicket: parentOf(t) });
+  /* every ticket this one names or is named by, read both ways, for a card and a ticket's page (T243, T246): the one
+   * above it and the ones under it; what it waits on and what waits on it (blocks is blockedBy read from the blocker);
+   * what it relates to, either side having named the other; what it duplicates and what duplicates it. One pass */
+  const linkOf = (u) => ({ id: u.id, name: epicName(u), title: u.title, state: u.state, worker: u.worker || null });
+  const linksOf = (t) => {
+    const out = { children: [], blocks: [], relates: [], duplicatedBy: [] };
+    const rel = new Set(t.relates || []);
+    for (const u of S.tickets.values()) {
+      if (u.id === t.id) continue;
+      if (u.parent === t.id) out.children.push(linkOf(u));
+      if ((u.blockedBy || []).includes(t.id)) out.blocks.push(linkOf(u));
+      if (rel.has(u.id) || (u.relates || []).includes(t.id)) out.relates.push(linkOf(u));
+      if (u.duplicates === t.id) out.duplicatedBy.push(linkOf(u));
+    }
+    const named = (id) => { const u = id ? S.tickets.get(id) : null; return u ? linkOf(u) : null; };
+    return { ...out, parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
+  };
+  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t), ...linksOf(t) });
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -311,7 +325,8 @@ export function makeApp(cfg = {}, deps = {}) {
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
     return { at, held, recent };
   };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null });
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
+    relates: t.relates || [], duplicates: t.duplicates || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
