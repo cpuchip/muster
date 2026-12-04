@@ -229,6 +229,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (!actor || actor.role !== 'human') return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : ''));
     if (path === '/events') return events(req, res);
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
+    views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     const x = app.exceptions();
     if (path === '/') return send(res, 200, views.home(x, actor));
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));

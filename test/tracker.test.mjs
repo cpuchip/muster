@@ -25,8 +25,8 @@ function rig(cfg = {}) {
 }
 const ok = (r) => { assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
 const refused = (r, status, code) => { assert.equal(r.status, status, JSON.stringify(r.body)); if (code) assert.equal(r.body.code, code); return r.body; };
-const home = (app) => { views.setRefs(app.refHref); return views.home(app.exceptions(), H); };
-const page = (app, id) => { views.setRefs(app.refHref); return views.ticket({ ...app.card(app.S.tickets.get(id)), told: app.toldOf(id) }, app.store.eventsOf(id), app.exceptions().at, H); };
+const home = (app) => { views.setRefs(app.refHref); views.setForge?.(app.forgeWeb); return views.home(app.exceptions(), H); };
+const page = (app, id) => { views.setRefs(app.refHref); views.setForge?.(app.forgeWeb); return views.ticket({ ...app.card(app.S.tickets.get(id)), told: app.toldOf(id) }, app.store.eventsOf(id), app.exceptions().at, H); };
 
 /* --- T243: epics -------------------------------------------------------------------------------- */
 
@@ -209,6 +209,48 @@ test('T246: the ticket page shows every link both ways (blocks is blockedBy read
   ok(app.api(as('cat'), 'POST', '/api/tickets/T3/claim'));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T3/done', { evidence: 'x' }));
   assert.match(home(app).match(/<article class="card yours"[^>]*data-path="\/api\/tickets\/T3\/check-result">[\s\S]*?<\/article>/)[0], /<span class="tlinks[^"]*">part of <a href="\/t\/T2">E2<\/a><\/span>/);
+});
+
+/* --- T247: repo links -------------------------------------------------------------------------- */
+
+test('T247: a ticket names its repo as owner/name, set as any field is; a bad name is refused', () => {
+  const { app, as } = rig();
+  assert.equal(ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', repo: 'cpuchip/muster' })).ticket.repo, 'cpuchip/muster');
+  assert.equal(ok(app.api(as('ann'), 'POST', '/api/tickets', { title: 'mine', project: 'alpha', repo: 'o/r.js' })).ticket.repo, 'o/r.js'); // T2: a seat names it on its own
+  for (const bad of ['muster', 'a/b/c', '../x', 'o/r x', '-o/r', 'o/' + 'r'.repeat(140), 7]) refused(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { repo: bad } }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T2/set', { fields: { repo: 'o/other' } }), 403, 'role');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { repo: null } }));
+  assert.equal(ok(app.api(as('lead'), 'GET', '/api/tickets/T1')).ticket.repo, null);
+});
+
+test('T247: commit SHAs and PR numbers on a ticket with a repo link to its forge; with no forge address they stay text', () => {
+  const run = (forge) => {
+    const { app, as } = rig({ forge });
+    ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', repo: 'cpuchip/muster', why: 'Fix from abc1234f, see PR #12 and PR 7 and #9; pull 3 files is not one.' }));
+    ok(app.api(as('lead'), 'POST', '/api/tickets/T1/note', { text: 'Landed `0123abcd`; also 5628f90 on main. Not 1234567 (a number), not deadbeef0x, not a sha256 ' + 'ab12'.repeat(16) + ', not https://x.example/commit/abc1234f, and it\'s fine.' }));
+    ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'no repo', project: 'alpha', why: 'abc1234f and PR #12' }));
+    return { p1: page(app, 'T1'), p2: page(app, 'T2'), forgeWeb: app.forgeWeb };
+  };
+  const gh = run({}); // a forge set with GitHub's own API: its web address is GitHub's
+  assert.equal(gh.forgeWeb, 'https://github.com');
+  assert.match(gh.p1, /Fix from <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/abc1234f" rel="noreferrer noopener">abc1234f<\/a>/);
+  assert.match(gh.p1, /see <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/12" rel="noreferrer noopener">PR #12<\/a> and <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/7" rel="noreferrer noopener">PR 7<\/a> and <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/9" rel="noreferrer noopener">#9<\/a>; pull 3 files is not one\./);
+  assert.match(gh.p1, /Landed <code><a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/0123abcd" rel="noreferrer noopener">0123abcd<\/a><\/code>; also <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/5628f90"/);
+  assert.match(gh.p1, /Not 1234567 \(a number\), not deadbeef0x, not a sha256 (ab12){16}, not https:\/\/x\.example\/commit\/abc1234f, and it&#39;s fine\./);
+  assert.match(gh.p1, /<dt>Repo<\/dt><dd><a href="https:\/\/github\.com\/cpuchip\/muster" rel="noreferrer noopener">cpuchip\/muster<\/a><\/dd>/);
+  assert.doesNotMatch(gh.p2, /github\.com\/[^"]*\/(commit|pull)\//); // a ticket with no repo links nothing
+  const own = run({ api: 'https://forge.example', web: 'https://git.example/' }); // an operator's own forge, its address given
+  assert.match(own.p1, /href="https:\/\/git\.example\/cpuchip\/muster\/commit\/abc1234f"/);
+  const none = run({ api: 'https://forge.example' }); // its API given and no web address: text, never a guess
+  assert.equal(none.forgeWeb, null);
+  assert.doesNotMatch(none.p1, /\/commit\/abc1234f"/);
+  assert.match(none.p1, /Fix from abc1234f, see PR #12/);
+  assert.match(none.p1, /<dt>Repo<\/dt><dd>cpuchip\/muster<\/dd>/);
+  const nothing = run(undefined); // no forge set at all
+  assert.equal(nothing.forgeWeb, null);
+  assert.doesNotMatch(nothing.p1, /href="[^"]*\/(commit|pull)\//);
+  // a web address that is not one stops the board at start, as a bad quietHours does
+  assert.throws(() => rig({ forge: { web: 'javascript:alert(1)' } }), /forge\.web/);
 });
 
 /* --- T244: the ask on every card --------------------------------------------------------------- */

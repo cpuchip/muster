@@ -84,6 +84,19 @@ export function makeApp(cfg = {}, deps = {}) {
   const projectOrder = Array.isArray(cfg.projects) ? cfg.projects.map(String) : [];
   const showAtOnce = num(cfg.asksAtOnce, 3);
   const repos = cfg.forge && Array.isArray(cfg.forge.repos) ? cfg.forge.repos : null;
+  /* the forge's web address, where a commit or a pull request named on a ticket with a repo links (T247): forge.web when
+   * it is set; else GitHub's, when the forge set is GitHub's own API (the one the checks speak by default, and the one a
+   * check's commit already links to); else none, and they stay text. A web address that is not one stops the board at
+   * start, so a typo cannot put a bad link on his page */
+  const forgeWeb = (() => {
+    const f = cfg.forge;
+    if (!f || typeof f !== 'object' || Array.isArray(f)) return null;
+    if (f.web !== undefined && f.web !== null) {
+      if (typeof f.web !== 'string' || !/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[A-Za-z0-9._~\/-]*)?$/.test(f.web)) throw new Error('forge.web is the forge\'s web address, like "https://github.com"');
+      return f.web.replace(/\/+$/, '');
+    }
+    return (typeof f.api === 'string' && f.api ? f.api : 'https://api.github.com').replace(/\/+$/, '') === 'https://api.github.com' ? 'https://github.com' : null;
+  })();
   const lastWake = new Map();
   let quietNow = false; // set for the length of one api() call whose body said quiet: true
   const listeners = new Set(); // told after every write, so an open page can show it
@@ -326,7 +339,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return { at, held, recent };
   };
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
-    relates: t.relates || [], duplicates: t.duplicates || null });
+    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -1118,5 +1131,5 @@ export function makeApp(cfg = {}, deps = {}) {
     return { name: best[0], how: 'tickets' };
   };
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
-  return { store, S, act, api, holdingsView, daysView, hubOf, usageOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

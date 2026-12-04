@@ -37,7 +37,7 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -57,7 +57,7 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo']);
 
 /* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
  * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
@@ -236,6 +236,12 @@ function cleanFields(S, raw, selfId, repos) {
       if (v !== true && v !== false) return { error: 'epic is true or false' };
       out.epic = v;
     }
+    // the repository the work is in (T247), named as a forge check names one; commits and pull requests named on the
+    // ticket link there. Not limited to the repositories the board checks: naming one asks the forge nothing
+    if (k === 'repo') {
+      if (v !== null && !(text(v, 140) && REPO.test(v))) return { error: 'repo is owner/name, or null' };
+      out.repo = v;
+    }
     // typed links to other tickets (T246): relates is a list, read both ways; duplicates names the one this repeats.
     // Each is named by its T or an epic's E, and kept by its T
     if (k === 'relates' || k === 'duplicates') {
@@ -337,13 +343,14 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
       // only a ticket opened as an epic carries the mark, so a record from before epics folds as it always did
       ...(epic !== undefined && epic !== null && epic !== false ? { epic } : {}),
-      ...(relates !== undefined && relates !== null ? { relates } : {}), ...(duplicates !== undefined && duplicates !== null ? { duplicates } : {}) };
+      ...(relates !== undefined && relates !== null ? { relates } : {}), ...(duplicates !== undefined && duplicates !== null ? { duplicates } : {}),
+      ...(repo !== undefined && repo !== null ? { repo } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
