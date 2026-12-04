@@ -28,10 +28,13 @@ const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TADE][1-9]\d{0,5})(?![\w-])/g, (
  * or no repo, they stay text. */
 let forgeWeb = null;
 export const setForge = (base) => { forgeWeb = typeof base === 'string' && base ? base : null; };
-const SHA_WORD = /^(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}$/i;
+// a word that names a ticket or an ask the board knows (D123456 is also hex) is that, not a commit: the two passes
+// never both link one word, so no link sits inside another
+const REF_WORD = /^[TADE][1-9]\d{0,5}$/;
+const SHA_WORD =/^(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}$/i;
 const forgeLink = (repo, path, text) => `<a class="ref" href="${esc(forgeWeb + '/' + repo + path)}" rel="noreferrer noopener">${text}</a>`;
 const forgeRefs = (s, repo) => (!forgeWeb || !repo ? s : s.replace(/(^|[^\w/#.:=&;-])(?:((?:PR)\s?#?|#)(\d{1,6})|([0-9a-f]{7,40}))(?![\w-])/gi,
-  (m, pre, lead, n, sha) => (n ? `${pre}${forgeLink(repo, '/pull/' + n, lead + n)}` : SHA_WORD.test(sha) ? `${pre}${forgeLink(repo, '/commit/' + sha, sha)}` : m)));
+  (m, pre, lead, n, sha) => (n ? `${pre}${forgeLink(repo, '/pull/' + n, lead + n)}` : SHA_WORD.test(sha) && !(REF_WORD.test(sha) && refHref(sha)) ? `${pre}${forgeLink(repo, '/commit/' + sha, sha)}` : m)));
 const codeSpan = (inner, repo) => `<code>${forgeWeb && repo && SHA_WORD.test(inner) ? forgeLink(repo, '/commit/' + inner, inner) : inner}</code>`;
 export const rich = (s, repo = null) => esc(String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim())
   .split(/(`[^`\n]+`)/).map((part, i) => (i % 2 ? codeSpan(part.slice(1, -1), repo) : refs(forgeRefs(part, repo)))).join('')
@@ -343,10 +346,10 @@ ${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link$
 
 /* a ticket's open asks (T245), those at the stages named when stages are given */
 const asksAt = (t, stages = null) => (Array.isArray(t.asks) ? t.asks : t.approval ? [t.approval] : []).filter((a) => !stages || stages.includes(a.to));
-/* the ask the work went on: the latest one decided or answered on it (an ask taken back answered nothing), or null */
-const lastAsk = (t) => { const d = (t.decisions || []).at(-1); return d ? d.approval : null; };
 const where = (t, a, now) => {
-  const on = a ? null : lastAsk(t);
+  // the ask the work went on comes with the card (onAsk, read from its events): the latest decided or answered since
+  // the ticket was last reopened, and not overturned (the outside reader)
+  const on = a ? null : t.onAsk || null;
   return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="${t.epic ? 'Epic' : 'Ticket'} ${esc(nm(t))}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(nm(t))}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
 };
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
@@ -603,7 +606,8 @@ export function tickets(all, now, pick, who, projects = []) {
   const status = STATUS.find(([v]) => v === pick.s);
   const q = pick.q.toLowerCase();
   const num = /^[te]?\d+$/.test(q) ? 'T' + q.replace(/^[te]/, '') : ''; // a number, its T or an epic's E
-  const list = all.filter((t) => (!q || String(t.title || '').toLowerCase().includes(q) || t.id === num)
+  const byNum = (t) => t.id === num && (!q.startsWith('e') || t.epic === true); // an E names only an epic
+  const list = all.filter((t) => (!q || String(t.title || '').toLowerCase().includes(q) || byNum(t))
     && (!status || status[2](t)) && (!pick.project || (t.project || '') === pick.project) && (!pick.seat || t.worker === pick.seat));
   const narrowed = !!(q || status || pick.project || pick.seat);
   const opt = (v, label, cur) => `<option value="${esc(v)}"${v && v === cur ? ' selected' : ''}>${esc(label)}</option>`;
@@ -922,7 +926,7 @@ ${early.map((a) => `<section><details class="more"><summary>Step in: decide this
 ${childrenBlock(t, now)}${filesBlock(t)}
 <section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
-${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${esc(t.heldAfter.reason)}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo)}</dd>` : ''}
+${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${esc(t.heldAfter.reason)}</dd>` : ''}${(t.dropped || []).length ? `<dt>Asks closed unanswered</dt><dd>${t.dropped.map((d) => `${esc(d.approval)} &quot;${esc(d.what)}&quot; (asked by ${esc(d.asker)}), by ${esc(d.by)}: ${esc(d.reason)}`).join('<br>')}</dd>` : ''}${(t.leftOpen || []).length ? `<dt>Closed with children open</dt><dd>${t.leftOpen.map((id) => tLink(id)).join(', ')}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo)}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>

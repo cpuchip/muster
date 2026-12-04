@@ -37,7 +37,7 @@ export const TOOLS = [
   tool('muster_promote', 'Lead or router: pass an ask one step up (lead to router, router to the human). Name the ask by its id. To the human it needs your recommendation and the strongest reason against it.', { id: str, approval: str, recommend: str, against: str }, ['id', 'approval']),
   tool('muster_project', 'Router: create a project, or name its lead (a seat that triages its asks and assigns and reviews its work). Every ticket belongs to a project.', { name: str, lead: str }, ['name']),
   tool('muster_decide', 'Router: decide an ask, only under a live grant of its kind, and never your own ask. The human sees every such call.', { id: str, approval: str, choice: str, grant: str, note: str }, ['id', 'approval', 'choice', 'grant']),
-  tool('muster_cancel', 'Router: cancel a ticket, with the reason.', { id: str, reason: str, quiet }, ['id', 'reason']),
+  tool('muster_cancel', 'Router: cancel a ticket, with the reason. Its open asks close with it: each is recorded on the ticket with your reason and its asker is told. On an epic with open children, they are named on it and in the reply.', { id: str, reason: str, quiet }, ['id', 'reason']),
 ];
 
 function call(app, actor, name, a) {

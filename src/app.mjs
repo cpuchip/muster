@@ -296,6 +296,17 @@ export function makeApp(cfg = {}, deps = {}) {
     return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
+  /* the ask the work went on, for a card: the latest decided or answered since the ticket was last reopened, and not
+   * overturned; null when none (T244, and the outside reader: an overturned decision, or one from before a reopen, is
+   * not what the work stands on) */
+  const onAskOf = (t, ev) => {
+    for (let i = ev.length - 1; i >= 0; i--) {
+      const e = ev[i];
+      if (e.kind === 'reopen') return null;
+      if (e.kind === 'decide_approval' || e.kind === 'answer') { const d = t.decisions.find((x) => x.approval === e.approval); if (d && !d.overturned) return e.approval; }
+    }
+    return null;
+  };
   /* the links read from the other side, every ticket at once, in the board's order: who names each ticket as its parent,
    * its blocker, a relation or what it duplicates. Built once per page of cards (his page has a card per ask, so a pass
    * per card would cost his phone a pass over the board per card); outside a page, once per ticket read */
@@ -332,7 +343,7 @@ export function makeApp(cfg = {}, deps = {}) {
       parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
   };
   // a card for one ask of several carries that ask as its approval (T245)
-  const card = (t, a = null) => { const L = linksFrom(); return { ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: store.eventsOf(t.id).length, talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) }; };
+  const card = (t, a = null) => { const L = linksFrom(); const ev = store.eventsOf(t.id); return { ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) }; };
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -375,7 +386,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return { at, held, recent };
   };
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
-    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null });
+    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null, dropped: t.dropped || [], leftOpen: t.leftOpen || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -614,7 +625,9 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!actor) return no(401, 'no_auth', 'send a seat token as a Bearer token, or sign in');
     if (actor.role === 'reporter') return no(403, 'role', 'a reporter token only fetches backups and reports drills');
     if (actor.role !== 'seat' && actor.role !== 'foreman' && actor.role !== 'human') return no(403, 'role', 'seats, the router and the human attach files');
-    const t = S.tickets.get(id);
+    // a ticket is named by its T or, for an epic, its E, as everywhere else
+    const ref = ticketRef(S, id);
+    const t = ref.t && !ref.code ? ref.t : null;
     const own = actor.scope === 'own';
     if (!t || (own && !(t.worker === actor.name || t.reviewer === actor.name || (t.readers || []).includes(actor.name) || t.owner === actor.name || t.workedBy.includes(actor.name)))) return no(404, 'no_ticket', 'no such ticket');
     if (!Number.isInteger(size) || size < 1) return no(411, 'bad_request', 'send the file as the body, with its Content-Length');

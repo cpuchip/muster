@@ -240,6 +240,15 @@ function cleanFields(S, raw, selfId, repos) {
         // no open work is put under an epic that is closed: he reopens it first (an epic is never closed over open work)
         const me = S.tickets.get(selfId);
         if (r.t.epic === true && CLOSED.has(r.t.state) && (!me || OPEN.has(me.state))) return { error: `${epicName(r.t)} is ${r.t.state}; reopen it before putting work under it` };
+        // no cycle: a ticket is never put under one of its own descendants (two epics under each other are never done).
+        // The chain is walked up from the new parent, at most once round the board
+        if (me) {
+          const chain = [];
+          for (let u = r.t, n = 0; u && n <= S.tickets.size; u = u.parent ? S.tickets.get(u.parent) : null, n++) {
+            chain.push(epicName(u));
+            if (u.id === selfId) return { error: `${epicName(me)} under ${epicName(r.t)} would make a cycle (${[epicName(me), ...chain].join(' under ')}); a ticket is not put under its own child` };
+          }
+        }
         out.parent = r.t.id;
       } else out.parent = null;
     }
@@ -303,6 +312,16 @@ export const asksOf = (t) => (!t ? [] : Array.isArray(t.asks) ? t.asks : t.appro
 export const stageOf = (asks) => (asks.some((a) => a.to === 'human') ? 'needs_human' : asks.some((a) => a.to === 'foreman') ? 'needs_foreman' : 'needs_lead');
 /* closing this ask frees the work: it is the last one open, and no hold waits for them all to close */
 const freesWork = (t) => asksOf(t).length === 1 && !t.heldAfter;
+/* A verb that closes or stops a ticket over open asks takes them with it. None goes silently (the outside reader):
+ * each is named in the event with why, recorded on the ticket and told to its asker. keep is the ask the verb itself
+ * settles (a decision that ends the ticket), which is recorded as decided, not dropped */
+const dropping = (t, keep, reason) => asksOf(t).filter((x) => x.id !== keep).map((x) => ({ approval: x.id, what: x.what, asker: x.by, to: x.to, reason }));
+/* what closing a ticket takes with it: its open asks, and, on an epic, the children it leaves open (named, not refused) */
+const closingOver = (S, t, keep, reason) => {
+  const dropped = dropping(t, keep, reason);
+  const leftOpen = t.epic === true ? openChildren(S, t) : [];
+  return { ...(dropped.length ? { dropped } : {}), ...(leftOpen.length ? { leftOpen } : {}) };
+};
 
 /* A ticket waits on its blockedBy tickets until each is checked_done. */
 export function openBlockers(S, t) {
@@ -518,9 +537,15 @@ export function decide(S, actor, req, now, ctx = {}) {
       // the answers were written against the limits as they stand: while the check reads them, and once the ticket is
       // closed, the goal is the record of what the work was held to
       // a ticket that is done is not made an epic over open children: that would be an epic done before its children
-      if (f.epic === true && t.epic !== true && (t.state === 'claimed_done' || t.state === 'checked_done')) {
+      // (any closed state: an epic is never closed before its children), and an epic is not unmade over open children,
+      // which would close it around them
+      if (f.epic === true && t.epic !== true && (t.state === 'claimed_done' || CLOSED.has(t.state))) {
         const kids = openChildren(S, t);
-        if (kids.length) return refuse('open_children', `${t.id} is ${t.state.replace('_', ' ')} and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; an epic is done only when its children are closed`);
+        if (kids.length) return refuse('open_children', `${t.id} is ${t.state.replace('_', ' ')} and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; an epic is closed only when its children are`);
+      }
+      if (f.epic === false && t.epic === true) {
+        const kids = openChildren(S, t);
+        if (kids.length) return refuse('open_children', `${kids.join(', ')} under ${epicName(t)} ${kids.length === 1 ? 'is' : 'are'} still open; move or close ${kids.length === 1 ? 'it' : 'them'} before it stops being an epic`);
       }
       if ('goal' in f && t.state === 'claimed_done') return refuse('wrong_state', `${t.id} is done and waits on its check, which reads the answers to its limits as they stand; send it back first to change its goal`);
       if ('goal' in f && CLOSED.has(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}, and its goal is the record of what it was held to; he reopens it to change that`);
@@ -647,9 +672,14 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (typeof req.choice !== 'string' || !a.options.includes(req.choice)) return refuse('bad_choice', `choice must be one of: ${a.options.join(' | ')}`);
       if (!optText(req.note, LIMITS.decisionNote)) return refuse('bad_request', `a note is at most ${LIMITS.decisionNote} characters`);
       const ends = req.ends === true;
+      // a decision that ends the ticket closes it, so it is made only by one who could close it as it stands: while
+      // another open ask is with him, only he ends it (the second door to a ticket cancel refuses; the outside reader)
+      const his = asksOf(t).filter((x) => x.id !== a.id && x.to === 'human');
+      if (ends && actor.role !== 'human' && his.length) return refuse('role', `${his.map((x) => x.id).join(', ')} ${his.length === 1 ? 'is' : 'are'} still with the human; only he ends ${t.id} while it waits on him`);
       // the work goes on when the last open ask closes; while others are open it waits on them, its lease paused
       const lease = ends ? null : freesWork(t) ? nextLease(t.worker) : undefined;
-      const base = { approval: a.id, choice: req.choice, note: req.note || '', ends, ...(lease !== undefined ? { lease } : {}) };
+      const closing = ends ? closingOver(S, t, a.id, `${actor.name} decided "${a.what}": "${req.choice}", which ended the ticket`) : {};
+      const base = { approval: a.id, choice: req.choice, note: req.note || '', ends, ...(lease !== undefined ? { lease } : {}), ...closing };
       if (actor.role === 'human') return accept([ev('decide_approval', { ...base, under: null })]);
       if (a.action) return refuse('role', 'only the human says whether he did it');
       if (actor.role === 'foreman') {
@@ -778,14 +808,18 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!optText(req.note, LIMITS.decisionNote)) return refuse('bad_request', `a note is at most ${LIMITS.decisionNote} characters`);
       // work that is still open stops until he says go on; closed work he can reopen
       const stop = OPEN.has(t.state) && t.state !== 'queued';
-      return accept([ev('overturn', { approval: d.approval, note: req.note || '', stop,
-        reason: `${actor.name} overturned the decision on "${d.what}"; it waits for the human` })]);
+      const reason = `${actor.name} overturned the decision on "${d.what}"; it waits for the human`;
+      // the asks open on it go with the work it stops, each recorded with why
+      return accept([ev('overturn', { approval: d.approval, note: req.note || '', stop, reason, ...(stop ? { dropped: dropping(t, null, reason) } : {}) })]);
     }
     case 'reopen': {
       // his discernment overrules any or all of us, a passed check included; and the check that passed is no
       // longer the bar: a reopened ticket is done when he says so
       if (actor.role !== 'human') return refuse('role', 'only the human reopens a closed ticket');
       if (!CLOSED.has(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}, not closed`);
+      // no open work under a closed epic, by this door either: the epic is reopened first (as open and set say)
+      const up = t.parent ? S.tickets.get(t.parent) : null;
+      if (up && up.epic === true && CLOSED.has(up.state)) return refuse('parent_closed', `${epicName(up)} is ${up.state}; reopen it first, then ${t.id} under it`);
       if (!optText(req.note, LIMITS.decisionNote)) return refuse('bad_request', `a note is at most ${LIMITS.decisionNote} characters`);
       return accept([ev('reopen', { note: req.note || '', from: t.state, check: { kind: 'human' } })]);
     }
@@ -796,7 +830,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (t.state === 'needs_human' && actor.role !== 'human') return refuse('role', `${t.id} waits on the human; only he closes it while it does`);
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held();
       if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'say why, in words');
-      return accept([ev(req.kind, { reason: req.reason })]);
+      return accept([ev(req.kind, { reason: req.reason, ...closingOver(S, t, null, req.reason) })]);
     }
     case 'reads_open': {
       // he opens the sealed reads himself: they are his to see whenever, and his to show when he wants
@@ -912,7 +946,7 @@ export function apply(S, e) {
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
-      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, asks: undefined, heldAfter: undefined, hold: null,
+      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, asks: undefined, heldAfter: undefined, dropped: undefined, leftOpen: undefined, hold: null,
       lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [],
       // only a ticket opened with a goal carries these, so a record from before goals folds to the state it always did
       ...(e.fields.goal ? { goalBy: e.by } : {}) });
@@ -935,7 +969,13 @@ export function apply(S, e) {
     t.asks = rest.length ? rest : undefined;
     t.approval = rest[0] || null; return a;
   };
-  const dropAsks = () => { t.asks = undefined; t.approval = null; t.heldAfter = undefined; };
+  // the asks a closing verb takes with it are kept on the ticket, each with who closed it, why and when; an epic closed
+  // over open children keeps their names. An event from before carries neither, and folds as it always did
+  const dropAsks = () => {
+    if (Array.isArray(e.dropped) && e.dropped.length) t.dropped = [...(t.dropped || []), ...e.dropped.map((d) => ({ ...d, by: e.by, at: e.at }))].slice(-30);
+    if (Array.isArray(e.leftOpen) && e.leftOpen.length) t.leftOpen = [...e.leftOpen];
+    t.asks = undefined; t.approval = null; t.heldAfter = undefined;
+  };
   const open = () => asksOf(t).length > 0;
   // after one closes: the others keep the ticket waiting; the last one frees the work, or puts on the hold that waited for it
   const settle = (lease) => {
@@ -1031,7 +1071,7 @@ export function apply(S, e) {
     }
     case 'reopen':
       t.state = 'queued'; t.lease = null; t.closedHow = null; t.closedSelf = false; t.closedWhy = null; t.blocked = null; t.hold = null; dropAsks();
-      t.check = e.check; t.checkBy = e.by; t.reopened += 1;
+      t.check = e.check; t.checkBy = e.by; t.reopened += 1; t.leftOpen = undefined;
       break;
     case 'fail': t.state = 'failed'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;
     case 'cancel': t.state = 'canceled'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;

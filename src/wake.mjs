@@ -184,6 +184,16 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     default:
       break;
   }
+  // asks a closing verb took with it (cancel, fail, an overturn that stops the work, a decision that ends the ticket):
+  // each asker hears which of its asks were closed unanswered, by whom and why; none goes silently
+  if (Array.isArray(e.dropped)) {
+    const byAsker = new Map();
+    for (const d of e.dropped) byAsker.set(d.asker, [...(byAsker.get(d.asker) || []), d]);
+    for (const [asker, ds] of byAsker) {
+      const named = ds.map((d) => `${d.approval} "${d.what}"`).join(', ');
+      tell(asker, 'dropped', `${label(t)}: your ask${ds.length === 1 ? '' : 's'} ${named} ${ds.length === 1 ? 'was' : 'were'} closed unanswered by ${e.by}: ${ds[0].reason}. ${ds.length === 1 ? 'It is' : 'They are'} recorded on the ticket.`);
+    }
+  }
   return out;
 }
 
