@@ -290,8 +290,29 @@ test('T245: an old single-ask history (a rules-10 backup written by 5628f90) ver
     // in the new shape: the one open ask is the one ask in asks, and a ticket with none holds no asks at all
     assert.deepEqual(t.asks, t.approval ? [t.approval] : undefined, id + ' asks');
     assert.equal(t.heldAfter, undefined, id + ' heldAfter');
+    assert.equal(t.dropped, undefined, id + ' dropped'); assert.equal(t.leftOpen, undefined, id + ' leftOpen');
   }
   void app;
+});
+
+test('rules 10: a history that closes and reopens tickets over open asks (cancel, fail, ends, reopen) folds as it did', () => {
+  // written by 5628f90: every ticket here is as that code folded it, field for field
+  const text = readFileSync(new URL('rules10-closing.jsonl', FIX), 'utf8');
+  const was = JSON.parse(readFileSync(new URL('rules10-closing.tickets.json', FIX), 'utf8'));
+  const kinds = new Set(text.split('\n').filter(Boolean).map((l) => JSON.parse(l).e?.kind));
+  for (const k of ['cancel', 'fail', 'reopen', 'decide_approval']) assert.ok(kinds.has(k), k);
+  assert.ok(text.includes('"ends":true'));
+  assert.equal(verifyBackup(text).ok, true);
+  const store = openStore(':memory:');
+  assert.equal(restoreBackup(text, store).ok, true);
+  assert.equal(store.S.tickets.size, Object.keys(was).length);
+  for (const [id, before] of Object.entries(was)) {
+    const t = store.S.tickets.get(id);
+    // no ask is open on any of them now, so the ticket holds what it held, and nothing it was not given
+    assert.equal(canonical(t), canonical(before), id);
+    assert.equal(t.dropped, undefined, id + ' dropped'); assert.equal(t.leftOpen, undefined, id + ' leftOpen');
+    assert.equal(t.asks, undefined, id + ' asks'); assert.equal(t.heldAfter, undefined, id + ' heldAfter');
+  }
 });
 
 test('T245: a ticket holds several open asks, each with its own id, options and stage; deciding one leaves the others open', () => {
@@ -603,6 +624,44 @@ test('review 1: every verb that closes a ticket over open asks records each one 
   }
 });
 
+test('second reader: a hold waiting behind open asks binds as the hold itself does: no lead or router closes past it', async () => {
+  // the shape before several asks: the router's ask expires alone, the ticket is held, and only he closes it
+  const single = rig();
+  {
+    const { app, as, clock } = single;
+    ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } }));
+    ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+    ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, expiresInMinutes: 10 })); // A1, the router's, to him
+    clock.t += 11 * 60 * 1000; await app.tick();
+    assert.equal(app.S.tickets.get('T1').state, 'blocked');
+    refused(app.api(as('bob'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'held');
+    refused(app.api(as('bob'), 'POST', '/api/tickets/T1/fail', { reason: 'x' }), 403, 'held');
+    refused(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'held');
+  }
+  // the same history with the worker's A2 open beside it: the hold waits for A2, and binds the same way meanwhile
+  const { app, as, clock } = rig();
+  ok(app.api(H, 'POST', '/api/grants', { kind: 'releases', scope: 'green releases' })); // G1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, expiresInMinutes: 10 })); // A1, the router's, to him
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'tag it?', grantKind: 'releases' })); // A2, to bob
+  clock.t += 11 * 60 * 1000; await app.tick();
+  const t = app.S.tickets.get('T1');
+  assert.equal(t.state, 'needs_lead'); assert.equal(t.heldAfter.kind, 'expired');
+  const a = refused(app.api(as('bob'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'held');
+  const b = refused(single.app.api(single.as('bob'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'held');
+  assert.equal(a.code, b.code);
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/fail', { reason: 'x' }), 403, 'held');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'held');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'No', grant: 'G1', ends: true }), 403, 'held');
+  assert.equal(t.state, 'needs_lead');
+  // deciding A2 without ending the ticket stays the router's under its grant, and the hold lands when it closes
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'Yes', grant: 'G1' }));
+  assert.equal(t.state, 'blocked'); assert.equal(t.hold.kind, 'expired');
+  // he closes it either way
+  ok(app.api(H, 'POST', '/api/tickets/T1/cancel', { reason: 'he closes it' }));
+});
+
 test('review 2: a child is not reopened under a closed epic; the epic is reopened first', () => {
   const { app, as } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'epic', project: 'alpha', epic: true })); // T1
@@ -628,6 +687,12 @@ test('review 3: an epic is not closed around its children by setting epic, and c
   const r = ok(app.api(as('lead'), 'POST', '/api/tickets/T1/cancel', { reason: 'dropped' }));
   assert.deepEqual(r.ticket.leftOpen, ['T2']);
   assert.match(page(app, 'T1'), /Closed with children open<\/dt><dd><a href="\/t\/T2">T2<\/a>/);
+  // once that child closes it is not named as open: the record keeps what the epic was closed over, the reads show
+  // only what is still open
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/cancel', { reason: 'with it' }));
+  assert.doesNotMatch(page(app, 'T1'), /Closed with children open/);
+  assert.equal(ok(app.api(H, 'GET', '/api/tickets/T1')).ticket.leftOpen, null);
+  assert.deepEqual(app.S.tickets.get('T1').leftOpen, ['T2']);
   ok(app.api(H, 'POST', '/api/tickets/T1/reopen', {}));
   assert.equal(app.S.tickets.get('T1').leftOpen, undefined); // open again: nothing is left open by it
 });

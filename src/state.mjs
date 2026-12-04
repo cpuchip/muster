@@ -431,7 +431,11 @@ export function decide(S, actor, req, now, ctx = {}) {
   const leaseOk = () => !!t.lease && req.lease === t.lease.n;
   const fenced = () => refuse('fenced', `that lease was replaced; ${t.id} is at lease ${t.lease ? t.lease.n : 'none'}`);
   const nextLease = (holder) => newLease(holder, (t.lease ? t.lease.n : 0) + 1);
-  const held = () => refuse('held', `${t.id} is held (${t.hold.kind === 'expired' ? 'an ask expired' : t.hold.kind === 'overturn' ? 'a decision was overturned' : 'by ' + t.hold.by}); ${HOLD_NEEDS[t.hold.kind] === RANK.human ? 'the human lifts it' : 'whoever placed it, or someone above them, lifts it'}`);
+  const held = (h = t.hold) => refuse('held', `${t.id} is held${h === t.hold ? '' : ' once its open asks close'} (${h.kind === 'expired' ? 'an ask expired' : h.kind === 'overturn' ? 'a decision was overturned' : 'by ' + h.by}); ${HOLD_NEEDS[h.kind] === RANK.human ? 'the human lifts it' : 'whoever placed it, or someone above them, lifts it'}`);
+  /* the hold that binds the ticket now: the one it stands under, or one waiting for its open asks to close (T245,
+   * heldAfter). A waiting hold binds as the hold itself does, so other open asks are no way past it (the second reader) */
+  const holdNow = t.state === 'blocked' && t.hold ? t.hold : WAITING.has(t.state) && t.heldAfter ? t.heldAfter : null;
+  const pastHold = () => !!holdNow && rank < HOLD_NEEDS[holdNow.kind];
 
   switch (req.kind) {
     case 'claim': {
@@ -675,6 +679,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a decision that ends the ticket closes it, so it is made only by one who could close it as it stands: while
       // another open ask is with him, only he ends it (the second door to a ticket cancel refuses; the outside reader)
       const his = asksOf(t).filter((x) => x.id !== a.id && x.to === 'human');
+      if (ends && pastHold()) return held(holdNow); // a hold waiting behind the asks binds an ending as a cancel
       if (ends && actor.role !== 'human' && his.length) return refuse('role', `${his.map((x) => x.id).join(', ')} ${his.length === 1 ? 'is' : 'are'} still with the human; only he ends ${t.id} while it waits on him`);
       // the work goes on when the last open ask closes; while others are open it waits on them, its lease paused
       const lease = ends ? null : freesWork(t) ? nextLease(t.worker) : undefined;
@@ -828,7 +833,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!steers) return refuse('role', 'only the lead, the router or the human fails or cancels a ticket');
       if (!OPEN.has(t.state)) return refuse('closed', `${t.id} is ${t.state}`);
       if (t.state === 'needs_human' && actor.role !== 'human') return refuse('role', `${t.id} waits on the human; only he closes it while it does`);
-      if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held();
+      if (pastHold()) return held(holdNow);
       if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'say why, in words');
       return accept([ev(req.kind, { reason: req.reason, ...closingOver(S, t, null, req.reason) })]);
     }
