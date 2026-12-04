@@ -37,7 +37,7 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -51,12 +51,31 @@ export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROJECT = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/;
 const TICKET = /^T[1-9][0-9]{0,8}$/;
+const EPIC = /^E[1-9][0-9]{0,8}$/;
 const APPROVAL = /^[AD][1-9][0-9]{0,8}$/;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*$/;
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic']);
+
+/* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
+ * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
+ * -> {t} for a T of a ticket that exists or an E of an epic that exists, else {code, error}: an E that names a ticket
+ * that is not an epic is refused plainly, as is a name that is neither (Michael, 2026-12-04, T243) */
+export function ticketRef(S, ref) {
+  if (typeof ref !== 'string') return { code: 'no_ticket', error: 'no ticket named' };
+  if (TICKET.test(ref)) { const t = S.tickets.get(ref); return t ? { t } : { code: 'no_ticket', error: `no ticket ${ref}` }; }
+  if (EPIC.test(ref)) {
+    const t = S.tickets.get('T' + ref.slice(1));
+    if (!t) return { code: 'no_ticket', error: `no ticket ${ref}` };
+    return t.epic === true ? { t } : { code: 'not_epic', error: `${t.id} is not an epic, so it has no E number; name it ${t.id}`, t };
+  }
+  return { code: 'no_ticket', error: `no ticket ${short(ref)}` };
+}
+export const epicName = (t) => (t && t.epic === true ? 'E' + t.id.slice(1) : t ? t.id : '');
+/* the tickets whose parent is this one and that are still open */
+export const openChildren = (S, t) => [...S.tickets.values()].filter((u) => u.parent === t.id && OPEN.has(u.state)).map((u) => u.id);
 /* who may lift a hold: the higher number lifts the lower one's, never the other way */
 const RANK = { worker: 0, lead: 1, foreman: 2, human: 3 };
 const HOLD_NEEDS = { worker: 0, lead: 1, foreman: 2, human: 3, expired: 3, overturn: 3 };
@@ -191,16 +210,31 @@ function cleanFields(S, raw, selfId, repos) {
     }
     if (k === 'blockedBy') {
       if (!Array.isArray(v) || v.length > LIMITS.blockers) return { error: 'blockedBy is a list of ticket ids' };
-      for (const id of v) {
-        if (typeof id !== 'string' || !TICKET.test(id)) return { error: 'blockedBy is a list of ticket ids' };
-        if (id === selfId) return { error: 'a ticket cannot block itself' };
-        if (!S.tickets.has(id)) return { error: `no ticket ${id}` };
+      const ids = [];
+      for (const ref of v) {
+        if (typeof ref !== 'string' || !(TICKET.test(ref) || EPIC.test(ref))) return { error: 'blockedBy is a list of ticket ids' };
+        const r = ticketRef(S, ref);
+        if (r.code === 'not_epic') return { error: r.error };
+        if (r.t && r.t.id === selfId) return { error: 'a ticket cannot block itself' };
+        if (!r.t) return { error: `no ticket ${ref}` };
+        ids.push(r.t.id);
       }
-      out.blockedBy = [...new Set(v)];
+      out.blockedBy = [...new Set(ids)];
     }
     if (k === 'parent') {
-      if (v !== null && (typeof v !== 'string' || !TICKET.test(v) || !S.tickets.has(v) || v === selfId)) return { error: 'parent is an existing ticket id, or null' };
-      out.parent = v;
+      if (v !== null) {
+        const r = typeof v === 'string' && (TICKET.test(v) || EPIC.test(v)) ? ticketRef(S, v) : null;
+        if (r && r.code === 'not_epic') return { error: r.error };
+        if (!r || !r.t || r.t.id === selfId) return { error: 'parent is an existing ticket id, or null' };
+        // no open work is put under an epic that is closed: he reopens it first (an epic is never closed over open work)
+        const me = S.tickets.get(selfId);
+        if (r.t.epic === true && CLOSED.has(r.t.state) && (!me || OPEN.has(me.state))) return { error: `${epicName(r.t)} is ${r.t.state}; reopen it before putting work under it` };
+        out.parent = r.t.id;
+      } else out.parent = null;
+    }
+    if (k === 'epic') {
+      if (v !== true && v !== false) return { error: 'epic is true or false' };
+      out.epic = v;
     }
     if (k === 'goal') {
       if (v === null) out.goal = null;
@@ -284,10 +318,12 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
-      ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}) };
+      ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
+      // only a ticket opened as an epic carries the mark, so a record from before epics folds as it always did
+      ...(epic !== undefined && epic !== null && epic !== false ? { epic } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -312,8 +348,9 @@ export function decide(S, actor, req, now, ctx = {}) {
   }
 
   if (typeof req.ticket !== 'string') return refuse('no_ticket', 'no ticket named');
-  const t = S.tickets.get(req.ticket);
-  if (!t) return refuse('no_ticket', `no ticket ${short(req.ticket)}`);
+  const found = ticketRef(S, req.ticket);
+  if (!found.t || found.code) return refuse(found.code || 'no_ticket', found.error);
+  const t = found.t;
   const clock = req.kind === 'approval_expire' || ((req.kind === 'promote' || req.kind === 'reads_open') && actor.role === 'service');
   if (!clock && req.seq !== t.seq) return refuse('stale_seq', `ticket ${t.id} is at seq ${t.seq}; read it again`);
   const ev = (kind, extra = {}) => ({ kind, ticket: t.id, seq: t.seq, ...stamp, ...extra });
@@ -433,6 +470,11 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (('check' in f || 'reviewer' in f || 'goal' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check, its reviewer and its goal`);
       // the answers were written against the limits as they stand: while the check reads them, and once the ticket is
       // closed, the goal is the record of what the work was held to
+      // a ticket that is done is not made an epic over open children: that would be an epic done before its children
+      if (f.epic === true && t.epic !== true && (t.state === 'claimed_done' || t.state === 'checked_done')) {
+        const kids = openChildren(S, t);
+        if (kids.length) return refuse('open_children', `${t.id} is ${t.state.replace('_', ' ')} and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; an epic is done only when its children are closed`);
+      }
       if ('goal' in f && t.state === 'claimed_done') return refuse('wrong_state', `${t.id} is done and waits on its check, which reads the answers to its limits as they stand; send it back first to change its goal`);
       if ('goal' in f && CLOSED.has(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}, and its goal is the record of what it was held to; he reopens it to change that`);
       if ('goal' in f && t.goal && (ctx.humans || []).includes(t.goalBy) && actor.role !== 'human') return refuse('role', `he set ${t.id}'s goal; only he changes it`);
@@ -591,6 +633,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!leaseOk()) return fenced();
       if (!t.check) return refuse('no_check', `${t.id} has no check; one is set before it can be done`);
       if (t.check.kind === 'review' && !t.reviewer) return refuse('no_reviewer', `${t.id} is checked by review and has no reviewer; its lead or the router names one first`);
+      // an epic is done when its children are: one left open is named (T243)
+      if (t.epic === true) { const kids = openChildren(S, t); if (kids.length) return refuse('open_children', `${epicName(t)} is an epic and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; it is done when they are closed`); }
       const stray = strayFields(req);
       if (stray.length) return refuse('bad_request', `done reads evidence and skipped (and on a goal ticket answers and spent), so ${stray.join(', ')} would be lost: send what was done as evidence`);
       if (!optText(req.evidence, LIMITS.evidence) || !optText(req.skipped, LIMITS.evidence)) return refuse('bad_request', `evidence and skipped are at most ${LIMITS.evidence} characters`);
@@ -645,6 +689,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       const stray = strayFields(req);
       if (stray.length) return refuse('bad_request', `a check result reads pass and evidence, so ${stray.join(', ')} would be lost: send what was seen as evidence`);
       if (req.pass !== true && req.pass !== false) return refuse('bad_request', 'pass must be true or false');
+      // the second door to a closed epic: a child opened under it while its check waited. Sending it back stays open to all
+      if (req.pass && t.epic === true) { const kids = openChildren(S, t); if (kids.length) return refuse('open_children', `${epicName(t)} is an epic and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; it passes when they are closed`); }
       if (!optText(req.evidence, LIMITS.evidence)) return refuse('bad_request', `evidence is at most ${LIMITS.evidence} characters`);
       if (k === 'review' && !(req.evidence || '').trim()) return refuse('bad_request', 'a review says what it saw: evidence is required');
       // a check its own worker chose proves less than one somebody else set; the record says which it was
@@ -765,8 +811,8 @@ function decideDay(S, actor, req, now, stamp) {
   for (const j of journals) {
     if (!j || typeof j !== 'object' || !text(j.title, DAY.title, true) || !text(j.text, DAY.journal, true)) return refuse('bad_request', `a journal entry has a title (1 to ${DAY.title}) and its text (1 to ${DAY.journal} characters)`);
     const tk = j.tickets ?? [];
-    if (!Array.isArray(tk) || tk.length > DAY.tickets || !tk.every((x) => typeof x === 'string' && S.tickets.has(x))) return refuse('bad_request', `a journal's tickets are up to ${DAY.tickets} ticket ids on this board`);
-    J.push({ title: j.title, text: j.text, tickets: [...new Set(tk)] });
+    if (!Array.isArray(tk) || tk.length > DAY.tickets || !tk.every((x) => typeof x === 'string' && !!ticketRef(S, x).t && !ticketRef(S, x).code)) return refuse('bad_request', `a journal's tickets are up to ${DAY.tickets} ticket ids on this board (an E names an epic)`);
+    J.push({ title: j.title, text: j.text, tickets: [...new Set(tk.map((x) => ticketRef(S, x).t.id))] });
   }
   return accept([{ kind: 'day_set', seat: actor.name, date: req.date, lines: L, journals: J, ...stamp }]);
 }

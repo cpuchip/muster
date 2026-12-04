@@ -11,6 +11,7 @@ import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
+import { ticketRef } from './state.mjs';
 
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
@@ -255,7 +256,10 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path.startsWith('/t/')) {
       let id = '';
       try { id = decodeURIComponent(path.slice(3)); } catch { id = ''; }
-      const t = app.S.tickets.get(id);
+      // /t/E242 is the epic T242 (T243); the E of a ticket that is not an epic says so
+      const found = ticketRef(app.S, id);
+      if (found.code === 'not_epic') return send(res, 404, views.signedOut(found.error.charAt(0).toUpperCase() + found.error.slice(1) + '.'));
+      const t = found.t;
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
       return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), actor));
     }

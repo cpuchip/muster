@@ -13,12 +13,12 @@ import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
-/* A ticket or an ask named in running text ("T47", "A21") becomes a link when the board has one by that name.
+/* A ticket, an epic or an ask named in running text ("T47", "E42", "A21") becomes a link when the board has one by that name.
  * The server says what exists (setRefs) before it draws a page; with nothing set, text stays text. An ask's
  * link goes to its ticket, at the ask. Not inside `code`, a path or a longer word. */
 let refHref = () => null;
 export const setRefs = (f) => { refHref = typeof f === 'function' ? f : () => null; };
-const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TAD][1-9]\d{0,5})(?![\w-])/g, (m, pre, id) => { const h = refHref(id); return h ? `${pre}<a class="ref" href="${esc(h)}">${id}</a>` : m; });
+const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TADE][1-9]\d{0,5})(?![\w-])/g, (m, pre, id) => { const h = refHref(id); return h ? `${pre}<a class="ref" href="${esc(h)}">${id}</a>` : m; });
 /* text people wrote, shown as they laid it out: line breaks and blank lines stay, a line that starts "- " or
  * "* " gets a bullet, **bold** and `code` are read, and a ticket or ask that is named is linked. Nothing else
  * is markup, and everything is escaped first. */
@@ -238,6 +238,8 @@ function layout(title, active, body, who) {
 const pLink = (name) => (name ? `<a href="/p/${enc(name)}">${esc(name)}</a>` : '<span>no project</span>');
 const sLink = (name) => (name ? `<a href="/s/${enc(name)}">${esc(name)}</a>` : '');
 const tLink = (id, text) => `<a href="/t/${esc(id)}">${text === undefined ? esc(id) : text}</a>`;
+/* the name a ticket is read by: an epic's E (T243), else its T, which stays its id and its address */
+const nm = (t) => t.name || t.id;
 
 /* who stood behind a closed ticket: the forge (a commit or a CI run the board read), a peer, or the human */
 const checkedBy = (t) => ({ forge: t.closedSelf ? 'checked by the forge, on a check its worker chose' : 'checked by the forge',
@@ -265,7 +267,7 @@ function pillFor(t, now) {
   }
 }
 
-const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id)} ${esc(t.title)}</span>
+const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id, esc(nm(t)))} ${esc(t.title)}</span>
 <span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}${t.fileCount ? ` · ${t.fileCount} file${t.fileCount === 1 ? '' : 's'}` : ''}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
 const section = (title, inner) => (inner ? `<section><h2>${esc(title)}</h2>${inner}</section>` : '');
 const stampOf = (at) => `<span class="at">${esc(new Date(at).toISOString().replace('T', ' ').slice(0, 16))}Z</span>`;
@@ -323,7 +325,7 @@ ${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link$
 const lastAsk = (t) => { const d = (t.decisions || []).at(-1); return d ? d.approval : null; };
 const where = (t, a, now) => {
   const on = a ? null : lastAsk(t);
-  return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="Ticket ${esc(t.id)}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(t.id)}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+  return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="${t.epic ? 'Epic' : 'Ticket'} ${esc(nm(t))}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(nm(t))}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
 };
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
  * anything else as a link that downloads it */
@@ -576,7 +578,7 @@ const STATUS = [
 export function tickets(all, now, pick, who, projects = []) {
   const status = STATUS.find(([v]) => v === pick.s);
   const q = pick.q.toLowerCase();
-  const num = /^t?\d+$/.test(q) ? 'T' + q.replace(/^t/, '') : '';
+  const num = /^[te]?\d+$/.test(q) ? 'T' + q.replace(/^[te]/, '') : ''; // a number, its T or an epic's E
   const list = all.filter((t) => (!q || String(t.title || '').toLowerCase().includes(q) || t.id === num)
     && (!status || status[2](t)) && (!pick.project || (t.project || '') === pick.project) && (!pick.seat || t.worker === pick.seat));
   const narrowed = !!(q || status || pick.project || pick.seat);
@@ -825,6 +827,20 @@ ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class
   return layout('Setup', '/grants', body, who);
 }
 
+/* the tickets under this one, each with where it stands, and how many of them are closed: an epic's progress (T243).
+ * Open ones first, in number order */
+const STATE_WORDS = { queued: 'queued', claimed: 'being worked', needs_lead: 'asked, with its lead', needs_foreman: 'asked, with the router', needs_human: 'waits on you',
+  blocked: 'blocked', claimed_done: 'done, not yet checked', checked_done: 'done', failed: 'failed', canceled: 'canceled' };
+function childrenBlock(t, now) {
+  const kids = t.children || [];
+  if (!kids.length) return '';
+  const closed = kids.filter((k) => ENDED.includes(k.state)).length;
+  const order = [...kids].sort((a, b) => ENDED.includes(a.state) - ENDED.includes(b.state) || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+  const pill = (k) => `<span class="pill${k.state === 'checked_done' ? ' ok' : k.state === 'failed' || k.state === 'canceled' ? ' bad' : k.state === 'needs_human' ? ' wait' : ''}">${esc(STATE_WORDS[k.state] || k.state)}${k.worker && !ENDED.includes(k.state) ? ', with ' + esc(k.worker) : ''}</span>`;
+  return `<section class="stack" id="children"><h2>Children (${closed} of ${kids.length} closed)</h2>${t.epic ? `<progress max="${kids.length}" value="${closed}" aria-label="${closed} of ${kids.length} closed" style="width:100%"></progress>` : ''}
+<ul class="rows">${order.map((k) => `<li><span class="t">${tLink(k.id, esc(k.name || k.id))} ${esc(k.title)}</span>${pill(k)}</li>`).join('')}</ul></section>`;
+}
+
 export function ticket(t, events, now, who) {
   const cardAsk = t.state === 'needs_human' && t.approval ? t.approval.id : null;
   const line = (e) => {
@@ -864,14 +880,14 @@ ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take 
 ${t.blind && !t.readsOpened && events.some((e) => e.sealed) ? act('Open the sealed reads now', `<div class="card"><p class="small muted">They open by themselves when every reader and the reviewer is in, when the ticket closes, or 48 hours after the work was done. Until then each reader sees only its own.</p><button type="button" class="go" data-post="${path}/open-reads">Open them for everyone</button></div>`) : ''}
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
-  const body = `<div class="stack"><p class="meta"><span class="num">${esc(t.id)}</span>${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
+  const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${t.why ? `<p>${rich(t.why)}</p>` : ''}</div>
 ${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t) : ''}
 ${t.goalLiftedBy && t.goalLiftedBy.length ? `<p class="small muted">A goal was taken off this ticket by ${esc(t.goalLiftedBy.join(' and '))}, and ${t.goalLiftedBy.length === 1 ? 'it does' : 'they do'} not work it until someone who did not take it off sets one.</p>` : ''}
 ${mine ? `<section class="stack" aria-label="The ask">${askCard(t, now)}</section>` : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
 ${early ? `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(t.state === 'needs_lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard(t, now)}</details></section>` : ''}
-${filesBlock(t)}
-<section class="card"><dl class="kv"><dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
+${childrenBlock(t, now)}${filesBlock(t)}
+<section class="card"><dl class="kv">${t.parentTicket ? `<dt>Parent</dt><dd>${tLink(t.parentTicket.id, esc(t.parentTicket.name))} ${esc(t.parentTicket.title)}</dd>` : ''}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '')}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
@@ -886,5 +902,5 @@ ${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/t
 ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
 ${section('Who was told', wakeList(t.told, now, 'ticket'))}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
-  return layout(`${t.id} ${t.title}`, '', body, who);
+  return layout(`${nm(t)} ${t.title}`, '', body, who);
 }

@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -106,7 +106,8 @@ export function makeApp(cfg = {}, deps = {}) {
    * that sits on another ticket; a page turns "A21" or "T47" into a link only when there is such a thing. */
   const askAt = new Map();
   for (const e of store.allEvents()) if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
-  const refHref = (id) => (id[0] === 'T' ? (S.tickets.has(id) ? '/t/' + id : null) : askAt.has(id) ? `/t/${askAt.get(id)}#${id}` : null);
+  // an E links only when it names an epic (T243): the E of any other ticket is just text
+  const refHref = (id) => (id[0] === 'T' ? (S.tickets.has(id) ? '/t/' + id : null) : id[0] === 'E' ? (S.tickets.get('T' + id.slice(1))?.epic === true ? '/t/T' + id.slice(1) : null) : askAt.has(id) ? `/t/${askAt.get(id)}#${id}` : null);
   /* who hears of an idle ticket, in order: its worker, its project's lead, the router. A name is in it once. */
   const idleChain = (t) => {
     const lead = leadOf(S, t.project);
@@ -265,7 +266,10 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
   const waitingOn = (t) => [...S.tickets.values()].filter((u) => OPEN.has(u.state) && (u.blockedBy || []).includes(t.id)).map((u) => ({ id: u.id, title: u.title, state: u.state }));
-  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t) });
+  // the tickets under it (its children, whatever it is), and the one above it, for a card and a ticket's page
+  const childrenOf = (t) => [...S.tickets.values()].filter((u) => u.parent === t.id).map((u) => ({ id: u.id, name: epicName(u), title: u.title, state: u.state, worker: u.worker }));
+  const parentOf = (t) => { const p = t.parent ? S.tickets.get(t.parent) : null; return p ? { id: p.id, name: epicName(p), title: p.title, state: p.state } : null; };
+  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t), children: childrenOf(t), parentTicket: parentOf(t) });
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -285,7 +289,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const toldOf = (id) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs)); };
 
   /* --- views of the state ------------------------------------------------------------------------- */
-  const brief = (t, at = now()) => ({ id: t.id, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
+  const brief = (t, at = now()) => ({ id: t.id, name: epicName(t), epic: t.epic === true, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
@@ -637,8 +641,13 @@ export function makeApp(cfg = {}, deps = {}) {
           : `${out.body.ticket.id} has no check, so done is refused until one is set: its worker may add a commit or ci check, and its lead, the router or the human may set any`;
         return out;
       }
-      const t = S.tickets.get(seg[2]);
+      // a ticket is named by its T, or an epic by its E (T243); a token limited to its own tickets learns nothing from either
+      let ref = seg[2] || '';
+      try { ref = decodeURIComponent(ref); } catch { ref = ''; }
+      const found = ticketRef(S, ref);
+      const t = found.t || null;
       if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
+      if (found.code === 'not_epic') return bad(404, 'not_epic', found.error);
       if (seg.length === 3 && method === 'GET') {
         const evs = store.eventsOf(t.id);
         return { status: 200, body: { ok: true, ticket: full(t), events: sealedFor(actor, t, evs), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
@@ -986,7 +995,8 @@ export function makeApp(cfg = {}, deps = {}) {
             const seq = t.seq; // the answer counts only for the check that was asked about
             try {
               const got = await verify(t.check);
-              if (got.pass !== null) { act(BOARD, { kind: 'check_result', ticket: t.id, seq, pass: got.pass, evidence: got.evidence }); nextVerify.delete(t.id); }
+              // an epic's pass waits on its open children (T243): the forge is asked again on its growing gap, not every tick
+              if (got.pass !== null) { const r = act(BOARD, { kind: 'check_result', ticket: t.id, seq, pass: got.pass, evidence: got.evidence }); if (r.ok || r.code !== 'open_children') nextVerify.delete(t.id); }
             } catch (err) { log('check failed to run for ' + t.id + ': ' + err.message); }
           }
         } else nextVerify.delete(t.id);

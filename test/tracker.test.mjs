@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeApp } from '../src/app.mjs';
+import { makeServer } from '../src/server.mjs';
 import * as views from '../src/views.mjs';
 
 const H = { name: 'boss', role: 'human' };
@@ -11,20 +12,149 @@ const ASK = { what: 'publish to the public site?', options: ['Yes', 'No'], recom
 /* a board with no pager and no room; the foreman's token is named lead; project beta's lead is bob */
 function rig(cfg = {}) {
   const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
-  const app = makeApp({ publicUrl: 'http://board.example:8150', wakeSettleSeconds: 0, ...cfg },
-    { now: () => clock.t, fetch: async () => ({ ok: false, status: 404, json: async () => null }), log: () => {} });
+  const forge = { calls: 0, answer: { status: 404, body: null } }; // the forge, asked by the board's commit and ci checks
+  const app = makeApp({ publicUrl: 'http://board.example:8150', wakeSettleSeconds: 0, forge: { api: 'https://forge.example' }, ...cfg },
+    { now: () => clock.t, fetch: async (url) => { if (String(url).startsWith('https://forge.example')) forge.calls += 1; const a = forge.answer; return { ok: a.status === 200, status: a.status, json: async () => a.body }; }, log: () => {} });
   app.store.human.signinCode(H.name, clock.t);
   const tok = {};
   for (const [n, r] of [['lead', 'foreman'], ['ann', 'seat'], ['bob', 'seat'], ['cat', 'seat'], ['drill', 'reporter']]) tok[n] = app.store.tokens.mint(n, r, clock.t);
   for (const [name, lead] of [['alpha', null], ['beta', 'bob']]) assert.equal(app.api(H, 'POST', '/api/projects', { name, lead }).status, 200);
   const as = (n) => app.store.tokens.verify(tok[n]);
   views.setRefs(app.refHref);
-  return { app, clock, as, tok };
+  return { app, clock, as, tok, forge };
 }
 const ok = (r) => { assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
 const refused = (r, status, code) => { assert.equal(r.status, status, JSON.stringify(r.body)); if (code) assert.equal(r.body.code, code); return r.body; };
 const home = (app) => { views.setRefs(app.refHref); return views.home(app.exceptions(), H); };
 const page = (app, id) => { views.setRefs(app.refHref); return views.ticket({ ...app.card(app.S.tickets.get(id)), told: app.toldOf(id) }, app.store.eventsOf(id), app.exceptions().at, H); };
+
+/* --- T243: epics -------------------------------------------------------------------------------- */
+
+test('T243: an epic is opened or set by those who set fields, and is named E with its own number; T stays its id', () => {
+  const { app, as } = rig();
+  const e = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'tracker', project: 'alpha', epic: true, check: { kind: 'human' } })).ticket;
+  assert.equal(e.id, 'T1'); assert.equal(e.epic, true);
+  const plain = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'plain', project: 'alpha' })).ticket;
+  assert.equal(plain.epic, false);
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', epic: 'yes' }), 400, 'bad_request');
+  // set by the lead, the router or the human, as any field; never by a seat that only works it
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T2/set', { fields: { epic: true } }), 403, 'role');
+  ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'beta work', project: 'beta' })); // T3, bob leads beta
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/set', { fields: { epic: true } }));
+  // E1 reads T1 wherever a ticket is named; the record keeps the T id
+  assert.equal(ok(app.api(as('ann'), 'GET', '/api/tickets/E1')).ticket.id, 'T1');
+  const c = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'child', project: 'alpha', parent: 'E1', blockedBy: ['E3'] })).ticket;
+  assert.equal(c.parent, 'T1'); assert.deepEqual(c.blockedBy, ['T3']);
+  assert.deepEqual(app.store.eventsOf(c.id)[0].fields.parent, 'T1');
+  ok(app.api(as('lead'), 'POST', `/api/tickets/${c.id}/set`, { fields: { parent: 'E3' } }));
+  assert.equal(app.S.tickets.get(c.id).parent, 'T3');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/E1/note', { text: 'a note through its E name' }));
+  // an E naming a ticket that is not an epic is refused plainly, wherever it is given
+  assert.match(refused(app.api(as('ann'), 'GET', '/api/tickets/E2'), 404, 'not_epic').message, /T2 is not an epic/);
+  assert.match(refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', parent: 'E2' }), 400, 'bad_request').message, /T2 is not an epic/);
+  assert.match(refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', blockedBy: ['T1', 'E2'] }), 400, 'bad_request').message, /T2 is not an epic/);
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'alpha', parent: 'E99' }), 400, 'bad_request');
+  refused(app.api(as('ann'), 'GET', '/api/tickets/E99'), 404, 'no_ticket');
+  // a token limited to its own tickets learns nothing from an E of a ticket it cannot see
+  const own = app.store.tokens.mint('dan', 'seat', Date.now(), { scope: 'own' });
+  refused(app.api(app.store.tokens.verify(own), 'GET', '/api/tickets/E2'), 404, 'no_ticket');
+  // a day's journal names its tickets by either name
+  ok(app.api(as('ann'), 'PUT', '/api/days/2030-01-01', { journals: [{ title: 'j', text: 'worked the epic', tickets: ['E1'] }] }));
+  assert.deepEqual(app.S.days.get('ann/2030-01-01').journals[0].tickets, ['T1']);
+});
+
+test('T243: done on an epic is refused while a child is open, by every door that closes it', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'epic', project: 'alpha', epic: true, worker: 'ann', check: { kind: 'review' }, reviewer: 'bob' })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'child one', project: 'alpha', parent: 'E1', worker: 'cat', check: { kind: 'human' } })); // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'child two', project: 'alpha', parent: 'T1', check: { kind: 'human' } })); // T3
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  const r = refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'all of it' }), 409, 'open_children');
+  assert.match(r.message, /T2, T3/);
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/done', { evidence: 'one' }));
+  assert.match(refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', {}), 409, 'open_children').message, /T2, T3/); // done, not yet checked: still open
+  ok(app.api(H, 'POST', '/api/tickets/T2/check-result', { pass: true }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'not needed' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'all of it' }));
+  // a child opened while the epic waits on its check: the check cannot pass it until that child closes
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'late child', project: 'alpha', parent: 'E1', check: { kind: 'human' } })); // T4
+  assert.match(refused(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'fine' }), 409, 'open_children').message, /T4/);
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'T4 is open' })); // sending it back is never refused
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T4/cancel', { reason: 'folded in' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'all of it' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'fine' }));
+  assert.equal(app.S.tickets.get('T1').state, 'checked_done');
+  // no open child is put under a closed epic, and a done ticket with open children is not made an epic
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'after', project: 'alpha', parent: 'E1' }), 400, 'bad_request');
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'parent', project: 'alpha', worker: 'cat', check: { kind: 'human' } })); // T5
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'its child', project: 'alpha', parent: 'T5' })); // T6
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/claim'));
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'x' }));
+  assert.match(refused(app.api(as('lead'), 'POST', '/api/tickets/T5/set', { fields: { epic: true } }), 409, 'open_children').message, /T6/);
+});
+
+test('T243: an epic on a commit check whose pass waits on an open child does not have the forge asked every tick', async () => {
+  const { app, as, clock, forge } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'epic', project: 'alpha', epic: true, worker: 'ann', check: { kind: 'commit', repo: 'o/r', branch: 'main', commit: 'abc1234' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'pushed' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'late child', project: 'alpha', parent: 'E1' }));
+  forge.answer = { status: 200, body: { status: 'ahead' } };
+  for (let i = 0; i < 4; i++) { await app.tick(); clock.t += 10 * 1000; }
+  assert.equal(app.S.tickets.get('T1').state, 'claimed_done'); // refused: the child is open
+  assert.equal(forge.calls, 1); // and asked again on its gap, not every tick
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/cancel', { reason: 'not needed' }));
+  clock.t += 5 * 60 * 1000; await app.tick();
+  assert.equal(app.S.tickets.get('T1').state, 'checked_done');
+});
+
+test('T243: an epic reads as E on cards and pages, links as E in text, and its page shows its goal, its children and progress', () => {
+  const { app, as } = rig();
+  const G = { text: 'every ticket reads like an issue', limits: ['old refs still work'], out: '', budget: { hours: 10 } };
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the tracker', project: 'alpha', epic: true, goal: G, check: { kind: 'human' }, worker: 'ann' })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'first child', project: 'alpha', parent: 'E1', worker: 'cat', check: { kind: 'human' } })); // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'second child', project: 'alpha', parent: 'E1' })); // T3
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'dropped' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'not an epic', project: 'alpha', why: 'see E1, and E4 is no epic, T2 too' })); // T4
+  const p = page(app, 'T1');
+  assert.match(p, /<span class="num">E1<\/span>/);
+  assert.match(p, /every ticket reads like an issue/); // its goal
+  assert.match(p, /Children \(1 of 2 closed\)/);
+  assert.match(p, /href="\/t\/T2">T2<\/a> first child[\s\S]*?with cat|href="\/t\/T2">T2<\/a> first child/);
+  assert.match(p, /href="\/t\/T3">T3<\/a> second child[\s\S]*?canceled/);
+  const four = page(app, 'T4');
+  assert.match(four, /see <a class="ref" href="\/t\/T1">E1<\/a>, and E4 is no epic, <a class="ref" href="\/t\/T2">T2<\/a> too/);
+  assert.match(page(app, 'T2'), /Parent<\/dt><dd><a href="\/t\/T1">E1<\/a> the tracker/);
+  // the card on his page and a row in a list say E1
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/E1/promote', { approval: 'A1' }));
+  assert.match(home(app), />E1 · ask A1<\/a>/);
+  assert.match(views.tickets([...app.S.tickets.values()].map((t) => app.brief(t)), app.exceptions().at, { q: 'e1', s: '', project: '', seat: '' }, H), /<a href="\/t\/T1">E1<\/a> the tracker/);
+});
+
+test('T243: his browser opens an epic at /t/E1, and the E of a ticket that is not an epic says so', async () => {
+  const s = makeServer({ db: ':memory:', backupDir: null }, { log: () => {} });
+  const app = s.app;
+  app.store.tokens.mint('lead', 'foreman');
+  assert.equal(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null }).status, 200);
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'the epic', project: 'alpha', epic: true }));
+  ok(app.api(H, 'POST', '/api/tickets', { title: 'not one', project: 'alpha' }));
+  const code = app.store.human.signinCode(H.name);
+  const a = await s.listen(0, '127.0.0.1');
+  try {
+    const base = `http://127.0.0.1:${a.port}`;
+    const si = await fetch(base + '/signin', { method: 'POST', body: 'code=' + code, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, redirect: 'manual' });
+    const cookie = si.headers.get('set-cookie').split(';')[0];
+    const get = async (p) => { const r = await fetch(base + p, { headers: { Cookie: cookie } }); return { status: r.status, text: await r.text() }; };
+    const e1 = await get('/t/E1');
+    assert.equal(e1.status, 200); assert.match(e1.text, /<title>E1 the epic<\/title>/);
+    assert.equal((await get('/t/T1')).status, 200);
+    const e2 = await get('/t/E2');
+    assert.equal(e2.status, 404); assert.match(e2.text, /T2 is not an epic/);
+  } finally { await s.close(); }
+});
 
 /* --- T244: the ask on every card --------------------------------------------------------------- */
 
