@@ -319,7 +319,12 @@ ${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link$
 <span class="when muted">Done when: ${checkWords(t)}</span></div>`;
 }
 
-const where = (t, a, now) => `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="Ticket ${esc(t.id)}${a ? ', ask ' + esc(a.id) : ''}">${esc(t.id)}${a ? ' · ask ' + esc(a.id) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+/* the ask the work went on: the latest one decided or answered on it (an ask taken back answered nothing), or null */
+const lastAsk = (t) => { const d = (t.decisions || []).at(-1); return d ? d.approval : null; };
+const where = (t, a, now) => {
+  const on = a ? null : lastAsk(t);
+  return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="Ticket ${esc(t.id)}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(t.id)}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+};
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
  * anything else as a link that downloads it */
 function media(t, f) {
