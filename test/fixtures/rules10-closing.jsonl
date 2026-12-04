@@ -1,0 +1,32 @@
+{"muster_backup":3,"rules":10,"at":1893586020000}
+{"e":{"kind":"project_set","project":{"name":"beta","lead":"bob"},"v":10,"by":"boss","role":"human","at":1893585600000}}
+{"e":{"kind":"open","ticket":"T1","seq":0,"v":10,"by":"lead","role":"foreman","at":1893585600000,"fields":{"title":"canceled over an ask","why":"","project":"beta","labels":[],"owner":"lead","worker":"ann","reviewer":null,"check":{"kind":"human"},"blockedBy":[],"parent":null},"selfOpened":false}}
+{"e":{"kind":"claim","ticket":"T1","seq":1,"v":10,"by":"ann","role":"seat","at":1893585600000,"lease":{"holder":"ann","n":1,"expires":1893589200000}}}
+{"e":{"kind":"request_approval","ticket":"T1","seq":2,"v":10,"by":"ann","role":"seat","at":1893585600000,"approval":{"id":"A1","by":"ann","what":"first?","why":"","options":["Yes","No"],"recommend":"Yes","against":"it is late","grantKind":null,"expires":null,"to":"lead","askedAt":1893585600000,"stageAt":1893585600000}}}
+{"e":{"kind":"cancel","ticket":"T1","seq":3,"v":10,"by":"bob","role":"seat","at":1893585660000,"reason":"not needed"}}
+{"e":{"kind":"reopen","ticket":"T1","seq":4,"v":10,"by":"boss","role":"human","at":1893585720000,"note":"needed after all","from":"canceled","check":{"kind":"human"}}}
+{"e":{"kind":"open","ticket":"T2","seq":0,"v":10,"by":"lead","role":"foreman","at":1893585720000,"fields":{"title":"failed over an ask","why":"","project":"beta","labels":[],"owner":"lead","worker":"ann","reviewer":null,"check":{"kind":"human"},"blockedBy":[],"parent":null},"selfOpened":false}}
+{"e":{"kind":"claim","ticket":"T2","seq":1,"v":10,"by":"ann","role":"seat","at":1893585720000,"lease":{"holder":"ann","n":1,"expires":1893589320000}}}
+{"e":{"kind":"request_approval","ticket":"T2","seq":2,"v":10,"by":"ann","role":"seat","at":1893585720000,"approval":{"id":"A2","by":"ann","what":"second?","why":"","options":["Yes","No"],"recommend":"Yes","against":"it is late","grantKind":null,"expires":null,"to":"lead","askedAt":1893585720000,"stageAt":1893585720000}}}
+{"e":{"kind":"promote","ticket":"T2","seq":3,"v":10,"by":"bob","role":"seat","at":1893585720000,"approval":"A2","to":"foreman","recommend":"Yes","against":"it is late","auto":false}}
+{"e":{"kind":"promote","ticket":"T2","seq":4,"v":10,"by":"lead","role":"foreman","at":1893585720000,"approval":"A2","to":"human","recommend":"Yes","against":"it is late","auto":false}}
+{"e":{"kind":"fail","ticket":"T2","seq":5,"v":10,"by":"boss","role":"human","at":1893585780000,"reason":"cannot be done"}}
+{"e":{"kind":"open","ticket":"T3","seq":0,"v":10,"by":"lead","role":"foreman","at":1893585780000,"fields":{"title":"ended by a decision","why":"","project":"beta","labels":[],"owner":"lead","worker":"ann","reviewer":null,"check":{"kind":"human"},"blockedBy":[],"parent":null},"selfOpened":false}}
+{"e":{"kind":"claim","ticket":"T3","seq":1,"v":10,"by":"ann","role":"seat","at":1893585780000,"lease":{"holder":"ann","n":1,"expires":1893589380000}}}
+{"e":{"kind":"request_approval","ticket":"T3","seq":2,"v":10,"by":"ann","role":"seat","at":1893585780000,"approval":{"id":"A3","by":"ann","what":"third?","why":"","options":["Yes","No"],"recommend":"Yes","against":"it is late","grantKind":null,"expires":null,"to":"lead","askedAt":1893585780000,"stageAt":1893585780000}}}
+{"e":{"kind":"promote","ticket":"T3","seq":3,"v":10,"by":"bob","role":"seat","at":1893585780000,"approval":"A3","to":"foreman","recommend":"Yes","against":"it is late","auto":false}}
+{"e":{"kind":"promote","ticket":"T3","seq":4,"v":10,"by":"lead","role":"foreman","at":1893585780000,"approval":"A3","to":"human","recommend":"Yes","against":"it is late","auto":false}}
+{"e":{"kind":"decide_approval","ticket":"T3","seq":5,"v":10,"by":"boss","role":"human","at":1893585840000,"approval":"A3","choice":"No","note":"stop here","ends":true,"lease":null,"under":null}}
+{"e":{"kind":"open","ticket":"T4","seq":0,"v":10,"by":"lead","role":"foreman","at":1893585840000,"fields":{"title":"failed, no ask","why":"","project":"beta","labels":[],"owner":"lead","worker":"ann","reviewer":null,"check":{"kind":"human"},"blockedBy":[],"parent":null},"selfOpened":false}}
+{"e":{"kind":"claim","ticket":"T4","seq":1,"v":10,"by":"ann","role":"seat","at":1893585840000,"lease":{"holder":"ann","n":1,"expires":1893589440000}}}
+{"e":{"kind":"fail","ticket":"T4","seq":2,"v":10,"by":"lead","role":"foreman","at":1893585900000,"reason":"wrong approach"}}
+{"e":{"kind":"reopen","ticket":"T4","seq":3,"v":10,"by":"boss","role":"human","at":1893585960000,"note":"","from":"failed","check":{"kind":"human"}}}
+{"e":{"kind":"open","ticket":"T5","seq":0,"v":10,"by":"lead","role":"foreman","at":1893585960000,"fields":{"title":"canceled with the router","why":"","project":"beta","labels":[],"owner":"lead","worker":"ann","reviewer":null,"check":{"kind":"human"},"blockedBy":[],"parent":null},"selfOpened":false}}
+{"e":{"kind":"claim","ticket":"T5","seq":1,"v":10,"by":"ann","role":"seat","at":1893585960000,"lease":{"holder":"ann","n":1,"expires":1893589560000}}}
+{"e":{"kind":"request_approval","ticket":"T5","seq":2,"v":10,"by":"ann","role":"seat","at":1893585960000,"approval":{"id":"A4","by":"ann","what":"fifth?","why":"","options":["Yes","No"],"recommend":"Yes","against":"it is late","grantKind":null,"expires":null,"to":"lead","askedAt":1893585960000,"stageAt":1893585960000}}}
+{"e":{"kind":"promote","ticket":"T5","seq":3,"v":10,"by":"bob","role":"seat","at":1893585960000,"approval":"A4","to":"foreman","recommend":"Yes","against":"it is late","auto":false}}
+{"e":{"kind":"cancel","ticket":"T5","seq":4,"v":10,"by":"lead","role":"foreman","at":1893586020000,"reason":"folded in"}}
+{"token":{"hash":"0bf07274963330972abbc49e291ba82ac32c34332de4fc9ee6578fc2628a4416","name":"bob","role":"seat","created":1893585600000,"revoked":null,"scope":null}}
+{"token":{"hash":"3f18579ddb5650bede4acb4b19e1f6eddd4abd59a01f1f2baa8f82c6847b909e","name":"lead","role":"foreman","created":1893585600000,"revoked":null,"scope":null}}
+{"token":{"hash":"862a4f38aca6c449b2a84bcd705e2b90d0a1913acb6a9e40a7d83ebf6d68b01b","name":"ann","role":"seat","created":1893585600000,"revoked":null,"scope":null}}
+{"trailer":{"events":27,"log_sha256":"53ebfd8c856cb5c50c492e2715fa32757f890e2305ee8840a81a9ad13f93d2d6","state_sha256":"ad9c0931ef1e891a3f387e20a0c292c0c1e5ae060d1623cef6b09afd1c4a9640","side_sha256":"0d5b9f9cf730056bbc68bf089aca3db10ec25caa1053c72d2c2d7414adf45549"}}

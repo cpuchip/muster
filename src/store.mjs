@@ -13,7 +13,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, readFileSync, renameSync, unlinkSync, copyFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { newStore, decide, apply, validName } from './state.mjs';
+import { newStore, decide, apply, validName, ticketRef } from './state.mjs';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
@@ -78,7 +78,7 @@ export function openStore(path = ':memory:', opts = {}) {
   /* submit: fill in the seq and lease a caller left out (the rules still hold), decide, append, apply. */
   function submit(actor, req, now, ctx = {}) {
     const r = req && typeof req === 'object' ? { ...req } : req;
-    const t = r && typeof r.ticket === 'string' ? S.tickets.get(r.ticket) : null;
+    const t = r && typeof r.ticket === 'string' ? ticketRef(S, r.ticket).t || null : null; // a T, or the E of an epic
     if (t) {
       if (r.seq === undefined || r.seq === null) r.seq = t.seq;
       if ((r.lease === undefined || r.lease === null) && t.lease && t.lease.holder === actor.name) r.lease = t.lease.n;

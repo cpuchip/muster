@@ -16,7 +16,7 @@
   "backupHourUtc": 9,
   "ntfy": { "url": "https://ntfy.example", "topic": "your-topic", "tokenFile": "secrets/ntfy-token" },
   "chillacks": { "url": "http://hub.example:8790", "from": "muster", "tokenFile": "secrets/chillacks-token" },
-  "forge": { "tokenFile": "secrets/forge-token", "repos": ["your-org/*"] },
+  "forge": { "tokenFile": "secrets/forge-token", "repos": ["your-org/*"], "web": "https://github.com" },
   "wakeGapMinutes": 3,
   "unansweredMinutes": 30,
   "wakeSettleSeconds": 45,
