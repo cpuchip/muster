@@ -15,7 +15,18 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 10; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket
+export const RULES = 11; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+// 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
+//   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
+//     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
+//     an epic while a child (a ticket whose parent it is) is open; no open child is put under a closed epic.
+//   T244 the ask on every card: nothing in the rules (the views name the latest decided ask).
+//   T245 several open asks on one ticket: request_approval while others wait (up to LIMITS.openAsks); asks holds them,
+//     approval stays the first; promote, answer, decide, withdraw and expire name their ask and check that ask; the
+//     ticket waits at the stage nearest the human and its work goes on when the last closes; an ask that expires, or a
+//     re-ask taken back, while others are open leaves its hold waiting (heldAfter) until they close.
+//   T246 typed links: relates (a list) and duplicates (one ticket) on open and set, named by T or E and kept by T.
+//   T247 repo links: repo (owner/name) on open and set.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -901,7 +912,7 @@ export function apply(S, e) {
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
-      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, asks: [], hold: null,
+      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
       lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [],
       // only a ticket opened with a goal carries these, so a record from before goals folds to the state it always did
       ...(e.fields.goal ? { goalBy: e.by } : {}) });
@@ -915,11 +926,17 @@ export function apply(S, e) {
   t.updated = e.at;
   const pause = () => { if (t.lease) t.lease = { ...t.lease, expires: null }; };
   // an ask leaves the open ones (decided, answered, taken back or expired); returns it
-  const closeAsk = (id) => { const all = asksOf(t); const a = all.find((x) => x.id === id) || null; t.asks = all.filter((x) => x.id !== id); t.approval = t.asks[0] || null; return a; };
-  const dropAsks = () => { t.asks = []; t.approval = null; delete t.heldAfter; };
+  // asks is held only while one is open, so a ticket with none holds what it held under rules 10, field for field
+  const closeAsk = (id) => {
+    const all = asksOf(t); const a = all.find((x) => x.id === id) || null; const rest = all.filter((x) => x.id !== id);
+    if (rest.length) t.asks = rest; else delete t.asks;
+    t.approval = rest[0] || null; return a;
+  };
+  const dropAsks = () => { delete t.asks; t.approval = null; delete t.heldAfter; };
+  const open = () => asksOf(t).length > 0;
   // after one closes: the others keep the ticket waiting; the last one frees the work, or puts on the hold that waited for it
   const settle = (lease) => {
-    if (t.asks.length) { t.state = stageOf(t.asks); return; }
+    if (open()) { t.state = stageOf(t.asks); return; }
     if (t.heldAfter) { t.state = 'blocked'; t.blocked = t.heldAfter.reason; t.hold = { kind: t.heldAfter.kind, by: t.heldAfter.by }; delete t.heldAfter; pause(); return; }
     t.state = 'claimed'; t.lease = lease;
   };
@@ -985,13 +1002,13 @@ export function apply(S, e) {
     case 'approval_expire':
       closeAsk(e.approval);
       // with other asks open the hold waits for them to close; with none it stands now, as it always did
-      if (t.asks.length) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.reason }; t.state = stageOf(t.asks); }
+      if (open()) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.reason }; t.state = stageOf(t.asks); }
       else { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); }
       break;
     case 'withdraw_approval':
       t.withdrawn = [...(t.withdrawn || []), { approval: e.approval, what: e.what, reason: e.reason, by: e.by, at: e.at }].slice(-30);
       closeAsk(e.approval);
-      if (e.held && t.asks.length) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.blocked }; t.state = stageOf(t.asks); }
+      if (e.held && open()) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.blocked }; t.state = stageOf(t.asks); }
       else if (e.held) { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); }
       else settle(e.lease);
       break;

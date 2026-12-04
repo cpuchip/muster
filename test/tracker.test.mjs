@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openStore } from '../src/store.mjs';
-import { verifyBackup, restoreBackup } from '../src/backup.mjs';
+import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/backup.mjs';
+import { RULES } from '../src/state.mjs';
 import { makeApp } from '../src/app.mjs';
 import { makeServer } from '../src/server.mjs';
 import * as views from '../src/views.mjs';
@@ -272,8 +273,9 @@ test('T245: an old single-ask history (a rules-10 backup written by 5628f90) ver
     const f = { state: t.state, approval: t.approval, decisions: t.decisions, withdrawn: t.withdrawn, hold: t.hold, blocked: t.blocked };
     assert.deepEqual(f, { state: before.state, approval: before.approval, decisions: before.decisions, withdrawn: before.withdrawn, hold: before.hold, blocked: before.blocked }, id);
     assert.deepEqual(t.lease && { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires }, before.lease, id + ' lease');
-    // in the new shape: the one open ask is the one ask in asks
-    assert.deepEqual(t.asks, t.approval ? [t.approval] : [], id + ' asks');
+    // in the new shape: the one open ask is the one ask in asks, and a ticket with none holds no asks at all
+    assert.deepEqual(t.asks, t.approval ? [t.approval] : undefined, id + ' asks');
+    assert.equal('heldAfter' in t, false, id + ' heldAfter');
   }
   void app;
 });
@@ -300,7 +302,7 @@ test('T245: a ticket holds several open asks, each with its own id, options and 
   assert.match(app.store.inbox.pending('ann').at(-1).text, /decided "second\?": "q"\..*still waits on A1/);
   const n = t.lease.n;
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }));
-  assert.equal(t.state, 'claimed'); assert.equal(t.lease.n, n + 1); assert.ok(t.lease.expires > 0); assert.equal(t.approval, null); assert.deepEqual(t.asks, []);
+  assert.equal(t.state, 'claimed'); assert.equal(t.lease.n, n + 1); assert.ok(t.lease.expires > 0); assert.equal(t.approval, null); assert.equal('asks' in t, false);
   // no more than five open at once
   for (let i = 0; i < 5; i++) ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'q' + i + '?', options: ['a', 'b'] }));
   assert.match(refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'sixth?', options: ['a', 'b'] }), 400, 'bad_request').message, /5 open asks/);
@@ -441,6 +443,38 @@ test('T245: a to-do that climbs to him behind an ask does not buzz his phone; th
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
   assert.equal(app.store.meta.get('page_wanted'), '1');
+});
+
+/* --- the one rules change (11) and the restore drill on it ------------------------------------- */
+
+test('rules 11: a backup written under the new rules, every addition in it, verifies, restores on a fresh board and reads back the same', async () => {
+  assert.equal(RULES, 11);
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the epic', project: 'beta', epic: true, repo: 'cpuchip/muster', why: 'from abc1234f' })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'child', project: 'beta', parent: 'E1', worker: 'ann', check: { kind: 'human' }, relates: ['E1'] })); // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'copy', project: 'beta', duplicates: 'T2', blockedBy: ['T2'] })); // T3
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { ...ASK, what: 'one?' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { ...ASK, what: 'two?', expiresInMinutes: 10 }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T2/ask', { action: true, what: 'three' }));
+  clock.t += 11 * 60 * 1000; await app.tick(); // two? expires behind one?: a hold waits
+  assert.ok(app.S.tickets.get('T2').heldAfter);
+  const T = (id) => app.S.tickets.get(id);
+  assert.deepEqual([T('T1').epic, T('T1').repo, T('T2').parent, T('T2').relates, T('T3').duplicates, T('T2').asks.length], [true, 'cpuchip/muster', 'T1', ['T1'], 'T2', 2]);
+  assert.equal('asks' in T('T3'), false); // a ticket never asked about holds what it held under rules 10
+  const b = exportBackup(app.store, clock.t);
+  assert.match(b.text, /^\{"muster_backup":3,"rules":11,/);
+  assert.ok(app.store.allEvents().filter((e) => e.kind !== 'project_set').every((e) => e.v === 11));
+  const v = verifyBackup(b.text);
+  assert.equal(v.ok, true, v.reason);
+  const fresh = openStore(':memory:');
+  assert.equal(restoreBackup(b.text, fresh).ok, true);
+  for (const [id, t] of app.S.tickets) assert.deepEqual(fresh.S.tickets.get(id), t, id);
+  // it is fingerprinted with what rules 11 added; the same file labelled rules 10 is caught
+  assert.notEqual(stateHash(app.S, 10), stateHash(app.S, 11));
+  assert.match(verifyBackup(b.text.replace('"rules":11', '"rules":10')).reason, /replayed state does not match/);
+  // and code that reads rules 10 at most refuses it plainly, as the drill machine will until it is updated
+  assert.match(verifyBackup(b.text.replace('"rules":11', '"rules":12')).reason, /written under rules 12; this muster reads rules 2 to 11\. Update this copy of muster\./);
 });
 
 /* --- T244: the ask on every card --------------------------------------------------------------- */

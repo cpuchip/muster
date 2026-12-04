@@ -28,7 +28,7 @@ export function canonical(v) {
 /* What each rules version added to a ticket. A backup written under earlier rules was fingerprinted without
  * those fields, so its fingerprint is checked without them too. Add a line here with every rules change that
  * changes what a ticket holds; the test "a backup from earlier rules still verifies" fails if one is forgotten. */
-const ADDED = { 3: ['files'], 4: ['withdrawn'], 8: ['goalLiftedBy'], 9: ['readers'], 10: ['blind', 'readsOpened'], 11: ['asks', 'heldAfter'] };
+const ADDED = { 3: ['files'], 4: ['withdrawn'], 8: ['goalLiftedBy'], 9: ['readers'], 10: ['blind', 'readsOpened'], 11: ['asks', 'heldAfter', 'epic', 'relates', 'duplicates', 'repo'] };
 export function stateHash(S, rules = RULES) {
   const drop = Object.entries(ADDED).filter(([v]) => Number(v) > rules).flatMap(([, fields]) => fields);
   const tickets = drop.length ? new Map([...S.tickets].map(([id, t]) => { const c = { ...t }; for (const k of drop) delete c[k]; return [id, c]; })) : S.tickets;
