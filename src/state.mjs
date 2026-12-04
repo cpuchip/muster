@@ -33,7 +33,7 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
 // phone-sized: none came close.
 export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100,
-  what: 200, askWhy: 600, against: 600, option: 60, options: 4, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5 };
+  what: 200, askWhy: 600, against: 600, option: 60, options: 4, openAsks: 5, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5 };
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
@@ -283,6 +283,15 @@ const lifted = (t, name) => !!name && (t.goalLiftedBy || []).includes(name);
 export function cannotWork(t, name) {
   return t.reviewer === name || (t.readers || []).includes(name) || (!!t.reviewer && t.reviewerBy === name) || (!!t.goal && t.goalBy === name) || lifted(t, name);
 }
+
+/* Several open asks on one ticket (T245). asks holds every open ask in the order they were made, each with its own id,
+ * options, stage (to), triage clock (stageAt) and expiry; approval is the first of them, as it was the one before, so
+ * an old single-ask history folds to the same ticket. The ticket waits while any is open, at the stage nearest the
+ * human of them (so only he closes it while one is with him), and its work goes on when the last one closes. */
+export const asksOf = (t) => (!t ? [] : Array.isArray(t.asks) ? t.asks : t.approval ? [t.approval] : []);
+export const stageOf = (asks) => (asks.some((a) => a.to === 'human') ? 'needs_human' : asks.some((a) => a.to === 'foreman') ? 'needs_foreman' : 'needs_lead');
+/* closing this ask frees the work: it is the last one open, and no hold waits for them all to close */
+const freesWork = (t) => asksOf(t).length === 1 && !t.heldAfter;
 
 /* A ticket waits on its blockedBy tickets until each is checked_done. */
 export function openBlockers(S, t) {
@@ -538,15 +547,19 @@ export function decide(S, actor, req, now, ctx = {}) {
       return accept([ev('reassign', { to: req.to, from: t.worker })]);
     }
     case 'request_approval': {
-      // from claimed; or from a ticket blocked by an expired ask, where asking again is the way on
-      const reask = t.state === 'blocked' && !!t.hold && t.hold.kind === 'expired' && isWorker;
+      // from claimed; or while other asks are open on it (T245: a ticket holds several at once, each on its own); or
+      // from a ticket blocked by an expired ask, where asking again is the way on. An ask that expired while others
+      // were open left the same hold waiting for them to close (heldAfter), and the worker asking again lifts it too
+      const waiting = WAITING.has(t.state);
+      const reask = isWorker && ((t.state === 'blocked' && !!t.hold && t.hold.kind === 'expired') || (waiting && !!t.heldAfter));
       // a ticket parked waiting on him can become an ask straight from blocked (2026-12-02), by someone who could lift
       // the block anyway: the ask clears it, so a hold above the asker would be escaped (the fresh reader's finding)
       const fromBlock = t.state === 'blocked' && !(t.hold && (['human', 'overturn', 'expired'].includes(t.hold.kind) || rank < HOLD_NEEDS[t.hold.kind]));
-      if (t.state !== 'claimed' && !reask && !fromBlock) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed or blocked`);
+      if (t.state !== 'claimed' && !reask && !fromBlock && !waiting) return refuse('wrong_state', `${t.id} is ${t.state}; asks are made from claimed, blocked, or while other asks wait`);
       if (actor.role === 'service') return refuse('role', 'the board does not ask');
       if (!(isWorker || steers)) return refuse('role', 'the worker, the lead, the router or the human asks');
       if (isWorker && !leaseOk()) return fenced();
+      if (waiting && asksOf(t).length >= LIMITS.openAsks) return refuse('bad_request', `${t.id} already holds ${LIMITS.openAsks} open asks (${asksOf(t).map((x) => x.id).join(', ')}); one is settled before another is made`);
       if (!text(req.what, LIMITS.what, true)) return refuse('bad_request', `what is asked must fit a phone: 1 to ${LIMITS.what} characters`);
       if (!optText(req.why, LIMITS.askWhy) || !optText(req.against, LIMITS.against)) return refuse('bad_request', `why and against are at most ${LIMITS.askWhy} characters each`);
       // "yours to do, not to decide": something only the human can do. Two plain answers unless the asker names them.
@@ -576,16 +589,24 @@ export function decide(S, actor, req, now, ctx = {}) {
         options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}) } })]);
     }
     case 'promote': {
-      // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long.
-      if ((t.state !== 'needs_lead' && t.state !== 'needs_foreman') || !t.approval) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
-      const a = t.approval;
-      const to = t.state === 'needs_lead' && ctx.hasForeman ? 'foreman' : 'human';
+      // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long. Each
+      // ask climbs on its own: the one named, from its own stage, on its own clock (T245)
+      const triage = asksOf(t).filter((x) => x.to === 'lead' || x.to === 'foreman');
+      if (!WAITING.has(t.state) || !triage.length) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
+      const dueAt = (x) => x.stageAt + (x.to === 'lead' ? S.leadTriageMs : S.triageMs);
       if (actor.role === 'service') {
-        if (now - a.stageAt < (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs)) return refuse('not_due', 'the triager still has time');
-        return accept([ev('promote', { approval: a.id, to, recommend: a.recommend, against: a.against, auto: true })]);
+        // the board names the ask it moves; a call that names none moves the first one due
+        const a = req.approval === undefined || req.approval === null ? (triage.find((x) => now >= dueAt(x)) || triage[0]) : triage.find((x) => x.id === req.approval);
+        if (!a) return refuse('wrong_state', `${short(req.approval)} is not an ask waiting to be triaged on ${t.id}`);
+        if (now < dueAt(a)) return refuse('not_due', 'the triager still has time');
+        return accept([ev('promote', { approval: a.id, to: a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human', recommend: a.recommend, against: a.against, auto: true })]);
       }
-      if (!(steersAll || (isLead && t.state === 'needs_lead'))) return refuse('role', t.state === 'needs_lead' ? 'the lead, the router or the human promotes this ask' : 'the router or the human promotes this ask');
-      if (req.approval !== a.id) return refuse('no_approval', `the open ask on ${t.id} is ${a.id}; read it again`);
+      if (!(steersAll || isLead)) return refuse('role', 'the lead, the router or the human promotes an ask');
+      const a = asksOf(t).find((x) => x.id === req.approval);
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}; its open asks are ${asksOf(t).map((x) => x.id).join(', ')}`);
+      if (a.to !== 'lead' && a.to !== 'foreman') return refuse('wrong_state', `${a.id} is with the human; he decides it, nobody passes it up`);
+      if (!(steersAll || a.to === 'lead')) return refuse('role', 'the router or the human promotes this ask');
+      const to = a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human';
       const recommend = req.recommend ?? a.recommend;
       const against = req.against ?? a.against;
       if (recommend !== null && !a.options.includes(recommend)) return refuse('bad_request', 'the recommendation must be one of the options');
@@ -596,49 +617,62 @@ export function decide(S, actor, req, now, ctx = {}) {
       return accept([ev('promote', { approval: a.id, to, recommend, against: against || '', auto: false })]);
     }
     case 'answer': {
-      // "this one is yours to do": execution with a check behind it is act and report, not an ask
-      if ((t.state !== 'needs_lead' && t.state !== 'needs_foreman') || !t.approval) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
-      if (!((isLead && t.state === 'needs_lead') || actor.role === 'foreman')) return refuse('role', 'the lead or the router answers an ask; the human decides it');
-      if (req.approval !== t.approval.id) return refuse('no_approval', `the open ask on ${t.id} is ${t.approval.id}; read it again`);
-      if (t.approval.by === actor.name) return refuse('own_ask', 'the asker never answers its own ask');
+      // "this one is yours to do": execution with a check behind it is act and report, not an ask. Only an ask at the
+      // answerer's own stage, named by its id: the lead's at the lead, the router's at the router (T245)
+      if (!WAITING.has(t.state) || !asksOf(t).some((x) => x.to === 'lead' || x.to === 'foreman')) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
+      if (!(isLead || actor.role === 'foreman')) return refuse('role', 'the lead or the router answers an ask; the human decides it');
+      const a = asksOf(t).find((x) => x.id === req.approval);
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}; its open asks are ${asksOf(t).map((x) => x.id).join(', ')}`);
+      if (a.to !== 'lead' && a.to !== 'foreman') return refuse('wrong_state', `${a.id} is with the human; he decides it`);
+      if (!((isLead && a.to === 'lead') || actor.role === 'foreman')) return refuse('role', 'the lead or the router answers an ask; the human decides it');
+      if (a.by === actor.name) return refuse('own_ask', 'the asker never answers its own ask');
       if (!text(req.note, LIMITS.decisionNote, true)) return refuse('bad_request', 'an answer says why, in words');
-      return accept([ev('answer', { approval: t.approval.id, note: req.note, lease: nextLease(t.worker) })]);
+      const lease = freesWork(t) ? nextLease(t.worker) : undefined;
+      return accept([ev('answer', { approval: a.id, note: req.note, ...(lease ? { lease } : {}) })]);
     }
     case 'decide_approval': {
-      if (!WAITING.has(t.state) || !t.approval || t.approval.id !== req.approval) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
-      if (typeof req.choice !== 'string' || !t.approval.options.includes(req.choice)) return refuse('bad_choice', `choice must be one of: ${t.approval.options.join(' | ')}`);
+      const a = WAITING.has(t.state) ? asksOf(t).find((x) => x.id === req.approval) : null;
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
+      if (typeof req.choice !== 'string' || !a.options.includes(req.choice)) return refuse('bad_choice', `choice must be one of: ${a.options.join(' | ')}`);
       if (!optText(req.note, LIMITS.decisionNote)) return refuse('bad_request', `a note is at most ${LIMITS.decisionNote} characters`);
       const ends = req.ends === true;
-      const base = { approval: t.approval.id, choice: req.choice, note: req.note || '', ends, lease: ends ? null : nextLease(t.worker) };
+      // the work goes on when the last open ask closes; while others are open it waits on them, its lease paused
+      const lease = ends ? null : freesWork(t) ? nextLease(t.worker) : undefined;
+      const base = { approval: a.id, choice: req.choice, note: req.note || '', ends, ...(lease !== undefined ? { lease } : {}) };
       if (actor.role === 'human') return accept([ev('decide_approval', { ...base, under: null })]);
-      if (t.approval.action) return refuse('role', 'only the human says whether he did it');
+      if (a.action) return refuse('role', 'only the human says whether he did it');
       if (actor.role === 'foreman') {
         const g = typeof req.grant === 'string' ? S.grants.get(req.grant) : null;
         if (!liveGrant(g, now)) return refuse('no_grant', 'the router decides only under a live grant the human created');
-        if (!t.approval.grantKind || t.approval.grantKind !== g.kind) return refuse('outside_grant', `grant ${g.id} covers ${g.kind}; this ask is ${t.approval.grantKind || 'unclassed'}`);
-        if (t.approval.by === actor.name) return refuse('own_ask', 'the asker never decides its own ask');
+        if (!a.grantKind || a.grantKind !== g.kind) return refuse('outside_grant', `grant ${g.id} covers ${g.kind}; this ask is ${a.grantKind || 'unclassed'}`);
+        if (a.by === actor.name) return refuse('own_ask', 'the asker never decides its own ask');
         return accept([ev('decide_approval', { ...base, under: g.id })]);
       }
       return refuse('role', 'only the human decides an ask, or the router under a grant');
     }
     case 'withdraw_approval': {
       // The one who asked, and only that one, takes back an ask nobody has answered: the thing asked about is gone or
-      // was settled elsewhere. The record keeps the ask and the reason; the work goes on under a fresh lease. Everyone
-      // else has their own verb for an ask in front of them: answer it, pass it up, or decide it.
-      if (!WAITING.has(t.state) || !t.approval || t.approval.id !== req.approval) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
-      if (actor.role === 'service' || t.approval.by !== actor.name) return refuse('role', 'only the one who asked takes an ask back; anyone else answers it, passes it up or decides it');
+      // was settled elsewhere. The record keeps the ask and the reason; the work goes on under a fresh lease once no
+      // other ask is open. Everyone else has their own verb for an ask in front of them: answer it, pass it up, or decide it.
+      const a = WAITING.has(t.state) ? asksOf(t).find((x) => x.id === req.approval) : null;
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
+      if (actor.role === 'service' || a.by !== actor.name) return refuse('role', 'only the one who asked takes an ask back; anyone else answers it, passes it up or decides it');
       if (!text(req.reason, LIMITS.reason, true)) return refuse('bad_request', 'say why, in words');
-      const base = { approval: t.approval.id, what: t.approval.what, to: t.approval.to, reason: req.reason };
-      // An ask made again after one expired stands where a hold stood. Taking it back puts the hold back: otherwise a
-      // worker could lift "silence is never a yes" alone, by asking again and withdrawing.
-      if (t.approval.reask) return accept([ev('withdraw_approval', { ...base, held: true, blocked: `the ask "${t.approval.what}" was taken back, and the ask before it had expired with no decision; ask again` })]);
-      return accept([ev('withdraw_approval', { ...base, lease: nextLease(t.worker) })]);
+      const base = { approval: a.id, what: a.what, to: a.to, reason: req.reason };
+      // An ask made again after one expired stands where a hold stood. Taking it back puts the hold back (at once, or
+      // when the other open asks close): otherwise a worker could lift "silence is never a yes" alone, by asking again and withdrawing.
+      if (a.reask) return accept([ev('withdraw_approval', { ...base, held: true, blocked: `the ask "${a.what}" was taken back, and the ask before it had expired with no decision; ask again` })]);
+      const lease = freesWork(t) ? nextLease(t.worker) : undefined;
+      return accept([ev('withdraw_approval', { ...base, ...(lease ? { lease } : {}) })]);
     }
     case 'approval_expire': {
       if (actor.role !== 'service') return refuse('role', 'only the board expires an ask');
-      if (!WAITING.has(t.state) || !t.approval || t.approval.expires === null || now < t.approval.expires) return refuse('not_expired', 'nothing to expire');
-      // silence is never leave to go on: the ticket is held until the ask is made again, or the human lifts it
-      return accept([ev('approval_expire', { approval: t.approval.id, reason: `the ask "${t.approval.what}" expired with no decision; ask again` })]);
+      const due = WAITING.has(t.state) ? asksOf(t).filter((x) => x.expires !== null && x.expires !== undefined && now >= x.expires) : [];
+      const a = req.approval === undefined || req.approval === null ? due[0] : due.find((x) => x.id === req.approval);
+      if (!a) return refuse('not_expired', 'nothing to expire');
+      // silence is never leave to go on: the ticket is held until the ask is made again, or the human lifts it. With
+      // other asks still open, the hold waits for them to close
+      return accept([ev('approval_expire', { approval: a.id, reason: `the ask "${a.what}" expired with no decision; ask again` })]);
     }
     case 'block':
     case 'unblock': {
@@ -867,7 +901,7 @@ export function apply(S, e) {
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
-      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
+      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, asks: [], hold: null,
       lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [],
       // only a ticket opened with a goal carries these, so a record from before goals folds to the state it always did
       ...(e.fields.goal ? { goalBy: e.by } : {}) });
@@ -880,6 +914,15 @@ export function apply(S, e) {
   t.seq += 1;
   t.updated = e.at;
   const pause = () => { if (t.lease) t.lease = { ...t.lease, expires: null }; };
+  // an ask leaves the open ones (decided, answered, taken back or expired); returns it
+  const closeAsk = (id) => { const all = asksOf(t); const a = all.find((x) => x.id === id) || null; t.asks = all.filter((x) => x.id !== id); t.approval = t.asks[0] || null; return a; };
+  const dropAsks = () => { t.asks = []; t.approval = null; delete t.heldAfter; };
+  // after one closes: the others keep the ticket waiting; the last one frees the work, or puts on the hold that waited for it
+  const settle = (lease) => {
+    if (t.asks.length) { t.state = stageOf(t.asks); return; }
+    if (t.heldAfter) { t.state = 'blocked'; t.blocked = t.heldAfter.reason; t.hold = { kind: t.heldAfter.kind, by: t.heldAfter.by }; delete t.heldAfter; pause(); return; }
+    t.state = 'claimed'; t.lease = lease;
+  };
   switch (e.kind) {
     case 'claim':
       t.state = 'claimed'; t.worker = e.lease.holder; t.lease = e.lease;
@@ -912,29 +955,45 @@ export function apply(S, e) {
     }
     case 'reassign': t.worker = e.to; t.state = 'queued'; t.lease = t.lease ? { ...t.lease, holder: null, expires: null } : null; t.blocked = null; t.hold = null; break;
     case 'request_approval': {
-      t.state = 'needs_' + e.approval.to; t.approval = e.approval; t.blocked = null; t.hold = null; pause();
+      // one more open ask (T245); a worker asking again lifts a hold that waited for the others to close, as it lifts one that stands
+      t.asks = [...asksOf(t), e.approval]; t.approval = t.asks[0];
+      if (e.approval.reask) delete t.heldAfter;
+      t.state = stageOf(t.asks); t.blocked = null; t.hold = null; pause();
       const n = Number(e.approval.id.slice(1));
       if (n >= S.nextApproval) S.nextApproval = n + 1;
       break;
     }
-    case 'promote':
-      t.approval = { ...t.approval, recommend: e.recommend, against: e.against, to: e.to, stageAt: e.at, promotedBy: e.by, auto: !!e.auto };
-      t.state = 'needs_' + e.to;
+    case 'promote': {
+      // the named ask climbs; an event from before several asks names the only one
+      const i = Math.max(0, asksOf(t).findIndex((x) => x.id === e.approval));
+      t.asks = asksOf(t).map((x, j) => (j === i ? { ...x, recommend: e.recommend, against: e.against, to: e.to, stageAt: e.at, promotedBy: e.by, auto: !!e.auto } : x));
+      t.approval = t.asks[0]; t.state = stageOf(t.asks);
       break;
-    case 'answer':
-      t.decisions.push({ approval: e.approval, what: t.approval ? t.approval.what : '', choice: null, answered: true, note: e.note, by: e.by, under: null, at: e.at });
-      t.approval = null; t.state = 'claimed'; t.lease = e.lease;
+    }
+    case 'answer': {
+      const a = closeAsk(e.approval);
+      t.decisions.push({ approval: e.approval, what: a ? a.what : '', choice: null, answered: true, note: e.note, by: e.by, under: null, at: e.at });
+      settle(e.lease);
       break;
-    case 'decide_approval':
-      t.decisions.push({ approval: e.approval, what: t.approval ? t.approval.what : '', choice: e.choice, note: e.note || '', by: e.by, byHuman: e.role === 'human', under: e.under, at: e.at });
-      t.approval = null;
-      if (e.ends) { t.state = 'canceled'; t.lease = null; } else { t.state = 'claimed'; t.lease = e.lease; }
+    }
+    case 'decide_approval': {
+      const a = closeAsk(e.approval);
+      t.decisions.push({ approval: e.approval, what: a ? a.what : '', choice: e.choice, note: e.note || '', by: e.by, byHuman: e.role === 'human', under: e.under, at: e.at });
+      if (e.ends) { t.state = 'canceled'; t.lease = null; dropAsks(); } else settle(e.lease);
       break;
-    case 'approval_expire': t.approval = null; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); break;
+    }
+    case 'approval_expire':
+      closeAsk(e.approval);
+      // with other asks open the hold waits for them to close; with none it stands now, as it always did
+      if (t.asks.length) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.reason }; t.state = stageOf(t.asks); }
+      else { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); }
+      break;
     case 'withdraw_approval':
       t.withdrawn = [...(t.withdrawn || []), { approval: e.approval, what: e.what, reason: e.reason, by: e.by, at: e.at }].slice(-30);
-      t.approval = null;
-      if (e.held) { t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); } else { t.state = 'claimed'; t.lease = e.lease; }
+      closeAsk(e.approval);
+      if (e.held && t.asks.length) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.blocked }; t.state = stageOf(t.asks); }
+      else if (e.held) { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); }
+      else settle(e.lease);
       break;
     case 'block': t.state = 'blocked'; t.blocked = e.reason; t.hold = e.hold; pause(); break;
     case 'unblock': t.state = 'claimed'; t.blocked = null; t.hold = null; t.lease = e.lease; break;
@@ -946,15 +1005,16 @@ export function apply(S, e) {
     case 'overturn': {
       const d = t.decisions.find((x) => x.approval === e.approval);
       if (d) { d.overturned = true; d.overturnNote = e.note; }
-      if (e.stop) { t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'overturn', by: e.by }; t.approval = null; pause(); }
+      // the work stops until he says go on; open asks go with it, as the one open ask always did
+      if (e.stop) { t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'overturn', by: e.by }; dropAsks(); pause(); }
       break;
     }
     case 'reopen':
-      t.state = 'queued'; t.lease = null; t.closedHow = null; t.closedSelf = false; t.closedWhy = null; t.blocked = null; t.hold = null; t.approval = null;
+      t.state = 'queued'; t.lease = null; t.closedHow = null; t.closedSelf = false; t.closedWhy = null; t.blocked = null; t.hold = null; dropAsks();
       t.check = e.check; t.checkBy = e.by; t.reopened += 1;
       break;
-    case 'fail': t.state = 'failed'; t.lease = null; t.closedWhy = e.reason; t.approval = null; t.blocked = null; t.hold = null; break;
-    case 'cancel': t.state = 'canceled'; t.lease = null; t.closedWhy = e.reason; t.approval = null; t.blocked = null; t.hold = null; break;
+    case 'fail': t.state = 'failed'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;
+    case 'cancel': t.state = 'canceled'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;
     default: throw new Error(`apply: unknown event ${e.kind}`);
   }
 }

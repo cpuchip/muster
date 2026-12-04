@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -134,10 +134,20 @@ export function makeApp(cfg = {}, deps = {}) {
   const maxFilesBytes = Math.round(Math.max(num(cfg.maxFilesGb, 20), 0.001) * 1024 * 1024 * 1024);
   const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names() });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
-  const fyi = (t) => (t.state === 'claimed_done' && t.check && t.check.mode === 'ack' ? 1 : 0); // things to see come after things to decide
-  /* what waits on the human: asks that reached him, and done tickets whose check is his; his projects first,
-   * oldest first within a project */
-  const isTodo = (t) => t.state === 'needs_human' && !!t.approval && t.approval.action === true;
+  /* what waits on the human, as items {t, a}: each ask that reached him (a; T245: one card per ask, not one per ticket,
+   * so a ticket with two asks with him is two cards), and each done ticket whose check is his (a null); his projects
+   * first, oldest first within a project. Things to see come after things to decide */
+  const fyi = (x) => (!x.a && x.t.state === 'claimed_done' && x.t.check && x.t.check.mode === 'ack' ? 1 : 0);
+  const hisCheck = (t) => t.state === 'claimed_done' && !!t.check && t.check.kind === 'human';
+  /* the open asks for which pick(a) holds, ticket by ticket in the board's order, as items */
+  const asksWhere = (pick, checks = false) => {
+    const out = [];
+    for (const t of S.tickets.values()) {
+      if (WAITING.has(t.state)) { for (const a of asksOf(t)) if (pick(a)) out.push({ t, a }); }
+      else if (checks && hisCheck(t)) out.push({ t, a: null });
+    }
+    return out;
+  };
   // a block whose reason says it waits on him (his name, or "his word", "his go", "his read" and the like): his page
   // lists it, and the seat is told to make it an ask or a to-do so it reaches his short list (Michael, 2026-12-02:
   // "there seems to be issues blocked on me but are not on my short list")
@@ -153,11 +163,17 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   // what is his to do, not to decide: kept apart from the short list, oldest first
   // a card keeps its place when something is said on it: it is ordered by when it came to him, not by its last event
-  const cameAt = (t) => (t.approval ? t.approval.stageAt : t.doneNote ? t.doneNote.at : t.updated);
-  const todos = () => [...S.tickets.values()].filter(isTodo).sort((a, b) => rank(a) - rank(b) || cameAt(a) - cameAt(b));
-  const waiting = () => [...S.tickets.values()]
-    .filter((t) => (t.state === 'needs_human' && !isTodo(t)) || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'))
-    .sort((a, b) => fyi(a) - fyi(b) || rank(a) - rank(b) || cameAt(a) - cameAt(b));
+  const cameAt = (x) => (x.a ? x.a.stageAt : x.t.doneNote ? x.t.doneNote.at : x.t.updated);
+  const byPlace = (x, y) => rank(x.t) - rank(y.t) || cameAt(x) - cameAt(y);
+  const todos = () => asksWhere((a) => a.to === 'human' && a.action === true).sort(byPlace);
+  const waiting = () => asksWhere((a) => a.to === 'human' && a.action !== true, true).sort((x, y) => fyi(x) - fyi(y) || byPlace(x, y));
+  const triaging = (stage) => asksWhere((a) => a.to === stage);
+  // a lead's or the router's tickets to triage, each once, carrying the first ask at that stage as its approval
+  const triageFor = (stage, keep = () => true) => {
+    const seen = new Map();
+    for (const { t, a } of triaging(stage)) if (keep(t) && !seen.has(t.id)) seen.set(t.id, { ...brief(t), approval: a });
+    return [...seen.values()];
+  };
   // a page that is owed survives a restart
   const pageWanted = () => store.meta.get('page_wanted') === '1';
   const wantPage = (v) => store.meta.set('page_wanted', v ? '1' : '0');
@@ -270,10 +286,12 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
    * to him (the ask, or the worker saying it was done), so a follow-up and its reply are read where he decides */
-  const talkOf = (t) => {
+  const talkOf = (t, a = null) => {
     const ev = store.eventsOf(t.id);
     let from = 0;
-    for (let i = ev.length - 1; i >= 0; i--) if (ev[i].kind === 'request_approval' || ev[i].kind === 'done') { from = i; break; }
+    // a card for one ask of several is talked on from that ask (T245)
+    const came = (e) => (a ? e.kind === 'request_approval' && !!e.approval && e.approval.id === a.id : e.kind === 'request_approval' || e.kind === 'done');
+    for (let i = ev.length - 1; i >= 0; i--) if (came(ev[i])) { from = i; break; }
     const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
     return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
   };
@@ -296,7 +314,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const named = (id) => { const u = id ? S.tickets.get(id) : null; return u ? linkOf(u) : null; };
     return { ...out, parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
   };
-  const card = (t) => ({ ...full(t), eventCount: store.eventsOf(t.id).length, talk: talkOf(t), waitingOnThis: waitingOn(t), ...linksOf(t) });
+  // a card for one ask of several carries that ask as its approval (T245)
+  const card = (t, a = null) => ({ ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: store.eventsOf(t.id).length, talk: talkOf(t, a), waitingOnThis: waitingOn(t), ...linksOf(t) });
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -319,7 +338,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const brief = (t, at = now()) => ({ id: t.id, name: epicName(t), epic: t.epic === true, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
-    approval: t.approval, blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
+    approval: t.approval, asks: asksOf(t), blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
     onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
@@ -339,7 +358,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return { at, held, recent };
   };
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
-    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null });
+    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -355,12 +374,13 @@ export function makeApp(cfg = {}, deps = {}) {
     };
     if (leads.length) {
       out.leads = leads;
-      out.toTriage = all.filter((t) => t.state === 'needs_lead' && leads.includes(t.project)).map((t) => brief(t));
+      // a ticket with an ask at its stage, by the first such ask (T245: others on it may be at other stages)
+      out.toTriage = triageFor('lead', (t) => leads.includes(t.project));
       out.stale = all.filter((t) => isStale(t, now()) && leads.includes(t.project)).map((t) => brief(t));
       out.idle = all.filter((t) => isIdle(S, t, now()) && leads.includes(t.project)).map((t) => brief(t));
     }
     if (actor.role === 'foreman') {
-      out.toTriage = all.filter((t) => t.state === 'needs_foreman').map((t) => brief(t));
+      out.toTriage = triageFor('foreman');
       out.stale = all.filter((t) => isStale(t, now())).map((t) => brief(t));
       out.idle = all.filter((t) => isIdle(S, t, now())).map((t) => brief(t));
     }
@@ -480,19 +500,20 @@ export function makeApp(cfg = {}, deps = {}) {
         .map((t) => ({ ...brief(t, at), closedAt: closedAt(t), result: t.doneNote ? firstLine(t.doneNote.evidence) : '', skipped: t.doneNote && t.doneNote.skipped ? firstLine(t.doneNote.skipped) : '' })),
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
-      waiting: w.slice(0, showAtOnce).map((t) => card(t)),
-      afterThese: w.slice(showAtOnce).map((t) => brief(t, at)),
-      todo: todos().map((t) => card(t)),
+      waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
+      afterThese: w.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
+      todo: todos().map((x) => card(x.t, x.a)),
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d,
         // the wakes this very decision queued (same instant, kind decided): never a later note's or a new worker's
         told: toldOf(t.id).filter((w) => w.kind === 'decided' && w.at === d.at) }))).sort((a, b) => b.at - a.at),
-      inFlight: all.filter((t) => t.state === 'needs_lead' || t.state === 'needs_foreman').map((t) => ({ ...brief(t, at),
-        holder: t.state === 'needs_lead' ? leadOf(S, t.project) : 'the router', climbsAt: t.approval.stageAt + (t.state === 'needs_lead' ? S.leadTriageMs : S.triageMs) })),
+      // each ask still with a lead or the router, on its own clock (T245)
+      inFlight: asksWhere((a) => a.to === 'lead' || a.to === 'foreman').map(({ t, a }) => ({ ...brief(t, at), approval: a,
+        holder: a.to === 'lead' ? leadOf(S, t.project) : 'the router', climbsAt: a.stageAt + (a.to === 'lead' ? S.leadTriageMs : S.triageMs) })),
       waitingBehind: Math.max(0, w.length - showAtOnce),
       waitingTotal: w.length,
-      withForeman: all.filter((t) => t.state === 'needs_foreman').length,
-      withLead: all.filter((t) => t.state === 'needs_lead').length,
+      withForeman: triaging('foreman').length,
+      withLead: triaging('lead').length,
       calls: calls.sort((a, b) => b.at - a.at),
       stale: all.filter((t) => isStale(t, at)).map((t) => brief(t, at)),
       idle: all.filter((t) => isIdle(S, t, at)).map((t) => brief(t, at)),
@@ -745,7 +766,7 @@ export function makeApp(cfg = {}, deps = {}) {
       return { status: 200, body: { ok: true, ticket: full(S.tickets.get(r.ticket.id)), to } };
     }
 
-    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().concat(todos()).filter((t) => !own || mine(t)).map((t) => full(t)) } };
+    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().concat(todos()).filter((x) => !own || mine(x.t)).map((x) => ({ ...full(x.t), ...(x.a ? { approval: x.a } : {}) })) } };
 
     if (seg[1] === 'grants') {
       const out = (r, okBody) => (r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r });
@@ -910,7 +931,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (!w.length) { wantPage(false); return; }
       lastPage = at;
       try {
-        const { title, message } = pageText(w.map((t) => ({ project: t.project || 'no project' })));
+        const { title, message } = pageText(w.map((x) => ({ project: x.t.project || 'no project' })));
         await ntfy({ title, message, priority: 3, tags: 'ballot_box_with_check', click: cfg.publicUrl || '' });
         wantPage(false);
       } catch (err) { log('page failed: ' + err.message); }
@@ -963,11 +984,13 @@ export function makeApp(cfg = {}, deps = {}) {
       for (const t of [...S.tickets.values()]) {
         // blind reads open for good the first time a condition holds, so nothing shown is ever sealed again
         if (t.blind === true && !t.readsOpened) { const why = opensNow(t, store.eventsOf(t.id), at); if (why) act(BOARD, { kind: 'reads_open', ticket: t.id, why }); }
-        const a = t.approval;
-        if (a && (t.state === 'needs_human' || t.state === 'needs_foreman' || t.state === 'needs_lead') && a.expires !== null && at >= a.expires) {
-          act(BOARD, { kind: 'approval_expire', ticket: t.id });
-        } else if (a && ((t.state === 'needs_lead' && at - a.stageAt >= S.leadTriageMs) || (t.state === 'needs_foreman' && at - a.stageAt >= S.triageMs))) {
-          act(BOARD, { kind: 'promote', ticket: t.id });
+        // each open ask expires, or climbs a step, on its own clock (T245)
+        if (WAITING.has(t.state)) for (const a of [...asksOf(t)]) {
+          if (a.expires !== null && a.expires !== undefined && at >= a.expires) {
+            act(BOARD, { kind: 'approval_expire', ticket: t.id, approval: a.id });
+          } else if ((a.to === 'lead' && at - a.stageAt >= S.leadTriageMs) || (a.to === 'foreman' && at - a.stageAt >= S.triageMs)) {
+            act(BOARD, { kind: 'promote', ticket: t.id, approval: a.id });
+          }
         }
         if (isStale(t, at)) {
           // the worker hears first: it is the one that can say "still on it" in a line. Its lead, or the router,
@@ -1055,7 +1078,7 @@ export function makeApp(cfg = {}, deps = {}) {
           const asked = t.worker ? t.worker === r.seat : lead === r.seat;
           const words = r.kind === 'said' || String(r.kind).startsWith('file:');
           const role = r.kind === 'review' ? (t.reviewer !== r.seat || !t.check || t.check.kind !== 'review' ? 'gone' : t.state === 'claimed_done' ? 'now' : 'later')
-            : r.kind === 'triage' ? (t.state === 'needs_lead' && lead === r.seat ? 'now' : 'gone')
+            : r.kind === 'triage' ? (asksOf(t).some((a) => a.to === 'lead') && WAITING.has(t.state) && lead === r.seat ? 'now' : 'gone')
             : !asked ? 'gone'
             : words || t.state === 'claimed' || (t.state === 'queued' && openBlockers(S, t).length === 0) ? 'now' : 'later';
           if (role === 'gone') { settle(r, 0); continue; }

@@ -2,6 +2,9 @@
  * children). Each rule here was written as a test and seen to fail before it was built. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { openStore } from '../src/store.mjs';
+import { verifyBackup, restoreBackup } from '../src/backup.mjs';
 import { makeApp } from '../src/app.mjs';
 import { makeServer } from '../src/server.mjs';
 import * as views from '../src/views.mjs';
@@ -251,6 +254,193 @@ test('T247: commit SHAs and PR numbers on a ticket with a repo link to its forge
   assert.doesNotMatch(nothing.p1, /href="[^"]*\/(commit|pull)\//);
   // a web address that is not one stops the board at start, as a bad quietHours does
   assert.throws(() => rig({ forge: { web: 'javascript:alert(1)' } }), /forge\.web/);
+});
+
+/* --- T245: several open asks on one ticket ----------------------------------------------------- */
+
+const FIX = new URL('./fixtures/', import.meta.url);
+test('T245: an old single-ask history (a rules-10 backup written by 5628f90) verifies, restores, and every ticket reads as it did', () => {
+  const text = readFileSync(new URL('rules10-asks.jsonl', FIX), 'utf8');
+  const was = JSON.parse(readFileSync(new URL('rules10-asks.read.json', FIX), 'utf8'));
+  const v = verifyBackup(text);
+  assert.equal(v.ok, true, v.reason);
+  const store = openStore(':memory:');
+  assert.equal(restoreBackup(text, store).ok, true);
+  const app = makeApp({ db: ':memory:' }, { now: () => Date.UTC(2030, 0, 1, 14), log: () => {} });
+  for (const [id, before] of Object.entries(was)) {
+    const t = store.S.tickets.get(id);
+    const f = { state: t.state, approval: t.approval, decisions: t.decisions, withdrawn: t.withdrawn, hold: t.hold, blocked: t.blocked };
+    assert.deepEqual(f, { state: before.state, approval: before.approval, decisions: before.decisions, withdrawn: before.withdrawn, hold: before.hold, blocked: before.blocked }, id);
+    assert.deepEqual(t.lease && { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires }, before.lease, id + ' lease');
+    // in the new shape: the one open ask is the one ask in asks
+    assert.deepEqual(t.asks, t.approval ? [t.approval] : [], id + ' asks');
+  }
+  void app;
+});
+
+test('T245: a ticket holds several open asks, each with its own id, options and stage; deciding one leaves the others open', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two questions', project: 'beta', worker: 'ann', check: { kind: 'human' } })); // T1, bob leads beta
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'first?', options: ['x', 'y'], recommend: 'x', against: 'a' })); // A1, to bob
+  const two = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'second?', options: ['p', 'q', 'r'], recommend: 'p', against: 'b' })).ticket; // A2, while A1 waits
+  assert.deepEqual(two.asks.map((a) => [a.id, a.to]), [['A1', 'lead'], ['A2', 'lead']]);
+  assert.equal(two.state, 'needs_lead'); assert.equal(two.approval.id, 'A1');
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A2' }));
+  assert.equal(app.S.tickets.get('T1').state, 'needs_foreman'); // the stage nearest him
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A2', recommend: 'q', against: 'c' }));
+  const t = app.S.tickets.get('T1');
+  assert.equal(t.state, 'needs_human'); assert.deepEqual(t.asks.map((a) => [a.id, a.to]), [['A1', 'lead'], ['A2', 'human']]);
+  refused(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'x' }), 409, 'bad_choice'); // A1's option, not A2's
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'q', note: 'q it is' }));
+  assert.equal(t.state, 'needs_lead'); assert.deepEqual(t.asks.map((a) => a.id), ['A1']);
+  assert.equal(t.lease.expires, null); // the worker waits while any ask is open
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'x' }), 409, 'not_holder');
+  assert.deepEqual(t.decisions.map((d) => [d.approval, d.what, d.choice]), [['A2', 'second?', 'q']]);
+  assert.match(app.store.inbox.pending('ann').at(-1).text, /decided "second\?": "q"\..*still waits on A1/);
+  const n = t.lease.n;
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }));
+  assert.equal(t.state, 'claimed'); assert.equal(t.lease.n, n + 1); assert.ok(t.lease.expires > 0); assert.equal(t.approval, null); assert.deepEqual(t.asks, []);
+  // no more than five open at once
+  for (let i = 0; i < 5; i++) ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'q' + i + '?', options: ['a', 'b'] }));
+  assert.match(refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'sixth?', options: ['a', 'b'] }), 400, 'bad_request').message, /5 open asks/);
+});
+
+test('T245: an ask that expires, or a re-ask taken back, while others are open holds the ticket when the last one closes', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'later?', options: ['a', 'b'] })); // A1
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'soon?', options: ['a', 'b'], expiresInMinutes: 10 })); // A2, not the first
+  clock.t += 11 * 60 * 1000; await app.tick();
+  const t = app.S.tickets.get('T1');
+  assert.deepEqual(t.asks.map((a) => a.id), ['A1']); assert.equal(t.state, 'needs_lead');
+  assert.equal(t.heldAfter.kind, 'expired');
+  assert.match(page(app, 'T1'), /Held once its asks close<\/dt><dd>an ask expired with no decision: the ask &quot;soon\?&quot; expired/);
+  assert.match(app.store.inbox.pending('ann').at(-1).text, /A2 expired with no decision.*held once the other asks close/);
+  // an ask the lead adds does not lift it: only the worker asking again is the way on
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { what: 'router adds?', options: ['a', 'b'], recommend: 'a', against: 'x' })); // A3
+  assert.equal(t.heldAfter.kind, 'expired'); assert.equal(t.asks.at(-1).reask, undefined);
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A3', reason: 'not needed' }));
+  // asking again is the way on, as it is from the hold itself; taking that back puts the hold back
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'soon, again?', options: ['a', 'b'] })); // A4
+  assert.equal(t.heldAfter, undefined); assert.equal(t.asks.at(-1).reask, true);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A4', reason: 'moot' }));
+  assert.equal(t.heldAfter.kind, 'expired'); assert.equal(t.state, 'needs_lead');
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }));
+  assert.equal(t.state, 'blocked'); assert.equal(t.hold.kind, 'expired'); assert.equal(t.heldAfter, undefined); // silence is never a yes
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/unblock'), 403, 'held');
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'once more?', options: ['a', 'b'] })); // A5, from the hold
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A5', choice: 'a' }));
+  assert.equal(t.state, 'claimed');
+  // the last open ask expiring holds it at once, as it always did
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'last?', options: ['a', 'b'], expiresInMinutes: 5 }));
+  clock.t += 6 * 60 * 1000; await app.tick();
+  assert.equal(t.state, 'blocked'); assert.equal(t.hold.kind, 'expired');
+});
+
+test('T245: every verb that reaches an ask checks that ask: its stage, its asker, its grant; no door is shared', () => {
+  const { app, as, clock } = rig();
+  ok(app.api(H, 'POST', '/api/grants', { kind: 'releases', scope: 'green releases' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'other', project: 'beta', worker: 'cat', check: { kind: 'human' } })); // T2
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)); // A1 to bob
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' })); // A1 with him
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'release?', grantKind: 'releases' })); // A2 with bob
+  // the lead reaches only what is at its stage: not the ask with him, through either verb
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'mine' }), 409, 'wrong_state');
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }), 409, 'wrong_state');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'mine' }), 409, 'wrong_state');
+  // while one ask is with him, only he closes the ticket, whatever stage the others are at
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/cancel', { reason: 'x' }), 403, 'role');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/fail', { reason: 'x' }), 403, 'role');
+  // the router decides under a grant only the ask of that kind, and only when it is not its own
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes', grant: 'G1' }), 403, 'outside_grant');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'router asks', grantKind: 'releases' })); // A3, the router's own, to him
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A3', choice: 'Yes', grant: 'G1' }), 403, 'own_ask');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A3', note: 'x' }), 409, 'wrong_state'); // with him: decided, not answered
+  // only its asker takes an ask back
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A3', reason: 'x' }), 403, 'role');
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A1', reason: 'x' }), 403, 'role');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/withdraw', { approval: 'A3', reason: 'settled' }));
+  // an ask is named by its id on its own ticket
+  refused(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A99', choice: 'Yes' }), 409, 'no_approval');
+  ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim')); ok(app.api(as('cat'), 'POST', '/api/tickets/T2/ask', ASK)); // A4 on T2
+  refused(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A4', choice: 'Yes' }), 409, 'no_approval');
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A4', note: 'x' }), 409, 'no_approval');
+  // the asker never answers its own; bob answers A2 (ann's) as its lead
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'bob asks' })); // A5, bob's own, to the router
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A5', note: 'x' }), 403, 'role');
+  // he steps in on an ask at the lead's stage while another is with him: the lead is told it is off its list
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'Yes' }));
+  assert.match(app.store.inbox.pending('bob').map((w) => w.text).join('\n'), /stepped in and decided "release\?": "Yes"/);
+  // a seat that is not the worker, a reviewer or a steerer asks nothing; the worker's lease still fences it
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T1/ask', ASK), 403, 'role');
+  // the lead promotes only an ask at its own stage: A5 is with the router
+  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A5' }), 403, 'role');
+  // what decides an ask is that ask's: a grant of its kind when it is not the first one open, and a to-do only he says he did
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'tag it?', grantKind: 'releases' })); // A6, behind A1
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'press the button' })); // D7
+  refused(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'D7', choice: 'Done', grant: 'G1' }), 403, 'role');
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/decide', { approval: 'A6', choice: 'Yes', grant: 'G1' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'D7', choice: 'Done' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  clock.t += 1000;
+  assert.equal(app.S.tickets.get('T1').state, 'needs_foreman'); // A5 is still open
+  refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'x' }), 409, 'not_holder');
+});
+
+test('T245: his page has a card per ask that reached him, his to-dos apart; the rest show where they wait; each climbs on its own clock', async () => {
+  const { app, as, clock } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'many asks', project: 'alpha', worker: 'ann', check: { kind: 'human' } })); // T1, alpha has no lead
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'first for him?' })); // A1, the router asks: to him
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'said about the first' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'second for him?' })); // A2
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'said about the second' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'record the voice' })); // D3, to the router
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'D3' }));
+  let h = home(app);
+  assert.match(h, /2 things wait on you/);
+  const cards = [...h.matchAll(/<article class="card yours" id="([AD]\d+)" data-card data-kind="approval" data-approval="([AD]\d+)" data-path="([^"]+)">/g)].map((m) => [m[1], m[2], m[3]]);
+  assert.deepEqual(cards, [['A1', 'A1', '/api/tickets/T1/decide'], ['A2', 'A2', '/api/tickets/T1/decide'], ['D3', 'D3', '/api/tickets/T1/decide']]);
+  assert.match(h, /id="todo"[\s\S]*data-approval="D3"/); // the to-do is with his to-dos, not his short list
+  assert.match(h, /<h3>first for him\?<\/h3>[\s\S]*<h3>second for him\?<\/h3>/);
+  // what was said on a card since its own ask came: the first card hears both, the second only what came after it
+  const cardText = (id) => h.match(new RegExp(`<article class="card yours" id="${id}"[\\s\\S]*?</article>`))[0];
+  assert.match(cardText('A1'), /said about the first[\s\S]*said about the second/);
+  assert.doesNotMatch(cardText('A2'), /said about the first/); assert.match(cardText('A2'), /said about the second/);
+  assert.deepEqual(ok(app.api(H, 'GET', '/api/approvals')).waiting.map((w) => [w.id, w.approval.id]), [['T1', 'A1'], ['T1', 'A2'], ['T1', 'D3']]);
+  // an ask still with the router shows where it waits, and climbs on its own clock
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'with the router?' })); // A4
+  assert.match(home(app), /ann asks: with the router\? · with the router · climbs in 4 h/);
+  assert.deepEqual(ok(app.api(as('lead'), 'GET', '/api/me')).toTriage.map((t) => [t.id, t.approval.id]), [['T1', 'A4']]);
+  const p = page(app, 'T1');
+  assert.match(p, /<article class="card yours" id="A1"[\s\S]*<article class="card yours" id="A2"/); // each of his, whole
+  assert.match(p, /Step in: decide this now \(it is with the router, who will be told\)<\/summary><article class="card yours" id="A4"/);
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A1', choice: 'Yes' }));
+  h = home(app);
+  assert.doesNotMatch(h, /data-approval="A1"/); assert.match(h, /data-approval="A2"/); assert.match(h, /1 thing waits on you/);
+  clock.t += 4 * 60 * 60 * 1000 + 1000; await app.tick();
+  const t = app.S.tickets.get('T1');
+  assert.deepEqual(t.asks.map((a) => [a.id, a.to]), [['A2', 'human'], ['D3', 'human'], ['A4', 'human']]);
+  assert.match(home(app), /2 things wait on you/);
+});
+
+test('T245: a to-do that climbs to him behind an ask does not buzz his phone; the ask that climbs does', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)); // A1, first, a decision
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'plug it in' })); // D2
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'D2' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'D2' }));
+  assert.notEqual(app.store.meta.get('page_wanted'), '1');
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
+  assert.equal(app.store.meta.get('page_wanted'), '1');
 });
 
 /* --- T244: the ask on every card --------------------------------------------------------------- */

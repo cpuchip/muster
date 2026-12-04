@@ -1,0 +1,267 @@
+{
+ "T1": {
+  "state": "checked_done",
+  "approval": null,
+  "decisions": [
+   {
+    "approval": "A1",
+    "what": "ship it?",
+    "choice": null,
+    "answered": true,
+    "note": "yours, go on",
+    "by": "bob",
+    "under": null,
+    "at": 1893499200000
+   },
+   {
+    "approval": "A2",
+    "what": "second?",
+    "choice": "No",
+    "note": "not now",
+    "by": "boss",
+    "byHuman": true,
+    "under": null,
+    "at": 1893499260000
+   }
+  ],
+  "withdrawn": [],
+  "lease": null,
+  "hold": null,
+  "blocked": null
+ },
+ "T2": {
+  "state": "claimed",
+  "approval": null,
+  "decisions": [
+   {
+    "approval": "D5",
+    "what": "record the voice",
+    "choice": "Done",
+    "note": "",
+    "by": "boss",
+    "byHuman": true,
+    "under": null,
+    "at": 1893499920000
+   }
+  ],
+  "withdrawn": [
+   {
+    "approval": "A4",
+    "what": "again?",
+    "reason": "moot",
+    "by": "ann",
+    "at": 1893499920000
+   }
+  ],
+  "lease": {
+   "n": 3,
+   "holder": "ann",
+   "expires": 1893503520000
+  },
+  "hold": null,
+  "blocked": null
+ },
+ "T3": {
+  "state": "blocked",
+  "approval": null,
+  "decisions": [
+   {
+    "approval": "A6",
+    "what": "ship it?",
+    "choice": "Yes",
+    "note": "",
+    "by": "boss",
+    "byHuman": true,
+    "under": null,
+    "at": 1893499920000,
+    "overturned": true,
+    "overturnNote": "no"
+   }
+  ],
+  "withdrawn": [],
+  "lease": {
+   "n": 2,
+   "holder": "ann",
+   "expires": null
+  },
+  "hold": {
+   "kind": "overturn",
+   "by": "boss"
+  },
+  "blocked": "boss overturned the decision on \"ship it?\"; it waits for the human"
+ },
+ "T4": {
+  "state": "claimed",
+  "approval": null,
+  "decisions": [
+   {
+    "approval": "A8",
+    "what": "ship it?",
+    "choice": "Yes",
+    "note": "",
+    "by": "lead",
+    "byHuman": false,
+    "under": "G1",
+    "at": 1893499920000
+   }
+  ],
+  "withdrawn": [
+   {
+    "approval": "A7",
+    "what": "ship it?",
+    "reason": "settled",
+    "by": "ann",
+    "at": 1893499920000
+   }
+  ],
+  "lease": {
+   "n": 3,
+   "holder": "ann",
+   "expires": 1893503520000
+  },
+  "hold": null,
+  "blocked": null
+ },
+ "T5": {
+  "state": "needs_foreman",
+  "approval": {
+   "id": "A9",
+   "by": "ann",
+   "what": "ship it?",
+   "why": "see T1 and A2",
+   "options": [
+    "Yes",
+    "No"
+   ],
+   "recommend": "Yes",
+   "against": "it is Friday",
+   "grantKind": null,
+   "expires": null,
+   "to": "foreman",
+   "askedAt": 1893499920000,
+   "stageAt": 1893503580000,
+   "promotedBy": "board",
+   "auto": true
+  },
+  "decisions": [],
+  "withdrawn": [],
+  "lease": {
+   "n": 1,
+   "holder": "ann",
+   "expires": null
+  },
+  "hold": null,
+  "blocked": null
+ },
+ "T6": {
+  "state": "needs_human",
+  "approval": {
+   "id": "A10",
+   "by": "ann",
+   "what": "ship it?",
+   "why": "",
+   "options": [
+    "Yes",
+    "No"
+   ],
+   "recommend": "Yes",
+   "against": "it is Friday",
+   "grantKind": null,
+   "expires": null,
+   "to": "human",
+   "askedAt": 1893499920000,
+   "stageAt": 1893499920000,
+   "promotedBy": "lead",
+   "auto": false
+  },
+  "decisions": [],
+  "withdrawn": [],
+  "lease": {
+   "n": 1,
+   "holder": "ann",
+   "expires": null
+  },
+  "hold": null,
+  "blocked": null
+ },
+ "T7": {
+  "state": "canceled",
+  "approval": null,
+  "decisions": [
+   {
+    "approval": "A11",
+    "what": "ship it?",
+    "choice": "No",
+    "note": "",
+    "by": "boss",
+    "byHuman": true,
+    "under": null,
+    "at": 1893499920000
+   }
+  ],
+  "withdrawn": [],
+  "lease": null,
+  "hold": null,
+  "blocked": null
+ },
+ "T8": {
+  "state": "needs_foreman",
+  "approval": {
+   "id": "A12",
+   "by": "ann",
+   "what": "ship it?",
+   "why": "",
+   "options": [
+    "Yes",
+    "No"
+   ],
+   "recommend": "Yes",
+   "against": "it is Friday",
+   "grantKind": null,
+   "expires": null,
+   "to": "foreman",
+   "askedAt": 1893499920000,
+   "stageAt": 1893503580000,
+   "promotedBy": "board",
+   "auto": true
+  },
+  "decisions": [],
+  "withdrawn": [],
+  "lease": {
+   "n": 1,
+   "holder": "ann",
+   "expires": null
+  },
+  "hold": null,
+  "blocked": null
+ },
+ "T9": {
+  "state": "needs_lead",
+  "approval": {
+   "id": "A13",
+   "by": "ann",
+   "what": "from the block?",
+   "why": "",
+   "options": [
+    "Yes",
+    "No"
+   ],
+   "recommend": "Yes",
+   "against": "it is Friday",
+   "grantKind": null,
+   "expires": null,
+   "to": "lead",
+   "askedAt": 1893503580000,
+   "stageAt": 1893503580000
+  },
+  "decisions": [],
+  "withdrawn": [],
+  "lease": {
+   "n": 1,
+   "holder": "ann",
+   "expires": null
+  },
+  "hold": null,
+  "blocked": null
+ }
+}

@@ -5,9 +5,13 @@
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
-import { openBlockers, leadOf, OPEN } from './state.mjs';
+import { openBlockers, leadOf, OPEN, WAITING, asksOf } from './state.mjs';
 
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
+/* the ask an event is about, on a ticket as it stood (T245: one of several, found by its id) */
+const askIn = (t, id) => asksOf(t).find((x) => x.id === id) || null;
+/* what the worker is told comes next once an ask closes: the work goes on, it still waits on other asks, or it is held */
+const next = (t, goesOn) => (WAITING.has(t.state) ? ` It still waits on ${asksOf(t).map((x) => x.id).join(', ')}.` : t.state === 'blocked' ? ` It is held: ${t.blocked}.` : goesOn);
 
 /* wakes(event, before, after, store, {foremen}) -> [{seat, ticket, kind, text}] */
 export function wakes(e, before, after, S, { foremen = [] } = {}) {
@@ -76,30 +80,33 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     }
     case 'promote':
       if (e.to === 'foreman') {
-        const what = t.approval ? t.approval.what : '';
-        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). ${t.approval && t.approval.action ? 'It is something for the human to do: promote it to him, or answer it if it is not his.' : 'Answer it, decide it under a grant, or promote it to the human.'}`);
+        const ask = askIn(t, e.approval);
+        const what = ask ? ask.what : '';
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). ${ask && ask.action ? 'It is something for the human to do: promote it to him, or answer it if it is not his.' : 'Answer it, decide it under a grant, or promote it to the human.'}`);
       }
       break;
     case 'answer':
-      tell(t.worker, 'answered', `${label(t)}: ${e.by} answered your ask: "${e.note}". It is yours to do.`);
+      tell(t.worker, 'answered', `${label(t)}: ${e.by} answered your ask: "${e.note}". It is yours to do.${next(t, '')}`);
       break;
     case 'decide_approval': {
-      const what = before && before.approval ? before.approval.what : '';
+      const asked = askIn(before, e.approval);
+      const what = asked ? asked.what : '';
       const note = e.note ? ` Note: "${e.note}"` : '';
       const who = e.under ? `${e.by} decided under grant ${e.under}` : `${e.by} decided`;
-      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : ' Your lease is fresh; carry on.'}`);
+      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : next(t, ' Your lease is fresh; carry on.')}`);
       // his to-do done: every open ticket that waits on this one hears it now, not only when this one closes
-      if (before && before.approval && before.approval.action && e.choice === 'Done') {
+      if (asked && asked.action && e.choice === 'Done') {
         for (const u of S.tickets.values()) {
           if (u.id === t.id || !OPEN.has(u.state) || !(u.blockedBy || []).includes(t.id)) continue;
           const to = u.worker || leadOf(S, u.project);
           if (to) tell(to, 'unblocked', `${label(u)} waits on ${t.id}: ${e.by} did "${what}" (${e.approval}).${note} Check whether yours can go on.`, u.id);
         }
       }
-      // when he steps in on an ask that had not reached him, whoever held it is told it is off their list
-      if (e.role === 'human' && before && (before.state === 'needs_lead' || before.state === 'needs_foreman')) {
+      // when he steps in on an ask that had not reached him, whoever held it is told it is off their list (that ask's
+      // own stage: others on the ticket may stand elsewhere)
+      if (e.role === 'human' && asked && (asked.to === 'lead' || asked.to === 'foreman')) {
         const off = `${label(t)}: ${e.by} stepped in and decided "${what}": "${e.choice}". It is off your list.`;
-        if (before.state === 'needs_lead') tell(lead, 'stepped_in', off); else for (const f of foremen) tell(f, 'stepped_in', off);
+        if (asked.to === 'lead') tell(lead, 'stepped_in', off); else for (const f of foremen) tell(f, 'stepped_in', off);
       }
       break;
     }
@@ -116,13 +123,17 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       // whoever had the ask in front of them is told it is gone; the human is not woken, his card just leaves his page
       const off = `${label(t)}: ${e.by} took back the ask "${e.what}" (ask ${e.approval}): "${e.reason}". It is off your list.`;
       // (a router told "yours under grant" about an ask that went straight to him had it in front of them too)
-      const granted = e.to === 'human' && before && before.approval && before.approval.grantKind;
+      const back = askIn(before, e.approval);
+      const granted = e.to === 'human' && back && back.grantKind;
       if (e.to === 'lead') tell(lead, 'withdrawn', off); else if (e.to === 'foreman' || granted) for (const f of foremen) tell(f, 'withdrawn', off);
-      if (t.worker !== e.by) tell(t.worker, 'withdrawn', `${label(t)}: ${e.by} took back the ask "${e.what}": "${e.reason}". ${e.held ? 'The ticket is held again; ask again.' : 'Your lease is fresh; carry on.'}`);
+      const rest = WAITING.has(t.state) ? ` It still waits on ${asksOf(t).map((x) => x.id).join(', ')}${e.held ? ', and is held once they close; ask again' : ''}.` : e.held ? ' The ticket is held again; ask again.' : next(t, ' Your lease is fresh; carry on.');
+      if (t.worker !== e.by) tell(t.worker, 'withdrawn', `${label(t)}: ${e.by} took back the ask "${e.what}": "${e.reason}".${rest}`);
       break;
     }
     case 'approval_expire':
-      tell(t.worker, 'expired', `${label(t)}: your ask expired with no decision. The ticket is held; ask again. Silence is not a yes.`);
+      // with other asks still open, the hold waits for them (T245); the one that expired is named
+      tell(t.worker, 'expired', WAITING.has(t.state) ? `${label(t)}: your ask ${e.approval} expired with no decision. The ticket is held once the other asks close (${asksOf(t).map((x) => x.id).join(', ')}); ask again. Silence is not a yes.`
+        : `${label(t)}: your ask expired with no decision. The ticket is held; ask again. Silence is not a yes.`);
       break;
     case 'block':
       if (e.hold && e.hold.kind !== 'worker') tell(t.worker, 'held', `${label(t)} was put on hold by ${e.by}: ${e.reason}. Only they, or someone above them, lift it.`);
@@ -183,7 +194,7 @@ export function wantsPage(e, after) {
   if (!after) return false;
   // something for him to do waits on his page without buzzing his phone: it is not holding a decision up
   if (e.kind === 'request_approval') return e.approval.to === 'human' && !e.approval.action;
-  if (e.kind === 'promote') return e.to === 'human' && !(after.approval && after.approval.action);
+  if (e.kind === 'promote') { const a = askIn(after, e.approval); return e.to === 'human' && !(a && a.action); }
   // an acknowledgement waits on his page without buzzing his phone
   if (e.kind === 'set') return after.state === 'claimed_done' && !!e.fields && !!e.fields.check && e.fields.check.kind === 'human' && e.fields.check.mode !== 'ack';
   return e.kind === 'done' && !!after.check && after.check.kind === 'human' && after.check.mode !== 'ack';
