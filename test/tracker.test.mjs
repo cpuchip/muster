@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openStore } from '../src/store.mjs';
-import { verifyBackup, restoreBackup, exportBackup, stateHash } from '../src/backup.mjs';
+import { verifyBackup, restoreBackup, exportBackup, stateHash, canonical } from '../src/backup.mjs';
 import { RULES } from '../src/state.mjs';
 import { makeApp } from '../src/app.mjs';
 import { makeServer } from '../src/server.mjs';
@@ -275,7 +275,7 @@ test('T245: an old single-ask history (a rules-10 backup written by 5628f90) ver
     assert.deepEqual(t.lease && { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires }, before.lease, id + ' lease');
     // in the new shape: the one open ask is the one ask in asks, and a ticket with none holds no asks at all
     assert.deepEqual(t.asks, t.approval ? [t.approval] : undefined, id + ' asks');
-    assert.equal('heldAfter' in t, false, id + ' heldAfter');
+    assert.equal(t.heldAfter, undefined, id + ' heldAfter');
   }
   void app;
 });
@@ -284,6 +284,7 @@ test('T245: a ticket holds several open asks, each with its own id, options and 
   const { app, as } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'two questions', project: 'beta', worker: 'ann', check: { kind: 'human' } })); // T1, bob leads beta
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  const shape = Object.keys(app.S.tickets.get('T1')).join(); // the fields a ticket holds, open or not, before any ask
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'first?', options: ['x', 'y'], recommend: 'x', against: 'a' })); // A1, to bob
   const two = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'second?', options: ['p', 'q', 'r'], recommend: 'p', against: 'b' })).ticket; // A2, while A1 waits
   assert.deepEqual(two.asks.map((a) => [a.id, a.to]), [['A1', 'lead'], ['A2', 'lead']]);
@@ -302,7 +303,9 @@ test('T245: a ticket holds several open asks, each with its own id, options and 
   assert.match(app.store.inbox.pending('ann').at(-1).text, /decided "second\?": "q"\..*still waits on A1/);
   const n = t.lease.n;
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'yours' }));
-  assert.equal(t.state, 'claimed'); assert.equal(t.lease.n, n + 1); assert.ok(t.lease.expires > 0); assert.equal(t.approval, null); assert.equal('asks' in t, false);
+  assert.equal(t.state, 'claimed'); assert.equal(t.lease.n, n + 1); assert.ok(t.lease.expires > 0); assert.equal(t.approval, null); assert.equal(t.asks, undefined);
+  // asks come and go without changing what fields a ticket has (a field deleted makes every ticket read slower on his page)
+  assert.equal(Object.keys(t).join(), shape);
   // no more than five open at once
   for (let i = 0; i < 5; i++) ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'q' + i + '?', options: ['a', 'b'] }));
   assert.match(refused(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'sixth?', options: ['a', 'b'] }), 400, 'bad_request').message, /5 open asks/);
@@ -461,7 +464,8 @@ test('rules 11: a backup written under the new rules, every addition in it, veri
   assert.ok(app.S.tickets.get('T2').heldAfter);
   const T = (id) => app.S.tickets.get(id);
   assert.deepEqual([T('T1').epic, T('T1').repo, T('T2').parent, T('T2').relates, T('T3').duplicates, T('T2').asks.length], [true, 'cpuchip/muster', 'T1', ['T1'], 'T2', 2]);
-  assert.equal('asks' in T('T3'), false); // a ticket never asked about holds what it held under rules 10
+  // a ticket never asked about holds what it held under rules 10: nothing in its fingerprint or its reads
+  assert.equal(T('T3').asks, undefined); assert.equal(canonical(T('T3')).includes('"asks"'), false); assert.equal(JSON.stringify(T('T3')).includes('"asks"'), false);
   const b = exportBackup(app.store, clock.t);
   assert.match(b.text, /^\{"muster_backup":3,"rules":11,/);
   assert.ok(app.store.allEvents().filter((e) => e.kind !== 'project_set').every((e) => e.v === 11));

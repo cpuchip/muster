@@ -296,26 +296,43 @@ export function makeApp(cfg = {}, deps = {}) {
     return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
-  const waitingOn = (t) => [...S.tickets.values()].filter((u) => OPEN.has(u.state) && (u.blockedBy || []).includes(t.id)).map((u) => ({ id: u.id, title: u.title, state: u.state }));
+  /* the links read from the other side, every ticket at once, in the board's order: who names each ticket as its parent,
+   * its blocker, a relation or what it duplicates. Built once per page of cards (his page has a card per ask, so a pass
+   * per card would cost his phone a pass over the board per card); outside a page, once per ticket read */
+  let linkIx = null;
+  const buildLinkIx = () => {
+    const ix = new Map(); const order = new Map(); let n = 0;
+    const at = (id) => { let x = ix.get(id); if (!x) ix.set(id, (x = { children: [], blocks: [], relatedBy: [], duplicatedBy: [] })); return x; };
+    for (const u of S.tickets.values()) {
+      order.set(u.id, n++);
+      if (u.parent) at(u.parent).children.push(u);
+      for (const b of u.blockedBy || []) at(b).blocks.push(u);
+      for (const r of u.relates || []) at(r).relatedBy.push(u);
+      if (u.duplicates) at(u.duplicates).duplicatedBy.push(u);
+    }
+    return { ix, order };
+  };
+  const linksFrom = () => linkIx || buildLinkIx();
+  const NONE = { children: [], blocks: [], relatedBy: [], duplicatedBy: [] };
+  const waitingOn = (t, L = linksFrom()) => (L.ix.get(t.id) || NONE).blocks.filter((u) => u.id !== t.id && OPEN.has(u.state)).map((u) => ({ id: u.id, title: u.title, state: u.state }));
   /* every ticket this one names or is named by, read both ways, for a card and a ticket's page (T243, T246): the one
    * above it and the ones under it; what it waits on and what waits on it (blocks is blockedBy read from the blocker);
-   * what it relates to, either side having named the other; what it duplicates and what duplicates it. One pass */
+   * what it relates to, either side having named the other; what it duplicates and what duplicates it */
   const linkOf = (u) => ({ id: u.id, name: epicName(u), title: u.title, state: u.state, worker: u.worker || null });
-  const linksOf = (t) => {
-    const out = { children: [], blocks: [], relates: [], duplicatedBy: [] };
-    const rel = new Set(t.relates || []);
-    for (const u of S.tickets.values()) {
-      if (u.id === t.id) continue;
-      if (u.parent === t.id) out.children.push(linkOf(u));
-      if ((u.blockedBy || []).includes(t.id)) out.blocks.push(linkOf(u));
-      if (rel.has(u.id) || (u.relates || []).includes(t.id)) out.relates.push(linkOf(u));
-      if (u.duplicates === t.id) out.duplicatedBy.push(linkOf(u));
-    }
+  const linksOf = (t, L = linksFrom()) => {
+    const back = L.ix.get(t.id) || NONE;
+    const other = (u) => u.id !== t.id;
+    // a relation either side named, once, in the board's order
+    const rel = new Map(back.relatedBy.filter(other).map((u) => [u.id, u]));
+    for (const id of t.relates || []) { const u = S.tickets.get(id); if (u && u.id !== t.id) rel.set(u.id, u); }
+    const relates = [...rel.values()].sort((a, b) => L.order.get(a.id) - L.order.get(b.id));
     const named = (id) => { const u = id ? S.tickets.get(id) : null; return u ? linkOf(u) : null; };
-    return { ...out, parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
+    return { children: back.children.filter(other).map(linkOf), blocks: back.blocks.filter(other).map(linkOf), relates: relates.map(linkOf),
+      duplicatedBy: back.duplicatedBy.filter(other).map(linkOf),
+      parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
   };
   // a card for one ask of several carries that ask as its approval (T245)
-  const card = (t, a = null) => ({ ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: store.eventsOf(t.id).length, talk: talkOf(t, a), waitingOnThis: waitingOn(t), ...linksOf(t) });
+  const card = (t, a = null) => { const L = linksFrom(); return { ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: store.eventsOf(t.id).length, talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) }; };
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -387,7 +404,13 @@ export function makeApp(cfg = {}, deps = {}) {
     return out;
   }
 
+  // his page: the links read from the other side are indexed once for all its cards (the board does not change while
+  // it is built: this runs start to end with no wait in it)
   function exceptions() {
+    const was = linkIx; linkIx = buildLinkIx();
+    try { return exceptionsNow(); } finally { linkIx = was; }
+  }
+  function exceptionsNow() {
     const at = now();
     const all = [...S.tickets.values()];
     const calls = [];

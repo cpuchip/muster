@@ -912,7 +912,7 @@ export function apply(S, e) {
   if (e.kind === 'project_set') { S.projects.set(e.project.name, { name: e.project.name, lead: e.project.lead, at: e.at, by: e.by }); return; }
   if (e.kind === 'open') {
     S.tickets.set(e.ticket, { id: e.ticket, seq: 1, state: 'queued', ...e.fields, selfOpened: !!e.selfOpened,
-      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, hold: null,
+      checkBy: e.fields.check ? e.by : null, reviewerBy: e.fields.reviewer ? e.by : null, lease: null, approval: null, asks: undefined, heldAfter: undefined, hold: null,
       lastCheck: null, closedHow: null, closedSelf: false, closedWhy: null, blocked: null, opened: e.at, updated: e.at, decisions: [], workedBy: [], reopened: 0, links: [], doneNote: null, files: [], withdrawn: [],
       // only a ticket opened with a goal carries these, so a record from before goals folds to the state it always did
       ...(e.fields.goal ? { goalBy: e.by } : {}) });
@@ -926,18 +926,21 @@ export function apply(S, e) {
   t.updated = e.at;
   const pause = () => { if (t.lease) t.lease = { ...t.lease, expires: null }; };
   // an ask leaves the open ones (decided, answered, taken back or expired); returns it
-  // asks is held only while one is open, so a ticket with none holds what it held under rules 10, field for field
+  // asks (and heldAfter) hold a value only while one is open, so a ticket with none holds what it held under rules 10,
+  // field for field: undefined, which the fingerprint and every read leave out. They are set to undefined, never
+  // deleted, and every ticket opens with both: a ticket whose fields come and go is a slow object to the engine, and
+  // every read of every ticket on his page paid for it (measured: his page 10 to 14 percent slower with delete)
   const closeAsk = (id) => {
     const all = asksOf(t); const a = all.find((x) => x.id === id) || null; const rest = all.filter((x) => x.id !== id);
-    if (rest.length) t.asks = rest; else delete t.asks;
+    t.asks = rest.length ? rest : undefined;
     t.approval = rest[0] || null; return a;
   };
-  const dropAsks = () => { delete t.asks; t.approval = null; delete t.heldAfter; };
+  const dropAsks = () => { t.asks = undefined; t.approval = null; t.heldAfter = undefined; };
   const open = () => asksOf(t).length > 0;
   // after one closes: the others keep the ticket waiting; the last one frees the work, or puts on the hold that waited for it
   const settle = (lease) => {
     if (open()) { t.state = stageOf(t.asks); return; }
-    if (t.heldAfter) { t.state = 'blocked'; t.blocked = t.heldAfter.reason; t.hold = { kind: t.heldAfter.kind, by: t.heldAfter.by }; delete t.heldAfter; pause(); return; }
+    if (t.heldAfter) { t.state = 'blocked'; t.blocked = t.heldAfter.reason; t.hold = { kind: t.heldAfter.kind, by: t.heldAfter.by }; t.heldAfter = undefined; pause(); return; }
     t.state = 'claimed'; t.lease = lease;
   };
   switch (e.kind) {
@@ -974,7 +977,7 @@ export function apply(S, e) {
     case 'request_approval': {
       // one more open ask (T245); a worker asking again lifts a hold that waited for the others to close, as it lifts one that stands
       t.asks = [...asksOf(t), e.approval]; t.approval = t.asks[0];
-      if (e.approval.reask) delete t.heldAfter;
+      if (e.approval.reask) t.heldAfter = undefined;
       t.state = stageOf(t.asks); t.blocked = null; t.hold = null; pause();
       const n = Number(e.approval.id.slice(1));
       if (n >= S.nextApproval) S.nextApproval = n + 1;
@@ -1003,13 +1006,13 @@ export function apply(S, e) {
       closeAsk(e.approval);
       // with other asks open the hold waits for them to close; with none it stands now, as it always did
       if (open()) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.reason }; t.state = stageOf(t.asks); }
-      else { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); }
+      else { t.heldAfter = undefined; t.state = 'blocked'; t.blocked = e.reason; t.hold = { kind: 'expired', by: e.by }; pause(); }
       break;
     case 'withdraw_approval':
       t.withdrawn = [...(t.withdrawn || []), { approval: e.approval, what: e.what, reason: e.reason, by: e.by, at: e.at }].slice(-30);
       closeAsk(e.approval);
       if (e.held && open()) { t.heldAfter = { kind: 'expired', by: e.by, reason: e.blocked }; t.state = stageOf(t.asks); }
-      else if (e.held) { delete t.heldAfter; t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); }
+      else if (e.held) { t.heldAfter = undefined; t.state = 'blocked'; t.blocked = e.blocked; t.hold = { kind: 'expired', by: e.by }; pause(); }
       else settle(e.lease);
       break;
     case 'block': t.state = 'blocked'; t.blocked = e.reason; t.hold = e.hold; pause(); break;
