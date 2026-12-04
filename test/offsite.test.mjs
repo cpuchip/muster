@@ -19,8 +19,12 @@ const DAY = '2030-01-02';
 const at = (d) => ({ OFFSITE_NOW: `${d}T06:10:00Z` });
 const H = { name: 'boss', role: 'human' };
 
-const keygen = (file, pq = false) => { const k = spawnSync(`${AGE}-keygen`, [...(pq ? ['-pq'] : []), '-o', file], { encoding: 'utf8' }); return /age1[0-9a-z]+/.exec(k.stderr + k.stdout)[0]; };
-const havePq = haveAge && spawnSync(`${AGE}-keygen`, ['-pq', '-o', join(mkdtempSync(join(tmpdir(), 'pq-')), 'k.txt')]).status === 0;
+const probe = (args) => haveAge && spawnSync(`${AGE}-keygen`, [...args, '-o', join(mkdtempSync(join(tmpdir(), 'pq-')), 'k.txt')]).status === 0;
+const havePq = probe(['-pq']);
+// age 1.4 makes post-quantum keys by default, and ages before it refuse -pq=false; ask for classic keys only where the
+// flag exists (threadchip on 1.4.0 saw 0 X25519 stanzas where 2 were expected, #19961)
+const classic = probe(['-pq=false']) ? ['-pq=false'] : [];
+const keygen = (file, pq = false) => { const k = spawnSync(`${AGE}-keygen`, [...(pq ? ['-pq'] : classic), '-o', file], { encoding: 'utf8' }); return /age1[0-9a-z]+/.exec(k.stderr + k.stdout)[0]; };
 
 // a board whose record names three attached files, its copy as drill.sh leaves it, two keys, a far side and a board
 async function rig({ pq = false } = {}) {
