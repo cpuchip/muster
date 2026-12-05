@@ -769,3 +769,139 @@ test('review 8: the ticket search finds an E only for an epic', () => {
   assert.doesNotMatch(find('e2'), /plain one/);
   assert.match(find('t2'), /plain one/); assert.match(find('2'), /plain one/);
 });
+
+test('epic rollup: an epic counts every ticket under it at any depth, names what it counts, and leaves the Children list unchanged', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'outer epic', project: 'alpha', epic: true })); // T1 (E1)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'inner epic', project: 'alpha', epic: true, parent: 'E1' })); // T2 (E2)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'direct done', project: 'alpha', parent: 'E1' })); // T3
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'dropped' }));
+  // while E2 has no tickets of its own, E1's count stays flat with no extra wording
+  const flat = page(app, 'T1');
+  assert.match(flat, /<h2>Children \(1 of 2 closed\)<\/h2><progress max="2" value="1" aria-label="1 of 2 closed"/);
+  assert.doesNotMatch(flat, /counting the tickets under/);
+  // put five tickets under E2: two closed (one checked_done, one canceled), three open
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'deep one', project: 'alpha', parent: 'E2', worker: 'ann', check: { kind: 'human' } })); // T4
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T4/claim'));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T4/done', { evidence: 'shipped' }));
+  ok(app.api(H, 'POST', '/api/tickets/T4/check-result', { pass: true }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'deep two', project: 'alpha', parent: 'E2' })); // T5
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T5/cancel', { reason: 'not needed' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'deep three', project: 'alpha', parent: 'E2', worker: 'cat' })); // T6
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'deep four', project: 'alpha', parent: 'E2', worker: 'ann' })); // T7
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T7/claim'));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'deep five', project: 'alpha', parent: 'E2' })); // T8
+
+  // API card carries the deeper count in one added field
+  assert.deepEqual(app.card(app.S.tickets.get('T1')).childrenAll, { total: 7, closed: 3, under: ['E2'] });
+
+  const p = page(app, 'T1');
+  assert.match(p, /<h2>Children \(3 of 7 closed, counting the tickets under E2\)<\/h2>/);
+  assert.match(p, /<progress max="7" value="3" aria-label="3 of 7 closed, counting the tickets under E2" style="width:100%"><\/progress>/);
+  // L4: the Children list itself has only the direct children, same order (open first, then number) and same words
+  const list = p.match(/<section class="stack" id="children">[\s\S]*?<ul class="rows">([\s\S]*?)<\/ul><\/section>/)[1];
+  const expected = '<li><span class="t"><a href="/t/T2">E2</a> inner epic</span><span class="pill">queued</span></li>'
+    + '<li><span class="t"><a href="/t/T3">T3</a> direct done</span><span class="pill bad">canceled</span></li>';
+  assert.equal(list, expected);
+  for (const id of ['T4', 'T5', 'T6', 'T7', 'T8']) assert.doesNotMatch(list, new RegExp(id));
+
+  // E2's own page has only direct children, so its heading and bar stay plain
+  const p2 = page(app, 'T2');
+  assert.match(p2, /<h2>Children \(2 of 5 closed\)<\/h2><progress max="5" value="2" aria-label="2 of 5 closed"/);
+  assert.doesNotMatch(p2, /counting the tickets under/);
+});
+
+test('epic rollup: three levels deep and multiple branches name each direct child that carries deeper tickets', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'top', project: 'alpha', epic: true })); // T1 (E1)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'mid', project: 'alpha', epic: true, parent: 'E1' })); // T2 (E2)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'low', project: 'alpha', epic: true, parent: 'E2' })); // T3 (E3)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'leaf done', project: 'alpha', parent: 'E3' })); // T4
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T4/cancel', { reason: 'done' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'leaf open', project: 'alpha', parent: 'E3' })); // T5
+
+  assert.deepEqual(app.card(app.S.tickets.get('T1')).childrenAll, { total: 4, closed: 1, under: ['E2'] });
+  assert.match(page(app, 'T1'), /<h2>Children \(1 of 4 closed, counting the tickets under E2\)<\/h2><progress max="4" value="1"/);
+  assert.deepEqual(app.card(app.S.tickets.get('T2')).childrenAll, { total: 3, closed: 1, under: ['E3'] });
+  assert.match(page(app, 'T2'), /<h2>Children \(1 of 3 closed, counting the tickets under E3\)<\/h2><progress max="3" value="1"/);
+  assert.deepEqual(app.card(app.S.tickets.get('T3')).childrenAll, { total: 2, closed: 1, under: [] });
+  assert.match(page(app, 'T3'), /<h2>Children \(1 of 2 closed\)<\/h2><progress max="2" value="1"/);
+
+  // second direct branch (E6 -> T7) and a plain direct child (T8) without children yet
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'side epic', project: 'alpha', epic: true, parent: 'E1' })); // T6 (E6)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'side leaf', project: 'alpha', parent: 'E6' })); // T7
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T7/cancel', { reason: 'done' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'plain child', project: 'alpha', parent: 'E1' })); // T8
+  assert.deepEqual(app.card(app.S.tickets.get('T1')).childrenAll, { total: 7, closed: 2, under: ['E2', 'E6'] });
+  assert.match(page(app, 'T1'), /<h2>Children \(2 of 7 closed, counting the tickets under E2 and E6\)<\/h2>/);
+
+  // third direct branch under plain child T8 -> T9
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'under plain', project: 'alpha', parent: 'T8' })); // T9
+  assert.deepEqual(app.card(app.S.tickets.get('T1')).childrenAll, { total: 8, closed: 2, under: ['E2', 'E6', 'T8'] });
+  assert.match(page(app, 'T1'), /<h2>Children \(2 of 8 closed, counting the tickets under E2, E6 and T8\)<\/h2>/);
+});
+
+test('epic rollup: closing an epic still checks only its direct children', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'outer', project: 'alpha', epic: true, worker: 'ann', check: { kind: 'human' } })); // T1 (E1)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'inner', project: 'alpha', epic: true, parent: 'E1' })); // T2 (E2)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'grandchild', project: 'alpha', parent: 'E2' })); // T3
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+  const r = refused(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'done' }), 409, 'open_children');
+  assert.match(r.message, /T2/);
+  assert.doesNotMatch(r.message, /T3/);
+  // canceling E2 leaves T3 open; E1's page still shows 1 of 2 closed, yet E1 closes because its direct child E2 is closed
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T2/cancel', { reason: 'dropped' }));
+  assert.match(page(app, 'T1'), /<h2>Children \(1 of 2 closed, counting the tickets under E2\)<\/h2><progress max="2" value="1"/);
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'direct child closed' }));
+  ok(app.api(H, 'POST', '/api/tickets/T1/check-result', { pass: true }));
+  assert.equal(app.S.tickets.get('T1').state, 'checked_done');
+});
+
+test('epic rollup: the walk reads the link index once per ticket read and stops at the board ticket count on a synthetic cycle', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'top', project: 'alpha', epic: true })); // T1 (E1)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'mid', project: 'alpha', epic: true, parent: 'E1' })); // T2 (E2)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'low', project: 'alpha', epic: true, parent: 'E2' })); // T3 (E3)
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'a', project: 'alpha', parent: 'E3' })); // T4
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'b', project: 'alpha', parent: 'E3' })); // T5
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'c', project: 'alpha', parent: 'E2' })); // T6
+
+  let scans = 0;
+  const orig = app.S.tickets.values.bind(app.S.tickets);
+  app.S.tickets.values = () => { scans += 1; return orig(); };
+  try {
+    const c = app.card(app.S.tickets.get('T1'));
+    assert.equal(scans, 1);
+    assert.deepEqual(c.childrenAll, { total: 5, closed: 0, under: ['E2'] });
+
+    // inject a synthetic parent cycle bypassing state.mjs: T1 -> T2 -> T3 -> T1
+    app.S.tickets.get('T1').parent = 'T3';
+    scans = 0;
+    const cyc = app.card(app.S.tickets.get('T1'));
+    assert.equal(scans, 1);
+    assert.ok(cyc.childrenAll.total <= app.S.tickets.size);
+    assert.deepEqual(cyc.childrenAll, { total: 5, closed: 0, under: ['E2'] });
+    // restore parent and check exceptions() builds the link index once regardless of how many nested epics are on it
+    app.S.tickets.get('T1').parent = null;
+    ok(app.api(as('lead'), 'POST', '/api/tickets/T1/set', { fields: { worker: 'ann', check: { kind: 'human' } } }));
+    ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
+    ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK));
+    ok(app.api(as('lead'), 'POST', '/api/tickets/E1/promote', { approval: 'A1' }));
+    scans = 0;
+    const ex1 = app.exceptions();
+    const withOne = scans;
+    assert.deepEqual(ex1.waiting[0].childrenAll, { total: 5, closed: 0, under: ['E2'] });
+    // a second waiting epic (E2, which also has deeper children) adds zero extra board scans
+    ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { worker: 'bob', check: { kind: 'human' } } }));
+    ok(app.api(as('bob'), 'POST', '/api/tickets/T2/claim'));
+    ok(app.api(as('bob'), 'POST', '/api/tickets/T2/ask', ASK));
+    ok(app.api(as('lead'), 'POST', '/api/tickets/E2/promote', { approval: 'A2' }));
+    scans = 0;
+    const ex2 = app.exceptions();
+    assert.equal(scans, withOne);
+    assert.equal(ex2.waiting.length, 2);
+  } finally {
+    app.S.tickets.values = orig;
+  }
+});

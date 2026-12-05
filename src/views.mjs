@@ -856,16 +856,22 @@ ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class
 }
 
 /* the tickets under this one, each with where it stands, and how many of them are closed: an epic's progress (T243).
- * Open ones first, in number order */
+ * The count and progress bar roll up every ticket under it at any depth; the list shows only its direct children,
+ * open ones first, in number order */
 const STATE_WORDS = { queued: 'queued', claimed: 'being worked', needs_lead: 'asked, with its lead', needs_foreman: 'asked, with the router', needs_human: 'waits on you',
   blocked: 'blocked', claimed_done: 'done, not yet checked', checked_done: 'done', failed: 'failed', canceled: 'canceled' };
 function childrenBlock(t, now) {
   const kids = t.children || [];
   if (!kids.length) return '';
-  const closed = kids.filter((k) => ENDED.includes(k.state)).length;
+  const all = t.childrenAll;
+  const total = all ? all.total : kids.length;
+  const closed = all ? all.closed : kids.filter((k) => ENDED.includes(k.state)).length;
+  const under = all && all.under && all.under.length ? all.under : [];
+  const names = under.length <= 1 ? under[0] || '' : `${under.slice(0, -1).join(', ')} and ${under[under.length - 1]}`;
+  const words = `${closed} of ${total} closed${names ? ', counting the tickets under ' + names : ''}`;
   const order = [...kids].sort((a, b) => ENDED.includes(a.state) - ENDED.includes(b.state) || Number(a.id.slice(1)) - Number(b.id.slice(1)));
   const pill = (k) => `<span class="pill${k.state === 'checked_done' ? ' ok' : k.state === 'failed' || k.state === 'canceled' ? ' bad' : k.state === 'needs_human' ? ' wait' : ''}">${esc(STATE_WORDS[k.state] || k.state)}${k.worker && !ENDED.includes(k.state) ? ', with ' + esc(k.worker) : ''}</span>`;
-  return `<section class="stack" id="children"><h2>Children (${closed} of ${kids.length} closed)</h2>${t.epic ? `<progress max="${kids.length}" value="${closed}" aria-label="${closed} of ${kids.length} closed" style="width:100%"></progress>` : ''}
+  return `<section class="stack" id="children"><h2>Children (${esc(words)})</h2>${t.epic ? `<progress max="${total}" value="${closed}" aria-label="${esc(words)}" style="width:100%"></progress>` : ''}
 <ul class="rows">${order.map((k) => `<li><span class="t">${tLink(k.id, esc(k.name || k.id))} ${esc(k.title)}</span>${pill(k)}</li>`).join('')}</ul></section>`;
 }
 

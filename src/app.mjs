@@ -329,6 +329,36 @@ export function makeApp(cfg = {}, deps = {}) {
   /* every ticket this one names or is named by, read both ways, for a card and a ticket's page (T243, T246): the one
    * above it and the ones under it; what it waits on and what waits on it (blocks is blockedBy read from the blocker);
    * what it relates to, either side having named the other; what it duplicates and what duplicates it */
+  /* every ticket under this one at any depth, walked from the link index (never a board scan per child), stopped at
+   * the board's ticket count even though state.mjs refuses parent cycles. under names the direct children that carry
+   * deeper tickets under them, in board order, so the page can say what its count includes */
+  const childrenAll = (t, L) => {
+    const direct = (L.ix.get(t.id) || NONE).children.filter((u) => u.id !== t.id);
+    const seen = new Set([t.id]);
+    const limit = S.tickets.size;
+    let total = 0; let closed = 0; let steps = 0;
+    const under = [];
+    for (const k of direct) {
+      if (seen.has(k.id) || steps >= limit) continue;
+      seen.add(k.id);
+      const stack = [k];
+      let deeper = false;
+      while (stack.length && steps < limit) {
+        const u = stack.pop();
+        steps += 1;
+        total += 1;
+        if (CLOSED.has(u.state)) closed += 1;
+        if (u.id !== k.id) deeper = true;
+        for (const c of (L.ix.get(u.id) || NONE).children) {
+          if (seen.has(c.id)) continue;
+          seen.add(c.id);
+          stack.push(c);
+        }
+      }
+      if (deeper) under.push(epicName(k));
+    }
+    return { total, closed, under };
+  };
   const linkOf = (u) => ({ id: u.id, name: epicName(u), title: u.title, state: u.state, worker: u.worker || null });
   const linksOf = (t, L = linksFrom()) => {
     const back = L.ix.get(t.id) || NONE;
@@ -338,7 +368,7 @@ export function makeApp(cfg = {}, deps = {}) {
     for (const id of t.relates || []) { const u = S.tickets.get(id); if (u && u.id !== t.id) rel.set(u.id, u); }
     const relates = [...rel.values()].sort((a, b) => L.order.get(a.id) - L.order.get(b.id));
     const named = (id) => { const u = id ? S.tickets.get(id) : null; return u ? linkOf(u) : null; };
-    return { children: back.children.filter(other).map(linkOf), blocks: back.blocks.filter(other).map(linkOf), relates: relates.map(linkOf),
+    return { children: back.children.filter(other).map(linkOf), childrenAll: childrenAll(t, L), blocks: back.blocks.filter(other).map(linkOf), relates: relates.map(linkOf),
       duplicatedBy: back.duplicatedBy.filter(other).map(linkOf),
       parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
   };
