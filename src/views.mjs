@@ -158,6 +158,23 @@ figure.media .name{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 `;
 
 const JS = `
+/* T251: keep what he is reading in place when the page reloads after a send or redraws under him. A mark is the
+   innermost id'd element or card on screen, keyed with its tag so an ask's card is never confused with the log line
+   that takes its id once answered; a wrapper that holds marks is skipped, since its top does not move. */
+const SEL='main [id],main [data-card]';
+function key(e){return e.id?'#'+e.id+'@'+e.tagName:(e.dataset.path?e.dataset.path+'|'+(e.dataset.approval||''):'')}
+function marks(){const out=[];for(const e of document.querySelectorAll(SEL)){const k=key(e);if(!k)continue;const r=e.getBoundingClientRect();
+if(r.bottom<=0||r.height<=0)continue;if([...e.querySelectorAll(SEL)].some((c)=>c.getBoundingClientRect().height>0))continue;out.push([k,r.top]);if(out.length>=8)break}return out}
+function find(k){if(k.charAt(0)==='#'){const i=k.lastIndexOf('@'),e=document.getElementById(k.slice(1,i));return e&&e.tagName===k.slice(i+1)?e:null}
+const i=k.indexOf('|'),p=k.slice(0,i),a=k.slice(i+1);for(const e of document.querySelectorAll('main [data-card]'))if(e.dataset.path===p&&(e.dataset.approval||'')===a)return e;return null}
+function hold(ms){for(const m of ms){const e=find(m[0]);if(e&&e.getBoundingClientRect().height>0){scrollBy(0,e.getBoundingClientRect().top-m[1]);return true}}return false}
+function held(){try{const h=JSON.parse(sessionStorage.getItem('muster-hold')||'null');return h&&Date.now()-h.t<15000?h:null}catch(e){return null}}
+function again(){try{if(location.hash)history.replaceState(history.state,'',location.pathname+location.search);
+sessionStorage.setItem('muster-hold',JSON.stringify({u:location.pathname+location.search,y:scrollY,m:marks(),t:Date.now()}));history.scrollRestoration='manual'}catch(e){}location.reload()}
+(function(){const h=held();try{sessionStorage.removeItem('muster-hold')}catch(e){}if(!h||h.u!==location.pathname+location.search||location.hash)return;
+if(!hold(h.m||[]))scrollTo(0,h.y||0);let at=scrollY,moved=false;addEventListener('scroll',()=>{if(Math.abs(scrollY-at)>2)moved=true},{passive:true});
+addEventListener('load',()=>{if(!moved){hold(h.m||[]);at=scrollY}})})();
+addEventListener('pagehide',()=>{if(!held())try{history.scrollRestoration='auto'}catch(e){}});
 function hushOn(card){const h=document.getElementById('hush');if(h&&h.checked)return true;const c=card&&card.querySelector('input.hushbox');return !!(c&&c.checked)}
 async function post(path, body, keep, card){if(hushOn(card))body=Object.assign({},body||{},{quiet:true});
 const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -169,7 +186,7 @@ const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pi
 const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'" in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
-try{await post(card.dataset.path,body,keep,card);location.reload()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+try{await post(card.dataset.path,body,keep,card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
@@ -186,18 +203,18 @@ if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
 if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
-b.disabled=true;try{await post(b.dataset.follow,{text:text},false,card);location.reload()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
+b.disabled=true;try{await post(b.dataset.follow,{text:text},false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
 if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
-try{await post(card.dataset.path,body,false,card);location.reload()}catch(e){say(card,e.message);b.disabled=false}return}
-if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));location.reload()}catch(e){line(b,e.message);b.disabled=false}}});
+try{await post(card.dataset.path,body,false,card);again()}catch(e){say(card,e.message);b.disabled=false}return}
+if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));again()}catch(e){line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else location.reload()}catch(e){line(btn,e.message);btn.disabled=false}});
+try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
 document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
@@ -220,9 +237,9 @@ b=document.createElement('div');b.className='fresh';b.setAttribute('role','statu
 b.innerHTML='<span>Something changed on the board. It shows when you are done here.</span><button type="button" data-fresh>Show it now</button>';document.body.appendChild(b)}
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
-if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){location.reload();return}stale=true;bar(true)}
-else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
-dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
+if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
+else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks();main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
+dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
 `;
