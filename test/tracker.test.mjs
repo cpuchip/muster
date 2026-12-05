@@ -905,3 +905,15 @@ test('epic rollup: the walk reads the link index once per ticket read and stops 
     app.S.tickets.values = orig;
   }
 });
+
+test('epic rollup: a ticket that is not an epic counts only its direct children', () => {
+  const { app, as } = rig();
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'plain parent', project: 'alpha' })); // T1
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'plain child', project: 'alpha', parent: 'T1' })); // T2
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'grandchild', project: 'alpha', parent: 'T2' })); // T3
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'dropped' }));
+  const p = page(app, 'T1');
+  assert.match(p, /<h2>Children \(0 of 1 closed\)<\/h2>/);
+  assert.doesNotMatch(p, /counting the tickets under/);
+  assert.doesNotMatch(p, /<progress/);
+});

@@ -863,7 +863,7 @@ const STATE_WORDS = { queued: 'queued', claimed: 'being worked', needs_lead: 'as
 function childrenBlock(t, now) {
   const kids = t.children || [];
   if (!kids.length) return '';
-  const all = t.childrenAll;
+  const all = t.epic ? t.childrenAll : null; // only an epic rolls up; any other ticket counts its direct children
   const total = all ? all.total : kids.length;
   const closed = all ? all.closed : kids.filter((k) => ENDED.includes(k.state)).length;
   const under = all && all.under && all.under.length ? all.under : [];
