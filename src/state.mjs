@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 11; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+export const RULES = 12; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
 // 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
 //   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
 //     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
@@ -27,6 +27,11 @@ export const RULES = 11; // 3: a ticket keeps its files (attach). 4: an asker ta
 //     re-ask taken back, while others are open leaves its hold waiting (heldAfter) until they close.
 //   T246 typed links: relates (a list) and duplicates (one ticket) on open and set, named by T or E and kept by T.
 //   T247 repo links: repo (owner/name) on open and set.
+// 12, wake on time and on events (epic E276, 2026-12-06):
+//   notBefore (a UTC epoch-ms time) on open and set: worker is not woken and ticket is not claimable before then,
+//     combining with blockedBy; only the lead, the router or the human sets it.
+//   gate (true/false) on open and set: a timed gate ticket with notBefore and no worker (and no epic/goal) that the
+//     board closes itself (gate_close) at notBefore once any blockers are done, waking tickets blockedBy it.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -48,12 +53,12 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
-  overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'],
+  overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
   day_set: ['date', 'lines', 'journals'] };
 const COMMON_FIELDS = ['kind', 'ticket', 'seq', 'lease', 'quiet'];
@@ -68,7 +73,10 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*\/[A-Za-z0-9_][A-Za-z
 const SHA = /^[0-9a-fA-F]{7,40}$/;
 const REF = /^[A-Za-z0-9_][A-Za-z0-9_\/-]*(\.[A-Za-z0-9_\/-]+)*$/;
 const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo']);
+const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
+const MIN_NOT_BEFORE_MS = Date.UTC(2000, 0, 1);
+const MAX_NOT_BEFORE_MS = Date.UTC(2100, 0, 1);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate']);
 
 /* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
  * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
@@ -183,6 +191,35 @@ function cleanGoal(g, prev) {
   return { text: g.text, limits, issued, out: g.out || '', budget: { hours: b.hours, ...(b.tokens ? { tokens: b.tokens } : {}) } };
 }
 
+/* cleanNotBefore: parse a UTC ISO-8601 string (with explicit Z or ±HH:MM offset) or finite epoch-ms integer
+ * in [2000-01-01Z, 2100-01-01Z] -> ms integer, null, or an error string. Rejects calendar rollovers like Feb 30. */
+export function cleanNotBefore(v) {
+  if (v === null) return null;
+  if (typeof v === 'number') {
+    if (!Number.isInteger(v) || v < MIN_NOT_BEFORE_MS || v > MAX_NOT_BEFORE_MS) {
+      return 'notBefore is a UTC ISO time (like 2026-12-07T02:00:00Z), epoch ms, or null';
+    }
+    return v;
+  }
+  if (typeof v === 'string') {
+    const s = v.trim();
+    const m = ISO_UTC.exec(s);
+    if (!m) return 'notBefore is a UTC ISO time with Z or offset (like 2026-12-07T02:00:00Z), epoch ms, or null';
+    const [, yy, mo, dd, hh, mi, ss = '00'] = m;
+    const check = new Date(Date.UTC(Number(yy), Number(mo) - 1, Number(dd), Number(hh), Number(mi), Number(ss)));
+    if (check.getUTCFullYear() !== Number(yy) || check.getUTCMonth() + 1 !== Number(mo) || check.getUTCDate() !== Number(dd)
+      || check.getUTCHours() !== Number(hh) || check.getUTCMinutes() !== Number(mi) || check.getUTCSeconds() !== Number(ss)) {
+      return 'notBefore is not a valid calendar time';
+    }
+    const ms = Date.parse(s);
+    if (!Number.isFinite(ms) || ms < MIN_NOT_BEFORE_MS || ms > MAX_NOT_BEFORE_MS) {
+      return 'notBefore is out of range (2000 to 2100 UTC)';
+    }
+    return ms;
+  }
+  return 'notBefore is a UTC ISO time (like 2026-12-07T02:00:00Z), epoch ms, or null';
+}
+
 /* cleanFields: the settable fields of a ticket, each checked; returns {fields} or {error}. */
 function cleanFields(S, raw, selfId, repos) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'fields must be an object' };
@@ -292,6 +329,15 @@ function cleanFields(S, raw, selfId, repos) {
         out.goal = g;
       }
     }
+    if (k === 'notBefore') {
+      const nb = cleanNotBefore(v);
+      if (typeof nb === 'string') return { error: nb };
+      out.notBefore = nb;
+    }
+    if (k === 'gate') {
+      if (v !== true && v !== false) return { error: 'gate is true or false' };
+      out.gate = v;
+    }
   }
   return { fields: out };
 }
@@ -332,22 +378,27 @@ export function deadBlockers(S, t) {
   return (t.blockedBy || []).filter((id) => { const b = S.tickets.get(id); return b && (b.state === 'failed' || b.state === 'canceled'); });
 }
 
+/* A queued ticket with notBefore waits until that UTC time arrives. */
+export function isWaitingTime(t, now) {
+  return !!t && t.state === 'queued' && Number.isFinite(t.notBefore) && now < t.notBefore;
+}
+
 /* A claimed ticket is stale when its lease has run out. Stale is a flag, not a state. Held tickets (waiting on
  * someone, blocked, or done and unchecked) carry a lease with no expiry and are never stale. */
 export function isStale(t, now) {
   return t.state === 'claimed' && !!t.lease && t.lease.expires !== null && now >= t.lease.expires;
 }
 
-/* A queued ticket is idle when it could start (nothing it waits on is open) and no event has touched it for a
- * day. Nothing else on the board tells anyone about a ticket that nobody picks up. Idle is a flag, not a state. */
+/* A queued ticket is idle when it could start (nothing it waits on is open, and its notBefore has passed) and no
+ * event has touched it for a day. A gate ticket closes itself on the clock and is never idle. */
 export const IDLE_MS = 24 * HOUR_MS;
 export function isIdle(S, t, now) {
-  return t.state === 'queued' && openBlockers(S, t).length === 0 && now - idleSince(S, t) >= IDLE_MS;
+  return t.state === 'queued' && t.gate !== true && !isWaitingTime(t, now) && openBlockers(S, t).length === 0 && now - idleSince(S, t) >= IDLE_MS;
 }
-/* The silence is counted from the ticket's own last event or from the last event on a ticket it waited on,
- * whichever is later: a ticket that could not start until an hour ago has not been left alone for a day. */
+/* The silence is counted from the ticket's own last event, its notBefore time, or the last event on a ticket it
+ * waited on, whichever is later: a ticket that woke up an hour ago has not been left alone for a day. */
 export function idleSince(S, t) {
-  return Math.max(t.updated, ...(t.blockedBy || []).map((id) => { const b = S.tickets.get(id); return b ? b.updated : 0; }));
+  return Math.max(t.updated, Number.isFinite(t.notBefore) ? t.notBefore : 0, ...(t.blockedBy || []).map((id) => { const b = S.tickets.get(id); return b ? b.updated : 0; }));
 }
 
 /* the seat that leads a project, or null */
@@ -382,14 +433,16 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
-      // only a ticket opened as an epic carries the mark, so a record from before epics folds as it always did
+      // only a ticket opened as an epic or gate, or with notBefore, carries those marks so earlier records fold unchanged
       ...(epic !== undefined && epic !== null && epic !== false ? { epic } : {}),
       ...(relates !== undefined && relates !== null ? { relates } : {}), ...(duplicates !== undefined && duplicates !== null ? { duplicates } : {}),
-      ...(repo !== undefined && repo !== null ? { repo } : {}) };
+      ...(repo !== undefined && repo !== null ? { repo } : {}),
+      ...(notBefore !== undefined && notBefore !== null ? { notBefore } : {}),
+      ...(gate !== undefined && gate !== null && gate !== false ? { gate } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -402,8 +455,17 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (f.readers && f.readers.length) return refuse('role', 'the lead, the router or the human names second readers');
       if (f.blind) return refuse('role', 'the lead, the router or the human makes a ticket\'s reads blind');
       if (f.goal) return refuse('role', 'the lead, the router or the human sets a goal: its limits are a bar someone else sets');
+      if (f.notBefore !== undefined) return refuse('role', 'only the lead, the router or the human sets notBefore');
+      if (f.gate) return refuse('role', 'only the lead, the router or the human creates a gate ticket');
       if (f.check && f.check.kind !== 'commit' && f.check.kind !== 'ci') return refuse('role', 'a seat may set only a commit or ci check on its own ticket');
       f.worker = actor.name; f.owner = actor.name;
+    }
+    if (f.gate === true) {
+      if (!Number.isFinite(f.notBefore)) return refuse('bad_request', 'a gate ticket requires notBefore (the UTC time when it closes itself)');
+      if (f.worker !== null) return refuse('bad_request', 'a gate ticket has no worker: it closes itself at notBefore');
+      if (f.epic === true) return refuse('bad_request', 'a gate ticket cannot also be an epic');
+      if (f.goal) return refuse('bad_request', 'a gate ticket cannot carry a goal');
+      if (f.reviewer !== null || (f.readers && f.readers.length)) return refuse('bad_request', 'a gate ticket has no reviewer or second readers');
     }
     if (f.reviewer && f.worker && f.reviewer === f.worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
     if (f.worker && (f.readers || []).includes(f.worker)) return refuse('reader_is_worker', 'a ticket\'s worker cannot also be its second reader');
@@ -417,7 +479,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   const found = ticketRef(S, req.ticket);
   if (!found.t || found.code) return refuse(found.code || 'no_ticket', found.error);
   const t = found.t;
-  const clock = req.kind === 'approval_expire' || ((req.kind === 'promote' || req.kind === 'reads_open') && actor.role === 'service');
+  const clock = req.kind === 'approval_expire' || req.kind === 'gate_close' || ((req.kind === 'promote' || req.kind === 'reads_open') && actor.role === 'service');
   if (!clock && req.seq !== t.seq) return refuse('stale_seq', `ticket ${t.id} is at seq ${t.seq}; read it again`);
   const ev = (kind, extra = {}) => ({ kind, ticket: t.id, seq: t.seq, ...stamp, ...extra });
   // an ordinary renewal never shortens a longer hold the worker already asked for
@@ -440,8 +502,10 @@ export function decide(S, actor, req, now, ctx = {}) {
   switch (req.kind) {
     case 'claim': {
       if (actor.role !== 'seat' && actor.role !== 'foreman') return refuse('role', 'seats claim work');
+      if (t.gate === true) return refuse('is_gate', `${t.id} is a gate ticket; it closes itself at ${new Date(t.notBefore).toISOString()} and cannot be claimed`);
       if (t.state !== 'queued') return refuse('not_claimable', `${t.id} is ${t.state}${t.worker ? ' with ' + t.worker : ''}; a stale ticket is reassigned by its lead or the router, not taken`);
       if (t.worker && t.worker !== actor.name) return refuse('assigned', `${t.id} is assigned to ${t.worker}`);
+      if (isWaitingTime(t, now)) return refuse('not_before', `${t.id} wakes at ${new Date(t.notBefore).toISOString()} and is not claimable before then`);
       const waiting = openBlockers(S, t);
       if (waiting.length) return refuse('blocked_by', `${t.id} waits on ${waiting.join(', ')}`);
       if (t.reviewer === actor.name) return refuse('reviewer_is_worker', `${actor.name} is ${t.id}'s reviewer and cannot also work it`);
@@ -537,6 +601,20 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (addsOwn && !steers) return refuse('role', `the worker may add only a commit or ci check to ${t.id}; its lead, the router or the human sets any other`);
       if (('project' in f || 'owner' in f) && !steersAll) return refuse('role', 'the router or the human moves a ticket between projects or owners');
       if ('worker' in f && t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}; use reassign to move work that has started`);
+      if (('notBefore' in f || 'gate' in f) && t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}; notBefore and gate can only be set on a queued ticket`);
+      const gateNow = 'gate' in f ? f.gate === true : t.gate === true;
+      const nbNow = 'notBefore' in f ? f.notBefore : t.notBefore;
+      const epicNow = 'epic' in f ? f.epic === true : t.epic === true;
+      const workerNow = 'worker' in f ? f.worker : t.worker;
+      const reviewerNow = 'reviewer' in f ? f.reviewer : t.reviewer;
+      const readersCheck = 'readers' in f ? f.readers : (t.readers || []);
+      if (gateNow) {
+        if (!Number.isFinite(nbNow)) return refuse('bad_request', 'a gate ticket requires notBefore (the UTC time when it closes itself)');
+        if (workerNow !== null) return refuse('bad_request', 'a gate ticket has no worker: it closes itself at notBefore');
+        if (epicNow) return refuse('bad_request', 'a gate ticket cannot also be an epic');
+        if (goalNow) return refuse('bad_request', 'a gate ticket cannot carry a goal');
+        if (reviewerNow !== null || readersCheck.length) return refuse('bad_request', 'a gate ticket has no reviewer or second readers');
+      }
       if (('check' in f || 'reviewer' in f || 'goal' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check, its reviewer and its goal`);
       // the answers were written against the limits as they stand: while the check reads them, and once the ticket is
       // closed, the goal is the record of what the work was held to
@@ -576,6 +654,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     case 'reassign': {
       // no seat takes a sibling's ticket by itself; its lead, the foreman or the human moves it
       if (!steers) return refuse('role', 'only the lead, the router or the human reassigns a ticket');
+      if (t.gate === true) return refuse('is_gate', `${t.id} is a gate ticket and has no worker`);
       if (!['queued', 'claimed', 'blocked'].includes(t.state)) return refuse('wrong_state', `${t.id} is ${t.state}`);
       if (t.state === 'blocked' && t.hold && rank < HOLD_NEEDS[t.hold.kind]) return held(); // a hold is not escaped by moving the ticket
       if (!validName(req.to)) return refuse('bad_request', 'reassign to a seat name');
@@ -844,6 +923,15 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (req.why !== undefined && !text(req.why, 40, true)) return refuse('bad_request', 'why is a few words');
       return accept([ev('reads_open', req.why ? { why: req.why } : {})]);
     }
+    case 'gate_close': {
+      if (actor.role !== 'service') return refuse('role', 'only the board closes a gate at its time');
+      if (t.gate !== true) return refuse('bad_request', `${t.id} is not a gate ticket`);
+      if (t.state !== 'queued') return refuse('wrong_state', `${t.id} is ${t.state}`);
+      if (!Number.isFinite(t.notBefore) || now < t.notBefore) return refuse('not_due', `${t.id} does not close until ${new Date(t.notBefore).toISOString()}`);
+      const waiting = openBlockers(S, t);
+      if (waiting.length) return refuse('blocked_by', `${t.id} still waits on ${waiting.join(', ')}`);
+      return accept([ev('gate_close', { atTime: t.notBefore })]);
+    }
     default:
       return refuse('bad_kind', 'unknown request kind');
   }
@@ -1077,6 +1165,10 @@ export function apply(S, e) {
     case 'reopen':
       t.state = 'queued'; t.lease = null; t.closedHow = null; t.closedSelf = false; t.closedWhy = null; t.blocked = null; t.hold = null; dropAsks();
       t.check = e.check; t.checkBy = e.by; t.reopened += 1; t.leftOpen = undefined;
+      if (t.gate === true) { t.gate = false; t.notBefore = null; }
+      break;
+    case 'gate_close':
+      t.state = 'checked_done'; t.lease = null; t.closedHow = 'gate'; t.closedSelf = false;
       break;
     case 'fail': t.state = 'failed'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;
     case 'cancel': t.state = 'canceled'; t.lease = null; t.closedWhy = e.reason; dropAsks(); t.blocked = null; t.hold = null; break;

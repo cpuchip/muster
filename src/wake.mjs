@@ -5,9 +5,26 @@
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
-import { openBlockers, leadOf, OPEN, WAITING, asksOf } from './state.mjs';
+import { openBlockers, leadOf, OPEN, WAITING, asksOf, isWaitingTime } from './state.mjs';
 
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
+const readyAtTime = (t, at) => !Number.isFinite(t.notBefore) || at >= t.notBefore;
+/* a ticket queued behind an open gate (directly or through chained gates) stays quiet until the gate opens */
+function blockedByGate(S, t) {
+  const seen = new Set();
+  const stack = [...openBlockers(S, t)];
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const b = S.tickets.get(id);
+    if (!b) continue;
+    if (b.gate === true) return true;
+    for (const nextId of openBlockers(S, b)) stack.push(nextId);
+  }
+  return false;
+}
+const readyToAssign = (S, t, at) => readyAtTime(t, at) && !blockedByGate(S, t);
 /* the ask an event is about, on a ticket as it stood (T245: one of several, found by its id) */
 const askIn = (t, id) => asksOf(t).find((x) => x.id === id) || null;
 /* what the worker is told comes next once an ask closes: the work goes on, it still waits on other asks, or it is held */
@@ -31,7 +48,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   const lead = leadOf(S, t.project);
   switch (e.kind) {
     case 'open':
-      if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
+      if (t.worker && readyToAssign(S, t, e.at)) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
       for (const r of t.readers || []) tell(r, 'read', `${label(t)}: you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
       break;
     case 'attach':
@@ -49,8 +66,14 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       }
       break;
     case 'set':
-      if (e.fields && 'worker' in e.fields && e.fields.worker && e.fields.worker !== (before && before.worker)) {
+      if (e.fields && 'worker' in e.fields && e.fields.worker && e.fields.worker !== (before && before.worker) && readyToAssign(S, t, e.at)) {
         tell(e.fields.worker, 'assigned', `${label(t)} is assigned to you.`);
+      }
+      if (e.fields && ('notBefore' in e.fields || 'blockedBy' in e.fields) && t.state === 'queued' && t.gate !== true && readyAtTime(t, e.at) && openBlockers(S, t).length === 0 && before && (isWaitingTime(before, e.at) || blockedByGate(S, before)) && !out.some((w) => w.ticket === t.id && w.kind === 'assigned')) {
+        const text = `${label(t)} is now ready. Claim it when you start.`;
+        if (t.worker) tell(t.worker, 'scheduled', text);
+        else if (lead) tell(lead, 'scheduled', text);
+        else for (const f of foremen) tell(f, 'scheduled', text);
       }
       if (e.fields && 'reviewer' in e.fields && e.fields.reviewer && t.state === 'claimed_done' && t.check && t.check.kind === 'review') {
         tell(e.fields.reviewer, 'review', `${label(t)} is ready for your review.`);
@@ -62,7 +85,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       }
       break;
     case 'reassign':
-      tell(e.to, 'assigned', `${label(t)} is assigned to you${e.from ? ' (it was ' + e.from + "'s)" : ''}. Claim it when you start.`);
+      if (readyToAssign(S, t, e.at)) tell(e.to, 'assigned', `${label(t)} is assigned to you${e.from ? ' (it was ' + e.from + "'s)" : ''}. Claim it when you start.`);
       if (e.from && e.from !== e.to) tell(e.from, 'reassigned', `${label(t)} was reassigned to ${e.to} by ${e.by}. It is no longer yours.`);
       break;
     case 'request_approval': {
@@ -154,7 +177,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       } else {
         tell(t.worker, 'passed', `${label(t)} passed its check (${e.how === 'forge' ? 'the forge' : e.by}). It is closed.`);
         for (const o of S.tickets.values()) {
-          if (o.state === 'queued' && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0) {
+          if (o.state === 'queued' && o.gate !== true && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0 && readyAtTime(o, e.at)) {
             const text = `${label(o)} can start: ${t.id} is done${e.how === 'none' ? '' : ' and checked'}.`;
             // whoever closed a ticket on its own word is still told what that released, its own next ticket included:
             // nobody else's act will tell it
@@ -169,6 +192,18 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
         }
       }
       break;
+    case 'gate_close': {
+      // a dated gate closed at its notBefore time: cascade wakes to queued tickets unblocked by it (and past their own notBefore)
+      for (const o of S.tickets.values()) {
+        if (o.state === 'queued' && o.gate !== true && (o.blockedBy || []).includes(t.id) && openBlockers(S, o).length === 0 && readyAtTime(o, e.at)) {
+          const text = `${label(o)} can start: gate ${t.id} ("${t.title}") opened.`;
+          if (o.worker) tell(o.worker, 'unblocked', text, o.id);
+          else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text, o.id);
+          else for (const f of foremen) tell(f, 'unblocked', text, o.id);
+        }
+      }
+      break;
+    }
     case 'reopen': {
       const text = `${label(t)}: ${e.by} reopened it (it was ${e.from.replace('_', ' ')}).${e.note ? ` Note: "${e.note}"` : ''} It is done this time when he says so.`;
       tell(t.worker, 'reopened', text);
@@ -240,6 +275,142 @@ export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat, { settle
     if ((last === undefined || now - last >= gapMs) && settled) out.push({ key: k, items: list });
   }
   return out;
+}
+
+/* New-work nudges that must not interrupt a seat already actively working a claimed ticket (E276).
+ * Urgent or active-ticket signals (overturned, canceled, said, decided, answered, review, triage, etc.)
+ * still reach a busy seat immediately. */
+export const WORK_START_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'idle']);
+
+const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said']);
+const ACTIVE_KINDS = new Set([
+  'decided', 'answered', 'check_failed', 'released', 'triage', 'grant_call',
+  'review', 'reopened', 'withdrawn', 'expired', 'stepped_in', 'dropped', 'stale',
+]);
+const WORK_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'read', 'reassigned', 'lead', 'passed', 'unanswered']);
+
+export function wakeTier(kind) {
+  const k = String(kind || '');
+  if (URGENT_KINDS.has(k) || k.startsWith('file:')) return 0;
+  if (ACTIVE_KINDS.has(k)) return 1;
+  if (WORK_KINDS.has(k)) return 2;
+  return 3;
+}
+
+/* planPacedWakes: priority-ordered, busy-aware, per-seat and room-wide paced wake planner (E276).
+ * Both deliver() and the board's visible wakeQueue() read this exact ordering so what the board shows
+ * matches what goes out next.
+ *
+ * Ordering (most important first):
+ *   1. wakeTier (urgent human/stops -> active decisions/reviews -> ready work/cascades -> idle nudges)
+ *   2. projectOrder (Michael's configured project priority)
+ *   3. downstream unblock leverage (tickets blocking more open tickets go first)
+ *   4. oldest queued item first (at, then id)
+ */
+export function planPacedWakes(items, {
+  S = null,
+  now = Date.now(),
+  lastSent = new Map(),
+  roomSent = [],
+  busySeats = new Set(),
+  projectOrder = [],
+  gapMs = 3 * 60 * 1000,
+  settleMs = 0,
+  maxWaitMs = gapMs,
+  roomCap = 6,
+  roomWindowMs = 60 * 1000,
+  maxItemsPerDm = 10,
+} = {}) {
+  const blocksCount = new Map();
+  if (S && S.tickets) {
+    for (const u of S.tickets.values()) {
+      if (!OPEN.has(u.state)) continue;
+      for (const b of u.blockedBy || []) blocksCount.set(b, (blocksCount.get(b) || 0) + 1);
+    }
+  }
+  const projRank = (ticketId) => {
+    const t = S && ticketId ? S.tickets.get(ticketId) : null;
+    if (!t || !t.project) return projectOrder.length;
+    const i = projectOrder.indexOf(t.project);
+    return i < 0 ? projectOrder.length : i;
+  };
+  const score = (i) => ({
+    tier: wakeTier(i.kind),
+    proj: projRank(i.ticket),
+    leverage: blocksCount.get(i.ticket) || 0,
+    at: i.at || 0,
+    id: i.id || 0,
+  });
+  const cmpScore = (a, b) => (a.tier - b.tier) || (a.proj - b.proj) || (b.leverage - a.leverage) || (a.at - b.at) || (a.id - b.id);
+
+  // Separate eligible items from work-start items held because their seat is already busy
+  const eligible = new Map();
+  const busyHeld = new Map();
+  for (const item of items) {
+    const heldByBusy = busySeats.has(item.seat) && WORK_START_KINDS.has(item.kind);
+    const target = heldByBusy ? busyHeld : eligible;
+    if (!target.has(item.seat)) target.set(item.seat, []);
+    target.get(item.seat).push(item);
+  }
+
+  const recentRoom = roomSent.filter((ts) => ts > now - roomWindowMs);
+  const roomSlots = Math.max(0, roomCap - recentRoom.length);
+  const nextRoomSlotAt = recentRoom.length >= roomCap ? Math.min(...recentRoom) + roomWindowMs : now;
+
+  const groups = [];
+  for (const [seat, list] of eligible) {
+    const sorted = [...list].sort((a, b) => cmpScore(score(a), score(b)));
+    const top = score(sorted[0]);
+    const ats = sorted.map((i) => i.at || 0);
+    const maxAt = Math.max(...ats);
+    const minAt = Math.min(...ats);
+    const last = lastSent.get(seat);
+    const seatReadyAt = last === undefined ? 0 : last + gapMs;
+    const seatOk = last === undefined || now >= seatReadyAt;
+    const settleReadyAt = settleMs ? Math.min(maxAt + settleMs, minAt + maxWaitMs) : 0;
+    const settled = !settleMs || now >= settleReadyAt;
+    groups.push({ seat, items: sorted, score: top, busy: false, seatOk, seatReadyAt, settled, settleReadyAt });
+  }
+  for (const [seat, list] of busyHeld) {
+    const sorted = [...list].sort((a, b) => cmpScore(score(a), score(b)));
+    groups.push({ seat, items: sorted, score: score(sorted[0]), busy: true, seatOk: false, seatReadyAt: 0, settled: false, settleReadyAt: 0 });
+  }
+
+  groups.sort((a, b) => cmpScore(a.score, b.score) || a.seat.localeCompare(b.seat));
+
+  const sendNow = [];
+  const queue = [];
+  let used = 0;
+  for (const g of groups) {
+    const project = S && g.items[0].ticket ? (S.tickets.get(g.items[0].ticket)?.project || null) : null;
+    if (g.busy) {
+      queue.push({ seat: g.seat, status: 'busy', tier: g.score.tier, project, readyAt: null, items: g.items });
+      continue;
+    }
+    if (!g.seatOk) {
+      queue.push({ seat: g.seat, status: 'paced_seat', tier: g.score.tier, project, readyAt: g.seatReadyAt, items: g.items });
+      continue;
+    }
+    if (!g.settled) {
+      queue.push({ seat: g.seat, status: 'settling', tier: g.score.tier, project, readyAt: g.settleReadyAt, items: g.items });
+      continue;
+    }
+    if (used < roomSlots) {
+      const batch = maxItemsPerDm > 0 ? g.items.slice(0, maxItemsPerDm) : g.items;
+      const rest = maxItemsPerDm > 0 ? g.items.slice(maxItemsPerDm) : [];
+      sendNow.push({ key: g.seat, seat: g.seat, items: batch, tier: g.score.tier, project });
+      used += 1;
+      queue.push({ seat: g.seat, status: 'ready', tier: g.score.tier, project, readyAt: now, items: batch });
+      if (rest.length) {
+        queue.push({ seat: g.seat, status: 'paced_seat', tier: score(rest[0]).tier, project, readyAt: now + gapMs, items: rest });
+      }
+    } else {
+      queue.push({ seat: g.seat, status: 'paced_room', tier: g.score.tier, project, readyAt: nextRoomSlotAt, items: g.items });
+    }
+  }
+
+  queue.forEach((entry, i) => { entry.position = i + 1; });
+  return { sendNow, queue, roomCap, roomUsed: recentRoom.length, nextRoomSlotAt };
 }
 
 export function wakeText(items, boardUrl) {

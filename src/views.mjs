@@ -273,9 +273,11 @@ const tLink = (id, text) => `<a href="/t/${esc(id)}">${text === undefined ? esc(
 /* the name a ticket is read by: an epic's E (T243), else its T, which stays its id and its address */
 const nm = (t) => t.name || t.id;
 
-/* who stood behind a closed ticket: the forge (a commit or a CI run the board read), a peer, or the human */
+/* who stood behind a closed ticket: the forge (a commit or a CI run the board read), a peer, the human, or a timed gate */
 const checkedBy = (t) => ({ forge: t.closedSelf ? 'checked by the forge, on a check its worker chose' : 'checked by the forge',
-  peer: 'checked by ' + (t.lastCheck ? t.lastCheck.by : 'a peer'), human: 'checked by you', none: 'not checked, on its worker\'s word' }[t.closedHow] || 'checked');
+  peer: 'checked by ' + (t.lastCheck ? t.lastCheck.by : 'a peer'), human: 'checked by you', none: 'not checked, on its worker\'s word',
+  gate: 'gate opened on schedule' }[t.closedHow] || 'checked');
+const utcShort = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '');
 const holdWords = (t) => (!t.hold ? '' : t.hold.kind === 'expired' ? 'an ask expired with no decision' : t.hold.kind === 'overturn' ? 'you overturned a decision; it waits for you'
   : t.hold.kind === 'worker' ? 'blocked by its worker' : 'held by ' + t.hold.by);
 
@@ -295,7 +297,10 @@ function pillFor(t, now) {
     case 'failed': return '<span class="pill bad">failed</span>';
     case 'canceled': return '<span class="pill bad">canceled</span>';
     case 'claimed': return `<span class="pill">with ${esc(t.worker || 'a seat')}</span>`;
-    default: return `<span class="pill">${esc(a ? 'asked' : 'queued' + (t.worker ? ' for ' + t.worker : ''))}</span>`;
+    default:
+      if (t.gate && t.notBefore) return `<span class="pill wait">gate · wakes at ${esc(utcShort(t.notBefore))}</span>`;
+      if (t.waitingTime && t.notBefore) return `<span class="pill wait">wakes at ${esc(utcShort(t.notBefore))}</span>`;
+      return `<span class="pill">${esc(a ? 'asked' : 'queued' + (t.worker ? ' for ' + t.worker : ''))}</span>`;
   }
 }
 
@@ -337,7 +342,7 @@ const rows = (list, now, sub) => (list.length ? `<ul class="rows">${list.map((t)
 /* what "done" means for a ticket, with a link to the commit when the forge is the judge */
 function checkWords(t) {
   const c = t.check;
-  if (!c) return 'no check set yet';
+  if (!c) return t.gate && t.notBefore ? `gate closes itself at ${esc(utcShort(t.notBefore))}` : 'no check set yet';
   const commit = (c.kind === 'commit' || c.kind === 'ci') ? `<a href="https://github.com/${esc(c.repo)}/commit/${esc(c.commit)}" rel="noreferrer noopener">${esc(c.commit.slice(0, 9))}</a>` : '';
   if (c.kind === 'commit') return `commit ${commit} is on ${esc(c.branch)} of ${esc(c.repo)}`;
   if (c.kind === 'ci') return `"${esc(c.workflow)}" passes on ${commit} in ${esc(c.repo)}`;
@@ -491,8 +496,27 @@ function house(x, now) {
   return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">What the seats are doing.</p></section>
 ${section(`In work now (${working.length})`, fold(working, now, said, 6, 'house-work'))}
 ${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line') + (t.skipped ? ' · Skipped: ' + esc(t.skipped) : ''), 4, 'house-done'))}
-${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.worker ? '' : 'no worker yet', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
+${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.gate ? `gate · wakes at ${esc(utcShort(t.notBefore))}` : t.waitingTime && t.notBefore ? `wakes at ${esc(utcShort(t.notBefore))} (in ${span(t.notBefore - now)})` : '', !t.gate && !t.worker ? 'no worker yet' : '', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
 ${section(`Parked (${parked.length})`, rows(parked, now, heldWhy))}`;
+}
+
+const QUEUE_STATUS = {
+  ready: ['ready now', ' ok'],
+  paced_room: ['paced (room cap)', ' wait'],
+  paced_seat: ['paced (seat gap)', ' wait'],
+  busy: ['seat busy', ' hold'],
+  settling: ['settling', ''],
+};
+function wakeQueueBlock(q, now) {
+  if (!q || !q.queued || !q.queued.length) return '';
+  const items = q.queued.map((entry) => {
+    const [label, cls] = QUEUE_STATUS[entry.status] || [entry.status, ''];
+    const tickets = [...new Set(entry.items.map((i) => i.ticket).filter(Boolean))].map((id) => tLink(id)).join(', ');
+    const kinds = [...new Set(entry.items.map((i) => i.kind))].join(', ');
+    const nextIn = entry.readyAt && entry.readyAt > now ? ` · next in ${span(entry.readyAt - now)}` : '';
+    return `<li><span class="t"><span class="mono">#${entry.position}</span> ${sLink(entry.seat) || esc(entry.seat)}${tickets ? ' · ' + tickets : ''}</span><span class="pill${cls}">${esc(label)}</span><span class="sub">${entry.count} wake${entry.count === 1 ? '' : 's'} (${esc(kinds)})${entry.project ? ' · ' + pLink(entry.project) : ''}${nextIn}</span></li>`;
+  }).join('');
+  return `<section class="stack" id="wake-queue"><h2>Wake queue (${q.queued.length})</h2><p class="small muted">Room pace: ${q.roomUsed} of ${q.roomCap} wakes sent in the last ${Math.round((q.roomWindowMs || 60000) / 1000)} s. Most important first; busy seats wait until free.</p><ul class="rows">${items}</ul></section>`;
 }
 
 export function home(x, who) {
@@ -525,6 +549,7 @@ ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}
 ${section('Failed this week', rows(x.failed, now))}
 ${house(x, now)}
+${wakeQueueBlock(x.wakeQueue, now)}
 ${x.todo && x.todo.length ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more" data-k="todo-more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
 <section class="stack"><h2>The board</h2>
@@ -925,6 +950,7 @@ export function ticket(t, events, now, who) {
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}${e.answers ? ` · answered ${e.answers.length} limit${e.answers.length === 1 ? '' : 's'}, spent ${hrs(e.spent.hours)}` : ''}`,
       check_result: e.how === 'none' ? 'closed on its worker\'s word: nobody was asked to check it' : `check ${e.pass ? 'passed' : 'failed'} (${e.how === 'forge' ? 'the forge' : e.how === 'peer' ? 'a peer' : 'you'})${e.evidence ? ' · ' + e.evidence : ''}`,
       overturn: `overturned ${e.approval}${e.note ? ' · ' + e.note : ''}${e.stop ? ' · the ticket is held' : ''}`, reopen: `reopened${e.note ? ' · ' + e.note : ''}`,
+      gate_close: 'gate opened at its scheduled time',
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
     return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d, t.repo)}</li>`;
@@ -948,7 +974,7 @@ ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section 
 ${early.map((a) => `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(a.to === 'lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard({ ...t, approval: a }, now)}</details></section>`).join('')}
 ${childrenBlock(t, now)}${filesBlock(t)}
 <section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
-<dt>Done when</dt><dd>${checkWords(t)}</dd>${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
+<dt>Done when</dt><dd>${checkWords(t)}</dd>${t.gate ? `<dt>Gate</dt><dd>dated gate · closes itself at ${esc(utcShort(t.notBefore))}</dd>` : ''}${t.notBefore ? `<dt>Wakes at</dt><dd>${esc(utcShort(t.notBefore))}${t.waitingTime ? ` (in ${span(t.notBefore - now)})` : ''}</dd>` : ''}${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${esc(t.heldAfter.reason)}</dd>` : ''}${(t.dropped || []).length ? `<dt>Asks closed unanswered</dt><dd>${t.dropped.map((d) => `${esc(d.approval)} &quot;${esc(d.what)}&quot; (asked by ${esc(d.asker)}), by ${esc(d.by)}: ${esc(d.reason)}`).join('<br>')}</dd>` : ''}${(t.leftOpen || []).length ? `<dt>Closed with children open</dt><dd>${t.leftOpen.map((id) => tLink(id)).join(', ')}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo)}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}

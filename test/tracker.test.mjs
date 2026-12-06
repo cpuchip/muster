@@ -487,7 +487,7 @@ test('T245: a to-do that climbs to him behind an ask does not buzz his phone; th
 /* --- the one rules change (11) and the restore drill on it ------------------------------------- */
 
 test('rules 11: a backup written under the new rules, every addition in it, verifies, restores on a fresh board and reads back the same', async () => {
-  assert.equal(RULES, 11);
+  assert.ok(RULES >= 11);
   const { app, as, clock } = rig();
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the epic', project: 'beta', epic: true, repo: 'cpuchip/muster', why: 'from abc1234f' })); // T1
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'child', project: 'beta', parent: 'E1', worker: 'ann', check: { kind: 'human' }, relates: ['E1'] })); // T2
@@ -503,8 +503,8 @@ test('rules 11: a backup written under the new rules, every addition in it, veri
   // a ticket never asked about holds what it held under rules 10: nothing in its fingerprint or its reads
   assert.equal(T('T3').asks, undefined); assert.equal(canonical(T('T3')).includes('"asks"'), false); assert.equal(JSON.stringify(T('T3')).includes('"asks"'), false);
   const b = exportBackup(app.store, clock.t);
-  assert.match(b.text, /^\{"muster_backup":3,"rules":11,/);
-  assert.ok(app.store.allEvents().filter((e) => e.kind !== 'project_set').every((e) => e.v === 11));
+  assert.ok(b.text.startsWith(`{"muster_backup":3,"rules":${RULES},`));
+  assert.ok(app.store.allEvents().filter((e) => e.kind !== 'project_set').every((e) => e.v === RULES));
   const v = verifyBackup(b.text);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
@@ -512,9 +512,10 @@ test('rules 11: a backup written under the new rules, every addition in it, veri
   for (const [id, t] of app.S.tickets) assert.deepEqual(fresh.S.tickets.get(id), t, id);
   // it is fingerprinted with what rules 11 added; the same file labelled rules 10 is caught
   assert.notEqual(stateHash(app.S, 10), stateHash(app.S, 11));
-  assert.match(verifyBackup(b.text.replace('"rules":11', '"rules":10')).reason, /replayed state does not match/);
-  // and code that reads rules 10 at most refuses it plainly, as the drill machine will until it is updated
-  assert.match(verifyBackup(b.text.replace('"rules":11', '"rules":12')).reason, /written under rules 12; this muster reads rules 2 to 11\. Update this copy of muster\./);
+  assert.match(verifyBackup(b.text.replace(`"rules":${RULES}`, '"rules":10')).reason, /replayed state does not match/);
+  // and code that reads rules at most RULES refuses newer rules plainly, as the drill machine will until it is updated
+  const next = RULES + 1;
+  assert.match(verifyBackup(b.text.replace(`"rules":${RULES}`, `"rules":${next}`)).reason, new RegExp(`written under rules ${next}; this muster reads rules 2 to ${RULES}\\. Update this copy of muster\\.`));
 });
 
 /* --- T244: the ask on every card --------------------------------------------------------------- */

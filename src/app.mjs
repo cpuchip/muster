@@ -8,9 +8,9 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING } from './state.mjs';
 import { firstLine } from './line.mjs';
-import { wakes, wantsPage, pageText, due, wakeText } from './wake.mjs';
+import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
 import { makeVerifier } from './checks.mjs';
 import { exportBackup, filesOf } from './backup.mjs';
@@ -80,6 +80,10 @@ export function makeApp(cfg = {}, deps = {}) {
   const wakeGap = num(cfg.wakeGapMinutes, 3) * MIN;
   // a wake waits until its seat's burst has been quiet this long (or the gap has passed), so five events are one wake
   const wakeSettle = (typeof cfg.wakeSettleSeconds === 'number' && cfg.wakeSettleSeconds >= 0 ? cfg.wakeSettleSeconds : 45) * 1000;
+  // paced room-wide wake limits (E276): at most wakeRoomCap seat DMs per wakeRoomWindowMs across the room
+  const wakeRoomCap = Math.max(1, Math.floor(num(cfg.wakeRoomPerMinute, 6)));
+  const wakeRoomWindowMs = num(cfg.wakeRoomWindowSeconds, 60) * 1000;
+  const wakeMaxItems = Math.max(1, Math.floor(num(cfg.wakeMaxItemsPerDm, 10)));
   const pageGap = num(cfg.pageGapMinutes, 5) * MIN;
   const projectOrder = Array.isArray(cfg.projects) ? cfg.projects.map(String) : [];
   const showAtOnce = num(cfg.asksAtOnce, 3);
@@ -98,6 +102,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return (typeof f.api === 'string' && f.api ? f.api : 'https://api.github.com').replace(/\/+$/, '') === 'https://api.github.com' ? 'https://github.com' : null;
   })();
   const lastWake = new Map();
+  let roomWakeTimes = []; // timestamps of room-wide DM sends within wakeRoomWindowMs (E276)
   let quietNow = false; // set for the length of one api() call whose body said quiet: true
   const listeners = new Set(); // told after every write, so an open page can show it
   const wakeFails = new Map(); // seat -> sends that failed in a row
@@ -225,7 +230,15 @@ export function makeApp(cfg = {}, deps = {}) {
         if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
         if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting().some((x) => !fyi(x))) wantPage(false);
         if (e.quiet) continue;
-        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) store.inbox.push(w.seat, w, t);
+        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) {
+          store.inbox.push(w.seat, w, t);
+          if (w.ticket && (w.kind === 'assigned' || w.kind === 'unblocked' || w.kind === 'scheduled')) {
+            const wt = S.tickets.get(w.ticket);
+            if (wt && Number.isFinite(wt.notBefore) && t >= wt.notBefore) {
+              store.meta.set('wake_at_told_' + wt.id, String(wt.notBefore));
+            }
+          }
+        }
         if (wantsPage(e, r.ticket)) wantPage(true);
       }
     } catch (err) { log('wakes failed after ' + r.events.map((e) => e.kind).join(',') + ': ' + err.message); }
@@ -393,13 +406,45 @@ export function makeApp(cfg = {}, deps = {}) {
   const toldOf = (id) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs)); };
 
   /* --- views of the state ------------------------------------------------------------------------- */
-  const brief = (t, at = now()) => ({ id: t.id, name: epicName(t), epic: t.epic === true, seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
+  const brief = (t, at = now()) => ({ id: t.id, name: epicName(t), epic: t.epic === true, gate: t.gate === true, notBefore: Number.isFinite(t.notBefore) ? t.notBefore : null, waitingTime: isWaitingTime(t, at),
+    seq: t.seq, title: t.title, project: t.project, lead: leadOf(S, t.project), state: t.state, owner: t.owner,
     worker: t.worker, reviewer: t.reviewer, check: t.check, blockedBy: t.blockedBy || [], waitsOn: openBlockers(S, t), deadBlockers: deadBlockers(S, t),
     stale: isStale(t, at), idle: isIdle(S, t, at), idleSince: isIdle(S, t, at) ? idleSince(S, t) : null, lease: t.lease ? { n: t.lease.n, holder: t.lease.holder, expires: t.lease.expires } : null,
     approval: t.approval, asks: asksOf(t), blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
     onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
+
+  /* seats actively holding a non-stale claimed ticket right now: new-work wakes wait until they free up (E276) */
+  const busySeatsAt = (at = now()) => {
+    const busy = new Set();
+    for (const t of S.tickets.values()) {
+      if (t.worker && t.state === 'claimed' && !isStale(t, at)) busy.add(t.worker);
+    }
+    return busy;
+  };
+  /* the paced wake queue and its exact send order, visible on the board and at GET /api/wakes (E276) */
+  const wakeQueue = (at = now()) => {
+    const items = store.inbox.undelivered().filter((i) => {
+      if (!WORK_START_KINDS.has(i.kind) || !i.ticket) return true;
+      const tk = S.tickets.get(i.ticket);
+      return !tk || !CLOSED.has(tk.state);
+    });
+    const plan = planPacedWakes(items, {
+      S, now: at, lastSent: lastWake, roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
+      projectOrder, gapMs: wakeGap, settleMs: wakeSettle, maxWaitMs: wakeGap,
+      roomCap: wakeRoomCap, roomWindowMs: wakeRoomWindowMs, maxItemsPerDm: wakeMaxItems,
+    });
+    return {
+      at, roomCap: plan.roomCap, roomUsed: plan.roomUsed, nextRoomSlotAt: plan.nextRoomSlotAt,
+      perSeatGapMs: wakeGap, roomWindowMs: wakeRoomWindowMs,
+      queued: plan.queue.map((q) => ({
+        position: q.position, seat: q.seat, status: q.status, tier: q.tier, project: q.project, readyAt: q.readyAt,
+        count: q.items.length,
+        items: q.items.map((i) => ({ id: i.id, ticket: i.ticket || null, kind: i.kind, text: i.text, at: i.at })),
+      })),
+    };
+  };
   /* one date across every seat that wrote it, and the dates near it that have days */
   const daysView = (date) => {
     const all = [...S.days.values()];
@@ -422,15 +467,17 @@ export function makeApp(cfg = {}, deps = {}) {
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
+    const at = now();
     const name = actor.name;
     const all = [...S.tickets.values()];
     const leads = [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name);
     const out = {
-      mine: all.filter((t) => t.worker === name && OPEN.has(t.state) && t.state !== 'queued').map((t) => brief(t)),
-      toReview: all.filter((t) => t.reviewer === name && t.state === 'claimed_done' && t.check && t.check.kind === 'review').map((t) => brief(t)),
-      toRead: all.filter((t) => (t.readers || []).includes(name) && OPEN.has(t.state)).map((t) => brief(t)),
-      // a seat limited to its own tickets is offered only what was assigned to it, never the open pool
-      claimable: all.filter((t) => t.state === 'queued' && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && !cannotWork(t, name) && openBlockers(S, t).length === 0).map((t) => brief(t)),
+      mine: all.filter((t) => t.worker === name && OPEN.has(t.state) && t.state !== 'queued').map((t) => brief(t, at)),
+      toReview: all.filter((t) => t.reviewer === name && t.state === 'claimed_done' && t.check && t.check.kind === 'review').map((t) => brief(t, at)),
+      toRead: all.filter((t) => (t.readers || []).includes(name) && OPEN.has(t.state)).map((t) => brief(t, at)),
+      // a seat limited to its own tickets is offered only what was assigned to it, never the open pool;
+      // gates and tickets still waiting on notBefore are never offered as claimable (E276)
+      claimable: all.filter((t) => t.state === 'queued' && t.gate !== true && !isWaitingTime(t, at) && (actor.scope === 'own' ? t.worker === name : (!t.worker || t.worker === name)) && !cannotWork(t, name) && openBlockers(S, t).length === 0).map((t) => brief(t, at)),
     };
     if (leads.length) {
       out.leads = leads;
@@ -521,7 +568,7 @@ export function makeApp(cfg = {}, deps = {}) {
      * ticket that was not a keepalive (a heartbeat touches every ticket a seat holds): the row's age and place */
     const SAID = { done: ['done: ', 'marked it done', 'evidence'], unblock: [null, 'lifted the hold on it'], answer: ['answered the ask: ', 'answered the ask', 'note'],
       withdraw_approval: ['took back its ask: ', 'took back its ask', 'reason'], decide_approval: ['decided: ', 'decided it', 'choice'], claim: [null, 'took it up'],
-      reopen: ['reopened it: ', 'reopened it', 'note'], block: ['parked it: ', 'parked it', 'reason'] };
+      reopen: ['reopened it: ', 'reopened it', 'note'], block: ['parked it: ', 'parked it', 'reason'], gate_close: [null, 'gate opened at its scheduled time'] };
     const PASSED_OVER = new Set(['attach', 'link', 'set']);
     const story = (t) => {
       const hit = lastLines.get(t.id);
@@ -600,6 +647,7 @@ export function makeApp(cfg = {}, deps = {}) {
       backup: { last: lastBackup, restore: lastRestore, problems, configured: !!cfg.backupDir, copies: copies.map(({ graceMs, ...c }) => c) },
       files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),
+      wakeQueue: wakeQueue(at),
       // every seat that holds a token is listed, seen or not. holdsToken marks the names a ticket can be given to:
       // a name seen once, or a worker on an old ticket, stays listed after its token is gone
       seats: [...new Set([...seen.keys(), ...holders, ...all.map((t) => t.worker).filter(Boolean)])].sort().map((name) => {
@@ -752,8 +800,8 @@ export function makeApp(cfg = {}, deps = {}) {
       if (seg.length === 2 && method === 'POST') {
         const req = { ...body, kind: 'open' };
         const out = told(req, result(act(actor, req)));
-        // done is refused while a ticket has no check, so say it now rather than at the end of the work
-        if (out.body.ok && out.body.ticket && !out.body.ticket.check) out.body.warning = out.body.ticket.goal
+        // done is refused while a ticket has no check, so say it now rather than at the end of the work (not on a gate, which closes itself)
+        if (out.body.ok && out.body.ticket && !out.body.ticket.check && !out.body.ticket.gate) out.body.warning = out.body.ticket.goal
           ? `${out.body.ticket.id} has a goal and no check, so done is refused until its lead, the router or the human sets a review or human check: someone reads the answers to its limits`
           : `${out.body.ticket.id} has no check, so done is refused until one is set: its worker may add a commit or ci check, and its lead, the router or the human may set any`;
         return out;
@@ -932,9 +980,10 @@ export function makeApp(cfg = {}, deps = {}) {
 
     if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats.filter((s) => !own || s.name === actor.name) } };
 
-    if ((seg[1] === 'exceptions' || seg[1] === 'stats') && method === 'GET') {
+    if ((seg[1] === 'exceptions' || seg[1] === 'stats' || seg[1] === 'wakes') && method === 'GET') {
       if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the router\'s');
       if (seg[1] === 'stats') return { status: 200, body: { ok: true, ...stats(now() - num(Number(q.get('days')), 7) * DAY) } };
+      if (seg[1] === 'wakes') return { status: 200, body: { ok: true, ...wakeQueue() } };
       return { status: 200, body: { ok: true, ...exceptions() } };
     }
 
@@ -963,9 +1012,29 @@ export function makeApp(cfg = {}, deps = {}) {
   /* --- the clock ---------------------------------------------------------------------------------- */
   async function deliver() {
     const at = now();
+    roomWakeTimes = roomWakeTimes.filter((ts) => ts > at - wakeRoomWindowMs);
     if (dm) {
-      for (const g of due(store.inbox.undelivered(), lastWake, at, wakeGap, undefined, { settleMs: wakeSettle, maxWaitMs: wakeGap })) {
+      const raw = store.inbox.undelivered();
+      // Drop obsolete work-start wakes whose ticket already closed while waiting in the paced queue
+      const obsoleteIds = [];
+      const live = [];
+      for (const i of raw) {
+        const tk = i.ticket ? S.tickets.get(i.ticket) : null;
+        if (WORK_START_KINDS.has(i.kind) && tk && CLOSED.has(tk.state)) obsoleteIds.push(i.id);
+        else live.push(i);
+      }
+      if (obsoleteIds.length) {
+        store.inbox.markDelivered(obsoleteIds, at);
+        store.inbox.settle(obsoleteIds.map((id) => [id, 0]));
+      }
+      const plan = planPacedWakes(live, {
+        S, now: at, lastSent: lastWake, roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
+        projectOrder, gapMs: wakeGap, settleMs: wakeSettle, maxWaitMs: wakeGap,
+        roomCap: wakeRoomCap, roomWindowMs: wakeRoomWindowMs, maxItemsPerDm: wakeMaxItems,
+      });
+      for (const g of plan.sendNow) {
         lastWake.set(g.key, at); // a failed send also waits out the gap before it is tried again
+        roomWakeTimes.push(at);
         try {
           await dm(g.key, wakeText(g.items, cfg.publicUrl));
           store.inbox.markDelivered(g.items.map((i) => i.id), at);
@@ -1049,7 +1118,28 @@ export function makeApp(cfg = {}, deps = {}) {
     ticking = true;
     try {
       const at = now();
+      // 1. Dated gate tickets close themselves at notBefore once any blockers are done (loop handles chained gates, E276)
+      for (let pass = 0; pass <= S.tickets.size; pass++) {
+        let closedAny = false;
+        for (const t of [...S.tickets.values()]) {
+          if (t.gate === true && t.state === 'queued' && Number.isFinite(t.notBefore) && at >= t.notBefore && openBlockers(S, t).length === 0) {
+            if (act(BOARD, { kind: 'gate_close', ticket: t.id }).ok) closedAny = true;
+          }
+        }
+        if (!closedAny) break;
+      }
       for (const t of [...S.tickets.values()]) {
+        // 2. Queued non-gate ticket whose notBefore has now passed (and blockers are done) wakes once (E276)
+        if (t.state === 'queued' && t.gate !== true && Number.isFinite(t.notBefore) && at >= t.notBefore && openBlockers(S, t).length === 0) {
+          const key = 'wake_at_told_' + t.id;
+          if (store.meta.get(key) !== String(t.notBefore)) {
+            store.meta.set(key, String(t.notBefore));
+            const lead = leadOf(S, t.project);
+            const text = `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}" is now ready (wakes at ${new Date(t.notBefore).toISOString()}). Claim it when you start.`;
+            const targets = t.worker ? [t.worker] : lead ? [lead] : foremen();
+            for (const seat of targets) store.inbox.push(seat, { ticket: t.id, kind: 'scheduled', text }, at);
+          }
+        }
         // blind reads open for good the first time a condition holds, so nothing shown is ever sealed again
         if (t.blind === true && !t.readsOpened) { const why = opensNow(t, store.eventsOf(t.id), at); if (why) act(BOARD, { kind: 'reads_open', ticket: t.id, why }); }
         // each open ask expires, or climbs a step, on its own clock (T245)
@@ -1148,17 +1238,17 @@ export function makeApp(cfg = {}, deps = {}) {
           const role = r.kind === 'review' ? (t.reviewer !== r.seat || !t.check || t.check.kind !== 'review' ? 'gone' : t.state === 'claimed_done' ? 'now' : 'later')
             : r.kind === 'triage' ? (asksOf(t).some((a) => a.to === 'lead') && WAITING.has(t.state) && lead === r.seat ? 'now' : 'gone')
             : !asked ? 'gone'
-            : words || t.state === 'claimed' || (t.state === 'queued' && openBlockers(S, t).length === 0) ? 'now' : 'later';
+            : words || t.state === 'claimed' || (t.state === 'queued' && t.gate !== true && !isWaitingTime(t, at) && openBlockers(S, t).length === 0) ? 'now' : 'later';
           if (role === 'gone') { settle(r, 0); continue; }
           if (role === 'later') continue; // looked at again when that changes
           const evs = store.eventsOf(t.id);
           const acted = (since) => evs.some((e) => e.by === r.seat && e.at >= since && e.kind !== 'heartbeat');
           if (acted(r.at)) { settle(r, 0); continue; }
           // the half hour runs from when the seat could act: the room taking the wake, the last thing anyone else
-          // did on the ticket (a decision, a lifted hold), or the closing of the last ticket it waited on,
-          // whichever is latest. Time spent held is not the seat's
+          // did on the ticket (a decision, a lifted hold), the closing of the last ticket it waited on, or notBefore,
+          // whichever is latest. Time spent held or waiting on notBefore is not the seat's
           const other = evs.findLast((e) => e.by !== r.seat && e.kind !== 'heartbeat');
-          const freed = Math.max(0, ...(t.blockedBy || []).map((b) => { const x = S.tickets.get(b); return x && !OPEN.has(x.state) ? x.updated : 0; }));
+          const freed = Math.max(0, Number.isFinite(t.notBefore) ? t.notBefore : 0, ...(t.blockedBy || []).map((b) => { const x = S.tickets.get(b); return x && !OPEN.has(x.state) ? x.updated : 0; }));
           const from = Math.max(r.delivered, other ? other.at : 0, freed);
           if (at - from < unansweredMs) continue;
           // one silence, one line: if the router was already told about an earlier wake to this seat on this ticket and
@@ -1222,5 +1312,5 @@ export function makeApp(cfg = {}, deps = {}) {
     return { name: best[0], how: 'tickets' };
   };
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }
