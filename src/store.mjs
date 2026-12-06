@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS hub (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS box_checks (resource TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). It is not backed up: it is a sensor,
@@ -330,5 +331,18 @@ export function openStore(path = ':memory:', opts = {}) {
     all: () => db.prepare('SELECT body, received FROM usage ORDER BY box').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, close: () => db.close() };
+  /* latest collector box check per shared resource (E276 Phase 1b): operational telemetry, not in backups */
+  const boxChecks = {
+    put(chk, now = Date.now()) {
+      db.prepare('INSERT INTO box_checks (resource, at, received, body) VALUES (?, ?, ?, ?) ON CONFLICT(resource) DO UPDATE SET at = excluded.at, received = excluded.received, body = excluded.body')
+        .run(chk.resource, chk.at, now, JSON.stringify(chk));
+    },
+    get(resource) {
+      const r = db.prepare('SELECT body, received FROM box_checks WHERE resource = ?').get(resource);
+      return r ? { ...JSON.parse(r.body), received: r.received } : null;
+    },
+    all: () => db.prepare('SELECT body, received FROM box_checks ORDER BY resource').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, close: () => db.close() };
 }

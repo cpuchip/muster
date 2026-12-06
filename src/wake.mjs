@@ -43,6 +43,25 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
     if (e.project.lead) tell(e.project.lead, 'lead', `You lead the project "${e.project.name}": its seats' asks come to you first, and you assign and review its work.`);
     return out;
   }
+  if (e.kind === 'hold_grant') {
+    const h = e.holding;
+    if (h && h.request) {
+      const until = new Date(h.until).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+      tell(h.holder, 'hold_granted', `Holding ${h.id} on ${h.resource} is granted to you until ${until} (request ${h.request}${h.ticket ? ', ' + h.ticket : ''}). Terms: ${h.terms}`, h.ticket || null);
+    }
+    return out;
+  }
+  if (e.kind === 'hold_refuse') {
+    const r = S.holdRequests && S.holdRequests.get(e.request);
+    if (r) tell(r.seat, 'hold_refused', `Holding request ${r.id} for ${r.resource} was refused by ${e.by}: ${e.reason}`, r.ticket || null);
+    return out;
+  }
+  if (e.kind === 'hold_queue_pause') {
+    if (e.paused === true && e.failedCheck) {
+      for (const f of foremen) tell(f, 'hold_check_failed', `Holding queue for ${e.resource} stopped: ${e.reason}. Nothing will be granted until the box is clean and you resume the queue.`, null);
+    }
+    return out;
+  }
   const t = after;
   if (!t) return out;
   const lead = leadOf(S, t.project);
@@ -282,10 +301,11 @@ export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat, { settle
  * still reach a busy seat immediately. */
 export const WORK_START_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'idle']);
 
-const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said']);
+const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said', 'hold_check_failed']);
 const ACTIVE_KINDS = new Set([
   'decided', 'answered', 'check_failed', 'released', 'triage', 'grant_call',
   'review', 'reopened', 'withdrawn', 'expired', 'stepped_in', 'dropped', 'stale',
+  'hold_granted', 'hold_overrun', 'hold_refused',
 ]);
 const WORK_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'read', 'reassigned', 'lead', 'passed', 'unanswered']);
 

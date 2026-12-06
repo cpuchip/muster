@@ -59,7 +59,13 @@ export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'wo
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
-  hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim'], hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
+  hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim', 'request', 'ticket', 'boxCheck'],
+  hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
+  hold_request: ['resource', 'seat', 'terms', 'lengthMinutes', 'ticket'],
+  hold_withdraw: ['request', 'reason'],
+  hold_refuse: ['request', 'reason'],
+  hold_reorder: ['resource', 'order', 'request', 'toEnd', 'reason'],
+  hold_queue_pause: ['resource', 'paused', 'reason', 'failedCheck'],
   day_set: ['date', 'lines', 'journals'] };
 const COMMON_FIELDS = ['kind', 'ticket', 'seq', 'lease', 'quiet'];
 export const strayFields = (req) => (req && FIELDS[req.kind] ? Object.keys(req).filter((k) => !COMMON_FIELDS.includes(k) && !FIELDS[req.kind].includes(k)) : []);
@@ -103,7 +109,7 @@ export const ACTION_OPTIONS = ['Done', 'Not doing this', 'Find another way']; //
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_HOLD_MS = 12 * HOUR_MS;
 export function newStore({ leaseMs = DEFAULT_LEASE_MS, triageMs = DEFAULT_TRIAGE_MS, leadTriageMs = DEFAULT_LEAD_TRIAGE_MS } = {}) {
-  return { tickets: new Map(), grants: new Map(), projects: new Map(), holdings: new Map(), days: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
+  return { tickets: new Map(), grants: new Map(), projects: new Map(), holdings: new Map(), holdRequests: new Map(), holdQueues: new Map(), days: new Map(), nextTicket: 1, nextApproval: 1, leaseMs, triageMs, leadTriageMs };
 }
 
 const refuse = (code, message) => ({ ok: false, code, message });
@@ -419,7 +425,9 @@ export function decide(S, actor, req, now, ctx = {}) {
   const stamp = { v: RULES, by: actor.name, role: actor.role, at: now };
   const steersAll = actor.role === 'foreman' || actor.role === 'human';
   if (req.kind === 'grant_create' || req.kind === 'grant_end') return decideGrant(S, actor, req, now, stamp);
-  if (req.kind === 'hold_grant' || req.kind === 'hold_extend' || req.kind === 'hold_close') return decideHolding(S, actor, req, now, stamp);
+  if (req.kind === 'hold_grant' || req.kind === 'hold_extend' || req.kind === 'hold_close'
+    || req.kind === 'hold_request' || req.kind === 'hold_withdraw' || req.kind === 'hold_refuse'
+    || req.kind === 'hold_reorder' || req.kind === 'hold_queue_pause') return decideHolding(S, actor, req, now, stamp);
   if (req.kind === 'day_set') return decideDay(S, actor, req, now, stamp);
   const newLease = (holder, n) => ({ holder, n, expires: now + S.leaseMs });
 
@@ -952,15 +960,132 @@ function decideGrant(S, actor, req, now, stamp) {
 }
 
 /* A holding: who holds a shared card or box (a GPU, a box's CPU, a docker window), since when, until when, on what
- * terms, and how it ended. The router writes one when it grants a claim and closes it when it has checked the release,
- * so what is held now is one page and not lines in its lane. A holding past its until with no close is overdue. */
-const HOLD = { resource: 80, terms: 600, reading: 600 };
+ * terms, and how it ended. Phase 1b (E276) adds per-resource hold queues: seats request a resource with terms and
+ * a length; when the current holding closes and the collector box check passes, the next queued request is granted
+ * automatically with no overlap; a failed box check pauses the queue and notifies the foreman; foreman/human can
+ * reorder, move to end, refuse, or pause/resume with a reason on the record. */
+const HOLD = { resource: 80, terms: 600, reading: 600, reason: 600, maxQueued: 50, minMinutes: 1, maxMinutes: 7 * 24 * 60 };
 const BACKFILL_MS = 14 * 24 * HOUR_MS;
+const HOLD_MIN_MS = 60 * 1000;
+
+export function activeHolding(S, resource) {
+  for (const h of S.holdings.values()) if (!h.closed && h.resource === resource) return h;
+  return null;
+}
+export function lastClosedHolding(S, resource) {
+  let best = null;
+  for (const h of S.holdings.values()) {
+    if (h.closed && h.resource === resource && (!best || h.closed.verifiedAt > best.closed.verifiedAt)) best = h;
+  }
+  return best;
+}
+export function queuedHoldRequests(S, resource) {
+  return [...S.holdRequests.values()]
+    .filter((r) => r.state === 'queued' && (!resource || r.resource === resource))
+    .sort((a, b) => (a.order - b.order) || (a.at - b.at) || a.id.localeCompare(b.id));
+}
+
 function decideHolding(S, actor, req, now, stamp) {
-  if (actor.role !== 'foreman' && actor.role !== 'human') return refuse('role', 'the router or the human records who holds what');
+  const steers = actor.role === 'foreman' || actor.role === 'human';
   const at = (v, dflt) => (v === undefined || v === null ? dflt : v);
-  if (req.kind === 'hold_grant') {
+
+  if (req.kind === 'hold_request') {
+    if (actor.role !== 'seat' && !steers) return refuse('role', 'a seat, the router or the human requests a holding');
     if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+    const resource = req.resource.trim();
+    const seat = req.seat === undefined || req.seat === null ? actor.name : req.seat;
+    if (!validName(seat)) return refuse('bad_request', 'a requester is a seat name');
+    if (actor.role === 'seat' && seat !== actor.name) return refuse('role', 'a seat requests a holding for itself');
+    if (!text(req.terms, HOLD.terms, true)) return refuse('bad_request', `a holding request says its terms in 1 to ${HOLD.terms} characters`);
+    const mins = req.lengthMinutes;
+    if (!Number.isInteger(mins) || mins < HOLD.minMinutes || mins > HOLD.maxMinutes) {
+      return refuse('bad_request', `lengthMinutes is a whole number from ${HOLD.minMinutes} to ${HOLD.maxMinutes}`);
+    }
+    let ticket = null;
+    if (req.ticket !== undefined && req.ticket !== null) {
+      const ref = ticketRef(S, req.ticket);
+      if (ref.code) return refuse('bad_request', ref.error);
+      ticket = ref.t.id;
+    }
+    const existing = queuedHoldRequests(S, resource);
+    if (existing.length >= HOLD.maxQueued) return refuse('queue_full', `${resource} already has ${HOLD.maxQueued} queued requests`);
+    const maxOrder = existing.reduce((m, x) => Math.max(m, x.order), 0);
+    const id = 'R' + (S.holdRequests.size + 1);
+    return accept([{
+      kind: 'hold_request',
+      request: { id, resource, seat, terms: req.terms, lengthMs: mins * HOLD_MIN_MS, ticket, order: maxOrder + 1 },
+      ...stamp,
+    }]);
+  }
+
+  if (req.kind === 'hold_withdraw') {
+    const r = typeof req.request === 'string' ? S.holdRequests.get(req.request) : null;
+    if (!r) return refuse('no_request', `no holding request ${short(req.request)}`);
+    if (r.state !== 'queued') return refuse('wrong_state', `${r.id} is ${r.state}`);
+    if (!steers && !(actor.role === 'seat' && actor.name === r.seat)) return refuse('role', 'only the requester, the router or the human withdraws a holding request');
+    if (!optText(req.reason, HOLD.reason)) return refuse('bad_request', `reason is up to ${HOLD.reason} characters`);
+    return accept([{ kind: 'hold_withdraw', request: r.id, reason: typeof req.reason === 'string' ? req.reason.trim() : '', ...stamp }]);
+  }
+
+  if (req.kind === 'hold_refuse') {
+    if (!steers) return refuse('role', 'only the router or the human refuses a holding request');
+    const r = typeof req.request === 'string' ? S.holdRequests.get(req.request) : null;
+    if (!r) return refuse('no_request', `no holding request ${short(req.request)}`);
+    if (r.state !== 'queued') return refuse('wrong_state', `${r.id} is ${r.state}`);
+    if (!text(req.reason, HOLD.reason, true)) return refuse('bad_request', `a refusal records a reason (1 to ${HOLD.reason} characters)`);
+    return accept([{ kind: 'hold_refuse', request: r.id, reason: req.reason.trim(), ...stamp }]);
+  }
+
+  if (req.kind === 'hold_reorder') {
+    if (!steers) return refuse('role', 'only the router or the human reorders a holding queue');
+    if (!text(req.reason, HOLD.reason, true)) return refuse('bad_request', `a reorder records a reason (1 to ${HOLD.reason} characters)`);
+    let resource = typeof req.resource === 'string' ? req.resource.trim() : '';
+    let order;
+    if (req.toEnd === true) {
+      const target = typeof req.request === 'string' ? S.holdRequests.get(req.request) : null;
+      if (!target) return refuse('no_request', `no holding request ${short(req.request)}`);
+      if (target.state !== 'queued') return refuse('wrong_state', `${target.id} is ${target.state}`);
+      resource = target.resource;
+      const cur = queuedHoldRequests(S, resource).map((x) => x.id);
+      order = [...cur.filter((id) => id !== target.id), target.id];
+    } else {
+      if (!text(resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+      const cur = queuedHoldRequests(S, resource).map((x) => x.id);
+      if (!cur.length) return refuse('bad_request', `${resource} has no queued requests to reorder`);
+      if (!Array.isArray(req.order) || req.order.length !== cur.length || !req.order.every((x) => typeof x === 'string')) {
+        return refuse('bad_request', `order must list every queued request for ${resource} (${cur.join(', ')})`);
+      }
+      const uniq = new Set(req.order);
+      if (uniq.size !== cur.length || !cur.every((id) => uniq.has(id))) {
+        return refuse('bad_request', `order must contain the exact queued requests for ${resource} with no duplicates`);
+      }
+      order = [...req.order];
+    }
+    return accept([{ kind: 'hold_reorder', resource, order, reason: req.reason.trim(), ...stamp }]);
+  }
+
+  if (req.kind === 'hold_queue_pause') {
+    if (!steers && actor.role !== 'service') return refuse('role', 'only the router or the human pauses or resumes a holding queue');
+    if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+    if (typeof req.paused !== 'boolean') return refuse('bad_request', 'paused is true or false');
+    if (!text(req.reason, HOLD.reason, true)) return refuse('bad_request', `pausing or resuming a queue records a reason (1 to ${HOLD.reason} characters)`);
+    if (actor.role === 'service' && !req.paused) return refuse('role', 'only the router or the human resumes a paused holding queue');
+    const failedCheck = req.failedCheck && typeof req.failedCheck === 'object' && !Array.isArray(req.failedCheck) ? req.failedCheck : null;
+    return accept([{
+      kind: 'hold_queue_pause',
+      resource: req.resource.trim(),
+      paused: req.paused,
+      reason: req.reason.trim(),
+      ...(failedCheck ? { failedCheck } : {}),
+      ...stamp,
+    }]);
+  }
+
+  if (req.kind === 'hold_grant') {
+    const auto = actor.role === 'service';
+    if (!steers && !auto) return refuse('role', 'the router or the human records who holds what');
+    if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+    const resource = req.resource.trim();
     if (!validName(req.holder)) return refuse('bad_request', 'a holder is a seat name');
     if (!text(req.terms, HOLD.terms, true)) return refuse('bad_request', `a holding says its terms in 1 to ${HOLD.terms} characters`);
     const from = at(req.from, now);
@@ -968,15 +1093,51 @@ function decideHolding(S, actor, req, now, stamp) {
     if (!Number.isFinite(req.until) || req.until <= from) return refuse('bad_request', 'until is a time after from: every holding ends');
     const claim = at(req.claim, null);
     if (claim !== null && !(Number.isInteger(claim) && claim > 0)) return refuse('bad_request', 'claim is the message id of the claim, or left out');
-    return accept([{ kind: 'hold_grant', holding: { id: 'H' + (S.holdings.size + 1), resource: req.resource.trim(), holder: req.holder, terms: req.terms, from, until: req.until, claim }, ...stamp }]);
+    let request = null;
+    let ticket = null;
+    if (req.request !== undefined && req.request !== null) {
+      const r = typeof req.request === 'string' ? S.holdRequests.get(req.request) : null;
+      if (!r) return refuse('no_request', `no holding request ${short(req.request)}`);
+      if (r.state !== 'queued') return refuse('wrong_state', `${r.id} is ${r.state}`);
+      if (r.resource !== resource) return refuse('bad_request', `${r.id} is for ${r.resource}, not ${resource}`);
+      if (activeHolding(S, resource)) return refuse('resource_busy', `${resource} is already held`);
+      const q = S.holdQueues.get(resource);
+      if (q && q.paused) return refuse('queue_paused', `${resource} queue is paused: ${q.reason}`);
+      request = r.id;
+      ticket = r.ticket || null;
+    } else if (auto) {
+      return refuse('bad_request', 'an automatic grant must name a queued request');
+    }
+    if (req.ticket !== undefined && req.ticket !== null) {
+      const ref = ticketRef(S, req.ticket);
+      if (ref.code) return refuse('bad_request', ref.error);
+      ticket = ref.t.id;
+    }
+    const boxCheck = req.boxCheck && typeof req.boxCheck === 'object' && !Array.isArray(req.boxCheck) ? req.boxCheck : null;
+    return accept([{
+      kind: 'hold_grant',
+      holding: {
+        id: 'H' + (S.holdings.size + 1), resource, holder: req.holder, terms: req.terms, from, until: req.until, claim,
+        ...(request ? { request } : {}),
+        ...(ticket ? { ticket } : {}),
+        ...(boxCheck ? { boxCheck } : {}),
+      },
+      ...stamp,
+    }]);
   }
+
   const h = typeof req.holding === 'string' ? S.holdings.get(req.holding) : null;
   if (!h) return refuse('no_holding', `no holding ${short(req.holding)}`);
   if (h.closed) return refuse('closed', `${h.id} was closed ${new Date(h.closed.verifiedAt).toISOString()}`);
   if (req.kind === 'hold_extend') {
+    if (!steers) return refuse('role', 'only the router or the human extends a holding');
     if (!Number.isFinite(req.until) || req.until <= now || req.until <= h.from) return refuse('bad_request', 'an extension ends after now');
     if (!optText(req.terms, HOLD.terms) || (typeof req.terms === 'string' && !req.terms.trim())) return refuse('bad_request', `new terms are 1 to ${HOLD.terms} characters, or left out to keep them`);
     return accept([{ kind: 'hold_extend', holding: h.id, until: req.until, ...(req.terms ? { terms: req.terms } : {}), ...stamp }]);
+  }
+  // hold_close: foreman, human, or the holder closing its own holding with its release reading
+  if (!steers && !(actor.role === 'seat' && actor.name === h.holder)) {
+    return refuse('role', 'only the holder, the router or the human closes a holding');
   }
   const released = at(req.released, now);
   if (!Number.isFinite(released) || released > now || released < h.from) return refuse('bad_request', 'released is when the holder let go, between from and now, or left out for now');
@@ -1023,7 +1184,48 @@ export function apply(S, e) {
   if (e.kind === 'grant_create') { S.grants.set(e.grant.id, { ...e.grant, ended: false, at: e.at }); return; }
   if (e.kind === 'grant_end') { const g = S.grants.get(e.grantId); if (g) g.ended = true; return; }
   if (e.kind === 'day_set') { S.days.set(e.seat + '/' + e.date, { seat: e.seat, date: e.date, lines: e.lines, journals: e.journals, at: e.at }); return; }
-  if (e.kind === 'hold_grant') { S.holdings.set(e.holding.id, { ...e.holding, by: e.by, at: e.at, extended: [], closed: null }); return; }
+  if (e.kind === 'hold_request') {
+    S.holdRequests.set(e.request.id, { ...e.request, state: 'queued', at: e.at, by: e.by, holdingId: null, grantedAt: null, endedAt: null, endedBy: null, endReason: null });
+    return;
+  }
+  if (e.kind === 'hold_withdraw' || e.kind === 'hold_refuse') {
+    const r = S.holdRequests.get(e.request);
+    if (!r) throw new Error(`apply: no holding request ${e.request}`);
+    r.state = e.kind === 'hold_withdraw' ? 'withdrawn' : 'refused';
+    r.endedAt = e.at; r.endedBy = e.by; r.endReason = e.reason || '';
+    return;
+  }
+  if (e.kind === 'hold_reorder') {
+    e.order.forEach((id, i) => {
+      const r = S.holdRequests.get(id);
+      if (!r) throw new Error(`apply: no holding request ${id}`);
+      r.order = i + 1;
+    });
+    const prev = S.holdQueues.get(e.resource) || { resource: e.resource, paused: false, reason: null, by: null, at: e.at, failedCheck: null, lastReorder: null };
+    S.holdQueues.set(e.resource, { ...prev, lastReorder: { order: [...e.order], reason: e.reason, by: e.by, at: e.at } });
+    return;
+  }
+  if (e.kind === 'hold_queue_pause') {
+    const prev = S.holdQueues.get(e.resource) || { resource: e.resource, paused: false, reason: null, by: null, at: e.at, failedCheck: null, lastReorder: null, lastResumedAt: null };
+    S.holdQueues.set(e.resource, {
+      ...prev,
+      paused: e.paused,
+      reason: e.reason,
+      by: e.by,
+      at: e.at,
+      failedCheck: e.paused ? (e.failedCheck || prev.failedCheck || null) : null,
+      lastResumedAt: e.paused ? (prev.lastResumedAt || null) : e.at,
+    });
+    return;
+  }
+  if (e.kind === 'hold_grant') {
+    S.holdings.set(e.holding.id, { ...e.holding, by: e.by, at: e.at, extended: [], closed: null });
+    if (e.holding.request) {
+      const r = S.holdRequests.get(e.holding.request);
+      if (r) { r.state = 'granted'; r.holdingId = e.holding.id; r.grantedAt = e.at; }
+    }
+    return;
+  }
   if (e.kind === 'hold_extend') {
     const h = S.holdings.get(e.holding);
     if (!h) throw new Error(`apply: no holding ${e.holding}`);

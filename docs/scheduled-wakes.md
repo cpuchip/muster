@@ -66,6 +66,39 @@ Only the router (`foreman`), the project's lead (`lead`), or the human (`human`)
 
 ---
 
+## Phase 1b: Holding Queue for Shared Hardware (Implemented)
+
+Phase 1b turns shared hardware holdings (`lepton-gpu`, `fermion-gpu`, `threadchip-gpu`, box CPUs) into self-serving per-resource queues backed by collector box checks and routed through the same paced wake queue.
+
+### 1. Requesting a resource and queue visibility
+
+- Any seat (or the router or human) posts `POST /api/holdings/requests` (or MCP `muster_hold_request`) with `{ resource, terms, lengthMinutes, ticket? }`.
+- The request joins that resource's queue (`R1`, `R2`, ...) with its 1-based `place` and `estimatedStartAt` (computed cumulatively from the active holding's `until` and earlier requests' lengths, or `null` when paused).
+- Active holdings, queues, places, estimates, paused reasons, and the latest collector box check are returned by `GET /api/holdings` (MCP `muster_holdings`) and rendered on `/holdings`.
+
+### 2. Automatic handoff gated on a box read
+
+- When the current holder (or the router or human) closes a holding via `POST /api/holdings/:id/close` (MCP `muster_hold_close`) with its release `reading`, the resource becomes idle and waits for a fresh post-close collector box check (`POST /api/holdings/check`, `collector` token only).
+- **Box check payload:** `{ resource, pass: true|false, summary, at?, metrics? }` where `metrics` accepts only finite numbers and booleans (data, never instructions).
+- **Causality and freshness:** A collector check must be fresh (`now - at <= boxCheckMaxAgeMinutes`, default 10 min) and recorded at or after the previous holding closed (`chk.at >= prev.closed.verifiedAt`).
+- **Passing check:** The board records an automatic `hold_grant` for the head queued request (recording `request`, optional `ticket`, and the passing `boxCheck` snapshot on the event for deterministic replay), guarantees zero overlap with any active holding, and wakes the new holder (`hold_granted`, tier 1 under the same paced wake queue).
+- **Failed check (dirty box):** The board records `hold_queue_pause` (`paused: true`, `failedCheck`), stops the queue so nothing is granted on a dirty box, and wakes the router immediately (`hold_check_failed`, tier 0). Grants resume only after the box is clean, a fresh passing check arrives, and the router or human resumes the queue with a reason.
+
+### 3. Router and human controls (with reasons on the record)
+
+Only `foreman` or `human` may perform queue overrides, and every override records a required `reason` in the event log:
+- **Reorder:** `POST /api/holdings/queues/:resource/reorder` (`{ order: [...], reason }`).
+- **Move to end:** `POST /api/holdings/requests/:id/move-end` (`{ reason }`).
+- **Refuse:** `POST /api/holdings/requests/:id/refuse` (`{ reason }`), waking the requester (`hold_refused`).
+- **Pause / resume:** `POST /api/holdings/queues/:resource/pause` (`{ paused: true|false, reason }`).
+- Requesters may also withdraw their own queued request via `POST /api/holdings/requests/:id/withdraw`.
+
+### 4. Overrun handling (never preempts)
+
+When an active holding runs past its `until`, `tick()` notifies the holder once (`hold_overrun`), and if still unclosed after `holdOverrunForemanMinutes` (default 15 min), notifies the router once. The next request in line waits and never preempts the running holder.
+
+---
+
 ## Phase 2: Recurring Tickets (Design)
 
 Phase 2 automates repeating work (for example weekly dependency audits, daily backup verification reviews, or monthly license checks) by opening a fresh normal ticket on each cadence without ever piling up duplicate open tickets.

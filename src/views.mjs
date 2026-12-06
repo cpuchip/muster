@@ -707,17 +707,42 @@ export function holdings(x, who) {
   const claim = (h) => (h.claim ? ` · claim #${esc(h.claim)}` : '');
   const ext = (h) => (h.extended.length ? ` · extended ${h.extended.length} time${h.extended.length === 1 ? '' : 's'}` : '');
   const held = x.held.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
-<span class="small muted">${esc(h.id)} · since ${stampOf(h.from)} · until ${stampOf(h.until)}${claim(h)}${ext(h)}</span>
+<span class="small muted">${esc(h.id)}${h.request ? ` · req ${esc(h.request)}` : ''}${h.ticket ? ` · <a href="/t/${enc(h.ticket)}">${esc(h.ticket)}</a>` : ''} · since ${stampOf(h.from)} · until ${stampOf(h.until)}${claim(h)}${ext(h)}</span>
 ${h.overdue ? `<span class="pill bad">overdue ${span(at - h.until)}</span>` : `<span class="pill ok">ends in ${span(h.until - at)}</span>`}
 <span class="sub">${rich(h.terms)}</span></li>`).join('');
+  const queues = (x.queues || []).filter((q) => q.requests.length || q.paused || q.waitingForCheck || q.lastCheck).map((q) => {
+    const statusPill = q.paused
+      ? `<span class="pill bad">paused</span>`
+      : q.waitingForCheck
+        ? `<span class="pill wait">waiting for box check</span>`
+        : q.heldBy
+          ? `<span class="pill">${esc(q.heldBy.holder)} holds until ${utcShort(q.heldBy.until)}</span>`
+          : `<span class="pill ok">idle</span>`;
+    const checkLine = q.lastCheck
+      ? `<span class="small muted">last check (${stampOf(q.lastCheck.at)}, ${q.lastCheck.pass ? 'pass' : 'FAIL'}): ${esc(q.lastCheck.summary)}</span>`
+      : '';
+    const pauseLine = q.paused ? `<span class="sub"><b>Paused:</b> ${esc(q.pauseReason || 'no reason')}</span>` : '';
+    const reorderLine = q.lastReorder ? `<span class="small muted">reordered by ${esc(q.lastReorder.by)}: ${esc(q.lastReorder.reason)}</span>` : '';
+    const rows = q.requests.map((r) => {
+      const est = r.estimatedStartAt === null ? 'paused' : (r.estimatedStartAt <= at ? 'next (ready)' : `est. ${utcShort(r.estimatedStartAt)}`);
+      const lenMin = Math.round(r.lengthMs / 60000);
+      return `<li><span class="t"><b>#${r.place}</b> ${esc(r.id)} · ${sLink(r.seat)} · ${lenMin} min${r.ticket ? ` · <a href="/t/${enc(r.ticket)}">${esc(r.ticket)}</a>` : ''}</span>
+<span class="pill${r.estimatedStartAt === null ? ' bad' : ''}">${esc(est)}</span>
+<span class="sub">${rich(r.terms)}</span></li>`;
+    }).join('');
+    return `<div class="card" style="margin-bottom:10px"><h3>${esc(q.resource)} ${statusPill}</h3>${pauseLine}${checkLine ? `<div>${checkLine}</div>` : ''}${reorderLine ? `<div>${reorderLine}</div>` : ''}<ul class="rows">${rows || '<li class="muted">No requests queued.</li>'}</ul></div>`;
+  }).join('');
   const recent = x.recent.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
 <span class="small muted">${esc(h.id)} · ${stampOf(h.from)} to ${stampOf(h.until)} · released ${stampOf(h.closed.released)} · checked ${stampOf(h.closed.verifiedAt)}${claim(h)}${ext(h)}</span>
 ${h.late ? `<span class="pill wait">released ${span(h.closed.released - h.until)} late</span>` : '<span class="pill">in time</span>'}
 <span class="sub">${rich(h.closed.reading)}</span></li>`).join('');
   const overdue = x.held.filter((h) => h.overdue).length;
-  const body = `<h1>Holdings</h1><p class="muted small" style="margin-bottom:8px">Who holds a shared card or box. The router records a holding when it grants a claim, and closes it when it has checked the release.</p>
+  const pausedCount = (x.queues || []).filter((q) => q.paused).length;
+  const body = `<h1>Holdings</h1><p class="muted small" style="margin-bottom:8px">Who holds a shared card or box, and who is waiting in line. When a holding closes and the collector box check passes, the next request is granted automatically.</p>
 ${overdue ? `<p class="warn">${overdue} holding${overdue === 1 ? ' is' : 's are'} past ${overdue === 1 ? 'its' : 'their'} end with no close.</p>` : ''}
+${pausedCount ? `<p class="warn">${pausedCount} holding queue${pausedCount === 1 ? ' is' : 's are'} paused.</p>` : ''}
 <section><h2>Held now</h2><ul class="rows">${held || '<li class="muted">Nothing is held.</li>'}</ul></section>
+<section><h2>Queues</h2>${queues || '<p class="muted">No holding requests queued.</p>'}</section>
 <section><h2>Last 7 days</h2><ul class="rows">${recent || '<li class="muted">Nothing closed in the last 7 days.</li>'}</ul></section>`;
   return layout('Holdings', '/holdings', body, who);
 }

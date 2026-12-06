@@ -38,6 +38,13 @@ export const TOOLS = [
   tool('muster_project', 'Router: create a project, or name its lead (a seat that triages its asks and assigns and reviews its work). Every ticket belongs to a project.', { name: str, lead: str }, ['name']),
   tool('muster_decide', 'Router: decide an ask, only under a live grant of its kind, and never your own ask. The human sees every such call.', { id: str, approval: str, choice: str, grant: str, note: str }, ['id', 'approval', 'choice', 'grant']),
   tool('muster_cancel', 'Router: cancel a ticket, with the reason. Its open asks close with it: each is recorded on the ticket with your reason and its asker is told. On an epic with open children, they are named on it and in the reply.', { id: str, reason: str, quiet }, ['id', 'reason']),
+  tool('muster_holdings', 'List active hardware/resource holdings, recent closes, and per-resource queues with each request\'s place and estimated start time.'),
+  tool('muster_hold_request', 'Request a holding on a shared resource (for example fermion-gpu, lepton-gpu, threadchip-gpu) with terms and a length in minutes. Joins the resource\'s queue and auto-grants when the resource is free and the collector box check passes.',
+    { resource: str, terms: str, lengthMinutes: { type: 'integer' }, ticket: str, seat: str }, ['resource', 'terms', 'lengthMinutes']),
+  tool('muster_hold_close', 'Close a holding you hold (or as router/human), recording your box release reading. Triggers the next queued request once the collector box check passes.',
+    { id: str, reading: str, released: { type: 'number' } }, ['id', 'reading']),
+  tool('muster_hold_queue', 'Manage a holding queue: withdraw (requester or router), or router/human actions reorder, move_end, refuse, pause, resume, each with a reason on the record.',
+    { action: str, request: str, resource: str, order: { type: 'array', items: str }, reason: str }, ['action']),
 ];
 
 function call(app, actor, name, a) {
@@ -75,6 +82,21 @@ function call(app, actor, name, a) {
     case 'muster_project': return app.api(actor, 'POST', '/api/projects', { name: a.name, lead: a.lead });
     case 'muster_decide': return P('decide', { approval: a.approval, choice: a.choice, grant: a.grant, note: a.note });
     case 'muster_cancel': return P('cancel', { reason: a.reason });
+    case 'muster_holdings': return app.api(actor, 'GET', '/api/holdings');
+    case 'muster_hold_request': return app.api(actor, 'POST', '/api/holdings/requests', { resource: a.resource, terms: a.terms, lengthMinutes: a.lengthMinutes, ...(a.ticket ? { ticket: a.ticket } : {}), ...(a.seat ? { seat: a.seat } : {}) });
+    case 'muster_hold_close': return app.api(actor, 'POST', `/api/holdings/${encodeURIComponent(id)}/close`, { reading: a.reading, ...(a.released !== undefined ? { released: a.released } : {}) });
+    case 'muster_hold_queue': {
+      const actName = typeof a.action === 'string' ? a.action : '';
+      const reqId = typeof a.request === 'string' ? encodeURIComponent(a.request) : '';
+      const resName = typeof a.resource === 'string' ? encodeURIComponent(a.resource) : '';
+      if (actName === 'withdraw') return app.api(actor, 'POST', `/api/holdings/requests/${reqId}/withdraw`, { reason: a.reason });
+      if (actName === 'refuse') return app.api(actor, 'POST', `/api/holdings/requests/${reqId}/refuse`, { reason: a.reason });
+      if (actName === 'move_end') return app.api(actor, 'POST', `/api/holdings/requests/${reqId}/move-end`, { reason: a.reason });
+      if (actName === 'reorder') return app.api(actor, 'POST', `/api/holdings/queues/${resName}/reorder`, { order: a.order, reason: a.reason });
+      if (actName === 'pause') return app.api(actor, 'POST', `/api/holdings/queues/${resName}/pause`, { paused: true, reason: a.reason });
+      if (actName === 'resume') return app.api(actor, 'POST', `/api/holdings/queues/${resName}/pause`, { paused: false, reason: a.reason });
+      return { status: 400, body: { ok: false, code: 'bad_request', message: 'action must be withdraw, refuse, move_end, reorder, pause, or resume' } };
+    }
     default: return null;
   }
 }

@@ -8,7 +8,7 @@
 import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -84,6 +84,8 @@ export function makeApp(cfg = {}, deps = {}) {
   const wakeRoomCap = Math.max(1, Math.floor(num(cfg.wakeRoomPerMinute, 6)));
   const wakeRoomWindowMs = num(cfg.wakeRoomWindowSeconds, 60) * 1000;
   const wakeMaxItems = Math.max(1, Math.floor(num(cfg.wakeMaxItemsPerDm, 10)));
+  const boxCheckMaxAgeMs = num(cfg.boxCheckMaxAgeMinutes, 10) * MIN;
+  const holdOverrunForemanMs = num(cfg.holdOverrunForemanMinutes, 15) * MIN;
   const pageGap = num(cfg.pageGapMinutes, 5) * MIN;
   const projectOrder = Array.isArray(cfg.projects) ? cfg.projects.map(String) : [];
   const showAtOnce = num(cfg.asksAtOnce, 3);
@@ -452,13 +454,119 @@ export function makeApp(cfg = {}, deps = {}) {
     const d = typeof date === 'string' && dates.includes(date) ? date : dates[0] || null;
     return { at: now(), date: d, dates: dates.slice(0, 14), days: all.filter((x) => x.date === d).sort((a, b) => a.seat.localeCompare(b.seat)) };
   };
-  /* what is held now (overdue first, then by when it ends) and what closed in the last 7 days, newest first */
+  /* validate a collector-posted box check reading (E276 Phase 1b): typed data only, never instructions */
+  function checkBoxReading(body, actorName, at) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, message: 'body must be an object' };
+    const resource = typeof body.resource === 'string' && body.resource.isWellFormed() ? body.resource.trim() : '';
+    if (!resource || resource.length > 80) return { ok: false, message: 'resource is 1 to 80 characters' };
+    if (typeof body.pass !== 'boolean') return { ok: false, message: 'pass must be true or false' };
+    const summary = typeof body.summary === 'string' && body.summary.isWellFormed() ? body.summary.trim() : '';
+    if (!summary || summary.length > 400) return { ok: false, message: 'summary is 1 to 400 characters' };
+    const checkAt = body.at === undefined || body.at === null ? at : body.at;
+    if (!Number.isFinite(checkAt) || checkAt > at + 2 * MIN || checkAt < at - DAY) {
+      return { ok: false, message: 'at must be a timestamp within the last 24 hours (and not in the future)' };
+    }
+    const metrics = {};
+    if (body.metrics !== undefined && body.metrics !== null) {
+      if (typeof body.metrics !== 'object' || Array.isArray(body.metrics)) return { ok: false, message: 'metrics must be a flat object of numbers or booleans' };
+      const keys = Object.keys(body.metrics);
+      if (keys.length > 16) return { ok: false, message: 'metrics has at most 16 entries' };
+      for (const k of keys) {
+        if (!/^[A-Za-z0-9_.-]{1,40}$/.test(k)) return { ok: false, message: `bad metric name "${k.slice(0, 40)}"` };
+        const v = body.metrics[k];
+        if (!((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean')) {
+          return { ok: false, message: `metric "${k}" must be a finite number or boolean` };
+        }
+        metrics[k] = v;
+      }
+    }
+    return { ok: true, check: { resource, pass: body.pass, summary, at: checkAt, by: actorName, metrics } };
+  }
+
+  /* advanceHoldQueue(resource, at): auto-grant the next queued request once the resource is idle, unpaused,
+   * and has a fresh post-close collector box check; if that box check failed, stop the queue and notify the foreman. */
+  function advanceHoldQueue(resource, at = now()) {
+    if (activeHolding(S, resource)) return { action: 'held' };
+    const q = S.holdQueues.get(resource);
+    if (q && q.paused) return { action: 'paused' };
+    const pending = queuedHoldRequests(S, resource);
+    if (!pending.length) return { action: 'empty' };
+    const chk = store.boxChecks.get(resource);
+    const prev = lastClosedHolding(S, resource);
+    if (!chk || at - chk.at > boxCheckMaxAgeMs) return { action: 'waiting_check' };
+    if (prev && chk.at < prev.closed.verifiedAt) return { action: 'waiting_check' };
+    // An older failing check from before the foreman resumed is superseded: wait for a post-resume check
+    if (!chk.pass && q && q.lastResumedAt && chk.at < q.lastResumedAt) return { action: 'waiting_check' };
+    if (!chk.pass) {
+      const r = act(BOARD, {
+        kind: 'hold_queue_pause',
+        resource,
+        paused: true,
+        reason: 'box check failed: ' + chk.summary,
+        failedCheck: { at: chk.at, by: chk.by, summary: chk.summary, metrics: chk.metrics || {} },
+      });
+      return r.ok ? { action: 'failed_check', resource, summary: chk.summary } : { action: 'error', error: r.message };
+    }
+    const nextReq = pending[0];
+    const r = act(BOARD, {
+      kind: 'hold_grant',
+      resource,
+      holder: nextReq.seat,
+      terms: nextReq.terms,
+      from: at,
+      until: at + nextReq.lengthMs,
+      request: nextReq.id,
+      ticket: nextReq.ticket || null,
+      boxCheck: { at: chk.at, by: chk.by, summary: chk.summary, metrics: chk.metrics || {} },
+    });
+    return r.ok ? { action: 'granted', request: nextReq.id, holding: r.events[0].holding.id } : { action: 'error', error: r.message };
+  }
+
+  /* what is held now (overdue first, then by when it ends), what closed in the last 7 days, and per-resource queues */
   const holdingsView = (at = now()) => {
     const all = [...S.holdings.values()];
     const held = all.filter((h) => !h.closed).map((h) => ({ ...h, overdue: h.until < at })).sort((a, b) => (b.overdue - a.overdue) || (a.until - b.until));
     const recent = all.filter((h) => h.closed && at - h.closed.verifiedAt < 7 * DAY).sort((a, b) => b.closed.verifiedAt - a.closed.verifiedAt)
       .map((h) => ({ ...h, late: h.closed.released > h.until }));
-    return { at, held, recent };
+    const resources = new Set([
+      ...held.map((h) => h.resource),
+      ...[...S.holdRequests.values()].filter((r) => r.state === 'queued').map((r) => r.resource),
+      ...S.holdQueues.keys(),
+      ...store.boxChecks.all().map((c) => c.resource),
+    ]);
+    const queues = [...resources].sort((a, b) => a.localeCompare(b)).map((resource) => {
+      const active = activeHolding(S, resource);
+      const q = S.holdQueues.get(resource) || null;
+      const paused = !!(q && q.paused);
+      const chk = store.boxChecks.get(resource);
+      const prev = lastClosedHolding(S, resource);
+      const reqs = queuedHoldRequests(S, resource);
+      let cursor = active ? Math.max(at, active.until) : at;
+      const requests = reqs.map((r, idx) => {
+        const estimatedStartAt = paused ? null : cursor;
+        cursor += r.lengthMs;
+        return {
+          id: r.id, resource: r.resource, seat: r.seat, terms: r.terms, lengthMs: r.lengthMs,
+          ticket: r.ticket || null, place: idx + 1, estimatedStartAt, at: r.at, by: r.by,
+        };
+      });
+      const checkValid = !!chk && at - chk.at <= boxCheckMaxAgeMs
+        && (!prev || chk.at >= prev.closed.verifiedAt)
+        && !(!chk.pass && q && q.lastResumedAt && chk.at < q.lastResumedAt);
+      const waitingForCheck = !active && !paused && requests.length > 0 && !checkValid;
+      return {
+        resource,
+        heldBy: active ? { id: active.id, holder: active.holder, until: active.until, overdue: active.until < at } : null,
+        paused,
+        pauseReason: paused ? q.reason : null,
+        failedCheck: paused && q.failedCheck ? q.failedCheck : null,
+        lastReorder: q && q.lastReorder ? q.lastReorder : null,
+        lastCheck: chk || null,
+        waitingForCheck,
+        requests,
+      };
+    });
+    return { at, held, recent, queues };
   };
   // the children an epic was closed over, as read now: only those still open (the record keeps all it named)
   const stillOpen = (ids) => { const open = (ids || []).filter((id) => { const u = S.tickets.get(id); return !!u && OPEN.has(u.state); }); return open.length ? open : null; };
@@ -755,8 +863,9 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
-    // a collector token posts the hub's counts and the token counts, and does nothing else
-    if (actor.role === 'collector' && !((seg[1] === 'hub' || seg[1] === 'usage') && seg.length === 2 && method === 'POST')) return bad(403, 'role', 'a collector token only posts the hub counts and the token counts');
+    // a collector token posts the hub's counts, token counts, and box checks, and does nothing else
+    const collectorMay = method === 'POST' && (((seg[1] === 'hub' || seg[1] === 'usage') && seg.length === 2) || (seg[1] === 'holdings' && seg[2] === 'check' && seg.length === 3));
+    if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, and box checks');
     const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
       // the attached files, for the machine that keeps the second copy: the list, then each file by its sha256
@@ -771,7 +880,7 @@ export function makeApp(cfg = {}, deps = {}) {
     if (actor.role === 'reporter' && !reporterMay) return bad(403, 'role', 'a reporter token only fetches backups and records drills');
     if (actor.role === 'seat' || actor.role === 'foreman') store.seats.touch(actor.name, {}, now());
     const forbidden = new Set(['role', 'own_work', 'own_ask', 'own_reviewer', 'no_grant', 'outside_grant', 'held']);
-    const status = (r) => (r.code === 'no_ticket' ? 404 : forbidden.has(r.code) ? 403 : r.code === 'bad_request' ? 400 : 409);
+    const status = (r) => (r.code === 'no_ticket' || r.code === 'no_request' ? 404 : forbidden.has(r.code) ? 403 : r.code === 'bad_request' ? 400 : 409);
     const result = (r) => (r.ok ? { status: 200, body: { ok: true, ticket: r.ticket ? full(r.ticket) : null, events: r.events.map((e) => e.kind) } } : { status: status(r), body: r });
     // a key the verb does not read was dropped: the reply names it, so a misspelt field is seen at once
     const told = (req, out) => { const s = out.body.ok ? strayFields(req) : []; if (s.length) out.body.ignored = s; return out; };
@@ -915,13 +1024,68 @@ export function makeApp(cfg = {}, deps = {}) {
       const out = (req, okBody) => { const r = act(actor, req); return told(req, r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r }); };
       if (seg.length === 2 && method === 'GET') {
         const v = holdingsView();
-        // a token limited to its own work sees only what it holds itself
+        // a token limited to its own work sees only what it holds and requests itself
         const keep = (h) => !own || h.holder === actor.name;
-        return { status: 200, body: { ok: true, at: v.at, held: v.held.filter(keep), recent: v.recent.filter(keep) } };
+        const queues = own
+          ? v.queues
+              .map((q) => ({
+                ...q,
+                heldBy: q.heldBy && q.heldBy.holder === actor.name ? q.heldBy : null,
+                lastReorder: null,
+                requests: q.requests.filter((r) => r.seat === actor.name),
+              }))
+              .filter((q) => q.heldBy || q.requests.length)
+          : v.queues;
+        return { status: 200, body: { ok: true, at: v.at, held: v.held.filter(keep), recent: v.recent.filter(keep), queues } };
+      }
+      if (seg.length === 3 && seg[2] === 'check' && method === 'POST') {
+        if (actor.role !== 'collector') return bad(403, 'role', 'box checks are posted by a collector token');
+        const c = checkBoxReading(body, actor.name, now());
+        if (!c.ok) return bad(400, 'bad_request', c.message);
+        const prev = store.boxChecks.get(c.check.resource);
+        if (prev && prev.at > c.check.at) return bad(409, 'stale', `the board holds a newer check for ${c.check.resource} (${new Date(prev.at).toISOString()})`);
+        store.boxChecks.put(c.check, now());
+        const queueAction = advanceHoldQueue(c.check.resource, now());
+        return { status: 200, body: { ok: true, check: c.check, queueAction } };
+      }
+      if (seg.length === 3 && seg[2] === 'requests' && method === 'POST') {
+        const req = { ...body, kind: 'hold_request' };
+        const r = act(actor, req);
+        if (!r.ok) return told(req, { status: status(r), body: r });
+        const made = S.holdRequests.get(r.events[0].request.id);
+        const queueAction = advanceHoldQueue(made.resource, now());
+        const latest = S.holdRequests.get(made.id);
+        return told(req, { status: 200, body: { ok: true, request: latest, queueAction, ...(latest.holdingId ? { holding: S.holdings.get(latest.holdingId) } : {}) } });
+      }
+      if (seg.length === 5 && seg[2] === 'requests' && method === 'POST') {
+        const reqId = seg[3];
+        if (seg[4] === 'withdraw') return out({ ...body, kind: 'hold_withdraw', request: reqId }, () => ({ ok: true, request: S.holdRequests.get(reqId) }));
+        if (seg[4] === 'refuse') return out({ ...body, kind: 'hold_refuse', request: reqId }, () => ({ ok: true, request: S.holdRequests.get(reqId) }));
+        if (seg[4] === 'move-end') return out({ ...body, kind: 'hold_reorder', request: reqId, toEnd: true }, (r) => ({ ok: true, resource: r.events[0].resource, order: r.events[0].order }));
+      }
+      if (seg.length === 5 && seg[2] === 'queues' && method === 'POST') {
+        let resource = '';
+        try { resource = decodeURIComponent(seg[3]); } catch { resource = ''; }
+        if (seg[4] === 'reorder') return out({ ...body, kind: 'hold_reorder', resource }, (r) => ({ ok: true, resource: r.events[0].resource, order: r.events[0].order }));
+        if (seg[4] === 'pause') {
+          const req = { ...body, kind: 'hold_queue_pause', resource };
+          const r = act(actor, req);
+          if (!r.ok) return told(req, { status: status(r), body: r });
+          const queueAction = !r.events[0].paused ? advanceHoldQueue(r.events[0].resource, now()) : { action: 'paused' };
+          return told(req, { status: 200, body: { ok: true, queue: S.holdQueues.get(r.events[0].resource), queueAction } });
+        }
       }
       if (seg.length === 2 && method === 'POST') return out({ ...body, kind: 'hold_grant' }, (r) => ({ ok: true, holding: S.holdings.get(r.events[0].holding.id) }));
-      if (seg.length === 4 && method === 'POST' && (seg[3] === 'extend' || seg[3] === 'close')) {
-        return out({ ...body, kind: seg[3] === 'extend' ? 'hold_extend' : 'hold_close', holding: seg[2] }, () => ({ ok: true, holding: S.holdings.get(seg[2]) }));
+      if (seg.length === 4 && method === 'POST' && seg[3] === 'extend') {
+        return out({ ...body, kind: 'hold_extend', holding: seg[2] }, () => ({ ok: true, holding: S.holdings.get(seg[2]) }));
+      }
+      if (seg.length === 4 && method === 'POST' && seg[3] === 'close') {
+        const req = { ...body, kind: 'hold_close', holding: seg[2] };
+        const r = act(actor, req);
+        if (!r.ok) return told(req, { status: status(r), body: r });
+        const h = S.holdings.get(seg[2]);
+        const queueAction = advanceHoldQueue(h.resource, now());
+        return told(req, { status: 200, body: { ok: true, holding: h, queueAction } });
       }
       return bad(404, 'not_found', 'no such holdings path');
     }
@@ -1128,6 +1292,40 @@ export function makeApp(cfg = {}, deps = {}) {
         }
         if (!closedAny) break;
       }
+      // 1b. Holding overruns (tell holder once, then foreman; never preempt) and idle holding queues (E276 Phase 1b)
+      for (const h of S.holdings.values()) {
+        if (h.closed || at < h.until) continue;
+        const key = 'hold_overrun_told_' + h.id;
+        const mark = String(store.meta.get(key) || '').split('|');
+        const sameUntil = mark[0] === String(h.until);
+        const toldHolder = sameUntil ? Number(mark[1]) || 0 : 0;
+        const toldForeman = sameUntil ? Number(mark[2]) || 0 : 0;
+        const waitingCount = queuedHoldRequests(S, h.resource).length;
+        const tail = waitingCount ? ` ${waitingCount} request${waitingCount === 1 ? ' waits' : 's wait'} in line (never preempted).` : '';
+        if (!toldHolder) {
+          store.meta.set(key, `${h.until}|${at}|0`);
+          const untilIso = new Date(h.until).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+          store.inbox.push(h.holder, {
+            ticket: h.ticket || null,
+            kind: 'hold_overrun',
+            text: `Holding ${h.id} on ${h.resource} ran past its end (${untilIso}). Close it with your box reading when done, or ask the router to extend.${tail}`,
+          }, at);
+        } else if (!toldForeman && at - toldHolder >= holdOverrunForemanMs) {
+          const up = foremen().filter((f) => f !== h.holder);
+          if (up.length) {
+            store.meta.set(key, `${h.until}|${toldHolder}|${at}`);
+            for (const f of up) {
+              store.inbox.push(f, {
+                ticket: h.ticket || null,
+                kind: 'hold_overrun',
+                text: `Holding ${h.id} on ${h.resource} (${h.holder}) is past its end; holder was told ${Math.round((at - toldHolder) / MIN)} min ago.${tail}`,
+              }, at);
+            }
+          }
+        }
+      }
+      const queuedResources = new Set([...S.holdRequests.values()].filter((r) => r.state === 'queued').map((r) => r.resource));
+      for (const res of queuedResources) advanceHoldQueue(res, at);
       for (const t of [...S.tickets.values()]) {
         // 2. Queued non-gate ticket whose notBefore has now passed (and blockers are done) wakes once (E276)
         if (t.state === 'queued' && t.gate !== true && Number.isFinite(t.notBefore) && at >= t.notBefore && openBlockers(S, t).length === 0) {
