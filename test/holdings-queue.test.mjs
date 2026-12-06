@@ -377,3 +377,84 @@ test('holding queue: collector data-only validation, scope:own isolation, MCP to
   assert.deepEqual([...fresh.S.holdQueues.entries()], [...app.S.holdQueues.entries()]);
   assert.notEqual(stateHash(app.S, 11), stateHash(app.S, 12));
 });
+
+/* --- 6. Blind review regression tests (H1, H2, H3, M2, L1) --------------------------------------- */
+
+test('review H1: pre-close box check with +30s fast collector clock cannot auto-grant after close', async () => {
+  const { app, as, clock } = rig();
+  const res = 'fermion-gpu';
+  ok(app.api(as('lead'), 'POST', '/api/holdings', { resource: res, holder: 'ann', terms: 'run 1', until: clock.t + HOUR }));
+  ok(app.api(as('bob'), 'POST', '/api/holdings/requests', { resource: res, terms: 'run 2', lengthMinutes: 30 }));
+
+  // Collector whose clock is 30s fast posts a passing check at board time T (while H1 is STILL active!)
+  const tCheck = clock.t;
+  ok(app.api(as('boxmon'), 'POST', '/api/holdings/check', {
+    resource: res, pass: true, summary: 'fast clock check during H1', at: tCheck + 30 * 1000,
+  }));
+
+  // 10s later H1 closes (verifiedAt = T + 10s < chk.at = T + 30s, but chk.received = T < verifiedAt!)
+  clock.t = tCheck + 10 * 1000;
+  const closed = ok(app.api(as('ann'), 'POST', '/api/holdings/H1/close', { reading: 'done' }));
+  assert.equal(closed.queueAction.action, 'waiting_check');
+  assert.equal(app.S.holdings.size, 1, 'pre-close check must not auto-grant even with fast collector clock');
+  assert.equal(ok(app.api(H, 'GET', '/api/holdings')).queues.find((q) => q.resource === res).waitingForCheck, true);
+
+  // Once a real post-close check arrives at T + 35s (both at and received >= verifiedAt), R1 grants H2
+  clock.t = tCheck + 35 * 1000;
+  const postClose = ok(app.api(as('boxmon'), 'POST', '/api/holdings/check', {
+    resource: res, pass: true, summary: 'post-close clean', at: clock.t,
+  }));
+  assert.equal(postClose.queueAction.action, 'granted');
+  assert.equal(postClose.queueAction.holding, 'H2');
+});
+
+test('review H2 & H3: hold_grant enforces holder === request.seat and blocks overlapping active holdings on manual grant', () => {
+  const { app, as, clock } = rig();
+  const res = 'lepton-gpu';
+
+  // H3: Manual hold_grant while resource is already held is refused with 409 resource_busy
+  ok(app.api(as('lead'), 'POST', '/api/holdings', { resource: res, holder: 'ann', terms: 'first', until: clock.t + HOUR }));
+  refused(app.api(as('lead'), 'POST', '/api/holdings', { resource: res, holder: 'bob', terms: 'overlap', until: clock.t + HOUR }), 409, 'resource_busy');
+
+  // Close H1 so resource is free, then queue R1 for ann
+  clock.t += 5 * MIN;
+  ok(app.api(as('ann'), 'POST', '/api/holdings/H1/close', { reading: 'clean' }));
+  const r1 = ok(app.api(as('ann'), 'POST', '/api/holdings/requests', { resource: res, terms: 'ann queued', lengthMinutes: 30 })).request;
+
+  // H2: Granting R1 with a mismatched holder ('bob' instead of 'ann') is refused 400 bad_request
+  refused(app.api(as('lead'), 'POST', '/api/holdings', {
+    resource: res, holder: 'bob', terms: 'stolen', until: clock.t + HOUR, request: r1.id,
+  }), 400, 'bad_request');
+  assert.equal(app.S.holdRequests.get(r1.id).state, 'queued');
+});
+
+test('review M2: malformed failedCheck and boxCheck payloads are rejected by state validation', () => {
+  const { app, as, clock } = rig();
+  const res = 'fermion-gpu';
+  refused(app.api(as('lead'), 'POST', `/api/holdings/queues/${res}/pause`, {
+    paused: true, reason: 'bad snap', failedCheck: { evil: { nested: [1, 2, 3] } },
+  }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/holdings', {
+    resource: res, holder: 'ann', terms: 'bad snap', until: clock.t + HOUR,
+    boxCheck: { at: clock.t, by: 'boxmon', summary: 'ok', metrics: { cmd: 'not-a-scalar' } },
+  }), 400, 'bad_request');
+});
+
+test('review L1: walled scope:own seat cannot probe foreign tickets on hold_request, and per-seat queue cap is enforced', () => {
+  const { app, as, clock } = rig();
+  const res = 'threadchip-gpu';
+  const secret = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'secret', project: 'alpha', worker: 'ann', quiet: true })).ticket;
+  const walled = app.store.tokens.verify(app.store.tokens.mint('dot', 'seat', clock.t, { scope: 'own' }));
+
+  // Foreign ticket gives the exact same 400 no such ticket error as a nonexistent ticket
+  const rForeign = refused(app.api(walled, 'POST', '/api/holdings/requests', { resource: res, terms: 'probe', lengthMinutes: 10, ticket: secret.id }), 400, 'bad_request');
+  const rMissing = refused(app.api(walled, 'POST', '/api/holdings/requests', { resource: res, terms: 'probe', lengthMinutes: 10, ticket: 'T9999' }), 400, 'bad_request');
+  assert.equal(rForeign.message, rMissing.message);
+
+  // Per-seat queue cap (3 queued requests per seat per resource)
+  ok(app.api(as('lead'), 'POST', '/api/holdings', { resource: res, holder: 'ann', terms: 'active', until: clock.t + HOUR }));
+  ok(app.api(as('bob'), 'POST', '/api/holdings/requests', { resource: res, terms: 'q1', lengthMinutes: 10 }));
+  ok(app.api(as('bob'), 'POST', '/api/holdings/requests', { resource: res, terms: 'q2', lengthMinutes: 10 }));
+  ok(app.api(as('bob'), 'POST', '/api/holdings/requests', { resource: res, terms: 'q3', lengthMinutes: 10 }));
+  refused(app.api(as('bob'), 'POST', '/api/holdings/requests', { resource: res, terms: 'q4', lengthMinutes: 10 }), 409, 'seat_queue_limit');
+});

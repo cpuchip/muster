@@ -473,6 +473,8 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (f.worker !== null) return refuse('bad_request', 'a gate ticket has no worker: it closes itself at notBefore');
       if (f.epic === true) return refuse('bad_request', 'a gate ticket cannot also be an epic');
       if (f.goal) return refuse('bad_request', 'a gate ticket cannot carry a goal');
+      if (f.check !== null) return refuse('bad_request', 'a gate ticket closes itself at notBefore and cannot carry a check');
+      if (f.blind === true) return refuse('bad_request', 'a gate ticket cannot use blind reads');
       if (f.reviewer !== null || (f.readers && f.readers.length)) return refuse('bad_request', 'a gate ticket has no reviewer or second readers');
     }
     if (f.reviewer && f.worker && f.reviewer === f.worker) return refuse('reviewer_is_worker', 'a ticket\'s reviewer cannot be its worker');
@@ -613,6 +615,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       const gateNow = 'gate' in f ? f.gate === true : t.gate === true;
       const nbNow = 'notBefore' in f ? f.notBefore : t.notBefore;
       const epicNow = 'epic' in f ? f.epic === true : t.epic === true;
+      const blindNow = 'blind' in f ? f.blind === true : t.blind === true;
       const workerNow = 'worker' in f ? f.worker : t.worker;
       const reviewerNow = 'reviewer' in f ? f.reviewer : t.reviewer;
       const readersCheck = 'readers' in f ? f.readers : (t.readers || []);
@@ -621,6 +624,8 @@ export function decide(S, actor, req, now, ctx = {}) {
         if (workerNow !== null) return refuse('bad_request', 'a gate ticket has no worker: it closes itself at notBefore');
         if (epicNow) return refuse('bad_request', 'a gate ticket cannot also be an epic');
         if (goalNow) return refuse('bad_request', 'a gate ticket cannot carry a goal');
+        if (checkNow !== null) return refuse('bad_request', 'a gate ticket closes itself at notBefore and cannot carry a check');
+        if (blindNow) return refuse('bad_request', 'a gate ticket cannot use blind reads');
         if (reviewerNow !== null || readersCheck.length) return refuse('bad_request', 'a gate ticket has no reviewer or second readers');
       }
       if (('check' in f || 'reviewer' in f || 'goal' in f) && worked) return refuse('own_work', `${actor.name} worked ${t.id}; someone else sets its check, its reviewer and its goal`);
@@ -964,9 +969,34 @@ function decideGrant(S, actor, req, now, stamp) {
  * a length; when the current holding closes and the collector box check passes, the next queued request is granted
  * automatically with no overlap; a failed box check pauses the queue and notifies the foreman; foreman/human can
  * reorder, move to end, refuse, or pause/resume with a reason on the record. */
-const HOLD = { resource: 80, terms: 600, reading: 600, reason: 600, maxQueued: 50, minMinutes: 1, maxMinutes: 7 * 24 * 60 };
+const HOLD = { resource: 80, terms: 600, reading: 600, reason: 600, maxQueued: 50, maxPerSeat: 3, minMinutes: 1, maxMinutes: 7 * 24 * 60 };
 const BACKFILL_MS = 14 * 24 * HOUR_MS;
 const HOLD_MIN_MS = 60 * 1000;
+
+/* strict schema for collector check snapshots written into events (boxCheck / failedCheck): data only, bounded */
+function cleanBoxCheckSnap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'box check snapshot must be an object' };
+  const allowed = new Set(['at', 'by', 'summary', 'metrics']);
+  for (const k of Object.keys(raw)) if (!allowed.has(k)) return { error: `unexpected box check field "${short(k)}"` };
+  if (!Number.isFinite(raw.at)) return { error: 'box check snapshot requires numeric at' };
+  if (!text(raw.by, 64, true)) return { error: 'box check snapshot requires by (1 to 64 characters)' };
+  if (!text(raw.summary, 400, true)) return { error: 'box check snapshot requires summary (1 to 400 characters)' };
+  const metrics = {};
+  if (raw.metrics !== undefined && raw.metrics !== null) {
+    if (typeof raw.metrics !== 'object' || Array.isArray(raw.metrics)) return { error: 'box check metrics must be a flat object of numbers or booleans' };
+    const keys = Object.keys(raw.metrics);
+    if (keys.length > 16) return { error: 'box check metrics has at most 16 entries' };
+    for (const k of keys) {
+      if (!/^[A-Za-z0-9_.-]{1,40}$/.test(k)) return { error: `bad box check metric name "${short(k)}"` };
+      const v = raw.metrics[k];
+      if (!((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean')) {
+        return { error: `box check metric "${k}" must be a finite number or boolean` };
+      }
+      metrics[k] = v;
+    }
+  }
+  return { snap: { at: raw.at, by: raw.by.trim(), summary: raw.summary.trim(), metrics } };
+}
 
 export function activeHolding(S, resource) {
   for (const h of S.holdings.values()) if (!h.closed && h.resource === resource) return h;
@@ -1009,6 +1039,9 @@ function decideHolding(S, actor, req, now, stamp) {
     }
     const existing = queuedHoldRequests(S, resource);
     if (existing.length >= HOLD.maxQueued) return refuse('queue_full', `${resource} already has ${HOLD.maxQueued} queued requests`);
+    if (existing.filter((x) => x.seat === seat).length >= HOLD.maxPerSeat) {
+      return refuse('seat_queue_limit', `${seat} already has ${HOLD.maxPerSeat} queued requests for ${resource}`);
+    }
     const maxOrder = existing.reduce((m, x) => Math.max(m, x.order), 0);
     const id = 'R' + (S.holdRequests.size + 1);
     return accept([{
@@ -1070,7 +1103,12 @@ function decideHolding(S, actor, req, now, stamp) {
     if (typeof req.paused !== 'boolean') return refuse('bad_request', 'paused is true or false');
     if (!text(req.reason, HOLD.reason, true)) return refuse('bad_request', `pausing or resuming a queue records a reason (1 to ${HOLD.reason} characters)`);
     if (actor.role === 'service' && !req.paused) return refuse('role', 'only the router or the human resumes a paused holding queue');
-    const failedCheck = req.failedCheck && typeof req.failedCheck === 'object' && !Array.isArray(req.failedCheck) ? req.failedCheck : null;
+    let failedCheck = null;
+    if (req.failedCheck !== undefined && req.failedCheck !== null) {
+      const c = cleanBoxCheckSnap(req.failedCheck);
+      if (c.error) return refuse('bad_request', c.error);
+      failedCheck = c.snap;
+    }
     return accept([{
       kind: 'hold_queue_pause',
       resource: req.resource.trim(),
@@ -1093,6 +1131,7 @@ function decideHolding(S, actor, req, now, stamp) {
     if (!Number.isFinite(req.until) || req.until <= from) return refuse('bad_request', 'until is a time after from: every holding ends');
     const claim = at(req.claim, null);
     if (claim !== null && !(Number.isInteger(claim) && claim > 0)) return refuse('bad_request', 'claim is the message id of the claim, or left out');
+    if (activeHolding(S, resource)) return refuse('resource_busy', `${resource} is already held`);
     let request = null;
     let ticket = null;
     if (req.request !== undefined && req.request !== null) {
@@ -1100,7 +1139,7 @@ function decideHolding(S, actor, req, now, stamp) {
       if (!r) return refuse('no_request', `no holding request ${short(req.request)}`);
       if (r.state !== 'queued') return refuse('wrong_state', `${r.id} is ${r.state}`);
       if (r.resource !== resource) return refuse('bad_request', `${r.id} is for ${r.resource}, not ${resource}`);
-      if (activeHolding(S, resource)) return refuse('resource_busy', `${resource} is already held`);
+      if (req.holder !== r.seat) return refuse('bad_request', `${r.id} belongs to ${r.seat}, not ${req.holder}`);
       const q = S.holdQueues.get(resource);
       if (q && q.paused) return refuse('queue_paused', `${resource} queue is paused: ${q.reason}`);
       request = r.id;
@@ -1113,7 +1152,12 @@ function decideHolding(S, actor, req, now, stamp) {
       if (ref.code) return refuse('bad_request', ref.error);
       ticket = ref.t.id;
     }
-    const boxCheck = req.boxCheck && typeof req.boxCheck === 'object' && !Array.isArray(req.boxCheck) ? req.boxCheck : null;
+    let boxCheck = null;
+    if (req.boxCheck !== undefined && req.boxCheck !== null) {
+      const c = cleanBoxCheckSnap(req.boxCheck);
+      if (c.error) return refuse('bad_request', c.error);
+      boxCheck = c.snap;
+    }
     return accept([{
       kind: 'hold_grant',
       holding: {

@@ -67,8 +67,10 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
   const lead = leadOf(S, t.project);
   switch (e.kind) {
     case 'open':
-      if (t.worker && readyToAssign(S, t, e.at)) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
-      for (const r of t.readers || []) tell(r, 'read', `${label(t)}: you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
+      if (readyToAssign(S, t, e.at)) {
+        if (t.worker) tell(t.worker, 'assigned', `${label(t)} is assigned to you${e.by !== t.worker ? ' by ' + e.by : ''}.${t.check ? '' : ' It has no check yet.'}`);
+        for (const r of t.readers || []) tell(r, 'read', `${label(t)}: you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
+      }
       break;
     case 'attach':
       // a file from the human reaches the seat that holds the work, with where to fetch it
@@ -88,17 +90,20 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       if (e.fields && 'worker' in e.fields && e.fields.worker && e.fields.worker !== (before && before.worker) && readyToAssign(S, t, e.at)) {
         tell(e.fields.worker, 'assigned', `${label(t)} is assigned to you.`);
       }
-      if (e.fields && ('notBefore' in e.fields || 'blockedBy' in e.fields) && t.state === 'queued' && t.gate !== true && readyAtTime(t, e.at) && openBlockers(S, t).length === 0 && before && (isWaitingTime(before, e.at) || blockedByGate(S, before)) && !out.some((w) => w.ticket === t.id && w.kind === 'assigned')) {
-        const text = `${label(t)} is now ready. Claim it when you start.`;
-        if (t.worker) tell(t.worker, 'scheduled', text);
-        else if (lead) tell(lead, 'scheduled', text);
-        else for (const f of foremen) tell(f, 'scheduled', text);
+      if (e.fields && ('notBefore' in e.fields || 'blockedBy' in e.fields) && t.state === 'queued' && t.gate !== true && readyAtTime(t, e.at) && openBlockers(S, t).length === 0 && before && (isWaitingTime(before, e.at) || blockedByGate(S, before))) {
+        if (!out.some((w) => w.ticket === t.id && w.kind === 'assigned')) {
+          const text = `${label(t)} is now ready. Claim it when you start.`;
+          if (t.worker) tell(t.worker, 'scheduled', text);
+          else if (lead) tell(lead, 'scheduled', text);
+          else for (const f of foremen) tell(f, 'scheduled', text);
+        }
+        for (const r of t.readers || []) tell(r, 'read', `${label(t)}: you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
       }
       if (e.fields && 'reviewer' in e.fields && e.fields.reviewer && t.state === 'claimed_done' && t.check && t.check.kind === 'review') {
         tell(e.fields.reviewer, 'review', `${label(t)} is ready for your review.`);
       }
-      // a newly named second reader: asked for its read, which is a note on the ticket; it never passes the check
-      if (e.fields && Array.isArray(e.fields.readers)) {
+      // a newly named second reader: asked for its read once the ticket is not waiting on notBefore or a gate
+      if (e.fields && Array.isArray(e.fields.readers) && (t.state !== 'queued' || readyToAssign(S, t, e.at))) {
         const had = (before && before.readers) || [];
         for (const r of e.fields.readers) if (!had.includes(r)) tell(r, 'read', `${label(t)}: you are asked for a second read${t.state === 'claimed_done' ? '; the work is done' : ''}. Write what you see as a note on ${t.id}. You do not pass or fail its check.`);
       }
@@ -207,6 +212,9 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
             if (o.worker) say(o.worker);
             else if (leadOf(S, o.project)) say(leadOf(S, o.project));
             else for (const f of foremen) say(f);
+            if (Number.isFinite(o.notBefore)) {
+              for (const r of o.readers || []) tell(r, 'read', `${label(o)}: you are asked for a second read. Write what you see as a note on ${o.id}. You do not pass or fail its check.`, o.id);
+            }
           }
         }
       }
@@ -219,6 +227,7 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
           if (o.worker) tell(o.worker, 'unblocked', text, o.id);
           else if (leadOf(S, o.project)) tell(leadOf(S, o.project), 'unblocked', text, o.id);
           else for (const f of foremen) tell(f, 'unblocked', text, o.id);
+          for (const r of o.readers || []) tell(r, 'read', `${label(o)}: you are asked for a second read. Write what you see as a note on ${o.id}. You do not pass or fail its check.`, o.id);
         }
       }
       break;
@@ -387,8 +396,8 @@ export function planPacedWakes(items, {
     const last = lastSent.get(seat);
     const seatReadyAt = last === undefined ? 0 : last + gapMs;
     const seatOk = last === undefined || now >= seatReadyAt;
-    const settleReadyAt = settleMs ? Math.min(maxAt + settleMs, minAt + maxWaitMs) : 0;
-    const settled = !settleMs || now >= settleReadyAt;
+    const settleReadyAt = top.tier === 0 || !settleMs ? 0 : Math.min(maxAt + settleMs, minAt + maxWaitMs);
+    const settled = top.tier === 0 || !settleMs || now >= settleReadyAt;
     groups.push({ seat, items: sorted, score: top, busy: false, seatOk, seatReadyAt, settled, settleReadyAt });
   }
   for (const [seat, list] of busyHeld) {

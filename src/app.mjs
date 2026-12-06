@@ -493,10 +493,12 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!pending.length) return { action: 'empty' };
     const chk = store.boxChecks.get(resource);
     const prev = lastClosedHolding(S, resource);
-    if (!chk || at - chk.at > boxCheckMaxAgeMs) return { action: 'waiting_check' };
-    if (prev && chk.at < prev.closed.verifiedAt) return { action: 'waiting_check' };
+    const recv = chk ? (chk.received ?? chk.at) : 0;
+    if (!chk || at - chk.at > boxCheckMaxAgeMs || at - recv > boxCheckMaxAgeMs) return { action: 'waiting_check' };
+    // Both collector reading time AND board receipt time must be at or after the previous close (guards against fast collector clocks)
+    if (prev && (chk.at < prev.closed.verifiedAt || recv < prev.closed.verifiedAt)) return { action: 'waiting_check' };
     // An older failing check from before the foreman resumed is superseded: wait for a post-resume check
-    if (!chk.pass && q && q.lastResumedAt && chk.at < q.lastResumedAt) return { action: 'waiting_check' };
+    if (!chk.pass && q && q.lastResumedAt && (chk.at < q.lastResumedAt || recv < q.lastResumedAt)) return { action: 'waiting_check' };
     if (!chk.pass) {
       const r = act(BOARD, {
         kind: 'hold_queue_pause',
@@ -550,9 +552,10 @@ export function makeApp(cfg = {}, deps = {}) {
           ticket: r.ticket || null, place: idx + 1, estimatedStartAt, at: r.at, by: r.by,
         };
       });
-      const checkValid = !!chk && at - chk.at <= boxCheckMaxAgeMs
-        && (!prev || chk.at >= prev.closed.verifiedAt)
-        && !(!chk.pass && q && q.lastResumedAt && chk.at < q.lastResumedAt);
+      const recv = chk ? (chk.received ?? chk.at) : 0;
+      const checkValid = !!chk && at - chk.at <= boxCheckMaxAgeMs && at - recv <= boxCheckMaxAgeMs
+        && (!prev || (chk.at >= prev.closed.verifiedAt && recv >= prev.closed.verifiedAt))
+        && !(!chk.pass && q && q.lastResumedAt && (chk.at < q.lastResumedAt || recv < q.lastResumedAt));
       const waitingForCheck = !active && !paused && requests.length > 0 && !checkValid;
       return {
         resource,
@@ -1049,6 +1052,10 @@ export function makeApp(cfg = {}, deps = {}) {
         return { status: 200, body: { ok: true, check: c.check, queueAction } };
       }
       if (seg.length === 3 && seg[2] === 'requests' && method === 'POST') {
+        if (own && body.ticket !== undefined && body.ticket !== null) {
+          const ref = ticketRef(S, body.ticket);
+          if (!ref.t || ref.code || !mine(ref.t)) return bad(400, 'bad_request', 'no such ticket');
+        }
         const req = { ...body, kind: 'hold_request' };
         const r = act(actor, req);
         if (!r.ok) return told(req, { status: status(r), body: r });
@@ -1198,9 +1205,9 @@ export function makeApp(cfg = {}, deps = {}) {
       });
       for (const g of plan.sendNow) {
         lastWake.set(g.key, at); // a failed send also waits out the gap before it is tried again
-        roomWakeTimes.push(at);
         try {
           await dm(g.key, wakeText(g.items, cfg.publicUrl));
+          roomWakeTimes.push(at); // only successful sends consume room-wide wake slots
           store.inbox.markDelivered(g.items.map((i) => i.id), at);
           wakeFails.delete(g.key);
         } catch (err) {
@@ -1336,6 +1343,9 @@ export function makeApp(cfg = {}, deps = {}) {
             const text = `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}" is now ready (wakes at ${new Date(t.notBefore).toISOString()}). Claim it when you start.`;
             const targets = t.worker ? [t.worker] : lead ? [lead] : foremen();
             for (const seat of targets) store.inbox.push(seat, { ticket: t.id, kind: 'scheduled', text }, at);
+            for (const r of t.readers || []) {
+              store.inbox.push(r, { ticket: t.id, kind: 'read', text: `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}": you are asked for a second read. Write what you see as a note on ${t.id}. You do not pass or fail its check.` }, at);
+            }
           }
         }
         // blind reads open for good the first time a condition holds, so nothing shown is ever sealed again

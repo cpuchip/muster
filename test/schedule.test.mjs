@@ -535,3 +535,87 @@ test('rules 12 backup, verify, restore, and MCP muster_open / muster_set', async
   assert.notEqual(stateHash(app.S, 11), stateHash(app.S, 12));
   assert.match(verifyBackup(b.text.replace('"rules":12', '"rules":11')).reason, /replayed state does not match/);
 });
+
+/* --- 6. Blind review regression tests (M1, M3, M4, M5) ------------------------------------------- */
+
+test('review M1: Tier 0 urgent wakes bypass wakeSettleSeconds and deliver immediately', async () => {
+  const { app, as, clock, sent } = rig({ wakeSettleSeconds: 45 });
+  const tNormal = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'normal', project: 'alpha', worker: 'ann' })).ticket;
+  const tUrgent = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'urgent', project: 'alpha', worker: 'bob' })).ticket;
+  ok(app.api(H, 'POST', `/api/tickets/${tUrgent.id}/note`, { text: 'stop and read now' }));
+
+  // At t = 0 (inside 45s settle window): bob's Tier 0 'said' goes out immediately; ann's Tier 2 'assigned' settles
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'bob' && /stop and read now/.test(m.text)).length, 1);
+  assert.equal(sent.dm.filter((m) => m.to === 'ann').length, 0);
+
+  // After 45s settle passes, ann's Tier 2 wake delivers
+  clock.t += 45 * 1000;
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'ann' && m.text.includes(tNormal.id)).length, 1);
+});
+
+test('review M3: gate tickets refuse check and blind: true on both open and set', () => {
+  const { app, as, clock } = rig();
+  const when = clock.t + HOUR;
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'checked gate', project: 'alpha', gate: true, notBefore: when, check: { kind: 'human' } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'blind gate', project: 'alpha', gate: true, notBefore: when, blind: true }), 400, 'bad_request');
+
+  const g = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'ok gate', project: 'alpha', gate: true, notBefore: when })).ticket;
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${g.id}/set`, { fields: { check: { kind: 'human' } } }), 400, 'bad_request');
+  refused(app.api(as('lead'), 'POST', `/api/tickets/${g.id}/set`, { fields: { blind: true } }), 400, 'bad_request');
+});
+
+test('review M4: failed DM sends do not consume wakeRoomPerMinute room slots', async () => {
+  const clock = { t: Date.UTC(2030, 0, 1, 12, 0, 0) };
+  const sent = [];
+  const fetchFake = async (url, init = {}) => {
+    if (String(url).includes('/send')) {
+      const body = JSON.parse(init.body);
+      if (body.to === 'ann') return { ok: false, status: 400 }; // ann fails at the hub
+      sent.push({ ...body, at: clock.t });
+      return { ok: true, status: 200 };
+    }
+    return { ok: true, status: 200 };
+  };
+  const app = makeApp(
+    { chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' }, wakeSettleSeconds: 0, wakeGapMinutes: 1, wakeRoomPerMinute: 1, wakeRoomWindowSeconds: 60 },
+    { now: () => clock.t, fetch: fetchFake, log: () => {} },
+  );
+  app.store.human.signinCode(H.name, clock.t);
+  const tok = {};
+  for (const [n, r] of [['lead', 'foreman'], ['ann', 'seat'], ['bob', 'seat']]) tok[n] = app.store.tokens.mint(n, r, clock.t);
+  const as = (n) => app.store.tokens.verify(tok[n]);
+  ok(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: null, quiet: true }));
+
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for failing ann', project: 'alpha', worker: 'ann' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'for healthy bob', project: 'alpha', worker: 'bob' }));
+
+  // First tick tries ann (fails), must NOT burn the 1 room slot; next tick at same timestamp immediately delivers bob!
+  await app.tick();
+  assert.equal(sent.length, 0);
+  assert.equal(ok(app.api(H, 'GET', '/api/wakes')).roomUsed, 0);
+  await app.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, 'bob');
+});
+
+test('review M5: second readers are held until notBefore or gate opens, then woken once', async () => {
+  const { app, as, clock, sent } = rig();
+  const due = clock.t + 2 * HOUR;
+  const t1 = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'future read', project: 'alpha', worker: 'ann', readers: ['cat'], notBefore: due })).ticket;
+  const g = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'gate', project: 'alpha', gate: true, notBefore: due })).ticket;
+  const t2 = ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'gated read', project: 'alpha', worker: 'bob', readers: ['cat'], blockedBy: [g.id] })).ticket;
+
+  // Before due: cat receives zero read wakes
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'cat').length, 0);
+
+  // At due: cat receives read wakes for both t1 and t2
+  clock.t = due;
+  await app.tick();
+  const catDms = sent.dm.filter((m) => m.to === 'cat');
+  assert.equal(catDms.length, 1);
+  assert.match(catDms[0].text, new RegExp(t1.id));
+  assert.match(catDms[0].text, new RegExp(t2.id));
+});
