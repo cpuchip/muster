@@ -54,7 +54,7 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate'],
-  claim: [], heartbeat: ['hours'], note: ['text', 'read'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+  claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
@@ -552,6 +552,24 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (req.kind === 'note') {
         if (!text(req.text, LIMITS.note, true)) return refuse('bad_request', `a note is 1 to ${LIMITS.note} characters`);
         if (req.read !== undefined && req.read !== null && req.read !== true) return refuse('bad_request', 'read is true or left out');
+        let about = null;
+        if (req.about !== undefined && req.about !== null) {
+          if (typeof req.about !== 'string' || !req.about.length || req.about.length > 20) {
+            return refuse('bad_request', `about names this ticket (${epicName(t)}) or an ask on it, or is left out`);
+          }
+          const isTicket = req.about === t.id || (t.epic === true && req.about === epicName(t));
+          const isAsk = APPROVAL.test(req.about) && (
+            asksOf(t).some((a) => a.id === req.about)
+            || (t.decisions || []).some((d) => d.approval === req.about)
+            || (t.withdrawn || []).some((w) => w.approval === req.about)
+            || (t.dropped || []).some((d) => d.approval === req.about)
+            || (typeof ctx.asksOnTicket === 'function' && ctx.asksOnTicket(t.id).includes(req.about))
+          );
+          if (!isTicket && !isAsk) {
+            return refuse('bad_request', `about must name ${epicName(t)} or an ask on ${t.id}`);
+          }
+          about = req.about;
+        }
         const reviewerRead = t.reviewer === actor.name && actor.role !== 'human';
         if (req.read === true && !readerNote && !reviewerRead) return refuse('role', 'only a second reader or the reviewer marks a note as its read');
         // blind reads: while the ticket is open and has readers, what a reader or the reviewer writes is sealed, so no
@@ -560,7 +578,7 @@ export function decide(S, actor, req, now, ctx = {}) {
         // from the readers only (app.mjs sealedFor): the worker keeps the reviewer's word
         const sealed = t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length > 0
           && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
-        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}) };
+        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}) };
       } else {
         if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length && t.reviewer === actor.name && actor.role !== 'human') {
           return refuse('blind', `${t.id}'s reads are blind until they open: put your review in a note now, and links after they open`);

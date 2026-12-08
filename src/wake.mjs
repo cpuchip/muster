@@ -30,8 +30,8 @@ const askIn = (t, id) => asksOf(t).find((x) => x.id === id) || null;
 /* what the worker is told comes next once an ask closes: the work goes on, it still waits on other asks, or it is held */
 const next = (t, goesOn) => (WAITING.has(t.state) ? ` It still waits on ${asksOf(t).map((x) => x.id).join(', ')}.` : t.state === 'blocked' ? ` It is held: ${t.blocked}.` : goesOn);
 
-/* wakes(event, before, after, store, {foremen}) -> [{seat, ticket, kind, text}] */
-export function wakes(e, before, after, S, { foremen = [] } = {}) {
+/* wakes(event, before, after, store, {foremen, askerOf}) -> [{seat, ticket, kind, text}] */
+export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}) {
   const out = [];
   // about is the ticket the wake is about when that is not the one the event happened on (a ticket that can start
   // because its blocker closed): it is filed there, so its seat is asked about the ticket it can act on
@@ -80,10 +80,20 @@ export function wakes(e, before, after, S, { foremen = [] } = {}) {
       }
       break;
     case 'note':
-      // skip-level: a note from the human is said to the seat that holds the work, in his words
+      // skip-level: a note from the human is said to the seat that holds the work (and the ask's asker), in his words
       if (e.role === 'human') {
-        const text = `${label(t)}: ${e.by} says, on the ticket (not a decision; nothing on it changed): "${e.text}". If he asked something, answer with a note on ${t.id}.`;
-        if (t.worker) tell(t.worker, 'said', text); else if (lead) tell(lead, 'said', text); else for (const f of foremen) tell(f, 'said', text);
+        const where = e.about ? `on ${e.about}` : 'on the ticket';
+        const text = `${label(t)}: ${e.by} says, ${where} (not a decision; nothing on it changed): "${e.text}". If he asked something, answer with a note on ${t.id}.`;
+        const isAskRef = typeof e.about === 'string' && /^[AD][1-9]\d*$/.test(e.about);
+        const openAsk = isAskRef ? askIn(t, e.about) : null;
+        const withdrawnAsk = isAskRef && !openAsk ? (t.withdrawn || []).find((x) => x.approval === e.about) : null;
+        const droppedAsk = isAskRef && !openAsk && !withdrawnAsk ? (t.dropped || []).find((x) => x.approval === e.about) : null;
+        const asker = (openAsk && openAsk.by) || (withdrawnAsk && withdrawnAsk.by) || (droppedAsk && droppedAsk.asker)
+          || (isAskRef && typeof askerOf === 'function' ? askerOf(t.id, e.about) : null) || null;
+        if (asker) tell(asker, 'said', text);
+        if (t.worker) tell(t.worker, 'said', text);
+        else if (!asker && lead) tell(lead, 'said', text);
+        else if (!asker) for (const f of foremen) tell(f, 'said', text);
       }
       break;
     case 'set':

@@ -203,7 +203,8 @@ if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
 if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
-b.disabled=true;try{await post(b.dataset.follow,{text:text},false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
+const body={text:text};if(b.dataset.about)body.about=b.dataset.about;
+b.disabled=true;try{await post(b.dataset.follow,body,false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
 if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
@@ -395,10 +396,10 @@ function shown(t) {
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
 function talk(t, now) {
-  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
+  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
-const followBtn = (t) => `<button type="button" class="quiet follow" data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
+const followBtn = (t, about = null) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
   + `<button type="button" class="quiet follow" data-attach="/api/tickets/${esc(t.id)}/upload">Add a picture or file</button>`
   + `<label class="hush"><input type="checkbox" class="hushbox"> No wake-up: do not wake ${esc(t.worker || 'the seat')} for this</label>`;
 const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
@@ -415,7 +416,7 @@ ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
 <h3>${esc(a.what)}</h3>${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
-${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t)}</div>
+${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)}</p>${context(t)}</article>`;
 }
 
@@ -450,13 +451,14 @@ ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${ri
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo)}</div>` : ''}
 ${t.goal ? goalBlock(t) : ''}
 ${shown(t)}${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
-<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t)}</div>
+<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t, nm(t))}</div>
 ${sendBar}${context(t)}</article>`;
 }
 
 /* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words. */
 const sayBox = (t) => `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
-<label for="say-${esc(t.id)}">Say to ${esc(t.worker || t.lead || 'the router')} about ${esc(t.id)} (this decides nothing)</label>
+<input type="hidden" name="about" value="${esc(nm(t))}">
+<label for="say-${esc(t.id)}">Say to ${esc(t.worker || t.lead || 'the router')} about ${esc(nm(t))} (this decides nothing)</label>
 <textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="${LIMITS.note}"></textarea>
 <button type="submit" class="go">Send to ${esc(t.worker || t.lead || 'the router')}</button><p class="done small" hidden role="status"></p></form>`;
 
@@ -963,7 +965,7 @@ export function ticket(t, events, now, who) {
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: `${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: 'changed ' + Object.keys(e.fields || {}).join(', '), reassign: `reassigned${e.from ? ' from ' + e.from : ''} to ${e.to}`,
       request_approval: `asked ${e.approval?.to === 'foreman' ? 'the router' : e.approval?.to === 'lead' ? 'its lead' : 'you'}${n ? ' (ask ' + n + ')' : ''}: ${e.approval?.what}`,

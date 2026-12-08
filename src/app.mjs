@@ -139,7 +139,12 @@ export function makeApp(cfg = {}, deps = {}) {
   // how large one attached file may be, and how much all of them together may take on the disk
   const maxFileBytes = Math.round(Math.min(Math.max(num(cfg.maxFileMb, 512), 1), 16384) * 1024 * 1024);
   const maxFilesBytes = Math.round(Math.max(num(cfg.maxFilesGb, 20), 0.001) * 1024 * 1024 * 1024);
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names() });
+  const asksOnTicket = (id) => store.eventsOf(id).filter((e) => e.kind === 'request_approval' && e.approval).map((e) => e.approval.id);
+  const askerOf = (ticketId, askId) => {
+    const ev = store.eventsOf(ticketId).find((e) => e.kind === 'request_approval' && e.approval && e.approval.id === askId);
+    return ev ? ev.by : null;
+  };
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names(), asksOnTicket });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   /* what waits on the human, as items {t, a}: each ask that reached him (a; T245: one card per ask, not one per ticket,
    * so a ticket with two asks with him is two cards), and each done ticket whose check is his (a null); his projects
@@ -232,7 +237,7 @@ export function makeApp(cfg = {}, deps = {}) {
         if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
         if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting().some((x) => !fyi(x))) wantPage(false);
         if (e.quiet) continue;
-        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen() })) {
+        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen(), askerOf })) {
           store.inbox.push(w.seat, w, t);
           if (w.ticket && (w.kind === 'assigned' || w.kind === 'unblocked' || w.kind === 'scheduled')) {
             const wt = S.tickets.get(w.ticket);
@@ -308,7 +313,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const came = (e) => (a ? e.kind === 'request_approval' && !!e.approval && e.approval.id === a.id : e.kind === 'request_approval' || e.kind === 'done');
     for (let i = ev.length - 1; i >= 0; i--) if (came(ev[i])) { from = i; break; }
     const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
-    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at }));
+    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at, ...(e.about ? { about: e.about } : {}) }));
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
   /* the ask the work went on, for a card: the latest decided or answered since the ticket was last reopened, and not
