@@ -240,3 +240,28 @@ test('T280 validation, asker delivery on reassigned ticket, MCP muster_note, and
   assert.equal(restoreBackup(b.text, fresh).ok, true);
   assert.equal(fresh.eventsOf(t1.id).findLast((e) => e.kind === 'note').about, 'A1');
 });
+
+test('T280 blind review low (3): sealed read hides its about id until reads open', () => {
+  const { app, as } = rig();
+  const t = ok(app.api(as('lead'), 'POST', '/api/tickets', {
+    title: 'blind with about', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], blind: true, check: { kind: 'review' }, quiet: true,
+  })).ticket;
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/claim`));
+  ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { ...ASK, what: 'which path?' }));
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${t.id}/note`, { text: 'sealed finding', read: true, about: 'A1' }));
+
+  // Before reads open: another seat (bob, ann) sees text: null and NO about; author (cat) and human still see about: 'A1'
+  const bobNote = ok(app.api(as('bob'), 'GET', `/api/tickets/${t.id}`)).events.findLast((e) => e.kind === 'note');
+  assert.equal(bobNote.text, null);
+  assert.equal('about' in bobNote, false);
+  const catNote = ok(app.api(as('cat'), 'GET', `/api/tickets/${t.id}`)).events.findLast((e) => e.kind === 'note');
+  assert.equal(catNote.about, 'A1');
+  const humanNote = ok(app.api(H, 'GET', `/api/tickets/${t.id}`)).events.findLast((e) => e.kind === 'note');
+  assert.equal(humanNote.about, 'A1');
+
+  // Once reads open, bob sees both text and about: 'A1'
+  ok(app.api(H, 'POST', `/api/tickets/${t.id}/open-reads`));
+  const bobAfter = ok(app.api(as('bob'), 'GET', `/api/tickets/${t.id}`)).events.findLast((e) => e.kind === 'note');
+  assert.equal(bobAfter.text, 'sealed finding');
+  assert.equal(bobAfter.about, 'A1');
+});

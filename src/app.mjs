@@ -297,7 +297,13 @@ export function makeApp(cfg = {}, deps = {}) {
     const start = roundStart(evs);
     // a reader's read: sealed from all but its author. Whatever the reviewer writes, its read too: from the readers only,
     // since the worker is not one of the reviewers kept apart and keeps the reviewer's word
-    return evs.map((e, i) => (i >= start && e.sealed && e.by !== me && ((e.read === true && e.by !== t.reviewer) || reader) ? { ...e, text: null } : e));
+    return evs.map((e, i) => {
+      if (i >= start && e.sealed && e.by !== me && ((e.read === true && e.by !== t.reviewer) || reader)) {
+        const { about: _a, ...rest } = e;
+        return { ...rest, text: null };
+      }
+      return e;
+    });
   };
   const shown = (t, evs) => {
     if (readsOpen(t, evs)) return () => true;
