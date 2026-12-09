@@ -436,13 +436,19 @@ export function makeApp(cfg = {}, deps = {}) {
     }
     return busy;
   };
+  /* A held work-start wake whose ticket closed, or a held day-idle nudge whose ticket is no longer in the same
+   * idle silence (claimed, blocked, noted, given a worker, or otherwise touched at or after the item was queued; T284). */
+  const obsoleteWake = (i, at) => {
+    if (!WORK_START_KINDS.has(i.kind) || !i.ticket) return false;
+    const tk = S.tickets.get(i.ticket);
+    if (!tk) return false;
+    if (CLOSED.has(tk.state)) return true;
+    if (i.kind === 'idle') return !isIdle(S, tk, at) || idleSince(S, tk) >= i.at;
+    return false;
+  };
   /* the paced wake queue and its exact send order, visible on the board and at GET /api/wakes (E276) */
   const wakeQueue = (at = now()) => {
-    const items = store.inbox.undelivered().filter((i) => {
-      if (!WORK_START_KINDS.has(i.kind) || !i.ticket) return true;
-      const tk = S.tickets.get(i.ticket);
-      return !tk || !CLOSED.has(tk.state);
-    });
+    const items = store.inbox.undelivered().filter((i) => !obsoleteWake(i, at));
     const plan = planPacedWakes(items, {
       S, now: at, lastSent: lastWake, roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
       projectOrder, gapMs: wakeGap, settleMs: wakeSettle, maxWaitMs: wakeGap,
@@ -1197,12 +1203,11 @@ export function makeApp(cfg = {}, deps = {}) {
     roomWakeTimes = roomWakeTimes.filter((ts) => ts > at - wakeRoomWindowMs);
     if (dm) {
       const raw = store.inbox.undelivered();
-      // Drop obsolete work-start wakes whose ticket already closed while waiting in the paced queue
+      // Drop obsolete work-start wakes (closed tickets, or day-idle nudges whose ticket is no longer idle; T284)
       const obsoleteIds = [];
       const live = [];
       for (const i of raw) {
-        const tk = i.ticket ? S.tickets.get(i.ticket) : null;
-        if (WORK_START_KINDS.has(i.kind) && tk && CLOSED.has(tk.state)) obsoleteIds.push(i.id);
+        if (obsoleteWake(i, at)) obsoleteIds.push(i.id);
         else live.push(i);
       }
       if (obsoleteIds.length) {
