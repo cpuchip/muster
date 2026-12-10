@@ -137,6 +137,119 @@ function repoAllowed(repo, list) {
   return list.some((p) => typeof p === 'string' && (p.endsWith('/*') ? r.startsWith(p.slice(0, -1).toLowerCase()) : p.toLowerCase() === r));
 }
 
+/* Ruled GPU names from config (T302): one list matching fleet-ops collectors/gpus.json.
+ * Adding a card is strictly a config change; non-GPU resources and past holdings are untouched. */
+const GPU_UUID_RE = /\bgpu-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+const GPU_WORDS = new Set(['gpu', 'gpus', 'cuda', 'vram', 'rtx', 'gtx', 'nvidia', 'geforce', 'quadro', 'tesla', 'rocm']);
+const CARD_WORDS = new Set(['card', 'cards']);
+const GPU_MODELS = new Set(['3080', '3090', '4080', '4090', '5080', '5090', 'a100', 'h100', 'h200', 'l40', 'l40s', 'a6000', 'b200']);
+const normResource = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const splitWords = (s) => String(s).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const splitParts = (words) => words.flatMap((w) => w.match(/[a-z]+|[0-9]+/g) || []);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export function normalizeGpus(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw new Error('gpus: must be an array of GPU resource names or objects');
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const obj = typeof item === 'string' ? { resource: item } : item;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error(`gpus[${i}]: each entry must be a resource string or an object with "resource"`);
+    }
+    if (!text(obj.resource, HOLD.resource, true)) {
+      throw new Error(`gpus[${i}]: resource must be 1 to ${HOLD.resource} characters`);
+    }
+    const resource = obj.resource.trim();
+    if (seen.has(resource)) throw new Error(`gpus: duplicate GPU resource "${resource}"`);
+    seen.add(resource);
+    const derivedBox = resource.toLowerCase().endsWith('-gpu') ? resource.slice(0, -4).toLowerCase() : null;
+    const box = typeof obj.box === 'string' && obj.box.trim() ? obj.box.trim().toLowerCase() : derivedBox;
+    const host = typeof obj.host === 'string' && obj.host.trim() ? obj.host.trim().toLowerCase() : null;
+    const uuid = typeof obj.uuid === 'string' && obj.uuid.trim() ? obj.uuid.trim().toLowerCase() : null;
+    const card = typeof obj.card === 'string' && obj.card.trim() ? obj.card.trim() : null;
+    const aliases = Array.isArray(obj.aliases)
+      ? obj.aliases.filter((a) => typeof a === 'string' && a.trim()).map((a) => normResource(a))
+      : [];
+    const boxNames = new Set([box, host, derivedBox].filter(Boolean));
+    const cardWords = card ? splitWords(card) : [];
+    const cardParts = splitParts(cardWords);
+    const cardTokens = new Set([...cardWords, ...cardParts].filter((t) => t.length >= 3));
+    const cardModelTokens = new Set([...cardTokens].filter((t) => !GPU_WORDS.has(t)));
+    out.push({
+      resource, box, host, uuid, card, aliases,
+      norm: normResource(resource),
+      boxNames, cardTokens, cardModelTokens,
+    });
+  }
+  return out.length ? out : null;
+}
+
+export function checkGpuResource(resource, gpus) {
+  if (!Array.isArray(gpus) || gpus.length === 0) return { ok: true };
+  if (gpus.some((g) => g.resource === resource)) return { ok: true };
+
+  const low = resource.toLowerCase();
+  const norm = normResource(resource);
+  const words = splitWords(resource);
+  const parts = splitParts(words);
+  const listText = gpus.map((g) => g.resource).join(', ');
+  const refuseWith = (matches) => {
+    const uniq = [...new Map(matches.map((g) => [g.resource, g])).values()];
+    if (uniq.length === 1) {
+      return { ok: false, message: `"${resource}" is not a ruled GPU name; use "${uniq[0].resource}" (ruled GPU names: ${listText})` };
+    }
+    if (uniq.length > 1) {
+      return { ok: false, message: `"${resource}" is not a ruled GPU name; use one of ${uniq.map((g) => g.resource).join(', ')} (ruled GPU names: ${listText})` };
+    }
+    return { ok: false, message: `"${resource}" is not a ruled GPU name; ruled GPU names are: ${listText}` };
+  };
+
+  // 1. Exact/case/punctuation variant of a ruled resource name, flipped "gpu <box>", or explicit alias
+  const byName = gpus.filter((g) =>
+    g.norm === norm
+    || g.aliases.includes(norm)
+    || (words.length === 2 && words.includes('gpu') && [...g.boxNames].some((b) => words.includes(b))),
+  );
+  if (byName.length) return refuseWith(byName);
+
+  // 2. Card UUID (configured or generic NVIDIA GPU-<uuid>)
+  const byUuid = gpus.filter((g) => g.uuid && (low === g.uuid || low.includes(g.uuid)));
+  if (byUuid.length) return refuseWith(byUuid);
+  if (GPU_UUID_RE.test(resource)) return refuseWith([]);
+
+  // Narrow candidate(s) by box/host name (including hyphenated hosts and glued forms like "lepton4090")
+  const matchesBox = (g) => [...g.boxNames].some((b) => {
+    const nb = normResource(b);
+    if (!nb) return false;
+    if (words.includes(nb) || words.some((w) => w.startsWith(nb) && /^\d/.test(w.slice(nb.length)))) return true;
+    return nb.includes(' ') && new RegExp(`(?:^| )${escapeRe(nb)}(?: |$|\\d)`).test(norm);
+  });
+  const matchesCardModel = (g) => [...g.cardModelTokens].some((t) => words.includes(t) || parts.includes(t));
+
+  // 3. GPU keyword, GPU model token, or a configured box/host paired with "card" ("fermion card 0", "lepton card",
+  //    "threadchip graphics card"); bare non-box phrases like "sd card" and non-GPU resources pass untouched.
+  const configuredCardModels = new Set();
+  for (const g of gpus) for (const t of g.cardModelTokens) configuredCardModels.add(t);
+  const hasGpuWord = parts.some((t) => GPU_WORDS.has(t));
+  const hasModelWord = words.some((t) => GPU_MODELS.has(t) || configuredCardModels.has(t))
+    || parts.some((t) => GPU_MODELS.has(t) || configuredCardModels.has(t));
+  const boxMatches = gpus.filter(matchesBox);
+  const hasBoxCard = boxMatches.length > 0 && parts.some((t) => CARD_WORDS.has(t));
+  if (!hasGpuWord && !hasModelWord && !hasBoxCard) return { ok: true };
+
+  let candidates = boxMatches;
+  if (candidates.length > 1) {
+    const narrowed = candidates.filter(matchesCardModel);
+    if (narrowed.length) candidates = narrowed;
+  } else if (candidates.length === 0) {
+    candidates = gpus.filter(matchesCardModel);
+  }
+  return refuseWith(candidates);
+}
+
 /* cleanCheck: a check rebuilt from checked parts, or a string saying why it is not one. */
 function cleanCheck(c, repos) {
   const bad = 'check must be commit, ci, review or human, with its fields';
@@ -427,7 +540,7 @@ export function decide(S, actor, req, now, ctx = {}) {
   if (req.kind === 'grant_create' || req.kind === 'grant_end') return decideGrant(S, actor, req, now, stamp);
   if (req.kind === 'hold_grant' || req.kind === 'hold_extend' || req.kind === 'hold_close'
     || req.kind === 'hold_request' || req.kind === 'hold_withdraw' || req.kind === 'hold_refuse'
-    || req.kind === 'hold_reorder' || req.kind === 'hold_queue_pause') return decideHolding(S, actor, req, now, stamp);
+    || req.kind === 'hold_reorder' || req.kind === 'hold_queue_pause') return decideHolding(S, actor, req, now, stamp, ctx);
   if (req.kind === 'day_set') return decideDay(S, actor, req, now, stamp);
   const newLease = (holder, n) => ({ holder, n, expires: now + S.leaseMs });
 
@@ -1033,7 +1146,7 @@ export function queuedHoldRequests(S, resource) {
     .sort((a, b) => (a.order - b.order) || (a.at - b.at) || a.id.localeCompare(b.id));
 }
 
-function decideHolding(S, actor, req, now, stamp) {
+function decideHolding(S, actor, req, now, stamp, ctx = {}) {
   const steers = actor.role === 'foreman' || actor.role === 'human';
   const at = (v, dflt) => (v === undefined || v === null ? dflt : v);
 
@@ -1041,6 +1154,8 @@ function decideHolding(S, actor, req, now, stamp) {
     if (actor.role !== 'seat' && !steers) return refuse('role', 'a seat, the router or the human requests a holding');
     if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
     const resource = req.resource.trim();
+    const g = checkGpuResource(resource, ctx.gpus);
+    if (!g.ok) return refuse('bad_request', g.message);
     const seat = req.seat === undefined || req.seat === null ? actor.name : req.seat;
     if (!validName(seat)) return refuse('bad_request', 'a requester is a seat name');
     if (actor.role === 'seat' && seat !== actor.name) return refuse('role', 'a seat requests a holding for itself');
@@ -1101,6 +1216,8 @@ function decideHolding(S, actor, req, now, stamp) {
       order = [...cur.filter((id) => id !== target.id), target.id];
     } else {
       if (!text(resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+      const g = checkGpuResource(resource, ctx.gpus);
+      if (!g.ok) return refuse('bad_request', g.message);
       const cur = queuedHoldRequests(S, resource).map((x) => x.id);
       if (!cur.length) return refuse('bad_request', `${resource} has no queued requests to reorder`);
       if (!Array.isArray(req.order) || req.order.length !== cur.length || !req.order.every((x) => typeof x === 'string')) {
@@ -1118,6 +1235,9 @@ function decideHolding(S, actor, req, now, stamp) {
   if (req.kind === 'hold_queue_pause') {
     if (!steers && actor.role !== 'service') return refuse('role', 'only the router or the human pauses or resumes a holding queue');
     if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
+    const resource = req.resource.trim();
+    const g = checkGpuResource(resource, ctx.gpus);
+    if (!g.ok) return refuse('bad_request', g.message);
     if (typeof req.paused !== 'boolean') return refuse('bad_request', 'paused is true or false');
     if (!text(req.reason, HOLD.reason, true)) return refuse('bad_request', `pausing or resuming a queue records a reason (1 to ${HOLD.reason} characters)`);
     if (actor.role === 'service' && !req.paused) return refuse('role', 'only the router or the human resumes a paused holding queue');
@@ -1129,7 +1249,7 @@ function decideHolding(S, actor, req, now, stamp) {
     }
     return accept([{
       kind: 'hold_queue_pause',
-      resource: req.resource.trim(),
+      resource,
       paused: req.paused,
       reason: req.reason.trim(),
       ...(failedCheck ? { failedCheck } : {}),
@@ -1142,6 +1262,8 @@ function decideHolding(S, actor, req, now, stamp) {
     if (!steers && !auto) return refuse('role', 'the router or the human records who holds what');
     if (!text(req.resource, HOLD.resource, true)) return refuse('bad_request', `a resource is named in 1 to ${HOLD.resource} characters`);
     const resource = req.resource.trim();
+    const g = checkGpuResource(resource, ctx.gpus);
+    if (!g.ok) return refuse('bad_request', g.message);
     if (!validName(req.holder)) return refuse('bad_request', 'a holder is a seat name');
     if (!text(req.terms, HOLD.terms, true)) return refuse('bad_request', `a holding says its terms in 1 to ${HOLD.terms} characters`);
     const from = at(req.from, now);

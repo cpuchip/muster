@@ -5,10 +5,10 @@
  * verify commit and ci checks, deliver queued wakes and pages (each target at most once per gap), and write the
  * nightly backup.
  */
-import { mkdirSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -69,6 +69,20 @@ export function makeApp(cfg = {}, deps = {}) {
   // a near miss in the name ("quiteHours") would be ignored and the nights would be loud, so it stops the board too
   const nearMiss = Object.keys(cfg).find((k) => k !== 'quietHours' && /qui(et|te).?hour/i.test(k));
   if (nearMiss) throw new Error('quietHours: the config has "' + nearMiss + '", which the board would ignore; the setting is spelled quietHours');
+  const nearGpu = Object.keys(cfg).find((k) => k !== 'gpus' && k !== 'gpusFile' && /^gpus?([_-]?file)?$/i.test(k));
+  if (nearGpu) throw new Error('gpus: the config has "' + nearGpu + '", which the board would ignore; use "gpus" or "gpusFile"');
+  if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
+    throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
+  }
+  const gpus = (() => {
+    if (cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
+      if (typeof cfg.gpusFile !== 'string' || !cfg.gpusFile.trim()) throw new Error('gpusFile: must be a file path');
+      const parsed = JSON.parse(readFileSync(cfg.gpusFile, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? parsed.gpus : null;
+      return normalizeGpus(list);
+    }
+    return normalizeGpus(cfg.gpus);
+  })();
   const quietHours = quietWindow(cfg.quietHours);
   const pagesQuiet = (at = now()) => !!quietHours && quietHours(at);
   if (quietHours) log('pages keep quiet ' + quietHours.text + ': nothing goes to the phone inside it, and what is owed goes out when it ends');
@@ -144,7 +158,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const ev = store.eventsOf(ticketId).find((e) => e.kind === 'request_approval' && e.approval && e.approval.id === askId);
     return ev ? ev.by : null;
   };
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names(), asksOnTicket });
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names(), asksOnTicket, gpus });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   /* what waits on the human, as items {t, a}: each ask that reached him (a; T245: one card per ask, not one per ticket,
    * so a ticket with two asks with him is two cards), and each done ticket whose check is his (a null); his projects
@@ -476,6 +490,8 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, message: 'body must be an object' };
     const resource = typeof body.resource === 'string' && body.resource.isWellFormed() ? body.resource.trim() : '';
     if (!resource || resource.length > 80) return { ok: false, message: 'resource is 1 to 80 characters' };
+    const gpuCheck = checkGpuResource(resource, gpus);
+    if (!gpuCheck.ok) return { ok: false, message: gpuCheck.message };
     if (typeof body.pass !== 'boolean') return { ok: false, message: 'pass must be true or false' };
     const summary = typeof body.summary === 'string' && body.summary.isWellFormed() ? body.summary.trim() : '';
     if (!summary || summary.length > 400) return { ok: false, message: 'summary is 1 to 400 characters' };
