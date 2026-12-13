@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 12; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+export const RULES = 13; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
 // 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
 //   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
 //     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
@@ -32,6 +32,9 @@ export const RULES = 12; // 3: a ticket keeps its files (attach). 4: an asker ta
 //     combining with blockedBy; only the lead, the router or the human sets it.
 //   gate (true/false) on open and set: a timed gate ticket with notBefore and no worker (and no epic/goal) that the
 //     board closes itself (gate_close) at notBefore once any blockers are done, waking tickets blockedBy it.
+// 13, preview links on cards and ticket pages (T309, 2026-12-13):
+//   preview ([{label, url}], up to LIMITS.previews http/https links) on open and set; replaces the whole list on set
+//     and clears on []; the ticket's worker (on open tickets), lead, router or human may set it.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -48,12 +51,12 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // that bite"), measured that day over 81 tickets: 14 notes and 14 evidences within 15% of the old caps (a note of 3,992 of
 // 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
 // phone-sized: none came close.
-export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100,
+export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100, previews: 4, previewLabel: 40,
   what: 200, askWhy: 600, against: 600, option: 60, options: 4, openAsks: 5, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5 };
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
   promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -82,7 +85,7 @@ const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
 const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
 const MIN_NOT_BEFORE_MS = Date.UTC(2000, 0, 1);
 const MAX_NOT_BEFORE_MS = Date.UTC(2100, 0, 1);
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview']);
 
 /* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
  * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
@@ -339,6 +342,43 @@ export function cleanNotBefore(v) {
   return 'notBefore is a UTC ISO time (like 2026-12-07T02:00:00Z), epoch ms, or null';
 }
 
+/* cleanPreview: up to LIMITS.previews {label, url} entries, http or https only, strictly checked (T309). */
+function cleanPreview(v) {
+  if (!Array.isArray(v)) return { error: `preview is a list of up to ${LIMITS.previews} {label, url} entries (empty list clears it)` };
+  if (v.length > LIMITS.previews) return { error: `preview holds at most ${LIMITS.previews} entries` };
+  const out = [];
+  for (let i = 0; i < v.length; i++) {
+    const item = v[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { error: `preview[${i}] must be an object with label and url` };
+    }
+    if (typeof item.label !== 'string' || !item.label.isWellFormed()) {
+      return { error: `preview[${i}].label must be 1 to ${LIMITS.previewLabel} characters` };
+    }
+    const label = item.label.trim();
+    if (!label || label.length > LIMITS.previewLabel) {
+      return { error: `preview[${i}].label must be 1 to ${LIMITS.previewLabel} characters` };
+    }
+    if (typeof item.url !== 'string' || !item.url.isWellFormed()) {
+      return { error: `preview[${i}].url must be an http or https address` };
+    }
+    const url = item.url.trim();
+    if (!url || url.length > LIMITS.url) {
+      return { error: `preview[${i}].url must be 1 to ${LIMITS.url} characters` };
+    }
+    if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) {
+      return { error: `preview[${i}].url must be an http or https address with no spaces` };
+    }
+    let parsed;
+    try { parsed = new URL(url); } catch { return { error: `preview[${i}].url is not a valid http or https URL` }; }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return { error: `preview[${i}].url must use http or https` };
+    }
+    out.push({ label, url });
+  }
+  return { preview: out };
+}
+
 /* cleanFields: the settable fields of a ticket, each checked; returns {fields} or {error}. */
 function cleanFields(S, raw, selfId, repos) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'fields must be an object' };
@@ -457,6 +497,11 @@ function cleanFields(S, raw, selfId, repos) {
       if (v !== true && v !== false) return { error: 'gate is true or false' };
       out.gate = v;
     }
+    if (k === 'preview') {
+      const p = cleanPreview(v);
+      if (p.error) return { error: p.error };
+      out.preview = p.preview;
+    }
   }
   return { fields: out };
 }
@@ -554,16 +599,17 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
-      // only a ticket opened as an epic or gate, or with notBefore, carries those marks so earlier records fold unchanged
+      // only a ticket opened as an epic or gate, or with notBefore or preview, carries those marks so earlier records fold unchanged
       ...(epic !== undefined && epic !== null && epic !== false ? { epic } : {}),
       ...(relates !== undefined && relates !== null ? { relates } : {}), ...(duplicates !== undefined && duplicates !== null ? { duplicates } : {}),
       ...(repo !== undefined && repo !== null ? { repo } : {}),
       ...(notBefore !== undefined && notBefore !== null ? { notBefore } : {}),
-      ...(gate !== undefined && gate !== null && gate !== false ? { gate } : {}) };
+      ...(gate !== undefined && gate !== null && gate !== false ? { gate } : {}),
+      ...(preview !== undefined && preview !== null ? { preview } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
@@ -725,14 +771,18 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'set': {
       // a seat may open a ticket for itself with a commit or ci check (open, above), so the worker of a ticket that has
-      // no check yet may add one of those later: the same power, the forge still judges it, and check_result marks it self
-      const addsOwn = isWorker && !t.check && !!req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields)
-        && Object.keys(req.fields).length === 1 && 'check' in req.fields;
-      if (!steers && !addsOwn) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
+      // no check yet may add one of those later: the same power, the forge still judges it, and check_result marks it self.
+      // A worker may also replace or clear its own ticket's preview links (T309), and no other field.
+      const fkeys = req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields) ? Object.keys(req.fields) : [];
+      const addsOwn = isWorker && !t.check && fkeys.length === 1 && fkeys[0] === 'check';
+      const setsPreview = isWorker && fkeys.length === 1 && fkeys[0] === 'preview';
+      if (!steers && !addsOwn && !setsPreview) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
+      if (setsPreview && !steers && CLOSED.has(t.state)) return refuse('closed', `${t.id} is ${t.state}`);
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
+      if (setsPreview && !steers) return accept([ev('set', { fields: f })]);
       // someone reads a goal ticket's answers, so a check that reads nothing (a push, a CI run) never stands on one,
       // and neither does a check its worker picked for itself
       const goalNow = 'goal' in f ? f.goal : t.goal;

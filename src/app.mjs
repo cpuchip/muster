@@ -606,7 +606,7 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   // the children an epic was closed over, as read now: only those still open (the record keeps all it named)
   const stillOpen = (ids) => { const open = (ids || []).filter((id) => { const u = S.tickets.get(id); return !!u && OPEN.has(u.state); }); return open.length ? open : null; };
-  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
+  const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], preview: t.preview || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
     relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null, dropped: t.dropped || [], leftOpen: stillOpen(t.leftOpen) });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 

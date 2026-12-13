@@ -486,7 +486,7 @@ test('obsolete work-start wakes for tickets canceled while waiting in the paced 
 });
 
 test('rules 12 backup, verify, restore, and MCP muster_open / muster_set', async () => {
-  assert.equal(RULES, 12);
+  assert.ok(RULES >= 12);
   const { app, as, clock } = rig();
   const due = clock.t + HOUR;
 
@@ -522,9 +522,9 @@ test('rules 12 backup, verify, restore, and MCP muster_open / muster_set', async
   assert.equal(app.S.tickets.get(gId).state, 'checked_done');
   assert.equal(app.S.tickets.get(gId).closedHow, 'gate');
 
-  // Export, verify, and restore under rules 12
+  // Export, verify, and restore under rules >= 12
   const b = exportBackup(app.store, clock.t);
-  assert.match(b.text, /^\{"muster_backup":3,"rules":12,/);
+  assert.ok(b.text.startsWith(`{"muster_backup":3,"rules":${RULES},`));
   const v = verifyBackup(b.text);
   assert.equal(v.ok, true, v.reason);
   const fresh = openStore(':memory:');
@@ -533,7 +533,7 @@ test('rules 12 backup, verify, restore, and MCP muster_open / muster_set', async
 
   // Rules 12 fingerprint differs from rules 11 when notBefore / gate are present
   assert.notEqual(stateHash(app.S, 11), stateHash(app.S, 12));
-  assert.match(verifyBackup(b.text.replace('"rules":12', '"rules":11')).reason, /replayed state does not match/);
+  assert.match(verifyBackup(b.text.replace(`"rules":${RULES}`, '"rules":11')).reason, /replayed state does not match/);
 });
 
 /* --- 6. Blind review regression tests (M1, M3, M4, M5) ------------------------------------------- */
