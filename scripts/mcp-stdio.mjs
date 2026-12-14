@@ -5,7 +5,7 @@
  * Reads JSON-RPC messages, one per line, on standard input; posts each to <MUSTER_URL>/mcp with the seat's token as a
  * Bearer token; writes each answer as one line on standard output. A notification gets no answer.
  *
- *   MUSTER_URL         the board (default http://172.17.1.208:8150)
+ *   MUSTER_URL         the board (default: the first line of ~/.muster/url; with neither, every request is an error)
  *   MUSTER_SEAT        the seat (default CHILLACKS_AGENT, which the chillacks bridges set for every seat process)
  *   MUSTER_TOKEN_FILE  the token (default ~/.muster/<seat>-token)
  *
@@ -18,11 +18,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-const URL_ = (process.env.MUSTER_URL || 'http://172.17.1.208:8150').replace(/\/+$/, '') + '/mcp';
+let base = process.env.MUSTER_URL || '';
+if (!base) { try { base = readFileSync(join(homedir(), '.muster', 'url'), 'utf8').split('\n')[0].trim(); } catch { base = ''; } }
+const URL_ = base.replace(/\/+$/, '') + '/mcp';
 const SEAT = process.env.MUSTER_SEAT || process.env.CHILLACKS_AGENT || '';
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 let token = '', problem = '';
-if (!NAME.test(SEAT)) problem = 'no seat: set MUSTER_SEAT or CHILLACKS_AGENT';
+if (!/^https?:\/\//.test(base)) problem = 'no board address: set MUSTER_URL or write it in ~/.muster/url';
+else if (!NAME.test(SEAT)) problem = 'no seat: set MUSTER_SEAT or CHILLACKS_AGENT';
 else {
   const file = process.env.MUSTER_TOKEN_FILE || join(homedir(), '.muster', `${SEAT}-token`);
   try { token = readFileSync(file, 'utf8').trim(); } catch { token = ''; }

@@ -65,3 +65,28 @@ test('the stdio bridge: the seat\'s own token from its own file, answers in orde
     assert.match(n.out[0].error.message, /no seat/);
   } finally { srv.close(); }
 });
+
+test('the stdio bridge: the board address from MUSTER_URL, else ~/.muster/url, else an error with nothing sent', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mcp-stdio-'));
+  mkdirSync(join(home, '.muster'));
+  writeFileSync(join(home, '.muster', 'agy-a-token'), 'TOKEN-A\n');
+  const { srv, seen, url } = await fakeBoard('TOKEN-A');
+  try {
+    const env = { HOME: home, USERPROFILE: home, CHILLACKS_AGENT: 'agy-a' };
+    const msg = [{ jsonrpc: '2.0', id: 1, method: 'initialize' }];
+    // neither: an error, and the board never hears of it
+    const none = await talk(env, msg);
+    assert.match(none.out[0].error.message, /no board address/);
+    assert.equal(seen.length, 0);
+    // the file alone
+    writeFileSync(join(home, '.muster', 'url'), url + '/\n');
+    const file = await talk(env, msg);
+    assert.deepEqual(file.out, [{ jsonrpc: '2.0', id: 1, result: { echo: 'initialize' } }]);
+    assert.equal(seen.length, 1);
+    // MUSTER_URL wins over the file
+    writeFileSync(join(home, '.muster', 'url'), 'http://127.0.0.1:9/\n');
+    const both = await talk({ ...env, MUSTER_URL: url }, msg);
+    assert.deepEqual(both.out, [{ jsonrpc: '2.0', id: 1, result: { echo: 'initialize' } }]);
+    assert.equal(seen.length, 2);
+  } finally { srv.close(); }
+});
