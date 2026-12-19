@@ -338,13 +338,17 @@ A box running Claude Code on a subscription sign-in expires periodically. The bo
   `loggedIn: true`, a valid future expiry date later than the previous one (within 400 days), and the same Claude
   account identity (both email and org are required, compared via an HMAC-SHA256 digest keyed by a per-box random
   `0600` key file `claude-renew.hmac.key` beside `--token-file`, or `--hmac-key-file`; neither the identity, the key,
-  nor the digest ever leaves the box, enters logs or `/status` bodies, or reaches the board). Before submitting an
-  OAuth code to `claude`, the helper stages the expected account's HMAC lock in a `0600` file
-  (`claude-renew.mismatch.lock` beside `--token-file`, or `--lock-file`; refusal with `503` if staging fails) and
-  withholds `/status` (`503`) until verification finishes. If the account changes (including across a crash or nonzero
-  CLI exit), `/complete` returns `502 account_changed`, keeps the lock on disk across helper restarts so `/status`
-  withholds the wrong account's expiry, and deletes the lock file only once the original account is confirmed restored;
-  a box that starts signed out (`loggedIn: false`) may sign in to any account.
+  nor the digest ever leaves the box, enters logs or `/status` bodies, or reaches the board). The helper spawns
+  `claude auth login` in its own process group; before submitting an OAuth code to `claude`, it stages the expected
+  account's HMAC lock along with the child's PID and start time in a `0600` file (`claude-renew.mismatch.lock` beside
+  `--token-file`, or `--lock-file`; refusal with `503` if staging fails) and withholds `/status` (`503`) until
+  verification finishes. On restart, if a staged lock's child is still alive with that start time, the helper kills its
+  entire process group and waits for it to exit before checking identity; if exit cannot be confirmed, the lock stays
+  `uncertain` and `/status` stays withheld (`502`). On Linux systemd units, keep the default `KillMode=control-group`
+  and never set `KillMode=process`, so service stops also kill any leftover child processes. If the account changes
+  (including across a crash or nonzero CLI exit), `/complete` returns `502 account_changed`, keeps the lock on disk
+  across helper restarts so `/status` withholds the wrong account's expiry, and deletes the lock file only once the
+  original account is confirmed restored; a box that starts signed out (`loggedIn: false`) may sign in to any account.
 
 ## Backup and recovery
 

@@ -10,7 +10,7 @@
  * - Never logs authorize URLs, OAuth codes, bearer tokens, or child stdout/stderr; returns dates & booleans only.
  */
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -28,6 +28,173 @@ import {
 const MAX_BODY = 8 * 1024;
 const AUTH_URL_RE = /https:\/\/claude\.ai\/oauth\/authorize\?[^\s"'<>]+/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/* Parses field 22 (starttime in clock ticks) from Linux /proc/<pid>/stat, safely handling comm with spaces or ')'. */
+export function parseLinuxProcStatStartTime(statText) {
+  if (typeof statText !== 'string') return null;
+  const closeIdx = statText.lastIndexOf(')');
+  if (closeIdx < 0) return null;
+  const rest = statText.slice(closeIdx + 1).trim();
+  if (!rest) return null;
+  const fields = rest.split(/\s+/);
+  const startTicks = fields[19];
+  if (typeof startTicks !== 'string' || !/^\d+$/.test(startTicks)) return null;
+  return startTicks;
+}
+
+function readLinuxBootId(read = readFileSync) {
+  try {
+    const id = String(read('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+/* Reads an OS-specific process start identifier for `pid` to distinguish a live child from PID reuse.
+ * Returns { alive: false } when the PID definitely does not exist, { alive: true, startId } when alive
+ * and identifiable, or { alive: 'unknown' } when inspection fails (caller must fail closed). */
+export function readProcessStartId(pid, {
+  platform = process.platform,
+  read = readFileSync,
+  kill = (p, sig) => process.kill(p, sig),
+  execFile = execFileSync,
+} = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return { alive: 'unknown' };
+  if (platform === 'linux') {
+    let statText;
+    try {
+      statText = String(read(`/proc/${pid}/stat`, 'utf8'));
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ESRCH')) return { alive: false };
+      return { alive: 'unknown' };
+    }
+    const ticks = parseLinuxProcStatStartTime(statText);
+    const bootId = readLinuxBootId(read);
+    if (!ticks || !bootId) return { alive: 'unknown' };
+    return { alive: true, startId: `linux:${bootId}:${ticks}` };
+  }
+  try {
+    kill(pid, 0);
+  } catch (err) {
+    if (err && err.code === 'ESRCH') return { alive: false };
+    if (!err || err.code !== 'EPERM') return { alive: 'unknown' };
+  }
+  if (platform === 'win32') {
+    try {
+      const out = String(execFile('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`,
+      ], { encoding: 'utf8', windowsHide: true, timeout: 5000 })).trim();
+      if (/^\d+$/.test(out)) return { alive: true, startId: `win32:${out}` };
+      return { alive: 'unknown' };
+    } catch {
+      try { kill(pid, 0); } catch (err) {
+        if (err && err.code === 'ESRCH') return { alive: false };
+      }
+      return { alive: 'unknown' };
+    }
+  }
+  try {
+    const out = String(execFile('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 })).trim();
+    if (out) return { alive: true, startId: `posix:${out}` };
+  } catch { /* fall through to ESRCH re-check */ }
+  try { kill(pid, 0); } catch (err) {
+    if (err && err.code === 'ESRCH') return { alive: false };
+  }
+  return { alive: 'unknown' };
+}
+
+/* Ensures a staged login child process group/tree is dead before startup reconciles identity.
+ * Returns { dead: true } ONLY on positive confirmation (boot_id changed, process+group gone, or killed and exited);
+ * returns { dead: false } whenever death cannot be proven so caller keeps lock as 'uncertain' and never clears it. */
+export async function reapStagedChild(lock, {
+  timeoutMs = 5000,
+  platform = process.platform,
+  readStartId = (pid) => readProcessStartId(pid, { platform }),
+  readBootId = () => readLinuxBootId(),
+  kill = (pid, sig) => process.kill(pid, sig),
+  execFile = execFileSync,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  const pid = lock && Number.isInteger(lock.childPid) && lock.childPid > 0 ? lock.childPid : null;
+  const expectedStart = lock && typeof lock.childStart === 'string' && lock.childStart.trim() ? lock.childStart.trim() : null;
+  if (!pid || !expectedStart) {
+    return { dead: false, reason: 'missing_child_identity' };
+  }
+
+  if (platform === 'linux' && expectedStart.startsWith('linux:')) {
+    const parts = expectedStart.split(':');
+    if (parts.length === 3 && parts[1]) {
+      const curBootId = readBootId();
+      if (curBootId && curBootId !== parts[1]) {
+        return { dead: true, reason: 'rebooted' };
+      }
+    }
+  }
+
+  const isPgrpGone = () => {
+    if (platform === 'win32') return true;
+    try {
+      kill(-pid, 0);
+      return false;
+    } catch (err) {
+      return Boolean(err && err.code === 'ESRCH');
+    }
+  };
+
+  const inspect = () => {
+    const info = readStartId(pid);
+    if (!info || info.alive === 'unknown') return 'unknown';
+    if (info.alive === true && info.startId === expectedStart) return 'alive';
+    if (info.alive === true && info.startId !== expectedStart) {
+      // PID was reused by a different process; never kill -pid blindly. Confirm pgrp is empty or fail closed.
+      return isPgrpGone() ? 'dead' : 'reused_pgrp_busy';
+    }
+    // Leader PID does not exist; on POSIX also verify no grandchildren remain in process group -pid.
+    return isPgrpGone() ? 'dead' : 'pgrp_alive';
+  };
+
+  let status = inspect();
+  if (status === 'dead') return { dead: true, reason: 'already_dead' };
+  if (status === 'unknown' || status === 'reused_pgrp_busy') return { dead: false, reason: status };
+
+  try {
+    if (platform === 'win32') {
+      execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: Math.min(5000, timeoutMs),
+      });
+    } else {
+      let groupErr = null;
+      try { kill(-pid, 'SIGKILL'); } catch (err) {
+        if (err && err.code !== 'ESRCH') groupErr = err;
+      }
+      if (status === 'alive') {
+        try { kill(pid, 'SIGKILL'); } catch (err) {
+          if (err && err.code !== 'ESRCH') throw err;
+        }
+      } else if (groupErr) {
+        throw groupErr;
+      }
+    }
+  } catch {
+    if (inspect() === 'dead') return { dead: true, reason: 'exited_during_kill' };
+    return { dead: false, reason: 'kill_failed' };
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    status = inspect();
+    if (status === 'dead') return { dead: true, reason: 'killed' };
+    if (status === 'unknown' || status === 'reused_pgrp_busy') return { dead: false, reason: status };
+    await sleep(40);
+  }
+  return inspect() === 'dead' ? { dead: true, reason: 'killed' } : { dead: false, reason: 'kill_timeout' };
+}
 
 /* Loads or atomically creates a per-box 32-byte random HMAC key (mode 0600, regular file only).
  * Fails closed if the key file is missing while a lock file exists, or if it is corrupt/symlink/loose.
@@ -115,7 +282,7 @@ export function readMismatchLockFile(lockFile, {
     throw new Error('claude-renew-helper: mismatch lock file missing valid accountHash');
   }
   const state = parsed.state === undefined ? 'changed' : parsed.state;
-  if (state !== 'staged' && state !== 'changed') {
+  if (state !== 'staged' && state !== 'changed' && state !== 'uncertain') {
     throw new Error('claude-renew-helper: mismatch lock file has invalid state');
   }
   const prevExpiresAt = parsed.prevExpiresAt === null ? null
@@ -124,11 +291,25 @@ export function readMismatchLockFile(lockFile, {
   if (prevExpiresAt !== null && !Number.isFinite(prevExpiresAt)) {
     throw new Error('claude-renew-helper: mismatch lock file has invalid prevExpiresAt');
   }
-  return { state, accountHash: parsed.accountHash, prevExpiresAt };
+  let childPid = null;
+  if (parsed.childPid !== undefined && parsed.childPid !== null) {
+    if (!Number.isInteger(parsed.childPid) || parsed.childPid <= 0) {
+      throw new Error('claude-renew-helper: mismatch lock file has invalid childPid');
+    }
+    childPid = parsed.childPid;
+  }
+  let childStart = null;
+  if (parsed.childStart !== undefined && parsed.childStart !== null) {
+    if (typeof parsed.childStart !== 'string' || !parsed.childStart.trim() || parsed.childStart.length > 256) {
+      throw new Error('claude-renew-helper: mismatch lock file has invalid childStart');
+    }
+    childStart = parsed.childStart.trim();
+  }
+  return { state, accountHash: parsed.accountHash, prevExpiresAt, childPid, childStart };
 }
 
 /* Atomically writes the keyed HMAC lock digest to a local 0600 file in the helper's state dir (amended T421 L1).
- * Only the state, HMAC-SHA256 digest, and numeric prevExpiresAt are stored; raw email/org are never written. */
+ * Only state, HMAC-SHA256 digest, numeric prevExpiresAt, and optional staged child PID/start time are stored; raw email/org are never written. */
 export function writeMismatchLockFile(lockFile, lock, {
   platform = process.platform,
   write = writeFileSync,
@@ -140,11 +321,16 @@ export function writeMismatchLockFile(lockFile, lock, {
   if (!lock || typeof lock.accountHash !== 'string' || !SHA256_HEX_RE.test(lock.accountHash)) {
     throw new Error('claude-renew-helper: refusing to write invalid mismatch lock');
   }
-  const state = lock.state === 'staged' ? 'staged' : 'changed';
+  const state = lock.state === 'staged' || lock.state === 'uncertain' ? lock.state : 'changed';
   const prevExpiresAt = lock.prevExpiresAt === null || lock.prevExpiresAt === undefined
     ? null
     : (Number.isFinite(lock.prevExpiresAt) && lock.prevExpiresAt > 0 ? Math.round(lock.prevExpiresAt) : null);
-  const payload = JSON.stringify({ state, accountHash: lock.accountHash, prevExpiresAt }) + '\n';
+  const childPid = Number.isInteger(lock.childPid) && lock.childPid > 0 ? lock.childPid : null;
+  const childStart = typeof lock.childStart === 'string' && lock.childStart.trim() ? lock.childStart.trim() : null;
+  const record = { state, accountHash: lock.accountHash, prevExpiresAt };
+  if (childPid !== null) record.childPid = childPid;
+  if (childStart !== null) record.childStart = childStart;
+  const payload = JSON.stringify(record) + '\n';
   const tmp = `${lockFile}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   try {
     write(tmp, payload, { mode: 0o600, flag: 'wx' });
@@ -343,6 +529,8 @@ export function makeHelperServer(opts = {}) {
   const completeTimeoutMs = Number.isFinite(opts.completeTimeoutMs) && opts.completeTimeoutMs >= 1000 ? opts.completeTimeoutMs : 25000;
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const reapChild = typeof opts.reapStagedChild === 'function' ? opts.reapStagedChild : reapStagedChild;
+  const readStart = typeof opts.readProcessStartId === 'function' ? opts.readProcessStartId : readProcessStartId;
   const lockFile = opts.lockFile === null
     ? null
     : (typeof opts.lockFile === 'string' && opts.lockFile.trim()
@@ -375,9 +563,11 @@ export function makeHelperServer(opts = {}) {
 
   function persistMismatchLock(lock) {
     const normalized = {
-      state: lock.state === 'staged' ? 'staged' : 'changed',
+      state: lock.state === 'staged' || lock.state === 'uncertain' ? lock.state : 'changed',
       accountHash: lock.accountHash,
       prevExpiresAt: lock.prevExpiresAt ?? null,
+      childPid: Number.isInteger(lock.childPid) && lock.childPid > 0 ? lock.childPid : null,
+      childStart: typeof lock.childStart === 'string' && lock.childStart.trim() ? lock.childStart.trim() : null,
     };
     if (lockFile) {
       writeMismatchLockFile(lockFile, normalized);
@@ -385,11 +575,14 @@ export function makeHelperServer(opts = {}) {
     mismatchLock = normalized;
   }
 
-  function promoteMismatchLock(lock) {
+  function promoteMismatchLock(lock, targetState = 'changed') {
+    const nextState = targetState === 'uncertain' ? 'uncertain' : 'changed';
     const promoted = {
-      state: 'changed',
+      state: nextState,
       accountHash: lock.accountHash,
       prevExpiresAt: lock.prevExpiresAt ?? null,
+      childPid: nextState === 'uncertain' && Number.isInteger(lock.childPid) && lock.childPid > 0 ? lock.childPid : null,
+      childStart: nextState === 'uncertain' && typeof lock.childStart === 'string' && lock.childStart.trim() ? lock.childStart.trim() : null,
     };
     mismatchLock = promoted;
     if (lockFile) {
@@ -413,7 +606,20 @@ export function makeHelperServer(opts = {}) {
   }
 
   async function reconcileStagedLock() {
-    if (mismatchLock === null || mismatchLock.state !== 'staged') return;
+    if (mismatchLock === null) return;
+    if (mismatchLock.state !== 'staged' && mismatchLock.state !== 'uncertain' && !mismatchLock.childPid) return;
+    const reaped = await reapChild(mismatchLock);
+    if (!reaped || reaped.dead !== true) {
+      // Could not positively confirm the staged child process tree is dead; keep as uncertain and NEVER clear.
+      promoteMismatchLock(mismatchLock, 'uncertain');
+      log('claude-renew-helper: startup could not confirm staged child exited; keeping lock uncertain');
+      return;
+    }
+    if (mismatchLock.state === 'changed') {
+      // Child from interrupted recovery is now confirmed dead; keep 'changed' lock without stale child metadata.
+      promoteMismatchLock(mismatchLock, 'changed');
+      return;
+    }
     try {
       const st = await readClaudeStatus({
         claudeCmd,
@@ -425,21 +631,29 @@ export function makeHelperServer(opts = {}) {
       });
       if (st.loggedIn === true && typeof st.accountHash === 'string' && safeEqual(st.accountHash, mismatchLock.accountHash)) {
         clearMismatchLock();
-        log('claude-renew-helper: startup staged lock matched original account; cleared');
+        log('claude-renew-helper: startup staged lock child confirmed dead and original account matched; cleared');
       } else {
-        promoteMismatchLock(mismatchLock);
+        promoteMismatchLock(mismatchLock, 'changed');
         log('claude-renew-helper: startup staged lock did not match; promoted to account_changed');
       }
     } catch {
-      log('claude-renew-helper: startup staged lock check failed; keeping lock');
+      promoteMismatchLock(mismatchLock, 'uncertain');
+      log('claude-renew-helper: startup staged lock check failed; keeping lock uncertain');
     }
   }
 
   function killProcess(child) {
+    if (!child || child.exitCode !== null || child.killed) return;
     try {
-      if (child && child.exitCode === null && !child.killed) {
-        child.kill();
+      if (process.platform !== 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch (err) {
+          if (err && err.code === 'ESRCH') return;
+        }
       }
+      child.kill('SIGKILL');
     } catch { /* ignore */ }
   }
 
@@ -463,6 +677,12 @@ export function makeHelperServer(opts = {}) {
     if (completingCount > 0) {
       throw Object.assign(new Error('sign-in verification is already in progress'), { status: 409, code: 'renewal_in_progress' });
     }
+    if (mismatchLock !== null && mismatchLock.state === 'uncertain') {
+      throw Object.assign(
+        new Error('box account status uncertain after interrupted renewal; confirm no login process is running before retrying'),
+        { status: 502, code: 'account_changed' },
+      );
+    }
     const myEpoch = ++startEpoch;
     const epBefore = completeEpoch;
     const deadline = Date.now() + startTimeoutMs;
@@ -484,7 +704,7 @@ export function makeHelperServer(opts = {}) {
     let prevExpiresAt = null;
     let prevAccountHash = null;
     let wasSignedOut = false;
-    if (mismatchLock !== null && before.loggedIn === true && typeof before.accountHash === 'string' && safeEqual(before.accountHash, mismatchLock.accountHash)) {
+    if (mismatchLock !== null && mismatchLock.state !== 'uncertain' && before.loggedIn === true && typeof before.accountHash === 'string' && safeEqual(before.accountHash, mismatchLock.accountHash)) {
       // Box was restored to the original account externally (e.g. via SSH); clear lock and resume normal baseline tracking.
       clearMismatchLock();
     }
@@ -517,10 +737,12 @@ export function makeHelperServer(opts = {}) {
     }
     const [exe, ...baseArgs] = claudeCmd;
     // L3: hardcoded arguments only; nothing from any HTTP request reaches spawn().
+    // detached: true places claude in its own process group so startup reconcile can kill the entire tree.
     const child = spawn(exe, [...baseArgs, 'auth', 'login', '--claudeai'], {
       env: makeChildEnv(configDir),
       shell: false,
       windowsHide: true,
+      detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     pending = child;
@@ -619,20 +841,24 @@ export function makeHelperServer(opts = {}) {
       const epBefore = completeEpoch;
       try {
         if (mismatchLock !== null) {
+          if (mismatchLock.state === 'uncertain') {
+            log('claude-renew-helper: GET /status 502 account_changed (uncertain)');
+            return send(res, 502, { ok: false, code: 'account_changed', message: 'box account status uncertain after interrupted renewal; status withheld until safely restored' });
+          }
           const st = await readClaudeStatus({ claudeCmd, configDir, includeAccountHash: true, hmacKey, now });
           if (completingCount > 0 || completeEpoch !== epBefore) {
             log('claude-renew-helper: GET /status 503 renewal_in_progress');
             return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in verification in progress; status temporarily withheld' });
           }
           const { accountHash, ...publicStatus } = st;
-          if (mismatchLock !== null && publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
+          if (mismatchLock !== null && mismatchLock.state !== 'uncertain' && publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
             // Box was restored to the original account externally; clear lock and resume publishing status.
             clearMismatchLock();
             log('claude-renew-helper: GET /status 200');
             return send(res, 200, publicStatus);
           }
           if (mismatchLock !== null && mismatchLock.state === 'staged') {
-            promoteMismatchLock(mismatchLock);
+            promoteMismatchLock(mismatchLock, 'changed');
           }
           log('claude-renew-helper: GET /status 502 account_changed');
           return send(res, 502, { ok: false, code: 'account_changed', message: 'box account changed; status withheld until original account is restored' });
@@ -703,12 +929,32 @@ export function makeHelperServer(opts = {}) {
           log('claude-renew-helper: POST /complete 409 exited');
           return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
         }
-        // Durable staging BEFORE submitting OAuth code to stdin: if persistence fails, refuse with 503
-        // and never submit the code so a crash after credential mutation cannot restart unlocked.
+        // Durable staging BEFORE submitting OAuth code to stdin: record child PID + start time so
+        // startup reconcile can kill the entire process group before checking identity. If reading
+        // child identity or persisting the lock fails, refuse with 503 and never submit the code.
         if (att.prevAccountHash !== null) {
-          const nextState = (mismatchLock !== null && mismatchLock.state === 'changed') ? 'changed' : 'staged';
+          const procInfo = readStart(att.child.pid);
+          if (procInfo && procInfo.alive === false) {
+            killAttempt(att);
+            log('claude-renew-helper: POST /complete 409 exited');
+            return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
+          }
+          if (!procInfo || procInfo.alive !== true || !procInfo.startId) {
+            killAttempt(att);
+            log('claude-renew-helper: POST /complete 503 lock_persist_failed');
+            return send(res, 503, { ok: false, code: 'lock_persist_failed', message: 'could not record sign-in process identity before submitting code' });
+          }
+          const nextState = (mismatchLock !== null && (mismatchLock.state === 'changed' || mismatchLock.state === 'uncertain'))
+            ? mismatchLock.state
+            : 'staged';
           try {
-            persistMismatchLock({ state: nextState, accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+            persistMismatchLock({
+              state: nextState,
+              accountHash: att.prevAccountHash,
+              prevExpiresAt: att.prevExpiresAt,
+              childPid: att.child.pid,
+              childStart: procInfo.startId,
+            });
           } catch {
             killAttempt(att);
             log('claude-renew-helper: POST /complete 503 lock_persist_failed');
@@ -740,6 +986,10 @@ export function makeHelperServer(opts = {}) {
           killAttempt(att);
           log('claude-renew-helper: POST /complete 504 timeout');
           return send(res, 504, { ok: false, code: 'login_timeout', message: 'claude login timed out after receiving the code' });
+        }
+        // Sweep the detached POSIX process group after the leader exits so no grandchild can outlive /complete.
+        if (process.platform !== 'win32' && Number.isInteger(att.child.pid) && att.child.pid > 0) {
+          try { process.kill(-att.child.pid, 'SIGKILL'); } catch { /* ESRCH expected once empty */ }
         }
         if (result.code !== 0) {
           // Nonzero CLI exit does NOT blindly clear protection: re-read identity so partial

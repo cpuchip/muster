@@ -1738,10 +1738,16 @@ console.log('READY ' + addr.port);
     assert.equal((await api(addr.port, 'POST', '/complete', { attemptId: sRec.attemptId, code: 'code-recover-alice' })).status, 200);
     assert.equal(existsSync(lockPath), false);
 
-    // 3. Startup reconciliation clears a staged lock automatically if credentials still match original account
+    // 3. Startup reconciliation clears a staged lock automatically ONLY when its child is confirmed dead and credentials still match original account
     await h.close();
     writeFileSync(stateFile, JSON.stringify(origState));
-    writeFileSync(lockPath, JSON.stringify({ state: 'staged', accountHash: expectedHmac, prevExpiresAt: Date.parse('2027-01-16T18:56:13.000Z') }) + '\n', { mode: 0o600 });
+    writeFileSync(lockPath, JSON.stringify({
+      state: 'staged',
+      accountHash: expectedHmac,
+      prevExpiresAt: Date.parse('2027-01-16T18:56:13.000Z'),
+      childPid: stagedLock.childPid,
+      childStart: stagedLock.childStart,
+    }) + '\n', { mode: 0o600 });
     h = makeHelperServer({
       bind: '127.0.0.1',
       port: 0,
@@ -1807,6 +1813,285 @@ console.log('READY ' + addr.port);
   } finally {
     rmSync(gateFile, { force: true });
     if (childProc && childProc.exitCode === null) { try { childProc.kill('SIGKILL'); } catch {} }
+    if (h) await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T421 orphan login child cannot outlive helper crash: startup kills process group before reconcile and unconfirmed child stays uncertain', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t421-orphan-'));
+  const tokenFile = join(dir, 'claude-renew.token');
+  const lockPath = join(dir, 'claude-renew.mismatch.lock');
+  const keyPath = join(dir, 'claude-renew.hmac.key');
+  const tok = 'o'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+  const origState = {
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    orgName: 'Alice Org',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  };
+  const stateFile = join(dir, 'acct-state.json');
+  const codeSeenFile = join(dir, 'orphan-code-seen.flag');
+  const releaseFile = join(dir, 'orphan-release.flag');
+  const orphanPidFile = join(dir, 'orphan.pid');
+  writeFileSync(stateFile, JSON.stringify(origState));
+
+  const scriptPath = join(dir, 'fake-claude-orphan.mjs');
+  writeFileSync(scriptPath, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const codeSeenFile = ${JSON.stringify(codeSeenFile)};
+const releaseFile = ${JSON.stringify(releaseFile)};
+const orphanPidFile = ${JSON.stringify(orphanPidFile)};
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  console.log(JSON.stringify(st));
+  process.exit(st.loggedIn ? 0 : 1);
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  writeFileSync(orphanPidFile, String(process.pid));
+  process.stdout.write('https://claude.ai/oauth/authorize?z-orphanTest12345\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    // Record that code was received, then DELAY writing wrong-account credentials until releaseFile appears!
+    writeFileSync(codeSeenFile, 'received');
+    const t = setInterval(() => {
+      if (!existsSync(releaseFile)) return;
+      clearInterval(t);
+      writeFileSync(stateFile, JSON.stringify({
+        loggedIn: true,
+        email: 'bob@example.invalid',
+        orgId: 'org-1111',
+        orgName: 'Alice Org',
+        loginExpiresAt: '2027-02-18T18:56:13.000Z',
+      }));
+      process.exit(0);
+    }, 15);
+  });
+}
+`);
+
+  const api = (port, method, path, body) => fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: { Authorization: 'Bearer ' + tok, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+
+  let childProc = null;
+  let orphanPid = null;
+  let h = null;
+  try {
+    // 1. Delay credential write, kill helper while orphan child is alive, restart & reconcile, then release orphan:
+    //    reconcile MUST kill the orphan group before reading identity, so bob's 2027-02-18 expiry is NEVER published!
+    const helperModUrl = pathToFileURL(join(process.cwd(), 'scripts', 'claude-renew-helper.mjs')).href;
+    const runnerScript = `
+import { makeHelperServer } from ${JSON.stringify(helperModUrl)};
+const h = makeHelperServer({
+  bind: '127.0.0.1',
+  port: 0,
+  tokenFile: ${JSON.stringify(tokenFile)},
+  configDir: ${JSON.stringify(join(dir, 'cfg'))},
+  claudeCmd: [${JSON.stringify(process.execPath)}, ${JSON.stringify(scriptPath)}],
+  now: () => ${nowMs},
+  log: () => {},
+});
+const addr = await h.listen();
+console.log('READY ' + addr.port);
+`;
+    childProc = spawn(process.execPath, ['--input-type=module', '-e', runnerScript], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const childPort = await new Promise((resolvePort, rejectPort) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectPort(new Error('helper child startup timed out')), 10000);
+      childProc.stdout.setEncoding('utf8');
+      childProc.stdout.on('data', (chunk) => {
+        buf += chunk;
+        const m = /READY (\d+)/.exec(buf);
+        if (m) { clearTimeout(timer); resolvePort(Number(m[1])); }
+      });
+      childProc.once('exit', (code) => { clearTimeout(timer); rejectPort(new Error(`helper child exited early: ${code}`)); });
+    });
+
+    const s1 = await (await api(childPort, 'POST', '/start', {})).json();
+    const compReq = api(childPort, 'POST', '/complete', { attemptId: s1.attemptId, code: 'delayed-wrong-acct-code-1234' }).catch(() => null);
+
+    const t0 = Date.now();
+    while (!existsSync(codeSeenFile)) {
+      if (Date.now() - t0 > 5000) throw new Error('timed out waiting for orphan child to receive code');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    orphanPid = Number(readFileSync(orphanPidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(orphanPid) && orphanPid > 0);
+    // Hard-kill helper while orphan is still alive and stateFile is still alice!
+    const exitWait = new Promise((r) => childProc.once('exit', r));
+    childProc.kill('SIGKILL');
+    await exitWait;
+    childProc = null;
+    await compReq;
+
+    assert.equal(existsSync(lockPath), true, 'staged lock must exist after helper kill');
+    const stagedBeforeRestart = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(stagedBeforeRestart.state, 'staged');
+    assert.equal(stagedBeforeRestart.childPid, orphanPid, 'staged lock must record childPid before stdin');
+    assert.equal(typeof stagedBeforeRestart.childStart, 'string', 'staged lock must record childStart before stdin');
+
+    // Restart helper and reconcile (kills orphan process group and waits for it to exit)
+    h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      log: () => {},
+    });
+    const addr = await h.listen();
+
+    // Now release the orphan trigger and wait: if orphan survived reconcile, it would write bob's 2027-02-18!
+    writeFileSync(releaseFile, 'go');
+    await new Promise((r) => setTimeout(r, 250));
+
+    let orphanStillAlive = true;
+    try { process.kill(orphanPid, 0); } catch (err) { orphanStillAlive = err.code !== 'ESRCH'; }
+    assert.equal(orphanStillAlive, false, 'reconcile must have killed the orphan login child');
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).email, 'alice@example.invalid', 'killed orphan must never overwrite credentials');
+
+    const stRes = await api(addr.port, 'GET', '/status');
+    const stJson = await stRes.json();
+    assert.notEqual(stJson.expiresAt, Date.parse('2027-02-18T18:56:13.000Z'), 'wrong account expiry must never be published');
+    await h.close();
+    h = null;
+
+    // 2. Unconfirmable staged lock (missing childPid/childStart OR reapStagedChild returns dead:false):
+    //    startup MUST keep lock as 'uncertain', NEVER clear it, and /status MUST withhold expiry (502)
+    //    both while still alice AND if an orphan later writes bob!
+    const keyHex = readFileSync(keyPath, 'utf8').trim();
+    const expectedHmac = createHmac('sha256', Buffer.from(keyHex, 'hex'))
+      .update(JSON.stringify(['alice@example.invalid', 'id:org-1111']))
+      .digest('hex');
+    writeFileSync(stateFile, JSON.stringify(origState));
+    writeFileSync(lockPath, JSON.stringify({
+      state: 'staged',
+      accountHash: expectedHmac,
+      prevExpiresAt: Date.parse('2027-01-16T18:56:13.000Z'),
+    }) + '\n', { mode: 0o600 });
+    h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      log: () => {},
+    });
+    const addrUncertain = await h.listen();
+    assert.equal(existsSync(lockPath), true, 'uncertain staged lock without child identity must NEVER be cleared');
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).state, 'uncertain');
+    const stUnc1 = await api(addrUncertain.port, 'GET', '/status');
+    assert.equal(stUnc1.status, 502);
+    assert.equal((await stUnc1.json()).expiresAt, undefined);
+    // Even if an orphan now writes bob's credentials, /status STILL withholds expiry!
+    writeFileSync(stateFile, JSON.stringify({
+      loggedIn: true, email: 'bob@example.invalid', orgId: 'org-1111', orgName: 'Alice Org',
+      loginExpiresAt: '2027-02-18T18:56:13.000Z',
+    }));
+    const stUnc2 = await api(addrUncertain.port, 'GET', '/status');
+    assert.equal(stUnc2.status, 502);
+    assert.equal((await stUnc2.json()).expiresAt, undefined);
+    const startUnc = await api(addrUncertain.port, 'POST', '/start', {});
+    assert.equal(startUnc.status, 502);
+    await h.close();
+    h = null;
+
+    // 2b. Explicit unconfirmable kill (reapStagedChild returns dead:false) also keeps 'uncertain' and retains child metadata
+    writeFileSync(stateFile, JSON.stringify(origState));
+    writeFileSync(lockPath, JSON.stringify({
+      state: 'staged',
+      accountHash: expectedHmac,
+      prevExpiresAt: Date.parse('2027-01-16T18:56:13.000Z'),
+      childPid: 999999,
+      childStart: 'linux:boot-a:12345',
+    }) + '\n', { mode: 0o600 });
+    h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      reapStagedChild: async () => ({ dead: false, reason: 'kill_failed' }),
+      log: () => {},
+    });
+    const addrFailReap = await h.listen();
+    const persistedUncertain = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(persistedUncertain.state, 'uncertain');
+    assert.equal(persistedUncertain.childPid, 999999);
+    const stFailReap = await api(addrFailReap.port, 'GET', '/status');
+    assert.equal(stFailReap.status, 502);
+    assert.equal((await stFailReap.json()).expiresAt, undefined);
+    await h.close();
+    h = null;
+
+    // 3. Linux /proc/<pid>/stat parsing (including spaces + parentheses in comm) and POSIX pgrp reap unit checks
+    assert.equal(typeof helperMod.parseLinuxProcStatStartTime, 'function');
+    assert.equal(typeof helperMod.reapStagedChild, 'function');
+    const fakeStat = '4242 (claude (v2) helper) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 100 50';
+    assert.equal(helperMod.parseLinuxProcStatStartTime(fakeStat), '987654321');
+
+    // Boot ID change proves process is dead without sending any signal
+    const rebooted = await helperMod.reapStagedChild(
+      { childPid: 4242, childStart: 'linux:boot-old:987654321' },
+      { platform: 'linux', readBootId: () => 'boot-new', kill: () => { throw new Error('must not kill after reboot'); } },
+    );
+    assert.equal(rebooted.dead, true);
+
+    // Live matching child on Linux -> kills -pid process group and waits for ESRCH
+    let aliveChecks = 0;
+    const killedCalls = [];
+    const killedRes = await helperMod.reapStagedChild(
+      { childPid: 4242, childStart: 'linux:boot-a:987654321' },
+      {
+        platform: 'linux',
+        readBootId: () => 'boot-a',
+        readStartId: () => (++aliveChecks <= 1 ? { alive: true, startId: 'linux:boot-a:987654321' } : { alive: false }),
+        kill: (p, sig) => {
+          killedCalls.push([p, sig]);
+          if (sig === 0 && aliveChecks > 1) { const e = new Error('ESRCH'); e.code = 'ESRCH'; throw e; }
+        },
+        sleep: async () => {},
+      },
+    );
+    assert.equal(killedRes.dead, true);
+    assert.ok(killedCalls.some(([p, sig]) => p === -4242 && sig === 'SIGKILL'), 'must kill whole POSIX process group -pid');
+
+    // PID reused by another process with busy pgrp -> must NOT SIGKILL innocent process and must fail closed
+    const reusedRes = await helperMod.reapStagedChild(
+      { childPid: 4242, childStart: 'linux:boot-a:111111' },
+      {
+        platform: 'linux',
+        readBootId: () => 'boot-a',
+        readStartId: () => ({ alive: true, startId: 'linux:boot-a:999999' }),
+        kill: (_p, sig) => { if (sig === 'SIGKILL') throw new Error('must never SIGKILL reused PID'); },
+      },
+    );
+    assert.equal(reusedRes.dead, false);
+  } finally {
+    rmSync(releaseFile, { force: true });
+    if (childProc && childProc.exitCode === null) { try { childProc.kill('SIGKILL'); } catch {} }
+    if (orphanPid) {
+      try {
+        if (process.platform === 'win32') execFileSync('taskkill.exe', ['/PID', String(orphanPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        else process.kill(-orphanPid, 'SIGKILL');
+      } catch { /* already dead */ }
+    }
     if (h) await h.close();
     rmSync(dir, { recursive: true, force: true });
   }
