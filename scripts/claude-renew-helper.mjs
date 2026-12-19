@@ -11,7 +11,7 @@
  */
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,6 +28,58 @@ import {
 const MAX_BODY = 8 * 1024;
 const AUTH_URL_RE = /https:\/\/claude\.ai\/oauth\/authorize\?[^\s"'<>]+/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/* Loads or atomically creates a per-box 32-byte random HMAC key (mode 0600, regular file only).
+ * Fails closed if the key file is missing while a lock file exists, or if it is corrupt/symlink/loose.
+ * Key bytes are never logged or returned over HTTP. */
+export function loadOrCreateHmacKey(hmacKeyFile, {
+  requireExisting = false,
+  platform = process.platform,
+  lstat = lstatSync,
+  read = readFileSync,
+  write = writeFileSync,
+  chmod = chmodSync,
+  rename = renameSync,
+  unlink = unlinkSync,
+} = {}) {
+  if (!hmacKeyFile) return randomBytes(32);
+  let st = null;
+  try {
+    st = lstat(hmacKeyFile);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      throw new Error('claude-renew-helper: could not stat HMAC key file');
+    }
+  }
+  if (st) {
+    if ((typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) || typeof st.isFile !== 'function' || !st.isFile()) {
+      throw new Error('claude-renew-helper: HMAC key path must be a regular file');
+    }
+    if (platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      throw new Error('claude-renew-helper: HMAC key file must be mode 0600 (no group/other bits)');
+    }
+    const hex = String(read(hmacKeyFile, 'utf8')).trim();
+    if (!SHA256_HEX_RE.test(hex)) {
+      throw new Error('claude-renew-helper: HMAC key file must contain 64 lowercase hex chars');
+    }
+    return Buffer.from(hex, 'hex');
+  }
+  if (requireExisting) {
+    throw new Error('claude-renew-helper: mismatch lock exists without HMAC key file');
+  }
+  const keyBuf = randomBytes(32);
+  const payload = keyBuf.toString('hex') + '\n';
+  const tmp = `${hmacKeyFile}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    write(tmp, payload, { mode: 0o600, flag: 'wx' });
+    if (platform !== 'win32') chmod(tmp, 0o600);
+    rename(tmp, hmacKeyFile);
+  } catch (err) {
+    try { unlink(tmp); } catch { /* ignore temp cleanup failure */ }
+    throw err;
+  }
+  return keyBuf;
+}
 
 /* Reads the persisted mismatch lock file (0600, regular file only) on helper startup.
  * Fails closed (throws) if a lock file exists but is unreadable, loose-permissioned, a symlink, or malformed. */
@@ -62,17 +114,21 @@ export function readMismatchLockFile(lockFile, {
   if (typeof parsed.accountHash !== 'string' || !SHA256_HEX_RE.test(parsed.accountHash)) {
     throw new Error('claude-renew-helper: mismatch lock file missing valid accountHash');
   }
+  const state = parsed.state === undefined ? 'changed' : parsed.state;
+  if (state !== 'staged' && state !== 'changed') {
+    throw new Error('claude-renew-helper: mismatch lock file has invalid state');
+  }
   const prevExpiresAt = parsed.prevExpiresAt === null ? null
     : (typeof parsed.prevExpiresAt === 'number' && Number.isFinite(parsed.prevExpiresAt) && parsed.prevExpiresAt > 0
       ? Math.round(parsed.prevExpiresAt) : NaN);
   if (prevExpiresAt !== null && !Number.isFinite(prevExpiresAt)) {
     throw new Error('claude-renew-helper: mismatch lock file has invalid prevExpiresAt');
   }
-  return { accountHash: parsed.accountHash, prevExpiresAt };
+  return { state, accountHash: parsed.accountHash, prevExpiresAt };
 }
 
-/* Atomically writes the mismatch lock hash to a local 0600 file in the helper's state dir (amended T421 L1).
- * Only the SHA-256 hash and numeric prevExpiresAt are stored; raw email/org are never written. */
+/* Atomically writes the keyed HMAC lock digest to a local 0600 file in the helper's state dir (amended T421 L1).
+ * Only the state, HMAC-SHA256 digest, and numeric prevExpiresAt are stored; raw email/org are never written. */
 export function writeMismatchLockFile(lockFile, lock, {
   platform = process.platform,
   write = writeFileSync,
@@ -84,10 +140,11 @@ export function writeMismatchLockFile(lockFile, lock, {
   if (!lock || typeof lock.accountHash !== 'string' || !SHA256_HEX_RE.test(lock.accountHash)) {
     throw new Error('claude-renew-helper: refusing to write invalid mismatch lock');
   }
+  const state = lock.state === 'staged' ? 'staged' : 'changed';
   const prevExpiresAt = lock.prevExpiresAt === null || lock.prevExpiresAt === undefined
     ? null
     : (Number.isFinite(lock.prevExpiresAt) && lock.prevExpiresAt > 0 ? Math.round(lock.prevExpiresAt) : null);
-  const payload = JSON.stringify({ accountHash: lock.accountHash, prevExpiresAt }) + '\n';
+  const payload = JSON.stringify({ state, accountHash: lock.accountHash, prevExpiresAt }) + '\n';
   const tmp = `${lockFile}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   try {
     write(tmp, payload, { mode: 0o600, flag: 'wx' });
@@ -168,11 +225,12 @@ function readExpiryFromCredentialsFile(configDir = null) {
   }
 }
 
-/* Hashes canonical Claude account identity (email + org) inside the helper only (T421 L1).
- * Requires BOTH email and org (orgId preferred over orgName) so partial status fails closed.
- * Raw email/org never leave the helper. */
-function accountIdentityHash(parsed) {
+/* Computes a keyed HMAC-SHA256 digest of canonical Claude account identity (email + org) inside the helper only (T421 L1).
+ * Requires BOTH email and org (orgId preferred over orgName) plus a per-box 32-byte key so partial status fails closed
+ * and persisted lock digests cannot be dictionary-checked. Raw email/org and HMAC key never leave the helper. */
+function accountIdentityHash(parsed, hmacKey) {
   if (!parsed || typeof parsed !== 'object') return null;
+  if (!Buffer.isBuffer(hmacKey) || hmacKey.length < 32) return null;
   const email = typeof parsed.email === 'string' ? parsed.email.trim().toLowerCase() : '';
   const orgId = typeof parsed.orgId === 'string' && parsed.orgId.trim()
     ? parsed.orgId.trim()
@@ -180,13 +238,13 @@ function accountIdentityHash(parsed) {
   const orgName = typeof parsed.orgName === 'string' ? parsed.orgName.trim() : '';
   const orgKey = orgId ? 'id:' + orgId : (orgName ? 'name:' + orgName : '');
   if (!email || !orgKey) return null;
-  return createHash('sha256').update(JSON.stringify([email, orgKey])).digest('hex');
+  return createHmac('sha256', hmacKey).update(JSON.stringify([email, orgKey])).digest('hex');
 }
 
 /* Runs `<claude> auth status --json` and strips everything except loggedIn, expiresAt, checkedAt.
- * Internal helper callers may pass includeAccountHash: true to receive an in-memory SHA-256 hash of
- * the account identity (never logged, persisted, or returned over HTTP). */
-export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000, includeAccountHash = false, now = () => Date.now() } = {}) {
+ * Internal helper callers may pass includeAccountHash: true + hmacKey to receive an HMAC-SHA256 digest of
+ * the account identity (never logged or returned over HTTP). */
+export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000, includeAccountHash = false, hmacKey = null, now = () => Date.now() } = {}) {
   const cmd = Array.isArray(claudeCmd) && claudeCmd.length ? claudeCmd : [resolveClaudeBin()];
   const [exe, ...baseArgs] = cmd;
   return new Promise((resolveDone, rejectDone) => {
@@ -229,7 +287,7 @@ export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs
         expiresAt = readExpiryFromCredentialsFile(configDir);
       }
       if (includeAccountHash) {
-        const accountHash = loggedIn ? accountIdentityHash(parsed) : null;
+        const accountHash = loggedIn ? accountIdentityHash(parsed, hmacKey) : null;
         return finish(null, { ok: true, loggedIn, expiresAt, checkedAt, accountHash });
       }
       return finish(null, { ok: true, loggedIn, expiresAt, checkedAt });
@@ -290,25 +348,55 @@ export function makeHelperServer(opts = {}) {
     : (typeof opts.lockFile === 'string' && opts.lockFile.trim()
       ? resolve(opts.lockFile.trim())
       : join(dirname(resolve(opts.tokenFile)), 'claude-renew.mismatch.lock'));
+  const hmacKeyFile = opts.hmacKeyFile === null
+    ? null
+    : (typeof opts.hmacKeyFile === 'string' && opts.hmacKeyFile.trim()
+      ? resolve(opts.hmacKeyFile.trim())
+      : (lockFile ? join(dirname(lockFile), 'claude-renew.hmac.key') : null));
+
+  let lockFilePresent = false;
+  if (lockFile) {
+    try { lstatSync(lockFile); lockFilePresent = true; } catch (err) {
+      if (!err || err.code !== 'ENOENT') lockFilePresent = true;
+    }
+  }
+  const hmacKey = loadOrCreateHmacKey(hmacKeyFile, { requireExisting: lockFilePresent });
 
   let active = null;
   let pending = null;
   let startEpoch = 0;
-  // Counts in-flight /complete verifications (from consuming active through post-status verification
+  // Counts in-flight /complete verifications (from consuming active through post-login verification
   // or mismatchLock installation) so /status and /start never observe unverified post-login credentials.
   let completingCount = 0;
   let completeEpoch = 0;
-  // Persisted to a local 0600 file in the helper's state dir when /complete detects an account switch,
-  // so /status continues withholding the wrong account's expiry across helper restarts until restored.
+  // Persisted to a local 0600 file in the helper's state dir (keyed HMAC digest) before submitting an
+  // OAuth code to claude stdin, and promoted to 'changed' if the post-login account differs.
   let mismatchLock = readMismatchLockFile(lockFile);
 
-  function setMismatchLock(lock) {
-    mismatchLock = lock;
+  function persistMismatchLock(lock) {
+    const normalized = {
+      state: lock.state === 'staged' ? 'staged' : 'changed',
+      accountHash: lock.accountHash,
+      prevExpiresAt: lock.prevExpiresAt ?? null,
+    };
+    if (lockFile) {
+      writeMismatchLockFile(lockFile, normalized);
+    }
+    mismatchLock = normalized;
+  }
+
+  function promoteMismatchLock(lock) {
+    const promoted = {
+      state: 'changed',
+      accountHash: lock.accountHash,
+      prevExpiresAt: lock.prevExpiresAt ?? null,
+    };
+    mismatchLock = promoted;
     if (lockFile) {
       try {
-        writeMismatchLockFile(lockFile, lock);
+        writeMismatchLockFile(lockFile, promoted);
       } catch {
-        log('claude-renew-helper: failed to persist mismatch lock');
+        log('claude-renew-helper: failed to promote mismatch lock');
       }
     }
   }
@@ -322,6 +410,29 @@ export function makeHelperServer(opts = {}) {
       }
     }
     mismatchLock = null;
+  }
+
+  async function reconcileStagedLock() {
+    if (mismatchLock === null || mismatchLock.state !== 'staged') return;
+    try {
+      const st = await readClaudeStatus({
+        claudeCmd,
+        configDir,
+        timeoutMs: Math.min(10000, startTimeoutMs),
+        includeAccountHash: true,
+        hmacKey,
+        now,
+      });
+      if (st.loggedIn === true && typeof st.accountHash === 'string' && safeEqual(st.accountHash, mismatchLock.accountHash)) {
+        clearMismatchLock();
+        log('claude-renew-helper: startup staged lock matched original account; cleared');
+      } else {
+        promoteMismatchLock(mismatchLock);
+        log('claude-renew-helper: startup staged lock did not match; promoted to account_changed');
+      }
+    } catch {
+      log('claude-renew-helper: startup staged lock check failed; keeping lock');
+    }
   }
 
   function killProcess(child) {
@@ -360,7 +471,7 @@ export function makeHelperServer(opts = {}) {
     let before;
     try {
       const preTimeout = Math.max(500, Math.min(10000, deadline - Date.now()));
-      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout, includeAccountHash: true, now });
+      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout, includeAccountHash: true, hmacKey, now });
     } catch (err) {
       if (Date.now() >= deadline) {
         throw Object.assign(new Error('timed out waiting for pre-login claude auth status'), { status: 504, code: 'start_timeout' });
@@ -508,7 +619,7 @@ export function makeHelperServer(opts = {}) {
       const epBefore = completeEpoch;
       try {
         if (mismatchLock !== null) {
-          const st = await readClaudeStatus({ claudeCmd, configDir, includeAccountHash: true, now });
+          const st = await readClaudeStatus({ claudeCmd, configDir, includeAccountHash: true, hmacKey, now });
           if (completingCount > 0 || completeEpoch !== epBefore) {
             log('claude-renew-helper: GET /status 503 renewal_in_progress');
             return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in verification in progress; status temporarily withheld' });
@@ -519,6 +630,9 @@ export function makeHelperServer(opts = {}) {
             clearMismatchLock();
             log('claude-renew-helper: GET /status 200');
             return send(res, 200, publicStatus);
+          }
+          if (mismatchLock !== null && mismatchLock.state === 'staged') {
+            promoteMismatchLock(mismatchLock);
           }
           log('claude-renew-helper: GET /status 502 account_changed');
           return send(res, 502, { ok: false, code: 'account_changed', message: 'box account changed; status withheld until original account is restored' });
@@ -584,12 +698,24 @@ export function makeHelperServer(opts = {}) {
       completingCount++;
       completeEpoch++;
       try {
-        try {
-          if (att.child.exitCode !== null || att.child.killed || !att.child.stdin || att.child.stdin.destroyed) {
+        if (att.child.exitCode !== null || att.child.killed || !att.child.stdin || att.child.stdin.destroyed) {
+          killAttempt(att);
+          log('claude-renew-helper: POST /complete 409 exited');
+          return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
+        }
+        // Durable staging BEFORE submitting OAuth code to stdin: if persistence fails, refuse with 503
+        // and never submit the code so a crash after credential mutation cannot restart unlocked.
+        if (att.prevAccountHash !== null) {
+          const nextState = (mismatchLock !== null && mismatchLock.state === 'changed') ? 'changed' : 'staged';
+          try {
+            persistMismatchLock({ state: nextState, accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+          } catch {
             killAttempt(att);
-            log('claude-renew-helper: POST /complete 409 exited');
-            return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
+            log('claude-renew-helper: POST /complete 503 lock_persist_failed');
+            return send(res, 503, { ok: false, code: 'lock_persist_failed', message: 'could not persist account lock before submitting sign-in code' });
           }
+        }
+        try {
           att.child.stdin.write(rawCode + '\n');
           att.child.stdin.end();
         } catch {
@@ -612,51 +738,55 @@ export function makeHelperServer(opts = {}) {
 
         if (result === timedOut) {
           killAttempt(att);
-          if (att.prevAccountHash !== null) {
-            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-          }
           log('claude-renew-helper: POST /complete 504 timeout');
           return send(res, 504, { ok: false, code: 'login_timeout', message: 'claude login timed out after receiving the code' });
         }
         if (result.code !== 0) {
+          // Nonzero CLI exit does NOT blindly clear protection: re-read identity so partial
+          // credential mutation remains fail-closed.
+          if (att.prevAccountHash !== null) {
+            const verifyRemain = Math.max(500, completeDeadline - Date.now());
+            try {
+              const stAfterFail = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: verifyRemain, includeAccountHash: true, hmacKey, now });
+              if (stAfterFail.loggedIn === true && typeof stAfterFail.accountHash === 'string' && safeEqual(stAfterFail.accountHash, att.prevAccountHash)) {
+                if (mismatchLock !== null && mismatchLock.state === 'staged') clearMismatchLock();
+              } else if (stAfterFail.loggedIn === true && typeof stAfterFail.accountHash === 'string') {
+                promoteMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+                log('claude-renew-helper: POST /complete 502 account_changed');
+                return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
+              }
+            } catch {
+              // Keep staged/changed lock on disk when post-failure identity cannot be verified.
+            }
+          }
           log('claude-renew-helper: POST /complete 400 login_failed');
           return send(res, 400, { ok: false, code: 'login_failed', message: 'Claude did not accept that code.' });
         }
         const postRemain = completeDeadline - Date.now();
         if (postRemain <= 0) {
-          if (att.prevAccountHash !== null) {
-            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-          }
           log('claude-renew-helper: POST /complete 504 status_timeout');
           return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
         }
         try {
-          const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true, now });
+          const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true, hmacKey, now });
           const { accountHash: afterHash, ...publicStatus } = st;
           const nowCheck = now();
           if (publicStatus.loggedIn !== true) {
-            if (att.prevAccountHash !== null) {
-              setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-            }
             log('claude-renew-helper: POST /complete 502 status_unverified');
             return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but status is not logged in' });
           }
           if (typeof afterHash !== 'string' || afterHash.length !== 64) {
-            if (att.prevAccountHash !== null) {
-              setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-            }
             log('claude-renew-helper: POST /complete 502 status_unverified');
             return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but post-login account identity could not be read' });
           }
           if (att.prevAccountHash !== null && !safeEqual(afterHash, att.prevAccountHash)) {
-            // Persist the original hash in a local 0600 lock file until restored so neither a second Renew
-            // nor a helper restart + collector poll can ratify the wrong account.
-            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+            promoteMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
             log('claude-renew-helper: POST /complete 502 account_changed');
             return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
           }
           const advanced = att.prevExpiresAt === null || (Number.isFinite(publicStatus.expiresAt) && publicStatus.expiresAt > att.prevExpiresAt);
           if (!Number.isFinite(publicStatus.expiresAt) || publicStatus.expiresAt <= nowCheck || publicStatus.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
+            if (mismatchLock !== null && mismatchLock.state === 'staged') clearMismatchLock();
             log('claude-renew-helper: POST /complete 502 status_unverified');
             return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
           }
@@ -664,9 +794,6 @@ export function makeHelperServer(opts = {}) {
           log('claude-renew-helper: POST /complete 200');
           return send(res, 200, { ...publicStatus, wasSignedOut: att.wasSignedOut });
         } catch {
-          if (att.prevAccountHash !== null) {
-            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-          }
           log('claude-renew-helper: POST /complete 502 status_after_login');
           return send(res, 502, { ok: false, code: 'status_failed', message: 'sign-in succeeded, but reading the new expiry failed' });
         }
@@ -697,7 +824,9 @@ export function makeHelperServer(opts = {}) {
   return {
     server,
     lockFile,
-    listen() {
+    hmacKeyFile,
+    async listen() {
+      await reconcileStagedLock();
       return new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
         server.listen(port, bind, () => {
@@ -734,6 +863,7 @@ if (isMainModule()) {
   const port = Number(val('--port') || process.env.CLAUDE_RENEW_PORT || 8192);
   const tokenFile = val('--token-file') || process.env.CLAUDE_RENEW_TOKEN_FILE || '';
   const lockFile = val('--lock-file') || process.env.CLAUDE_RENEW_LOCK_FILE || undefined;
+  const hmacKeyFile = val('--hmac-key-file') || process.env.CLAUDE_RENEW_HMAC_KEY_FILE || undefined;
   const claudeBin = val('--claude-bin') || process.env.CLAUDE_RENEW_CLAUDE_BIN || undefined;
   const configDir = val('--config-dir') || process.env.CLAUDE_CONFIG_DIR || undefined;
   const allowLan = has('--allow-lan');
@@ -746,6 +876,7 @@ if (isMainModule()) {
     port,
     tokenFile,
     lockFile,
+    hmacKeyFile,
     claudeBin,
     configDir,
     allowLan,

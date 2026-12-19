@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, statSync, chmodSync } from 'node:fs';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, createHmac } from 'node:crypto';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { makeServer } from '../src/server.mjs';
 import { exportBackup } from '../src/backup.mjs';
@@ -1517,6 +1519,295 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   } finally {
     rmSync(gateFile, { force: true });
     await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T421 keyed HMAC lock + durable staging before code submit: per-box 0600 key, 503 on persist failure blocks stdin, crash before post-check stays locked on restart, nonzero exit with mutated creds stays locked', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t421-hmac-stage-'));
+  const tokenFile = join(dir, 'claude-renew.token');
+  const lockPath = join(dir, 'claude-renew.mismatch.lock');
+  const keyPath = join(dir, 'claude-renew.hmac.key');
+  const tok = 'h'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+  const origState = {
+    switched: false,
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    orgName: 'Alice Org',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  };
+  const stateFile = join(dir, 'acct-state.json');
+  const gateFile = join(dir, 'post-check.gate');
+  const blockedFile = join(dir, 'post-check.blocked');
+  const codeSeenFile = join(dir, 'code-seen.flag');
+  writeFileSync(stateFile, JSON.stringify(origState));
+
+  const scriptPath = join(dir, 'fake-claude-staged.mjs');
+  writeFileSync(scriptPath, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const gateFile = ${JSON.stringify(gateFile)};
+const blockedFile = ${JSON.stringify(blockedFile)};
+const codeSeenFile = ${JSON.stringify(codeSeenFile)};
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  let claimed = false;
+  if (st.switched && existsSync(gateFile)) {
+    try { writeFileSync(blockedFile, '1', { flag: 'wx' }); claimed = true; } catch { claimed = false; }
+  }
+  const emit = () => { console.log(JSON.stringify(st)); process.exit(st.loggedIn ? 0 : 1); };
+  if (!claimed) emit();
+  else {
+    const t = setInterval(() => {
+      if (!existsSync(gateFile)) { clearInterval(t); emit(); }
+    }, 15);
+  }
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('https://claude.ai/oauth/authorize?z-stagedHmac12345\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    const code = buf.trim();
+    writeFileSync(codeSeenFile, code);
+    if (code === 'code-switch-and-block') {
+      writeFileSync(stateFile, JSON.stringify({
+        switched: true, loggedIn: true, email: 'bob@example.invalid', orgId: 'org-1111', orgName: 'Alice Org',
+        loginExpiresAt: '2027-02-18T18:56:13.000Z',
+      }));
+      process.exit(0);
+    }
+    if (code === 'code-mutate-then-fail') {
+      writeFileSync(stateFile, JSON.stringify({
+        switched: true, loggedIn: true, email: 'bob@example.invalid', orgId: 'org-1111', orgName: 'Alice Org',
+        loginExpiresAt: '2027-02-19T18:56:13.000Z',
+      }));
+      process.exit(1);
+    }
+    if (code === 'code-fail-clean') {
+      process.exit(1);
+    }
+    if (code === 'code-recover-alice') {
+      writeFileSync(stateFile, JSON.stringify({
+        switched: false, loggedIn: true, email: 'alice@example.invalid', orgId: 'org-1111', orgName: 'Alice Org',
+        loginExpiresAt: '2027-02-20T18:56:13.000Z',
+      }));
+      process.exit(0);
+    }
+    process.exit(1);
+  });
+}
+`);
+
+  const helperLogs = [];
+  const api = (port, method, path, body) => fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: { Authorization: 'Bearer ' + tok, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+
+  let h = null;
+  let childProc = null;
+  try {
+    // 1. Persisting staged lock failure MUST refuse with 503 and NEVER submit code to claude stdin
+    const badLockHelper = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      hmacKeyFile: keyPath,
+      lockFile: join(dir, 'missing-subdir', 'mismatch.lock'),
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      log: (m) => helperLogs.push(String(m)),
+    });
+    const badAddr = await badLockHelper.listen();
+    try {
+      assert.equal(existsSync(keyPath), true, 'per-box HMAC key file must be created on startup');
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(keyPath).mode & 0o777, 0o600, 'HMAC key file mode must be 0600');
+      }
+      const sBad = await (await api(badAddr.port, 'POST', '/start', {})).json();
+      const cBad = await api(badAddr.port, 'POST', '/complete', { attemptId: sBad.attemptId, code: 'code-switch-and-block' });
+      assert.equal(cBad.status, 503, 'failed lock staging must refuse with 503');
+      assert.equal((await cBad.json()).code, 'lock_persist_failed');
+      // Give child process a tick; code MUST NEVER have reached stdin!
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(existsSync(codeSeenFile), false, 'OAuth code must NEVER be submitted to stdin when lock staging fails');
+      assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).email, 'alice@example.invalid');
+    } finally {
+      await badLockHelper.close();
+    }
+
+    // 2. Real crash (SIGKILL) AFTER claude writes wrong creds, BEFORE post-check completes:
+    //    staged lock is ALREADY on disk (keyed HMAC, 0600), and restarted helper promotes it to changed + /status 502!
+    writeFileSync(gateFile, 'hold');
+    const helperModUrl = pathToFileURL(join(process.cwd(), 'scripts', 'claude-renew-helper.mjs')).href;
+    const runnerScript = `
+import { makeHelperServer } from ${JSON.stringify(helperModUrl)};
+const h = makeHelperServer({
+  bind: '127.0.0.1',
+  port: 0,
+  tokenFile: ${JSON.stringify(tokenFile)},
+  configDir: ${JSON.stringify(join(dir, 'cfg'))},
+  claudeCmd: [${JSON.stringify(process.execPath)}, ${JSON.stringify(scriptPath)}],
+  now: () => ${nowMs},
+  log: (m) => console.log(m),
+});
+const addr = await h.listen();
+console.log('READY ' + addr.port);
+`;
+    childProc = spawn(process.execPath, ['--input-type=module', '-e', runnerScript], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const childOut = [];
+    const childPort = await new Promise((resolvePort, rejectPort) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectPort(new Error('helper child startup timed out')), 10000);
+      childProc.stdout.setEncoding('utf8');
+      childProc.stdout.on('data', (chunk) => {
+        buf += chunk;
+        childOut.push(chunk);
+        const m = /READY (\d+)/.exec(buf);
+        if (m) { clearTimeout(timer); resolvePort(Number(m[1])); }
+      });
+      childProc.stderr.on('data', (chunk) => childOut.push(String(chunk)));
+      childProc.once('exit', (code) => { clearTimeout(timer); rejectPort(new Error(`helper child exited early: ${code}`)); });
+    });
+
+    const sCrash = await (await api(childPort, 'POST', '/start', {})).json();
+    // Fire /complete; do not await yet because we will SIGKILL the helper mid-verification.
+    const crashComp = api(childPort, 'POST', '/complete', { attemptId: sCrash.attemptId, code: 'code-switch-and-block' }).catch(() => null);
+
+    const t0 = Date.now();
+    while (!existsSync(blockedFile)) {
+      if (Date.now() - t0 > 5000) throw new Error('timed out waiting for post-check barrier before crash');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // Before crash: staged lock MUST already be durably on disk with keyed HMAC digest!
+    assert.equal(existsSync(lockPath), true, 'staged lock file must exist before post-check finishes');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(lockPath).mode & 0o777, 0o600, 'staged lock file mode must be 0600');
+    }
+    const stagedLock = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(stagedLock.state, 'staged');
+    const keyHex = readFileSync(keyPath, 'utf8').trim();
+    assert.match(keyHex, /^[0-9a-f]{64}$/);
+    const unkeyedSha = createHash('sha256').update(JSON.stringify(['alice@example.invalid', 'id:org-1111'])).digest('hex');
+    const expectedHmac = createHmac('sha256', Buffer.from(keyHex, 'hex'))
+      .update(JSON.stringify(['alice@example.invalid', 'id:org-1111']))
+      .digest('hex');
+    assert.notEqual(stagedLock.accountHash, unkeyedSha, 'lock file must store keyed HMAC, not unkeyed SHA-256');
+    assert.equal(stagedLock.accountHash, expectedHmac, 'lock file digest must match per-box HMAC-SHA256');
+
+    // Hard-kill helper process right in the crash window!
+    const exitWait = new Promise((r) => childProc.once('exit', r));
+    childProc.kill('SIGKILL');
+    await exitWait;
+    childProc = null;
+    await crashComp;
+    rmSync(gateFile, { force: true });
+
+    // Restart helper: startup reconciles staged lock -> sees bob !== alice -> promotes to 'changed', /status gives 502!
+    h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      log: (m) => helperLogs.push(String(m)),
+    });
+    let addr = await h.listen();
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).state, 'changed');
+    const stAfterCrash = await api(addr.port, 'GET', '/status');
+    assert.equal(stAfterCrash.status, 502, 'restarted helper must withhold wrong account expiry after crash');
+    const stAfterCrashJson = await stAfterCrash.json();
+    assert.equal(stAfterCrashJson.code, 'account_changed');
+    assert.equal(stAfterCrashJson.expiresAt, undefined);
+
+    // Recover original account -> lock file deleted
+    const sRec = await (await api(addr.port, 'POST', '/start', {})).json();
+    assert.equal((await api(addr.port, 'POST', '/complete', { attemptId: sRec.attemptId, code: 'code-recover-alice' })).status, 200);
+    assert.equal(existsSync(lockPath), false);
+
+    // 3. Startup reconciliation clears a staged lock automatically if credentials still match original account
+    await h.close();
+    writeFileSync(stateFile, JSON.stringify(origState));
+    writeFileSync(lockPath, JSON.stringify({ state: 'staged', accountHash: expectedHmac, prevExpiresAt: Date.parse('2027-01-16T18:56:13.000Z') }) + '\n', { mode: 0o600 });
+    h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      configDir: join(dir, 'cfg'),
+      claudeCmd: [process.execPath, scriptPath],
+      now: () => nowMs,
+      log: (m) => helperLogs.push(String(m)),
+    });
+    addr = await h.listen();
+    assert.equal(existsSync(lockPath), false, 'startup must clear staged lock when box still matches original account');
+    assert.equal((await api(addr.port, 'GET', '/status')).status, 200);
+
+    // 4. Nonzero CLI exit after clean failure clears staged lock (400), while nonzero CLI exit after partial
+    //    credential mutation detects wrong account (502 account_changed) and stays locked!
+    const sCleanFail = await (await api(addr.port, 'POST', '/start', {})).json();
+    const cCleanFail = await api(addr.port, 'POST', '/complete', { attemptId: sCleanFail.attemptId, code: 'code-fail-clean' });
+    assert.equal(cCleanFail.status, 400);
+    assert.equal((await cCleanFail.json()).code, 'login_failed');
+    assert.equal(existsSync(lockPath), false, 'clean nonzero exit with verified original account clears staged lock');
+
+    const sMutFail = await (await api(addr.port, 'POST', '/start', {})).json();
+    const cMutFail = await api(addr.port, 'POST', '/complete', { attemptId: sMutFail.attemptId, code: 'code-mutate-then-fail' });
+    assert.equal(cMutFail.status, 502, 'nonzero exit after credential mutation must fail closed with 502 account_changed');
+    assert.equal((await cMutFail.json()).code, 'account_changed');
+    assert.equal(existsSync(lockPath), true);
+    const stAfterMutFail = await api(addr.port, 'GET', '/status');
+    assert.equal(stAfterMutFail.status, 502);
+    assert.equal((await stAfterMutFail.json()).expiresAt, undefined);
+    await h.close();
+    h = null;
+
+    // 5. Missing HMAC key when lock file exists fails closed on startup, and POSIX 0600/symlink guards hold
+    rmSync(keyPath, { force: true });
+    assert.throws(() => makeHelperServer({
+      bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg'), claudeCmd: [process.execPath, scriptPath],
+    }), /HMAC key/i);
+    assert.equal(typeof helperMod.loadOrCreateHmacKey, 'function');
+    let keyWriteOpts = null;
+    let keyChmodMode = null;
+    helperMod.loadOrCreateHmacKey(keyPath, {
+      platform: 'linux',
+      lstat: () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; },
+      write: (_p, _d, opts) => { keyWriteOpts = opts; },
+      chmod: (_p, m) => { keyChmodMode = m; },
+      rename: () => {},
+      unlink: () => {},
+    });
+    assert.equal(keyWriteOpts.mode, 0o600);
+    assert.equal(keyWriteOpts.flag, 'wx');
+    assert.equal(keyChmodMode, 0o600);
+    assert.throws(() => helperMod.loadOrCreateHmacKey(keyPath, {
+      platform: 'linux',
+      lstat: () => ({ isSymbolicLink: () => false, isFile: () => true, mode: 0o100644 }),
+      read: () => keyHex,
+    }), /0600/);
+
+    // Neither HMAC key nor keyed digest ever printed in logs or child output
+    const combinedLogs = (helperLogs.join('\n') + '\n' + childOut.join('')).toLowerCase();
+    for (const secret of [keyHex, expectedHmac, unkeyedSha, 'alice@example.invalid', 'bob@example.invalid']) {
+      assert.ok(!combinedLogs.includes(secret), `logs leaked secret ${secret.slice(0, 12)}`);
+    }
+  } finally {
+    rmSync(gateFile, { force: true });
+    if (childProc && childProc.exitCode === null) { try { childProc.kill('SIGKILL'); } catch {} }
+    if (h) await h.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

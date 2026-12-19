@@ -336,12 +336,15 @@ A box running Claude Code on a subscription sign-in expires periodically. The bo
 - Authorize links and OAuth codes are held in memory only for a single-use attempt (5 minute TTL), never written to the
   event log, SQLite, backups, logs or notifications. Renewal succeeds only when the post-login check confirms
   `loggedIn: true`, a valid future expiry date later than the previous one (within 400 days), and the same Claude
-  account identity (both email and org are required, compared via a SHA-256 hash inside the helper; neither the
-  identity nor its hash ever leaves the box, enters logs or `/status` bodies, or reaches the board). If the account
-  changes, `/complete` returns `502 account_changed` and refuses to mark the box renewed, persists the lock hash in a
-  `0600` file (`claude-renew.mismatch.lock` beside `--token-file`, or `--lock-file`) so `/status` continues to withhold
-  the wrong account's expiry across helper restarts, and deletes the lock file once the original account is restored; a
-  box that starts signed out (`loggedIn: false`) may sign in to any account.
+  account identity (both email and org are required, compared via an HMAC-SHA256 digest keyed by a per-box random
+  `0600` key file `claude-renew.hmac.key` beside `--token-file`, or `--hmac-key-file`; neither the identity, the key,
+  nor the digest ever leaves the box, enters logs or `/status` bodies, or reaches the board). Before submitting an
+  OAuth code to `claude`, the helper stages the expected account's HMAC lock in a `0600` file
+  (`claude-renew.mismatch.lock` beside `--token-file`, or `--lock-file`; refusal with `503` if staging fails) and
+  withholds `/status` (`503`) until verification finishes. If the account changes (including across a crash or nonzero
+  CLI exit), `/complete` returns `502 account_changed`, keeps the lock on disk across helper restarts so `/status`
+  withholds the wrong account's expiry, and deletes the lock file only once the original account is confirmed restored;
+  a box that starts signed out (`loggedIn: false`) may sign in to any account.
 
 ## Backup and recovery
 
