@@ -224,12 +224,17 @@ export function makeHelperServer(opts = {}) {
 
   async function startLoginAttempt() {
     const myEpoch = ++startEpoch;
+    const deadline = Date.now() + startTimeoutMs;
     clearActive();
     // Fail-closed pre-login baseline read (dates only): only confirmed loggedIn:false allows a null baseline.
     let before;
     try {
-      before = await readClaudeStatus({ claudeCmd, configDir });
-    } catch {
+      const preTimeout = Math.max(500, Math.min(10000, deadline - Date.now()));
+      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout });
+    } catch (err) {
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error('timed out waiting for pre-login claude auth status'), { status: 504, code: 'start_timeout' });
+      }
       throw Object.assign(new Error('could not read pre-login claude auth status'), { status: 502, code: 'status_failed' });
     }
     let prevExpiresAt = null;
@@ -243,6 +248,10 @@ export function makeHelperServer(opts = {}) {
     }
     if (myEpoch !== startEpoch) {
       throw Object.assign(new Error('superseded by a newer sign-in attempt'), { status: 409, code: 'superseded' });
+    }
+    const remainMs = deadline - Date.now();
+    if (remainMs <= 0) {
+      throw Object.assign(new Error('timed out waiting for authorize link'), { status: 504, code: 'start_timeout' });
     }
     const [exe, ...baseArgs] = claudeCmd;
     // L3: hardcoded arguments only; nothing from any HTTP request reaches spawn().
@@ -274,7 +283,7 @@ export function makeHelperServer(opts = {}) {
       };
       const waitTimer = setTimeout(() => {
         done(Object.assign(new Error('timed out waiting for authorize link'), { status: 504, code: 'start_timeout' }));
-      }, startTimeoutMs);
+      }, remainMs);
       waitTimer.unref();
 
       const onChunk = (chunk) => {
@@ -401,6 +410,7 @@ export function makeHelperServer(opts = {}) {
         return send(res, 502, { ok: false, code: 'write_failed', message: 'could not pass code to claude' });
       }
 
+      const completeDeadline = Date.now() + completeTimeoutMs;
       const timedOut = Symbol('timeout');
       let waitTimer;
       const result = await Promise.race([
@@ -421,8 +431,13 @@ export function makeHelperServer(opts = {}) {
         log('claude-renew-helper: POST /complete 400 login_failed');
         return send(res, 400, { ok: false, code: 'login_failed', message: 'Claude did not accept that code.' });
       }
+      const postRemain = completeDeadline - Date.now();
+      if (postRemain <= 0) {
+        log('claude-renew-helper: POST /complete 504 status_timeout');
+        return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
+      }
       try {
-        const st = await readClaudeStatus({ claudeCmd, configDir });
+        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain });
         const nowCheck = now();
         const advanced = att.prevExpiresAt === null || (Number.isFinite(st.expiresAt) && st.expiresAt > att.prevExpiresAt);
         if (st.loggedIn !== true || !Number.isFinite(st.expiresAt) || st.expiresAt <= nowCheck || st.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {

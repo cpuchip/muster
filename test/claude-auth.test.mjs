@@ -911,6 +911,47 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   }
 });
 
+test('helper /start enforces a single shared deadline across pre-status and login link wait', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-helper-deadline-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'd'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const scriptPath = join(dir, 'slow-claude.mjs');
+  writeFileSync(scriptPath, `
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  setTimeout(() => { console.log(JSON.stringify({ loggedIn: false })); process.exit(1); }, 650);
+} else if (args[0] === 'auth' && args[1] === 'login') {
+  setTimeout(() => { process.stdout.write('https://claude.ai/oauth/authorize?z-tooLate123\\n'); }, 800);
+}
+`);
+  const h = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'empty-cfg'),
+    claudeCmd: [process.execPath, scriptPath],
+    startTimeoutMs: 1100, // 650ms pre-status + 800ms login = 1450ms > 1100ms shared budget
+    log: () => {},
+  });
+  const addr = await h.listen();
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`http://127.0.0.1:${addr.port}/start`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.status, 504);
+    assert.equal((await res.json()).code, 'start_timeout');
+    assert.ok(elapsed < 1800, `expected shared deadline timeout near 1100ms, took ${elapsed}ms`);
+  } finally {
+    await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('L4 real claude CLI prototype (opt-in MUSTER_TEST_REAL_CLAUDE=1, throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
   if (process.env.MUSTER_TEST_REAL_CLAUDE !== '1') {
     t.skip('opt-in real-CLI test (set MUSTER_TEST_REAL_CLAUDE=1 on a headless box with claude installed)');
