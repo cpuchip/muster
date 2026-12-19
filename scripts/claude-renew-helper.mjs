@@ -196,6 +196,7 @@ export function makeHelperServer(opts = {}) {
 
   let active = null;
   let pending = null;
+  let startEpoch = 0;
 
   function killProcess(child) {
     try {
@@ -221,8 +222,20 @@ export function makeHelperServer(opts = {}) {
     killProcess(prevPending);
   }
 
-  function startLoginAttempt() {
+  async function startLoginAttempt() {
+    const myEpoch = ++startEpoch;
     clearActive();
+    // Capture pre-login expiry (dates only, best-effort) so /complete fails closed if login did not advance it.
+    let prevExpiresAt = null;
+    try {
+      const before = await readClaudeStatus({ claudeCmd, configDir });
+      if (before && before.loggedIn === true && Number.isFinite(before.expiresAt)) {
+        prevExpiresAt = before.expiresAt;
+      }
+    } catch { /* brand-new or signed-out box */ }
+    if (myEpoch !== startEpoch) {
+      throw Object.assign(new Error('superseded by a newer sign-in attempt'), { status: 409, code: 'superseded' });
+    }
     const [exe, ...baseArgs] = claudeCmd;
     // L3: hardcoded arguments only; nothing from any HTTP request reaches spawn().
     const child = spawn(exe, [...baseArgs, 'auth', 'login', '--claudeai'], {
@@ -276,7 +289,7 @@ export function makeHelperServer(opts = {}) {
         ttlTimer.unref();
         // Store process handle and metadata only; never keep the authorize URL in memory.
         pending = null;
-        active = { id: attemptId, child, expiresAt, timer: ttlTimer, exitPromise };
+        active = { id: attemptId, child, expiresAt, prevExpiresAt, timer: ttlTimer, exitPromise };
         // Clear temporary buffer immediately so the URL does not linger in memory.
         scanBuf = '';
         done(null, { attemptId, url: validUrl, expiresAt });
@@ -403,9 +416,10 @@ export function makeHelperServer(opts = {}) {
       try {
         const st = await readClaudeStatus({ claudeCmd, configDir });
         const nowCheck = now();
-        if (st.loggedIn !== true || !Number.isFinite(st.expiresAt) || st.expiresAt <= nowCheck || st.expiresAt > nowCheck + MAX_EXPIRY_MS) {
+        const advanced = att.prevExpiresAt === null || (Number.isFinite(st.expiresAt) && st.expiresAt > att.prevExpiresAt);
+        if (st.loggedIn !== true || !Number.isFinite(st.expiresAt) || st.expiresAt <= nowCheck || st.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
           log('claude-renew-helper: POST /complete 502 status_unverified');
-          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a valid future expiry' });
+          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
         }
         log('claude-renew-helper: POST /complete 200');
         return send(res, 200, st);

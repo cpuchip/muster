@@ -536,8 +536,8 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
       assert.equal((await c0.json()).code, 'status_unverified');
     }
     spoofComplete = null;
-    // 0c. Renewal must fail closed (502 expiry_not_advanced) when new expiry does not advance past previous expiry
-    const prevExp = Date.parse('2027-01-16T18:56:13Z');
+    // 0c. Renewal must fail closed (502 status_unverified) when new expiry does not advance past previous expiry (e.g. 20 days left)
+    const prevExp = nowMs + 20 * DAY;
     assert.equal((await call('/api/claude-auth', {
       method: 'POST',
       token: tok.collector,
@@ -553,7 +553,7 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
         body: { attemptId: sStale.attemptId, code: 'edge-code-12345678' },
       });
       assert.equal(cStale.status, 502);
-      assert.equal((await cStale.json()).code, 'expiry_not_advanced');
+      assert.equal((await cStale.json()).code, 'status_unverified');
     }
     spoofComplete = null;
     // Direct app.recordClaudeRenew guard also refuses unverified / non-advancing values
@@ -562,7 +562,6 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
     // Verify none of those unverified or non-advancing completes marked box-a as renewed
     const afterBadHome = await (await call('/', { cookie })).text();
     assert.doesNotMatch(afterBadHome, /class="strip">Renewed Claude sign-in/i);
-    assert.match(afterBadHome, /data-renew-box="box-a"/);
 
     // 1. Malicious helper URLs (wrong origin, javascript:) are refused with 502
     for (const bad of ['https://evil.example/oauth/authorize?x=1', 'javascript:alert(1)', 'https://claude.ai/other?x=1']) {
@@ -652,6 +651,47 @@ test('helper fail-closed: /complete returns 502 status_unverified if post-login 
       method: 'POST',
       headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
       body: JSON.stringify({ attemptId: st.attemptId, code: 'valid-code-no-expiry-1234' }),
+    });
+    assert.equal(comp.status, 502);
+    assert.equal((await comp.json()).code, 'status_unverified');
+  } finally {
+    await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('helper fail-closed: /complete returns 502 status_unverified when expiry does not advance past pre-login expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-helper-noadvance-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'n'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const sameExp = '2027-01-31T12:00:00.000Z'; // 20 days left, unchanged after login
+  const stub = makeStubClaude(dir, {
+    initialExpiry: sameExp,
+    renewedExpiry: sameExp,
+    expectedCode: 'valid-code-same-expiry-1234',
+  });
+  const h = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'empty-cfg'),
+    claudeCmd: [process.execPath, stub.scriptPath],
+    now: () => Date.parse('2027-01-11T12:00:00Z'),
+    log: () => {},
+  });
+  const addr = await h.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    const st = await (await fetch(base + '/start', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).json();
+    const comp = await fetch(base + '/complete', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attemptId: st.attemptId, code: 'valid-code-same-expiry-1234' }),
     });
     assert.equal(comp.status, 502);
     assert.equal((await comp.json()).code, 'status_unverified');

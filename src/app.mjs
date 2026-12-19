@@ -1620,7 +1620,7 @@ export function makeApp(cfg = {}, deps = {}) {
     }
     const prev = store.claudeAuth.get(box);
     if (prev && Number.isFinite(prev.expiresAt) && expiresAt <= prev.expiresAt) {
-      return { ok: false, code: 'expiry_not_advanced', message: 'Sign-in finished, but the expiry date did not advance past the previous one. Tap Renew to try again.' };
+      return { ok: false, code: 'status_unverified', message: 'Sign-in finished, but the expiry date did not advance past the previous one. Tap Renew to try again.' };
     }
     const checkedAt = Number.isFinite(status.checkedAt) ? Math.round(status.checkedAt) : at;
     store.claudeAuth.put({
