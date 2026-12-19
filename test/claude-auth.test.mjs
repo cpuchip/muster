@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, statSync, chmodSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeServer } from '../src/server.mjs';
 import { exportBackup } from '../src/backup.mjs';
+import * as helperMod from '../scripts/claude-renew-helper.mjs';
 import { makeHelperServer, resolveClaudeBin } from '../scripts/claude-renew-helper.mjs';
 import { parseHelperUrl, isEncryptedOrMeshIp, readStrictTokenFile } from '../src/claude-auth.mjs';
 
@@ -1042,9 +1043,9 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     loginExpiresAt: null,
   });
 
-  const hSame = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-same'), claudeCmd: [process.execPath, stubSame.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
-  const hDiff = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-diff'), claudeCmd: [process.execPath, stubDiff.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
-  const hOut = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-out'), claudeCmd: [process.execPath, stubOut.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const hSame = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, lockFile: join(dir, 'same', 'mismatch.lock'), configDir: join(dir, 'cfg-same'), claudeCmd: [process.execPath, stubSame.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const hDiff = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, lockFile: join(dir, 'diff', 'mismatch.lock'), configDir: join(dir, 'cfg-diff'), claudeCmd: [process.execPath, stubDiff.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const hOut = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, lockFile: join(dir, 'out', 'mismatch.lock'), configDir: join(dir, 'cfg-out'), claudeCmd: [process.execPath, stubOut.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
   const aSame = await hSame.listen();
   const aDiff = await hDiff.listen();
   const aOut = await hOut.listen();
@@ -1199,6 +1200,192 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     await hSame.close();
     await hDiff.close();
     await hOut.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T421 mismatch lock persists across helper restart: 0600 file survives restart, /status stays 502 account_changed, restore deletes file, bad lock fails closed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t421-lock-'));
+  const tokenFile = join(dir, 'claude-renew.token');
+  const lockPath = join(dir, 'claude-renew.mismatch.lock');
+  const tok = 'k'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+  const stateFile = join(dir, 'acct-state.json');
+  const origState = {
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    orgName: 'Alice Org',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  };
+  writeFileSync(stateFile, JSON.stringify(origState));
+  const scriptPath = join(dir, 'fake-claude-lock.mjs');
+  writeFileSync(scriptPath, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  console.log(JSON.stringify(st));
+  process.exit(st.loggedIn ? 0 : 1);
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('https://claude.ai/oauth/authorize?z-lockRestart12345\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    const code = buf.trim();
+    const outcomes = {
+      'code-wrong-bob': { loggedIn: true, email: 'bob@example.invalid', orgId: 'org-1111', orgName: 'Alice Org', loginExpiresAt: '2027-02-18T18:56:13.000Z' },
+      'code-wrong-org': { loggedIn: true, email: 'alice@example.invalid', orgId: 'org-2222', orgName: 'Other Org', loginExpiresAt: '2027-02-19T18:56:13.000Z' },
+      'code-recover-alice': { loggedIn: true, email: 'alice@example.invalid', orgId: 'org-1111', orgName: 'Alice Org', loginExpiresAt: '2027-02-20T18:56:13.000Z' },
+    };
+    if (!Object.hasOwn(outcomes, code)) { process.exit(1); }
+    writeFileSync(stateFile, JSON.stringify(outcomes[code]));
+    process.exit(0);
+  });
+}
+`);
+
+  const helperLogs = [];
+  const spawnHelper = () => makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'cfg'),
+    claudeCmd: [process.execPath, scriptPath],
+    now: () => nowMs,
+    log: (m) => helperLogs.push(String(m)),
+  });
+
+  const api = (port, method, path, body) => fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: { Authorization: 'Bearer ' + tok, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+
+  let h = null;
+  try {
+    assert.equal(existsSync(lockPath), false);
+
+    // 1. Trigger account_changed -> creates 0600 lock file beside tokenFile
+    h = spawnHelper();
+    let addr = await h.listen();
+    const s1 = await (await api(addr.port, 'POST', '/start', {})).json();
+    const c1 = await api(addr.port, 'POST', '/complete', { attemptId: s1.attemptId, code: 'code-wrong-bob' });
+    assert.equal(c1.status, 502);
+    assert.equal((await c1.json()).code, 'account_changed');
+
+    assert.equal(existsSync(lockPath), true, 'lock file must exist after account_changed');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(lockPath).mode & 0o777, 0o600, 'lock file mode must be 0600');
+    }
+    const rawLock = readFileSync(lockPath, 'utf8');
+    const parsedLock = JSON.parse(rawLock);
+    assert.match(parsedLock.accountHash, /^[0-9a-f]{64}$/);
+    assert.equal(parsedLock.prevExpiresAt, Date.parse('2027-01-16T18:56:13.000Z'));
+    for (const rawSecret of ['alice', 'bob', 'org-1111', 'example.invalid']) {
+      assert.ok(!rawLock.toLowerCase().includes(rawSecret), `lock file must never store raw identity (${rawSecret})`);
+    }
+
+    // 2. Restart helper -> GET /status STILL gives 502 account_changed, and wrong-account /complete STILL fails
+    await h.close();
+    h = spawnHelper();
+    addr = await h.listen();
+    const stAfterRestart = await api(addr.port, 'GET', '/status');
+    assert.equal(stAfterRestart.status, 502);
+    const stAfterRestartText = await stAfterRestart.text();
+    const stAfterRestartJson = JSON.parse(stAfterRestartText);
+    assert.equal(stAfterRestartJson.code, 'account_changed');
+    assert.equal(stAfterRestartJson.expiresAt, undefined);
+    assert.ok(!stAfterRestartText.includes(parsedLock.accountHash), 'lock hash must never appear in /status body');
+
+    const s2 = await (await api(addr.port, 'POST', '/start', {})).json();
+    const c2 = await api(addr.port, 'POST', '/complete', { attemptId: s2.attemptId, code: 'code-wrong-org' });
+    assert.equal(c2.status, 502);
+    assert.equal((await c2.json()).code, 'account_changed');
+    assert.equal(existsSync(lockPath), true);
+
+    // 3. Restore via /complete removes the lock file and resumes 200 /status
+    const s3 = await (await api(addr.port, 'POST', '/start', {})).json();
+    const c3 = await api(addr.port, 'POST', '/complete', { attemptId: s3.attemptId, code: 'code-recover-alice' });
+    assert.equal(c3.status, 200);
+    assert.equal(existsSync(lockPath), false, 'restore via /complete must remove the lock file');
+    const stRestored = await api(addr.port, 'GET', '/status');
+    assert.equal(stRestored.status, 200);
+    assert.equal((await stRestored.json()).expiresAt, Date.parse('2027-02-20T18:56:13.000Z'));
+
+    // 4. External restore (SSH) after restart also clears and deletes the lock file on GET /status
+    writeFileSync(stateFile, JSON.stringify(origState));
+    const s4 = await (await api(addr.port, 'POST', '/start', {})).json();
+    assert.equal((await api(addr.port, 'POST', '/complete', { attemptId: s4.attemptId, code: 'code-wrong-bob' })).status, 502);
+    assert.equal(existsSync(lockPath), true);
+    await h.close();
+    h = spawnHelper();
+    addr = await h.listen();
+    assert.equal((await api(addr.port, 'GET', '/status')).status, 502);
+    writeFileSync(stateFile, JSON.stringify({ ...origState, loginExpiresAt: '2027-02-22T18:56:13.000Z' }));
+    const stExt = await api(addr.port, 'GET', '/status');
+    assert.equal(stExt.status, 200);
+    assert.equal((await stExt.json()).expiresAt, Date.parse('2027-02-22T18:56:13.000Z'));
+    assert.equal(existsSync(lockPath), false, 'external restore must remove the lock file');
+    await h.close();
+    h = null;
+
+    // 5. Corrupt or loose-permissioned lock file fails closed on startup, and write/read enforce 0600 on POSIX
+    writeFileSync(lockPath, '{not-valid-json', { mode: 0o600 });
+    assert.throws(() => spawnHelper(), /mismatch lock/i);
+    if (process.platform !== 'win32') {
+      writeFileSync(lockPath, rawLock, { mode: 0o600 });
+      chmodSync(lockPath, 0o644);
+      assert.throws(() => spawnHelper(), /0600/);
+    }
+    rmSync(lockPath, { force: true });
+
+    // Platform-independent POSIX 0600 contract verification
+    assert.equal(typeof helperMod.writeMismatchLockFile, 'function');
+    assert.equal(typeof helperMod.readMismatchLockFile, 'function');
+    let wroteOpts = null;
+    let chmodMode = null;
+    let renamed = false;
+    helperMod.writeMismatchLockFile(lockPath, parsedLock, {
+      platform: 'linux',
+      write: (_p, _d, opts) => { wroteOpts = opts; },
+      chmod: (_p, m) => { chmodMode = m; },
+      rename: () => { renamed = true; },
+      unlink: () => {},
+    });
+    assert.equal(wroteOpts.mode, 0o600);
+    assert.equal(wroteOpts.flag, 'wx');
+    assert.equal(chmodMode, 0o600);
+    assert.equal(renamed, true);
+    assert.throws(
+      () => helperMod.readMismatchLockFile(lockPath, {
+        platform: 'linux',
+        lstat: () => ({ isSymbolicLink: () => false, isFile: () => true, mode: 0o100644 }),
+        read: () => rawLock,
+      }),
+      /0600/,
+    );
+    assert.throws(
+      () => helperMod.readMismatchLockFile(lockPath, {
+        platform: 'linux',
+        lstat: () => ({ isSymbolicLink: () => true, isFile: () => false, mode: 0o120777 }),
+        read: () => rawLock,
+      }),
+      /regular file/i,
+    );
+
+    // Amended L1: helper logs never contain raw identity or lock hash
+    const allLogs = helperLogs.join('\n').toLowerCase();
+    for (const secret of ['alice', 'bob', 'org-1111', 'org-2222', parsedLock.accountHash]) {
+      assert.ok(!allLogs.includes(secret), `helper log leaked ${secret}`);
+    }
+  } finally {
+    if (h) await h.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

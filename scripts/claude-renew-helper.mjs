@@ -12,9 +12,9 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   CODE_RE,
@@ -27,6 +27,77 @@ import {
 
 const MAX_BODY = 8 * 1024;
 const AUTH_URL_RE = /https:\/\/claude\.ai\/oauth\/authorize\?[^\s"'<>]+/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/* Reads the persisted mismatch lock file (0600, regular file only) on helper startup.
+ * Fails closed (throws) if a lock file exists but is unreadable, loose-permissioned, a symlink, or malformed. */
+export function readMismatchLockFile(lockFile, {
+  platform = process.platform,
+  lstat = lstatSync,
+  read = readFileSync,
+} = {}) {
+  if (!lockFile) return null;
+  let st;
+  try {
+    st = lstat(lockFile);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw new Error('claude-renew-helper: could not stat mismatch lock file');
+  }
+  if (!st || (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) || typeof st.isFile !== 'function' || !st.isFile()) {
+    throw new Error('claude-renew-helper: mismatch lock path must be a regular file');
+  }
+  if (platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error('claude-renew-helper: mismatch lock file must be mode 0600 (no group/other bits)');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(read(lockFile, 'utf8'));
+  } catch {
+    throw new Error('claude-renew-helper: mismatch lock file is not valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('claude-renew-helper: mismatch lock file has invalid shape');
+  }
+  if (typeof parsed.accountHash !== 'string' || !SHA256_HEX_RE.test(parsed.accountHash)) {
+    throw new Error('claude-renew-helper: mismatch lock file missing valid accountHash');
+  }
+  const prevExpiresAt = parsed.prevExpiresAt === null ? null
+    : (typeof parsed.prevExpiresAt === 'number' && Number.isFinite(parsed.prevExpiresAt) && parsed.prevExpiresAt > 0
+      ? Math.round(parsed.prevExpiresAt) : NaN);
+  if (prevExpiresAt !== null && !Number.isFinite(prevExpiresAt)) {
+    throw new Error('claude-renew-helper: mismatch lock file has invalid prevExpiresAt');
+  }
+  return { accountHash: parsed.accountHash, prevExpiresAt };
+}
+
+/* Atomically writes the mismatch lock hash to a local 0600 file in the helper's state dir (amended T421 L1).
+ * Only the SHA-256 hash and numeric prevExpiresAt are stored; raw email/org are never written. */
+export function writeMismatchLockFile(lockFile, lock, {
+  platform = process.platform,
+  write = writeFileSync,
+  chmod = chmodSync,
+  rename = renameSync,
+  unlink = unlinkSync,
+} = {}) {
+  if (!lockFile) return;
+  if (!lock || typeof lock.accountHash !== 'string' || !SHA256_HEX_RE.test(lock.accountHash)) {
+    throw new Error('claude-renew-helper: refusing to write invalid mismatch lock');
+  }
+  const prevExpiresAt = lock.prevExpiresAt === null || lock.prevExpiresAt === undefined
+    ? null
+    : (Number.isFinite(lock.prevExpiresAt) && lock.prevExpiresAt > 0 ? Math.round(lock.prevExpiresAt) : null);
+  const payload = JSON.stringify({ accountHash: lock.accountHash, prevExpiresAt }) + '\n';
+  const tmp = `${lockFile}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    write(tmp, payload, { mode: 0o600, flag: 'wx' });
+    if (platform !== 'win32') chmod(tmp, 0o600);
+    rename(tmp, lockFile);
+  } catch (err) {
+    try { unlink(tmp); } catch { /* ignore temp cleanup failure */ }
+    throw err;
+  }
+}
 
 function sha256Buf(s) {
   return createHash('sha256').update(String(s)).digest();
@@ -214,13 +285,40 @@ export function makeHelperServer(opts = {}) {
   const completeTimeoutMs = Number.isFinite(opts.completeTimeoutMs) && opts.completeTimeoutMs >= 1000 ? opts.completeTimeoutMs : 25000;
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const lockFile = opts.lockFile === null
+    ? null
+    : (typeof opts.lockFile === 'string' && opts.lockFile.trim()
+      ? resolve(opts.lockFile.trim())
+      : join(dirname(resolve(opts.tokenFile)), 'claude-renew.mismatch.lock'));
 
   let active = null;
   let pending = null;
   let startEpoch = 0;
-  // Set in memory only if /complete detects an account switch, preventing a second Renew from ratifying
-  // the wrong account while allowing recovery back to the original account. Cleared on match or close().
-  let mismatchLock = null;
+  // Persisted to a local 0600 file in the helper's state dir when /complete detects an account switch,
+  // so /status continues withholding the wrong account's expiry across helper restarts until restored.
+  let mismatchLock = readMismatchLockFile(lockFile);
+
+  function setMismatchLock(lock) {
+    mismatchLock = lock;
+    if (lockFile) {
+      try {
+        writeMismatchLockFile(lockFile, lock);
+      } catch {
+        log('claude-renew-helper: failed to persist mismatch lock');
+      }
+    }
+  }
+
+  function clearMismatchLock() {
+    if (lockFile) {
+      try {
+        unlinkSync(lockFile);
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') throw err;
+      }
+    }
+    mismatchLock = null;
+  }
 
   function killProcess(child) {
     try {
@@ -265,8 +363,8 @@ export function makeHelperServer(opts = {}) {
     let prevAccountHash = null;
     let wasSignedOut = false;
     if (mismatchLock !== null && before.loggedIn === true && typeof before.accountHash === 'string' && safeEqual(before.accountHash, mismatchLock.accountHash)) {
-      // Box was restored to the original account externally (e.g. via SSH); resume normal baseline tracking.
-      mismatchLock = null;
+      // Box was restored to the original account externally (e.g. via SSH); clear lock and resume normal baseline tracking.
+      clearMismatchLock();
     }
     if (mismatchLock !== null) {
       // A prior attempt moved the box to a different account; keep the original baseline until restored.
@@ -398,7 +496,7 @@ export function makeHelperServer(opts = {}) {
           const { accountHash, ...publicStatus } = st;
           if (publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
             // Box was restored to the original account externally; clear lock and resume publishing status.
-            mismatchLock = null;
+            clearMismatchLock();
             log('claude-renew-helper: GET /status 200');
             return send(res, 200, publicStatus);
           }
@@ -503,8 +601,9 @@ export function makeHelperServer(opts = {}) {
           return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but post-login account identity could not be read' });
         }
         if (att.prevAccountHash !== null && !safeEqual(afterHash, att.prevAccountHash)) {
-          // Lock the original hash in memory until restored so a second Renew cannot ratify the wrong account.
-          mismatchLock = { accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt };
+          // Persist the original hash in a local 0600 lock file until restored so neither a second Renew
+          // nor a helper restart + collector poll can ratify the wrong account.
+          setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
           log('claude-renew-helper: POST /complete 502 account_changed');
           return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
         }
@@ -513,7 +612,7 @@ export function makeHelperServer(opts = {}) {
           log('claude-renew-helper: POST /complete 502 status_unverified');
           return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
         }
-        mismatchLock = null;
+        if (mismatchLock !== null) clearMismatchLock();
         log('claude-renew-helper: POST /complete 200');
         return send(res, 200, { ...publicStatus, wasSignedOut: att.wasSignedOut });
       } catch {
@@ -543,6 +642,7 @@ export function makeHelperServer(opts = {}) {
 
   return {
     server,
+    lockFile,
     listen() {
       return new Promise((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
@@ -579,6 +679,7 @@ if (isMainModule()) {
   const bind = val('--bind') || process.env.CLAUDE_RENEW_BIND || '127.0.0.1';
   const port = Number(val('--port') || process.env.CLAUDE_RENEW_PORT || 8192);
   const tokenFile = val('--token-file') || process.env.CLAUDE_RENEW_TOKEN_FILE || '';
+  const lockFile = val('--lock-file') || process.env.CLAUDE_RENEW_LOCK_FILE || undefined;
   const claudeBin = val('--claude-bin') || process.env.CLAUDE_RENEW_CLAUDE_BIN || undefined;
   const configDir = val('--config-dir') || process.env.CLAUDE_CONFIG_DIR || undefined;
   const allowLan = has('--allow-lan');
@@ -590,6 +691,7 @@ if (isMainModule()) {
     bind,
     port,
     tokenFile,
+    lockFile,
     claudeBin,
     configDir,
     allowLan,
