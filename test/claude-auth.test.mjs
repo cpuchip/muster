@@ -906,7 +906,11 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   }
 });
 
-test('L4 real claude CLI prototype (throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
+test('L4 real claude CLI prototype (opt-in MUSTER_TEST_REAL_CLAUDE=1, throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
+  if (process.env.MUSTER_TEST_REAL_CLAUDE !== '1') {
+    t.skip('opt-in real-CLI test (set MUSTER_TEST_REAL_CLAUDE=1 on a headless box with claude installed)');
+    return;
+  }
   const bin = resolveClaudeBin();
   if (bin === 'claude') {
     try { execFileSync('claude', ['--version'], { stdio: 'ignore', timeout: 5000 }); } catch { t.skip('claude CLI not installed on this host'); return; }
