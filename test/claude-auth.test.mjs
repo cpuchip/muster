@@ -1390,6 +1390,137 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   }
 });
 
+test('T421 /status verification race guard: concurrent /status and /start during blocked post-login check expose no expiry and transition cleanly to 502 account_changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t421-race-'));
+  const tokenFile = join(dir, 'claude-renew.token');
+  const tok = 'w'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+  const stateFile = join(dir, 'acct-state.json');
+  const gateFile = join(dir, 'post-check.gate');
+  const blockedFile = join(dir, 'post-check.blocked');
+  writeFileSync(stateFile, JSON.stringify({
+    switched: false,
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  }));
+  writeFileSync(gateFile, 'hold');
+
+  const scriptPath = join(dir, 'fake-claude-race.mjs');
+  writeFileSync(scriptPath, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const gateFile = ${JSON.stringify(gateFile)};
+const blockedFile = ${JSON.stringify(blockedFile)};
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  let claimedGate = false;
+  if (st.switched && existsSync(gateFile)) {
+    try {
+      writeFileSync(blockedFile, '1', { flag: 'wx' });
+      claimedGate = true;
+    } catch {
+      claimedGate = false;
+    }
+  }
+  const emit = () => {
+    console.log(JSON.stringify(st));
+    process.exit(st.loggedIn ? 0 : 1);
+  };
+  if (!claimedGate) {
+    emit();
+  } else {
+    const t = setInterval(() => {
+      if (!existsSync(gateFile)) {
+        clearInterval(t);
+        emit();
+      }
+    }, 15);
+  }
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('https://claude.ai/oauth/authorize?z-raceGuard12345\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    // Login switches credentials to a different account immediately on code submission.
+    writeFileSync(stateFile, JSON.stringify({
+      switched: true,
+      loggedIn: true,
+      email: 'bob@example.invalid',
+      orgId: 'org-1111',
+      loginExpiresAt: '2027-02-18T18:56:13.000Z',
+    }));
+    process.exit(0);
+  });
+}
+`);
+
+  const h = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'cfg'),
+    claudeCmd: [process.execPath, scriptPath],
+    now: () => nowMs,
+    log: () => {},
+  });
+  const addr = await h.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const req = (method, path, body) => fetch(base + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + tok, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+
+  try {
+    const s1 = await (await req('POST', '/start', {})).json();
+    // Kick off /complete; login switches to bob and post-login status blocks on gateFile.
+    const compPromise = req('POST', '/complete', { attemptId: s1.attemptId, code: 'switch-to-bob-code-1234' });
+
+    // Wait deterministically until /complete's post-login check is actively blocked.
+    const waitStart = Date.now();
+    while (!existsSync(blockedFile)) {
+      if (Date.now() - waitStart > 5000) throw new Error('timed out waiting for post-login check to block');
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // Concurrent GET /status during the verification window MUST NOT expose bob's expiry!
+    const raceStatusRes = await req('GET', '/status');
+    assert.equal(raceStatusRes.status, 503, 'GET /status must withhold status while /complete is verifying');
+    const raceStatus = await raceStatusRes.json();
+    assert.equal(raceStatus.ok, false);
+    assert.equal(raceStatus.code, 'renewal_in_progress');
+    assert.equal(raceStatus.expiresAt, undefined);
+
+    // Concurrent POST /start during the verification window MUST NOT snapshot bob as a new baseline!
+    const raceStartRes = await req('POST', '/start', {});
+    assert.equal(raceStartRes.status, 409);
+    assert.equal((await raceStartRes.json()).code, 'renewal_in_progress');
+
+    // Release post-login check -> /complete returns 502 account_changed and installs lock with zero gap.
+    rmSync(gateFile, { force: true });
+    const compRes = await compPromise;
+    assert.equal(compRes.status, 502);
+    assert.equal((await compRes.json()).code, 'account_changed');
+
+    const postStatusRes = await req('GET', '/status');
+    assert.equal(postStatusRes.status, 502);
+    const postStatus = await postStatusRes.json();
+    assert.equal(postStatus.code, 'account_changed');
+    assert.equal(postStatus.expiresAt, undefined);
+  } finally {
+    rmSync(gateFile, { force: true });
+    await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('L4 real claude CLI prototype (opt-in MUSTER_TEST_REAL_CLAUDE=1, throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
   if (process.env.MUSTER_TEST_REAL_CLAUDE !== '1') {
     t.skip('opt-in real-CLI test (set MUSTER_TEST_REAL_CLAUDE=1 on a headless box with claude installed)');

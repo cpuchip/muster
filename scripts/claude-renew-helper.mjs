@@ -294,6 +294,10 @@ export function makeHelperServer(opts = {}) {
   let active = null;
   let pending = null;
   let startEpoch = 0;
+  // Counts in-flight /complete verifications (from consuming active through post-status verification
+  // or mismatchLock installation) so /status and /start never observe unverified post-login credentials.
+  let completingCount = 0;
+  let completeEpoch = 0;
   // Persisted to a local 0600 file in the helper's state dir when /complete detects an account switch,
   // so /status continues withholding the wrong account's expiry across helper restarts until restored.
   let mismatchLock = readMismatchLockFile(lockFile);
@@ -345,7 +349,11 @@ export function makeHelperServer(opts = {}) {
   }
 
   async function startLoginAttempt() {
+    if (completingCount > 0) {
+      throw Object.assign(new Error('sign-in verification is already in progress'), { status: 409, code: 'renewal_in_progress' });
+    }
     const myEpoch = ++startEpoch;
+    const epBefore = completeEpoch;
     const deadline = Date.now() + startTimeoutMs;
     clearActive();
     // Fail-closed pre-login baseline read: only confirmed loggedIn:false allows a null baseline.
@@ -358,6 +366,9 @@ export function makeHelperServer(opts = {}) {
         throw Object.assign(new Error('timed out waiting for pre-login claude auth status'), { status: 504, code: 'start_timeout' });
       }
       throw Object.assign(new Error('could not read pre-login claude auth status'), { status: 502, code: 'status_failed' });
+    }
+    if (completingCount > 0 || completeEpoch !== epBefore) {
+      throw Object.assign(new Error('sign-in verification is already in progress'), { status: 409, code: 'renewal_in_progress' });
     }
     let prevExpiresAt = null;
     let prevAccountHash = null;
@@ -490,11 +501,20 @@ export function makeHelperServer(opts = {}) {
     }
 
     if (url.pathname === '/status' && req.method === 'GET') {
+      if (completingCount > 0) {
+        log('claude-renew-helper: GET /status 503 renewal_in_progress');
+        return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in verification in progress; status temporarily withheld' });
+      }
+      const epBefore = completeEpoch;
       try {
         if (mismatchLock !== null) {
           const st = await readClaudeStatus({ claudeCmd, configDir, includeAccountHash: true, now });
+          if (completingCount > 0 || completeEpoch !== epBefore) {
+            log('claude-renew-helper: GET /status 503 renewal_in_progress');
+            return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in verification in progress; status temporarily withheld' });
+          }
           const { accountHash, ...publicStatus } = st;
-          if (publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
+          if (mismatchLock !== null && publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
             // Box was restored to the original account externally; clear lock and resume publishing status.
             clearMismatchLock();
             log('claude-renew-helper: GET /status 200');
@@ -504,6 +524,18 @@ export function makeHelperServer(opts = {}) {
           return send(res, 502, { ok: false, code: 'account_changed', message: 'box account changed; status withheld until original account is restored' });
         }
         const st = await readClaudeStatus({ claudeCmd, configDir, now });
+        if (completingCount > 0) {
+          log('claude-renew-helper: GET /status 503 renewal_in_progress');
+          return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in verification in progress; status temporarily withheld' });
+        }
+        if (mismatchLock !== null) {
+          log('claude-renew-helper: GET /status 502 account_changed');
+          return send(res, 502, { ok: false, code: 'account_changed', message: 'box account changed; status withheld until original account is restored' });
+        }
+        if (completeEpoch !== epBefore) {
+          log('claude-renew-helper: GET /status 503 renewal_in_progress');
+          return send(res, 503, { ok: false, code: 'renewal_in_progress', message: 'sign-in completed during status check; retry status read' });
+        }
         log('claude-renew-helper: GET /status 200');
         return send(res, 200, st);
       } catch {
@@ -542,82 +574,104 @@ export function makeHelperServer(opts = {}) {
         log('claude-renew-helper: POST /complete 409 no_attempt');
         return send(res, 409, { ok: false, code: 'no_attempt', message: 'no matching active sign-in attempt' });
       }
-      // Single-use: consume the active attempt immediately before writing to child stdin.
+      // Single-use: consume the active attempt immediately and gate /status and /start until
+      // post-login verification finishes or installs mismatchLock (zero race window).
       const att = active;
       active = null;
       if (att.timer) clearTimeout(att.timer);
       att.timer = null;
 
+      completingCount++;
+      completeEpoch++;
       try {
-        if (att.child.exitCode !== null || att.child.killed || !att.child.stdin || att.child.stdin.destroyed) {
+        try {
+          if (att.child.exitCode !== null || att.child.killed || !att.child.stdin || att.child.stdin.destroyed) {
+            killAttempt(att);
+            log('claude-renew-helper: POST /complete 409 exited');
+            return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
+          }
+          att.child.stdin.write(rawCode + '\n');
+          att.child.stdin.end();
+        } catch {
           killAttempt(att);
-          log('claude-renew-helper: POST /complete 409 exited');
-          return send(res, 409, { ok: false, code: 'attempt_closed', message: 'sign-in process is no longer waiting for a code' });
+          log('claude-renew-helper: POST /complete 502 write_failed');
+          return send(res, 502, { ok: false, code: 'write_failed', message: 'could not pass code to claude' });
         }
-        att.child.stdin.write(rawCode + '\n');
-        att.child.stdin.end();
-      } catch {
-        killAttempt(att);
-        log('claude-renew-helper: POST /complete 502 write_failed');
-        return send(res, 502, { ok: false, code: 'write_failed', message: 'could not pass code to claude' });
-      }
 
-      const completeDeadline = Date.now() + completeTimeoutMs;
-      const timedOut = Symbol('timeout');
-      let waitTimer;
-      const result = await Promise.race([
-        att.exitPromise,
-        new Promise((resolveTimeout) => {
-          waitTimer = setTimeout(() => resolveTimeout(timedOut), completeTimeoutMs);
-          waitTimer.unref();
-        }),
-      ]);
-      clearTimeout(waitTimer);
+        const completeDeadline = Date.now() + completeTimeoutMs;
+        const timedOut = Symbol('timeout');
+        let waitTimer;
+        const result = await Promise.race([
+          att.exitPromise,
+          new Promise((resolveTimeout) => {
+            waitTimer = setTimeout(() => resolveTimeout(timedOut), completeTimeoutMs);
+            waitTimer.unref();
+          }),
+        ]);
+        clearTimeout(waitTimer);
 
-      if (result === timedOut) {
-        killAttempt(att);
-        log('claude-renew-helper: POST /complete 504 timeout');
-        return send(res, 504, { ok: false, code: 'login_timeout', message: 'claude login timed out after receiving the code' });
-      }
-      if (result.code !== 0) {
-        log('claude-renew-helper: POST /complete 400 login_failed');
-        return send(res, 400, { ok: false, code: 'login_failed', message: 'Claude did not accept that code.' });
-      }
-      const postRemain = completeDeadline - Date.now();
-      if (postRemain <= 0) {
-        log('claude-renew-helper: POST /complete 504 status_timeout');
-        return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
-      }
-      try {
-        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true, now });
-        const { accountHash: afterHash, ...publicStatus } = st;
-        const nowCheck = now();
-        if (publicStatus.loggedIn !== true) {
-          log('claude-renew-helper: POST /complete 502 status_unverified');
-          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but status is not logged in' });
+        if (result === timedOut) {
+          killAttempt(att);
+          if (att.prevAccountHash !== null) {
+            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+          }
+          log('claude-renew-helper: POST /complete 504 timeout');
+          return send(res, 504, { ok: false, code: 'login_timeout', message: 'claude login timed out after receiving the code' });
         }
-        if (typeof afterHash !== 'string' || afterHash.length !== 64) {
-          log('claude-renew-helper: POST /complete 502 status_unverified');
-          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but post-login account identity could not be read' });
+        if (result.code !== 0) {
+          log('claude-renew-helper: POST /complete 400 login_failed');
+          return send(res, 400, { ok: false, code: 'login_failed', message: 'Claude did not accept that code.' });
         }
-        if (att.prevAccountHash !== null && !safeEqual(afterHash, att.prevAccountHash)) {
-          // Persist the original hash in a local 0600 lock file until restored so neither a second Renew
-          // nor a helper restart + collector poll can ratify the wrong account.
-          setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
-          log('claude-renew-helper: POST /complete 502 account_changed');
-          return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
+        const postRemain = completeDeadline - Date.now();
+        if (postRemain <= 0) {
+          if (att.prevAccountHash !== null) {
+            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+          }
+          log('claude-renew-helper: POST /complete 504 status_timeout');
+          return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
         }
-        const advanced = att.prevExpiresAt === null || (Number.isFinite(publicStatus.expiresAt) && publicStatus.expiresAt > att.prevExpiresAt);
-        if (!Number.isFinite(publicStatus.expiresAt) || publicStatus.expiresAt <= nowCheck || publicStatus.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
-          log('claude-renew-helper: POST /complete 502 status_unverified');
-          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
+        try {
+          const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true, now });
+          const { accountHash: afterHash, ...publicStatus } = st;
+          const nowCheck = now();
+          if (publicStatus.loggedIn !== true) {
+            if (att.prevAccountHash !== null) {
+              setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+            }
+            log('claude-renew-helper: POST /complete 502 status_unverified');
+            return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but status is not logged in' });
+          }
+          if (typeof afterHash !== 'string' || afterHash.length !== 64) {
+            if (att.prevAccountHash !== null) {
+              setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+            }
+            log('claude-renew-helper: POST /complete 502 status_unverified');
+            return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but post-login account identity could not be read' });
+          }
+          if (att.prevAccountHash !== null && !safeEqual(afterHash, att.prevAccountHash)) {
+            // Persist the original hash in a local 0600 lock file until restored so neither a second Renew
+            // nor a helper restart + collector poll can ratify the wrong account.
+            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+            log('claude-renew-helper: POST /complete 502 account_changed');
+            return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
+          }
+          const advanced = att.prevExpiresAt === null || (Number.isFinite(publicStatus.expiresAt) && publicStatus.expiresAt > att.prevExpiresAt);
+          if (!Number.isFinite(publicStatus.expiresAt) || publicStatus.expiresAt <= nowCheck || publicStatus.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
+            log('claude-renew-helper: POST /complete 502 status_unverified');
+            return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
+          }
+          if (mismatchLock !== null) clearMismatchLock();
+          log('claude-renew-helper: POST /complete 200');
+          return send(res, 200, { ...publicStatus, wasSignedOut: att.wasSignedOut });
+        } catch {
+          if (att.prevAccountHash !== null) {
+            setMismatchLock({ accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt });
+          }
+          log('claude-renew-helper: POST /complete 502 status_after_login');
+          return send(res, 502, { ok: false, code: 'status_failed', message: 'sign-in succeeded, but reading the new expiry failed' });
         }
-        if (mismatchLock !== null) clearMismatchLock();
-        log('claude-renew-helper: POST /complete 200');
-        return send(res, 200, { ...publicStatus, wasSignedOut: att.wasSignedOut });
-      } catch {
-        log('claude-renew-helper: POST /complete 502 status_after_login');
-        return send(res, 502, { ok: false, code: 'status_failed', message: 'sign-in succeeded, but reading the new expiry failed' });
+      } finally {
+        completingCount--;
       }
     }
 
