@@ -383,8 +383,11 @@ export function makeServer(cfg = {}, deps = {}) {
             });
           }
           const checkedAt = Number.isFinite(hJson.checkedAt) ? Math.round(hJson.checkedAt) : doneNow;
-          app.recordClaudeRenew(box, { loggedIn: true, expiresAt, checkedAt }, doneNow);
-          return send(res, 200, { ok: true, box, loggedIn: true, expiresAt, checkedAt });
+          const rec = app.recordClaudeRenew(box, { loggedIn: true, expiresAt, checkedAt }, doneNow);
+          if (!rec.ok) {
+            return send(res, 502, { ok: false, code: rec.code, message: rec.message });
+          }
+          return send(res, 200, { ok: true, box, loggedIn: true, expiresAt: rec.expiresAt, checkedAt: rec.checkedAt });
         }
 
         if (action === 'cancel') {

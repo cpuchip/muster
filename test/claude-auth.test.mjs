@@ -536,7 +536,30 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
       assert.equal((await c0.json()).code, 'status_unverified');
     }
     spoofComplete = null;
-    // Verify none of those unverified completes marked box-a as renewed
+    // 0c. Renewal must fail closed (502 expiry_not_advanced) when new expiry does not advance past previous expiry
+    const prevExp = Date.parse('2027-01-16T18:56:13Z');
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: { boxes: [{ box: 'box-a', loggedIn: true, expiresAt: prevExp, checkedAt: nowMs + 1000 }] },
+    })).status, 200);
+    for (const staleExp of [prevExp, prevExp - DAY]) {
+      const sStale = await (await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+      spoofComplete = { ok: true, loggedIn: true, expiresAt: staleExp, checkedAt: nowMs + 2000 };
+      const cStale = await call('/api/claude-auth/box-a/complete', {
+        method: 'POST',
+        cookie,
+        origin: PUBLIC,
+        body: { attemptId: sStale.attemptId, code: 'edge-code-12345678' },
+      });
+      assert.equal(cStale.status, 502);
+      assert.equal((await cStale.json()).code, 'expiry_not_advanced');
+    }
+    spoofComplete = null;
+    // Direct app.recordClaudeRenew guard also refuses unverified / non-advancing values
+    assert.equal(s.app.recordClaudeRenew('box-a', { loggedIn: false, expiresAt: null }, nowMs).ok, false);
+    assert.equal(s.app.recordClaudeRenew('box-a', { loggedIn: true, expiresAt: prevExp }, nowMs).ok, false);
+    // Verify none of those unverified or non-advancing completes marked box-a as renewed
     const afterBadHome = await (await call('/', { cookie })).text();
     assert.doesNotMatch(afterBadHome, /class="strip">Renewed Claude sign-in/i);
     assert.match(afterBadHome, /data-renew-box="box-a"/);

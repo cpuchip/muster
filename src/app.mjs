@@ -17,7 +17,7 @@ import { exportBackup, filesOf } from './backup.mjs';
 import { statsOf } from './stats.mjs';
 import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
 import { checkPost, usageView } from './usage.mjs';
-import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView } from './claude-auth.mjs';
+import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -1611,15 +1611,27 @@ export function makeApp(cfg = {}, deps = {}) {
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
   const claudeAuthOf = (at = now()) => buildClaudeAuthView(store.claudeAuth.all(), claudeAuthCfg, at);
   function recordClaudeRenew(box, status, at = now()) {
+    if (!status || status.loggedIn !== true || typeof status.expiresAt !== 'number' || !Number.isFinite(status.expiresAt)) {
+      return { ok: false, code: 'status_unverified', message: 'Sign-in did not verify a logged-in status with an expiry date.' };
+    }
+    const expiresAt = Math.round(status.expiresAt);
+    if (expiresAt <= at || expiresAt > at + MAX_EXPIRY_MS) {
+      return { ok: false, code: 'status_unverified', message: 'Sign-in did not verify a valid future expiry date.' };
+    }
     const prev = store.claudeAuth.get(box);
+    if (prev && Number.isFinite(prev.expiresAt) && expiresAt <= prev.expiresAt) {
+      return { ok: false, code: 'expiry_not_advanced', message: 'Sign-in finished, but the expiry date did not advance past the previous one. Tap Renew to try again.' };
+    }
+    const checkedAt = Number.isFinite(status.checkedAt) ? Math.round(status.checkedAt) : at;
     store.claudeAuth.put({
       box,
-      loggedIn: status.loggedIn === true,
-      expiresAt: Number.isFinite(status.expiresAt) ? status.expiresAt : null,
-      checkedAt: Number.isFinite(status.checkedAt) ? status.checkedAt : at,
+      loggedIn: true,
+      expiresAt,
+      checkedAt,
       renewedAt: at,
       previousExpiresAt: prev && Number.isFinite(prev.expiresAt) ? prev.expiresAt : null,
     }, at);
+    return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
   return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

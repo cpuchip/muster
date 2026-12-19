@@ -11,7 +11,7 @@ export const CODE_RE = /^[^\s\x00-\x1f\x7f]{8,512}$/;
 export const AUTHORIZE_ORIGIN = 'https://claude.ai';
 export const AUTHORIZE_PATH = '/oauth/authorize';
 export const DEFAULT_WARN_DAYS = 7;
-export const MAX_EXPIRY_DAYS = 180;
+export const MAX_EXPIRY_DAYS = 400;
 export const DEFAULT_ATTEMPT_TTL_MS = 5 * 60 * 1000;
 export const RECENT_RENEW_MS = 24 * 60 * 60 * 1000;
 
