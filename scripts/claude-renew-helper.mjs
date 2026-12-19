@@ -131,11 +131,11 @@ export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs
       const checkedAt = Date.now();
       let parsed = null;
       try { parsed = JSON.parse(out.trim()); } catch { parsed = null; }
-      if (!parsed || typeof parsed !== 'object') {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.loggedIn !== 'boolean') {
         if (code !== 0) return finish(new Error(`claude auth status exited ${code}`));
-        return finish(new Error('claude auth status did not return JSON'));
+        return finish(new Error('claude auth status did not return valid status JSON'));
       }
-      const loggedIn = parsed.loggedIn === true;
+      const loggedIn = parsed.loggedIn;
       let expiresAt = parseTimestamp(parsed.loginExpiresAt);
       if (loggedIn && expiresAt === null) {
         expiresAt = readExpiryFromCredentialsFile(configDir);
@@ -225,14 +225,22 @@ export function makeHelperServer(opts = {}) {
   async function startLoginAttempt() {
     const myEpoch = ++startEpoch;
     clearActive();
-    // Capture pre-login expiry (dates only, best-effort) so /complete fails closed if login did not advance it.
-    let prevExpiresAt = null;
+    // Fail-closed pre-login baseline read (dates only): only confirmed loggedIn:false allows a null baseline.
+    let before;
     try {
-      const before = await readClaudeStatus({ claudeCmd, configDir });
-      if (before && before.loggedIn === true && Number.isFinite(before.expiresAt)) {
-        prevExpiresAt = before.expiresAt;
+      before = await readClaudeStatus({ claudeCmd, configDir });
+    } catch {
+      throw Object.assign(new Error('could not read pre-login claude auth status'), { status: 502, code: 'status_failed' });
+    }
+    let prevExpiresAt = null;
+    if (before.loggedIn === true) {
+      if (!Number.isFinite(before.expiresAt)) {
+        throw Object.assign(new Error('pre-login status is logged in but has no expiry date'), { status: 502, code: 'status_unverified' });
       }
-    } catch { /* brand-new or signed-out box */ }
+      prevExpiresAt = before.expiresAt;
+    } else if (before.loggedIn !== false) {
+      throw Object.assign(new Error('pre-login claude auth status is unknown'), { status: 502, code: 'status_unverified' });
+    }
     if (myEpoch !== startEpoch) {
       throw Object.assign(new Error('superseded by a newer sign-in attempt'), { status: 409, code: 'superseded' });
     }

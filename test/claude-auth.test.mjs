@@ -831,6 +831,81 @@ test('board + helper start-time baseline: unchanged expiry with no board row fai
   }
 });
 
+test('helper fail-closed pre-status: /start fails 502 on status error or loggedIn:true without expiry, and allows confirmed loggedIn:false', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-helper-prestatus-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'p'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const modeFile = join(dir, 'mode.txt');
+  const scriptPath = join(dir, 'fake-claude-pre.mjs');
+  writeFileSync(scriptPath, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const modeFile = ${JSON.stringify(modeFile)};
+const args = process.argv.slice(2);
+const mode = readFileSync(modeFile, 'utf8').trim();
+if (args[0] === 'auth' && args[1] === 'status') {
+  if (mode === 'error') { process.stderr.write('boom\\n'); process.exit(2); }
+  if (mode === 'no-expiry') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: null })); process.exit(0); }
+  if (mode === 'logged-out') { console.log(JSON.stringify({ loggedIn: false })); process.exit(1); }
+  if (mode === 'logged-in') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: '2027-02-16T18:56:13.000Z' })); process.exit(0); }
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('https://claude.ai/oauth/authorize?z-preStatusOk123\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    writeFileSync(modeFile, 'logged-in');
+    process.exit(0);
+  });
+}
+`);
+  const h = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'empty-cfg'),
+    claudeCmd: [process.execPath, scriptPath],
+    now: () => Date.parse('2027-01-11T12:00:00Z'),
+    log: () => {},
+  });
+  const addr = await h.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const post = (p, body = {}) => fetch(base + p, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    // 1. Pre-status command error -> /start fails closed 502 status_failed
+    writeFileSync(modeFile, 'error');
+    const rErr = await post('/start');
+    assert.equal(rErr.status, 502);
+    assert.equal((await rErr.json()).code, 'status_failed');
+
+    // 2. Pre-status loggedIn:true with null expiry -> /start fails closed 502 status_unverified
+    writeFileSync(modeFile, 'no-expiry');
+    const rNoExp = await post('/start');
+    assert.equal(rNoExp.status, 502);
+    assert.equal((await rNoExp.json()).code, 'status_unverified');
+
+    // 3. Confirmed loggedIn:false -> /start succeeds (null baseline allowed) and /complete succeeds to future expiry
+    writeFileSync(modeFile, 'logged-out');
+    const rOut = await post('/start');
+    assert.equal(rOut.status, 200);
+    const st = await rOut.json();
+    const rComp = await post('/complete', { attemptId: st.attemptId, code: 'fresh-login-code-1234' });
+    assert.equal(rComp.status, 200);
+    const done = await rComp.json();
+    assert.equal(done.loggedIn, true);
+    assert.equal(done.expiresAt, Date.parse('2027-02-16T18:56:13.000Z'));
+  } finally {
+    await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('L4 real claude CLI prototype (throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
   const bin = resolveClaudeBin();
   if (bin === 'claude') {
