@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { makeServer } from '../src/server.mjs';
 import { exportBackup } from '../src/backup.mjs';
 import { makeHelperServer, resolveClaudeBin } from '../scripts/claude-renew-helper.mjs';
-import { parseHelperUrl, isEncryptedOrMeshIp } from '../src/claude-auth.mjs';
+import { parseHelperUrl, isEncryptedOrMeshIp, readStrictTokenFile } from '../src/claude-auth.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -133,6 +133,19 @@ test('helper security: bind guard, token guard, L3 hardcoded command, dates-only
     const shortTok = join(dir, 'short.token');
     writeFileSync(shortTok, 'too-short\n');
     assert.throws(() => makeHelperServer({ bind: '127.0.0.1', tokenFile: shortTok, claudeCmd: [process.execPath, stub.scriptPath] }), /32/);
+    // Token file permission guard on POSIX refuses group/world-readable modes (0644/0640) and accepts 0600/0400
+    assert.throws(
+      () => readStrictTokenFile(tokenFile, { platform: 'linux', stat: () => ({ isFile: () => true, mode: 0o100644 }), read: () => secretToken }),
+      /0600/,
+    );
+    assert.throws(
+      () => readStrictTokenFile(tokenFile, { platform: 'linux', stat: () => ({ isFile: () => true, mode: 0o100640 }), read: () => secretToken }),
+      /0600/,
+    );
+    assert.equal(
+      readStrictTokenFile(tokenFile, { platform: 'linux', stat: () => ({ isFile: () => true, mode: 0o100600 }), read: () => secretToken + '\n' }),
+      secretToken,
+    );
 
     // Helper URL guard rejects non-mesh plain HTTP
     assert.equal(parseHelperUrl('http://192.168.1.50:8192'), null);
@@ -150,7 +163,9 @@ test('helper security: bind guard, token guard, L3 hardcoded command, dates-only
       bind: '127.0.0.1',
       port: 0,
       tokenFile,
+      configDir: join(dir, 'cfg'),
       claudeCmd: [process.execPath, stub.scriptPath],
+      now: () => Date.parse('2027-01-11T12:00:00Z'),
       log: (m) => helperLogs.push(String(m)),
     });
     const addr = await h.listen();
@@ -273,7 +288,9 @@ test('board end-to-end: L1 no secrets in DB/backups/logs, L2 human-only access, 
     bind: '127.0.0.1',
     port: 0,
     tokenFile,
+    configDir: join(dir, 'cfg'),
     claudeCmd: [process.execPath, stub.scriptPath],
+    now: () => nowMs,
     log: () => {},
   });
   const hAddr = await helper.listen();
@@ -288,16 +305,32 @@ test('board end-to-end: L1 no secrets in DB/backups/logs, L2 human-only access, 
           warnDays: 7,
           requireMeshOrHttps: true,
           meshUrl: 'http://100.64.0.1:8150',
-          boxes: [{ box: 'box-a', url: helperUrl, tokenFile }],
+          collector: 'col',
+          boxes: [
+            { box: 'box-a', url: helperUrl, tokenFile },
+            { box: 'box-b', url: helperUrl, tokenFile },
+          ],
         },
       },
       { now: () => nowMs, clientIp: () => currentClientIp },
     );
     s = booted.s;
     const { tok, cookie, call, logs, pages } = booted;
-    // 1. Collector posts dates-only expiry (L6); non-collector refused; extra secret fields refused
+    // 1. Collector posts dates-only expiry (L6); non-collector, other collector, unconfigured box, far-future expiry, and extra fields refused
     assert.equal((await call('/api/claude-auth', { method: 'POST', token: tok.seat, body: { boxes: [] } })).status, 403);
     assert.equal((await call('/api/claude-auth', { method: 'POST', token: tok.lead, body: { boxes: [] } })).status, 403);
+    const otherCol = s.app.store.tokens.mint('other-col', 'collector');
+    assert.equal((await call('/api/claude-auth', { method: 'POST', token: otherCol, body: { boxes: [] } })).status, 403);
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: { boxes: [{ box: 'not-configured', loggedIn: true, expiresAt: nowMs + 20 * DAY, checkedAt: nowMs }] },
+    })).status, 400);
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: { boxes: [{ box: 'box-a', loggedIn: true, expiresAt: Date.parse('2099-01-01T00:00:00Z'), checkedAt: nowMs }] },
+    })).status, 400);
     assert.equal((await call('/api/claude-auth', {
       method: 'POST',
       token: tok.collector,
@@ -425,13 +458,16 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
     bind: '127.0.0.1',
     port: 0,
     tokenFile,
+    configDir: join(dir, 'cfg'),
     claudeCmd: [process.execPath, stub.scriptPath],
+    now: () => nowMs,
     log: () => {},
   });
   const hAddr = await helper.listen();
   const helperUrl = `http://127.0.0.1:${hAddr.port}`;
 
   let spoofUrl = null;
+  let spoofComplete = null;
   let s = null;
   try {
     const booted = await bootBoard(
@@ -453,12 +489,57 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
               headers: { 'Content-Type': 'application/json' },
             });
           }
+          if (spoofComplete && String(url).endsWith('/complete')) {
+            return new Response(JSON.stringify(spoofComplete), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
           return globalThis.fetch(url, init);
         },
       },
     );
     s = booted.s;
     const { base, tok, cookie, call } = booted;
+
+    // 0. Fail-closed checks (codex L8 findings):
+    // 0a. loggedIn:true with expiresAt:null is treated as due (unknownExpiry) and NOT green "ok" on /grants
+    const nullExpPost = await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: { boxes: [{ box: 'box-a', loggedIn: true, expiresAt: null, checkedAt: nowMs }] },
+    });
+    assert.equal(nullExpPost.status, 200);
+    const caView = await (await call('/api/claude-auth', { cookie })).json();
+    assert.equal(caView.boxes[0].due, true);
+    assert.equal(caView.boxes[0].unknownExpiry, true);
+    const grantsNull = await (await call('/grants', { cookie })).text();
+    assert.match(grantsNull, /no expiry date/i);
+    assert.doesNotMatch(grantsNull, /<span class="pill ok">ok<\/span>/);
+
+    // 0b. Complete must fail closed (502 status_unverified) if helper returns loggedIn:false, expiresAt:null, or past/far-future expiry
+    for (const badComplete of [
+      { ok: true, loggedIn: false, expiresAt: null, checkedAt: nowMs },
+      { ok: true, loggedIn: true, expiresAt: null, checkedAt: nowMs },
+      { ok: true, loggedIn: true, expiresAt: nowMs - 1000, checkedAt: nowMs },
+      { ok: true, loggedIn: true, expiresAt: Date.parse('2099-01-01T00:00:00Z'), checkedAt: nowMs },
+    ]) {
+      const s0 = await (await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+      spoofComplete = badComplete;
+      const c0 = await call('/api/claude-auth/box-a/complete', {
+        method: 'POST',
+        cookie,
+        origin: PUBLIC,
+        body: { attemptId: s0.attemptId, code: 'edge-code-12345678' },
+      });
+      assert.equal(c0.status, 502, `expected 502 for ${JSON.stringify(badComplete)}`);
+      assert.equal((await c0.json()).code, 'status_unverified');
+    }
+    spoofComplete = null;
+    // Verify none of those unverified completes marked box-a as renewed
+    const afterBadHome = await (await call('/', { cookie })).text();
+    assert.doesNotMatch(afterBadHome, /class="strip">Renewed Claude sign-in/i);
+    assert.match(afterBadHome, /data-renew-box="box-a"/);
 
     // 1. Malicious helper URLs (wrong origin, javascript:) are refused with 502
     for (const bad of ['https://evil.example/oauth/authorize?x=1', 'javascript:alert(1)', 'https://claude.ai/other?x=1']) {
@@ -513,6 +594,46 @@ test('board security edges: malicious helper URL rejected, cancel clears attempt
   } finally {
     if (s) await s.close();
     await helper.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('helper fail-closed: /complete returns 502 status_unverified if post-login status has no valid future expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-helper-failclosed-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'f'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const stub = makeStubClaude(dir, {
+    initialExpiry: '2027-01-16T18:56:13.000Z',
+    renewedExpiry: null, // simulates post-login status omitting expiry!
+    expectedCode: 'valid-code-no-expiry-1234',
+  });
+  const h = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'empty-cfg'),
+    claudeCmd: [process.execPath, stub.scriptPath],
+    now: () => Date.parse('2027-01-11T12:00:00Z'),
+    log: () => {},
+  });
+  const addr = await h.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    const st = await (await fetch(base + '/start', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+      body: '{}',
+    })).json();
+    const comp = await fetch(base + '/complete', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attemptId: st.attemptId, code: 'valid-code-no-expiry-1234' }),
+    });
+    assert.equal(comp.status, 502);
+    assert.equal((await comp.json()).code, 'status_unverified');
+  } finally {
+    await h.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

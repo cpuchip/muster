@@ -19,7 +19,9 @@ import { pathToFileURL } from 'node:url';
 import {
   CODE_RE,
   DEFAULT_ATTEMPT_TTL_MS,
+  MAX_EXPIRY_MS,
   isAllowedHelperBind,
+  readStrictTokenFile,
   validateAuthorizeUrl,
 } from '../src/claude-auth.mjs';
 
@@ -180,13 +182,7 @@ export function makeHelperServer(opts = {}) {
   if (!isAllowedHelperBind(bind, allowLan)) {
     throw new Error(`refusing to bind helper to "${bind}"; bind to loopback or a 100.64.0.0/10 mesh address`);
   }
-  if (typeof opts.tokenFile !== 'string' || !opts.tokenFile.trim()) {
-    throw new Error('tokenFile is required');
-  }
-  const token = readFileSync(opts.tokenFile.trim(), 'utf8').trim();
-  if (token.length < 32 || /\s/.test(token)) {
-    throw new Error('helper token must be at least 32 non-whitespace characters');
-  }
+  const token = readStrictTokenFile(opts.tokenFile);
 
   const claudeCmd = Array.isArray(opts.claudeCmd) && opts.claudeCmd.length
     ? opts.claudeCmd.map(String)
@@ -195,6 +191,7 @@ export function makeHelperServer(opts = {}) {
   const attemptTtlMs = Number.isFinite(opts.attemptTtlMs) && opts.attemptTtlMs >= 5000 ? opts.attemptTtlMs : DEFAULT_ATTEMPT_TTL_MS;
   const startTimeoutMs = Number.isFinite(opts.startTimeoutMs) && opts.startTimeoutMs >= 1000 ? opts.startTimeoutMs : 20000;
   const completeTimeoutMs = Number.isFinite(opts.completeTimeoutMs) && opts.completeTimeoutMs >= 1000 ? opts.completeTimeoutMs : 25000;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const log = typeof opts.log === 'function' ? opts.log : () => {};
 
   let active = null;
@@ -405,6 +402,11 @@ export function makeHelperServer(opts = {}) {
       }
       try {
         const st = await readClaudeStatus({ claudeCmd, configDir });
+        const nowCheck = now();
+        if (st.loggedIn !== true || !Number.isFinite(st.expiresAt) || st.expiresAt <= nowCheck || st.expiresAt > nowCheck + MAX_EXPIRY_MS) {
+          log('claude-renew-helper: POST /complete 502 status_unverified');
+          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a valid future expiry' });
+        }
         log('claude-renew-helper: POST /complete 200');
         return send(res, 200, st);
       } catch {

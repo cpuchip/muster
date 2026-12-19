@@ -4,17 +4,41 @@
  * Authorize URLs, OAuth codes, helper bearer tokens, and Claude credential tokens never enter this module's storage model.
  */
 
+import { readFileSync, statSync } from 'node:fs';
+
 export const BOX_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const CODE_RE = /^[^\s\x00-\x1f\x7f]{8,512}$/;
 export const AUTHORIZE_ORIGIN = 'https://claude.ai';
 export const AUTHORIZE_PATH = '/oauth/authorize';
 export const DEFAULT_WARN_DAYS = 7;
+export const MAX_EXPIRY_DAYS = 180;
 export const DEFAULT_ATTEMPT_TTL_MS = 5 * 60 * 1000;
 export const RECENT_RENEW_MS = 24 * 60 * 60 * 1000;
 
 const DAY = 24 * 60 * 60 * 1000;
 const MIN = 60 * 1000;
+export const MAX_EXPIRY_MS = MAX_EXPIRY_DAYS * DAY;
 const ALLOWED_POST_KEYS = new Set(['box', 'loggedIn', 'expiresAt', 'checkedAt']);
+
+/* Reads a helper bearer token file and enforces 0600/0400 permissions on POSIX (no group/world bits). */
+export function readStrictTokenFile(tokenFile, { platform = process.platform, stat = statSync, read = readFileSync } = {}) {
+  if (typeof tokenFile !== 'string' || !tokenFile.trim()) {
+    throw new Error('tokenFile is required');
+  }
+  const p = tokenFile.trim();
+  const st = stat(p);
+  if (!st || typeof st.isFile !== 'function' || !st.isFile()) {
+    throw new Error('tokenFile must be a regular file');
+  }
+  if (platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    throw new Error('tokenFile must not be group- or world-accessible (set mode 0600)');
+  }
+  const tok = read(p, 'utf8').trim();
+  if (tok.length < 32 || /\s/.test(tok)) {
+    throw new Error('helper token must be at least 32 non-whitespace characters');
+  }
+  return tok;
+}
 
 export function normalizeIp(raw) {
   if (typeof raw !== 'string') return '';
@@ -109,12 +133,13 @@ export function parseClaudeAuthConfig(cfg = {}) {
     warnDays: DEFAULT_WARN_DAYS,
     requireMeshOrHttps: true,
     meshUrl: null,
+    collector: null,
     attemptTtlMs: DEFAULT_ATTEMPT_TTL_MS,
     boxes: new Map(),
   };
   if (raw === undefined || raw === null) return empty;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('claudeAuth: must be an object');
-  const allowedTop = new Set(['warnDays', 'requireMeshOrHttps', 'meshUrl', 'attemptTtlSeconds', 'boxes']);
+  const allowedTop = new Set(['warnDays', 'requireMeshOrHttps', 'meshUrl', 'collector', 'attemptTtlSeconds', 'boxes']);
   for (const k of Object.keys(raw)) {
     if (!allowedTop.has(k)) throw new Error(`claudeAuth: unknown setting "${k}"`);
   }
@@ -131,6 +156,13 @@ export function parseClaudeAuthConfig(cfg = {}) {
     const parsedMesh = parseHelperUrl(raw.meshUrl);
     if (!parsedMesh) throw new Error('claudeAuth.meshUrl: must be an https:// URL or an http:// mesh/loopback URL');
     meshUrl = parsedMesh;
+  }
+  let collector = null;
+  if (raw.collector !== undefined && raw.collector !== null && raw.collector !== '') {
+    if (typeof raw.collector !== 'string' || !BOX_RE.test(raw.collector)) {
+      throw new Error('claudeAuth.collector: must be a valid collector token name');
+    }
+    collector = raw.collector;
   }
   let attemptTtlMs = DEFAULT_ATTEMPT_TTL_MS;
   if (raw.attemptTtlSeconds !== undefined) {
@@ -167,18 +199,23 @@ export function parseClaudeAuthConfig(cfg = {}) {
     warnDays,
     requireMeshOrHttps,
     meshUrl,
+    collector,
     attemptTtlMs,
     boxes,
   };
 }
 
-/* Validates a collector POST /api/claude-auth payload: strictly dates & booleans only (L1/L5/L6). */
-export function checkStatusPost(body, now = Date.now()) {
+/* Validates a collector POST /api/claude-auth payload: strictly dates & booleans only (L1/L5/L6),
+ * restricted to configured claudeAuth.boxes and bounded to MAX_EXPIRY_DAYS ahead. */
+export function checkStatusPost(body, now = Date.now(), { allowedBoxes = null } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, message: 'body must be a JSON object' };
   }
   const topExtra = Object.keys(body).filter((k) => k !== 'boxes');
   if (topExtra.length) return { ok: false, message: `unexpected field "${topExtra[0]}"` };
+  if (!allowedBoxes || typeof allowedBoxes.has !== 'function' || allowedBoxes.size === 0) {
+    return { ok: false, message: 'claudeAuth.boxes is not configured on this board' };
+  }
   if (!Array.isArray(body.boxes) || body.boxes.length > 64) {
     return { ok: false, message: 'boxes must be a list of up to 64 readings' };
   }
@@ -196,6 +233,9 @@ export function checkStatusPost(body, now = Date.now()) {
     if (typeof item.box !== 'string' || !BOX_RE.test(item.box)) {
       return { ok: false, message: 'invalid box name' };
     }
+    if (!allowedBoxes.has(item.box)) {
+      return { ok: false, message: `box "${item.box}" is not configured in claudeAuth.boxes` };
+    }
     if (seen.has(item.box)) return { ok: false, message: `duplicate box "${item.box}"` };
     seen.add(item.box);
     if (typeof item.loggedIn !== 'boolean') {
@@ -205,6 +245,9 @@ export function checkStatusPost(body, now = Date.now()) {
     if (item.expiresAt !== undefined && item.expiresAt !== null) {
       if (typeof item.expiresAt !== 'number' || !Number.isFinite(item.expiresAt) || item.expiresAt < 0) {
         return { ok: false, message: `box "${item.box}": expiresAt must be an epoch ms number or null` };
+      }
+      if (item.expiresAt > now + MAX_EXPIRY_MS) {
+        return { ok: false, message: `box "${item.box}": expiresAt exceeds maximum horizon (${MAX_EXPIRY_DAYS} days)` };
       }
       expiresAt = Math.round(item.expiresAt);
     }
@@ -223,9 +266,9 @@ export function buildClaudeAuthView(rows = [], cfg = null, now = Date.now()) {
   const configuredBoxes = cfg && cfg.boxes instanceof Map ? cfg.boxes : new Map();
   const byBox = new Map();
   for (const r of rows) {
-    if (r && typeof r.box === 'string') byBox.set(r.box, r);
+    if (r && typeof r.box === 'string' && configuredBoxes.has(r.box)) byBox.set(r.box, r);
   }
-  const names = [...new Set([...byBox.keys(), ...configuredBoxes.keys()])].sort((a, b) => a.localeCompare(b));
+  const names = [...configuredBoxes.keys()].sort((a, b) => a.localeCompare(b));
   const boxes = names.map((box) => {
     const r = byBox.get(box) || null;
     const canRenew = configuredBoxes.has(box);
@@ -235,8 +278,10 @@ export function buildClaudeAuthView(rows = [], cfg = null, now = Date.now()) {
     const renewedAt = r && Number.isFinite(r.renewedAt) ? r.renewedAt : null;
     const daysLeft = expiresAt !== null ? (expiresAt - now) / DAY : null;
     const expired = expiresAt !== null && expiresAt <= now;
-    const due = loggedIn === false || (expiresAt !== null && expiresAt - now <= warnMs);
-    const recentlyRenewed = !due && loggedIn === true && expiresAt !== null && renewedAt !== null && (now - renewedAt < RECENT_RENEW_MS);
+    // Fail-closed: signed out, missing expiry on a logged-in box, or within warnDays all raise a renew card.
+    const unknownExpiry = loggedIn === true && expiresAt === null;
+    const due = loggedIn === false || unknownExpiry || (expiresAt !== null && expiresAt - now <= warnMs);
+    const recentlyRenewed = !due && loggedIn === true && expiresAt !== null && expiresAt > now && renewedAt !== null && (now - renewedAt < RECENT_RENEW_MS);
     return {
       box,
       loggedIn,
@@ -245,6 +290,7 @@ export function buildClaudeAuthView(rows = [], cfg = null, now = Date.now()) {
       renewedAt,
       daysLeft,
       expired,
+      unknownExpiry,
       due,
       recentlyRenewed,
       canRenew,

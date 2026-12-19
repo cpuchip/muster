@@ -1175,7 +1175,10 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[1] === 'claude-auth') {
       if (seg.length === 2 && method === 'POST') {
         if (actor.role !== 'collector') return bad(403, 'role', 'Claude sign-in dates are posted by a collector token');
-        const c = checkStatusPost(body, now());
+        if (claudeAuthCfg.collector && actor.name !== claudeAuthCfg.collector) {
+          return bad(403, 'role', 'only the configured claudeAuth.collector token may post Claude sign-in dates');
+        }
+        const c = checkStatusPost(body, now(), { allowedBoxes: claudeAuthCfg.boxes });
         if (!c.ok) return bad(400, 'bad_request', c.message);
         const atNow = now();
         const stored = [];

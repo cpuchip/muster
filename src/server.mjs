@@ -14,7 +14,7 @@ import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
 import { ticketRef } from './state.mjs';
-import { BOX_RE, CODE_RE, isEncryptedOrMeshIp, validateAuthorizeUrl } from './claude-auth.mjs';
+import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFile, validateAuthorizeUrl } from './claude-auth.mjs';
 
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
@@ -108,8 +108,7 @@ export function makeServer(cfg = {}, deps = {}) {
   };
   const readHelperToken = (tokenFile) => {
     try {
-      const tok = readFileSync(tokenFile, 'utf8').trim();
-      return tok.length >= 32 && !/\s/.test(tok) ? tok : null;
+      return readStrictTokenFile(tokenFile);
     } catch {
       return null;
     }
@@ -367,17 +366,25 @@ export function makeServer(cfg = {}, deps = {}) {
           } catch {
             return send(res, 502, { ok: false, code: 'helper_unreachable', message: 'Could not reach the renew helper on that box.' });
           }
-          if (!hRes.ok || !hJson || !hJson.ok || typeof hJson.loggedIn !== 'boolean') {
-            return send(res, hRes.status === 409 ? 409 : 400, {
+          if (!hRes.ok || !hJson || !hJson.ok) {
+            return send(res, hRes.status === 409 ? 409 : hRes.status === 502 ? 502 : 400, {
               ok: false,
               code: (hJson && typeof hJson.code === 'string' ? hJson.code : 'login_failed'),
               message: 'Sign-in did not complete. Tap Renew to start a fresh link and try again.',
             });
           }
-          const expiresAt = Number.isFinite(hJson.expiresAt) ? Math.round(hJson.expiresAt) : null;
-          const checkedAt = Number.isFinite(hJson.checkedAt) ? Math.round(hJson.checkedAt) : now();
-          app.recordClaudeRenew(box, { loggedIn: hJson.loggedIn, expiresAt, checkedAt }, now());
-          return send(res, 200, { ok: true, box, loggedIn: hJson.loggedIn, expiresAt, checkedAt });
+          const doneNow = now();
+          const expiresAt = typeof hJson.expiresAt === 'number' && Number.isFinite(hJson.expiresAt) ? Math.round(hJson.expiresAt) : null;
+          if (hJson.loggedIn !== true || expiresAt === null || expiresAt <= doneNow || expiresAt > doneNow + MAX_EXPIRY_MS) {
+            return send(res, 502, {
+              ok: false,
+              code: 'status_unverified',
+              message: 'Sign-in did not verify a valid future expiry date. Tap Renew to try again.',
+            });
+          }
+          const checkedAt = Number.isFinite(hJson.checkedAt) ? Math.round(hJson.checkedAt) : doneNow;
+          app.recordClaudeRenew(box, { loggedIn: true, expiresAt, checkedAt }, doneNow);
+          return send(res, 200, { ok: true, box, loggedIn: true, expiresAt, checkedAt });
         }
 
         if (action === 'cancel') {

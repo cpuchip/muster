@@ -20,7 +20,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { BOX_RE, parseClaudeAuthConfig } from '../src/claude-auth.mjs';
+import { BOX_RE, parseClaudeAuthConfig, readStrictTokenFile } from '../src/claude-auth.mjs';
 import { readClaudeStatus } from './claude-renew-helper.mjs';
 
 const args = process.argv.slice(2);
@@ -47,13 +47,11 @@ async function collectFromConfig(configPath) {
   if (!parsed.boxes.size) die('no claudeAuth.boxes configured', 2);
   const out = [];
   for (const b of parsed.boxes.values()) {
-    if (!existsSync(b.tokenFile)) {
-      console.error(`claude-expiry-collector: skipping ${b.box}: token file missing`);
-      continue;
-    }
-    const tok = readFileSync(b.tokenFile, 'utf8').trim();
-    if (tok.length < 32) {
-      console.error(`claude-expiry-collector: skipping ${b.box}: invalid token file`);
+    let tok;
+    try {
+      tok = readStrictTokenFile(b.tokenFile);
+    } catch (err) {
+      console.error(`claude-expiry-collector: skipping ${b.box}: ${err.message}`);
       continue;
     }
     try {

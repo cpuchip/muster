@@ -216,8 +216,9 @@ if(!code){say(rc,'Paste the code from Anthropic first.');if(inp)inp.focus();retu
 if(inp)inp.value='';b.disabled=true;const orig=b.textContent;b.textContent='Finishing...';const box=b.dataset.renewComplete;const attemptId=rc.dataset.attemptId||'';
 try{const r=await fetch('/api/claude-auth/'+encodeURIComponent(box)+'/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attemptId:attemptId,code:code})});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.message||('refused ('+r.status+')'));
+if(j.loggedIn!==true||typeof j.expiresAt!=='number'||!isFinite(j.expiresAt))throw new Error('Sign-in did not verify a new expiry date.');
 rc.classList.remove('renew-active');const st=document.createElement('div');st.className='strip';st.setAttribute('role','status');
-const exp=typeof j.expiresAt==='number'?new Date(j.expiresAt).toISOString().replace('T',' ').slice(0,16)+'Z':'updated';
+const exp=new Date(j.expiresAt).toISOString().replace('T',' ').slice(0,16)+'Z';
 st.append('Renewed Claude sign-in on ');const bb=document.createElement('b');bb.textContent=box;st.append(bb,' \u00b7 expires '+exp);
 rc.replaceWith(st)}
 catch(e){b.disabled=false;b.textContent=orig;const step=rc.querySelector('.renew-step');const sWrap=rc.querySelector('.renew-start-wrap');
@@ -570,9 +571,11 @@ function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
   const pillCls = b.loggedIn === false || b.expired ? 'bad' : 'wait';
   const statusText = b.loggedIn === false
     ? 'Signed out.'
-    : b.expiresAt
-      ? (b.expired ? `Expired ${utcShort(b.expiresAt)}.` : `Expires ${utcShort(b.expiresAt)} (${span(Math.max(60000, b.expiresAt - now))}).`)
-      : 'No expiry recorded yet.';
+    : b.unknownExpiry
+      ? 'Signed in, but no expiry date could be read.'
+      : b.expiresAt
+        ? (b.expired ? `Expired ${utcShort(b.expiresAt)}.` : `Expires ${utcShort(b.expiresAt)} (${span(Math.max(60000, b.expiresAt - now))}).`)
+        : 'No expiry recorded yet.';
   const action = !b.canRenew
     ? '<p class="small muted">No renew helper is configured for this box on the board.</p>'
     : !transportOk
@@ -989,10 +992,11 @@ export function grants(list, now, who, projects = [], opts = {}) {
 <ul class="rows">${ca.boxes.map((b) => {
   const pill = b.loggedIn === false ? '<span class="pill bad">signed out</span>'
     : b.expired ? '<span class="pill bad">expired</span>'
-      : b.due ? '<span class="pill wait">due soon</span>'
-        : b.loggedIn === true ? '<span class="pill ok">ok</span>'
-          : '<span class="pill">not checked</span>';
-  const detail = b.expiresAt ? `expires ${utcShort(b.expiresAt)}` : (b.loggedIn === false ? 'signed out' : 'no date yet');
+      : b.unknownExpiry ? '<span class="pill wait">no expiry date</span>'
+        : b.due ? '<span class="pill wait">due soon</span>'
+          : b.loggedIn === true && b.expiresAt !== null ? '<span class="pill ok">ok</span>'
+            : '<span class="pill">not checked</span>';
+  const detail = b.expiresAt ? `expires ${utcShort(b.expiresAt)}` : (b.loggedIn === false ? 'signed out' : b.unknownExpiry ? 'signed in, no expiry date' : 'no date yet');
   const checked = b.checkedAt ? ` · checked ${ago(b.checkedAt, now)}` : '';
   const early = b.canRenew ? `<span class="sub"><details class="more"><summary>Renew ${esc(b.box)}</summary>${renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })}</details></span>` : '';
   return `<li><span class="t"><b>${esc(b.box)}</b></span><span class="small muted">${esc(detail)}${esc(checked)}</span>${pill}${early}</li>`;
