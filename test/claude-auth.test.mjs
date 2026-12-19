@@ -1,0 +1,587 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { makeServer } from '../src/server.mjs';
+import { exportBackup } from '../src/backup.mjs';
+import { makeHelperServer, resolveClaudeBin } from '../scripts/claude-renew-helper.mjs';
+import { parseHelperUrl, isEncryptedOrMeshIp } from '../src/claude-auth.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const PUBLIC = 'http://board.example';
+const DAY = 24 * 60 * 60 * 1000;
+
+function makeStubClaude(dir, {
+  initialExpiry = '2027-01-16T18:56:13.000Z',
+  renewedExpiry = '2027-02-16T18:56:13.000Z',
+  expectedCode = 'good-oauth-code-12345#state99',
+  authorizeUrl = 'https://claude.ai/oauth/authorize?z-stubToken1234567890',
+} = {}) {
+  const stateFile = join(dir, 'stub-state.json');
+  const argvLog = join(dir, 'stub-argv.jsonl');
+  writeFileSync(stateFile, JSON.stringify({ loggedIn: true, loginExpiresAt: initialExpiry }));
+
+  const scriptPath = join(dir, 'fake-claude.mjs');
+  writeFileSync(scriptPath, `
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const argvLog = ${JSON.stringify(argvLog)};
+const args = process.argv.slice(2);
+appendFileSync(argvLog, JSON.stringify({ args, browser: process.env.BROWSER, display: process.env.DISPLAY || null, configDir: process.env.CLAUDE_CONFIG_DIR || null }) + '\\n');
+
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  // Deliberately include extra fields to prove helper strips everything except dates/booleans
+  console.log(JSON.stringify({
+    loggedIn: st.loggedIn,
+    authMethod: 'claude.ai',
+    email: 'secret-user@example.invalid',
+    orgName: 'Secret Org',
+    accessToken: 'sk-ant-should-never-appear',
+    loginExpiresAt: st.loginExpiresAt,
+  }));
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('Opening browser to sign in...\\n');
+  process.stdout.write('If the browser did not open, visit:\\n');
+  process.stdout.write(${JSON.stringify(authorizeUrl)} + '\\n');
+  process.stdout.write('Paste code here if prompted > ');
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    const nl = buf.indexOf('\\n');
+    if (nl < 0) return;
+    const code = buf.slice(0, nl).trim();
+    if (code === ${JSON.stringify(expectedCode)}) {
+      writeFileSync(stateFile, JSON.stringify({ loggedIn: true, loginExpiresAt: ${JSON.stringify(renewedExpiry)} }));
+      process.stdout.write('Logged in successfully\\n');
+      process.exit(0);
+    } else {
+      process.stderr.write("Couldn't log in: That code wasn't accepted.\\n");
+      process.exit(1);
+    }
+  });
+} else {
+  process.stderr.write('unexpected args: ' + JSON.stringify(args) + '\\n');
+  process.exit(2);
+}
+`);
+  return { scriptPath, stateFile, argvLog };
+}
+
+async function bootBoard(cfg = {}, deps = {}) {
+  const logs = [];
+  const pages = [];
+  const s = makeServer({ publicUrl: PUBLIC, ntfy: { url: 'http://ntfy.example', topic: 'test' }, ...cfg }, {
+    log: (m) => logs.push(String(m)),
+    fetch: async (url, init) => {
+      if (String(url).startsWith('http://ntfy.example/')) {
+        pages.push({ title: init?.headers?.Title || '', message: String(init?.body || '') });
+        return new Response('ok', { status: 200 });
+      }
+      return globalThis.fetch(url, init);
+    },
+    ...deps,
+  });
+  const a = await s.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${a.port}`;
+  const tok = {
+    seat: s.app.store.tokens.mint('ann', 'seat'),
+    lead: s.app.store.tokens.mint('lead', 'foreman'),
+    collector: s.app.store.tokens.mint('col', 'collector'),
+    reporter: s.app.store.tokens.mint('rep', 'reporter'),
+  };
+  const call = (path, { method = 'GET', token, cookie, origin, body, type = 'application/json', headers = {} } = {}) => fetch(base + path, {
+    method,
+    redirect: 'manual',
+    headers: {
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+      ...(origin ? { Origin: origin } : {}),
+      ...(body !== undefined ? { 'Content-Type': type } : {}),
+      ...headers,
+    },
+    body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  const code = s.app.store.human.signinCode('boss', deps.now ? deps.now() : Date.now());
+  const r = await call('/signin', { method: 'POST', body: 'code=' + encodeURIComponent(code), type: 'application/x-www-form-urlencoded' });
+  if (r.status !== 303) {
+    await s.close();
+    assert.equal(r.status, 303);
+  }
+  const cookie = r.headers.get('set-cookie').split(';')[0];
+  return { s, base, tok, cookie, call, logs, pages };
+}
+
+test('helper security: bind guard, token guard, L3 hardcoded command, dates-only /status, single-use /complete, and L4 unchanged creds on failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-renew-helper-'));
+  const tokenFile = join(dir, 'helper.token');
+  const secretToken = 'r'.repeat(48);
+  writeFileSync(tokenFile, secretToken + '\n', { mode: 0o600 });
+  const stub = makeStubClaude(dir);
+  const helperLogs = [];
+
+  try {
+    // Rejects wildcard bind and short token
+    assert.throws(() => makeHelperServer({ bind: '0.0.0.0', tokenFile, claudeCmd: [process.execPath, stub.scriptPath] }), /0\.0\.0\.0|mesh|loopback/i);
+    const shortTok = join(dir, 'short.token');
+    writeFileSync(shortTok, 'too-short\n');
+    assert.throws(() => makeHelperServer({ bind: '127.0.0.1', tokenFile: shortTok, claudeCmd: [process.execPath, stub.scriptPath] }), /32/);
+
+    // Helper URL guard rejects non-mesh plain HTTP
+    assert.equal(parseHelperUrl('http://192.168.1.50:8192'), null);
+    assert.equal(parseHelperUrl('http://public.example:8192'), null);
+    assert.ok(parseHelperUrl('http://100.64.0.10:8192'));
+    assert.ok(parseHelperUrl('http://127.0.0.1:8192'));
+    assert.ok(parseHelperUrl('https://helper.example:8443'));
+    assert.equal(isEncryptedOrMeshIp('100.64.0.2'), true);
+    assert.equal(isEncryptedOrMeshIp('::ffff:100.64.0.1'), true);
+    assert.equal(isEncryptedOrMeshIp('127.0.0.1'), true);
+    assert.equal(isEncryptedOrMeshIp('192.168.1.50'), false);
+    assert.equal(isEncryptedOrMeshIp('10.0.0.5'), false);
+
+    const h = makeHelperServer({
+      bind: '127.0.0.1',
+      port: 0,
+      tokenFile,
+      claudeCmd: [process.execPath, stub.scriptPath],
+      log: (m) => helperLogs.push(String(m)),
+    });
+    const addr = await h.listen();
+    const url = `http://127.0.0.1:${addr.port}`;
+    const hCall = (p, { method = 'GET', auth = secretToken, body } = {}) => fetch(url + p, {
+      method,
+      headers: {
+        ...(auth ? { Authorization: 'Bearer ' + auth } : {}),
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+    try {
+      // Unauthenticated and wrong token refused
+      assert.equal((await hCall('/status', { auth: '' })).status, 401);
+      assert.equal((await hCall('/status', { auth: 'wrong-token' })).status, 401);
+
+      // /status returns dates & booleans ONLY (never email, orgName, accessToken)
+      const stRes = await hCall('/status');
+      assert.equal(stRes.status, 200);
+      const stJson = await stRes.json();
+      assert.equal(stJson.ok, true);
+      assert.equal(stJson.loggedIn, true);
+      assert.equal(stJson.expiresAt, Date.parse('2027-01-16T18:56:13.000Z'));
+      assert.equal(stJson.email, undefined);
+      assert.equal(stJson.accessToken, undefined);
+      assert.equal(stJson.orgName, undefined);
+
+      // /start ignores attacker-supplied command/args/configDir (L3)
+      const start1 = await hCall('/start', {
+        method: 'POST',
+        body: { cmd: 'rm', args: ['-rf', '/'], configDir: '/tmp/evil' },
+      });
+      assert.equal(start1.status, 200);
+      const s1 = await start1.json();
+      assert.equal(s1.ok, true);
+      assert.match(s1.url, /^https:\/\/claude\.ai\/oauth\/authorize\?/);
+      assert.ok(s1.attemptId);
+
+      // Control characters / newlines in code are refused (L3)
+      const badCode = await hCall('/complete', {
+        method: 'POST',
+        body: { attemptId: s1.attemptId, code: 'abc12345\nrm -rf /' },
+      });
+      assert.equal(badCode.status, 400);
+
+      // Failed code leaves state untouched and never echoes the secret code
+      const wrongCode = 'wrong-secret-code-xyz12345';
+      const fail1 = await hCall('/complete', {
+        method: 'POST',
+        body: { attemptId: s1.attemptId, code: wrongCode },
+      });
+      assert.equal(fail1.status, 400);
+      const failBody = await fail1.json();
+      assert.equal(failBody.ok, false);
+      assert.ok(!JSON.stringify(failBody).includes(wrongCode));
+      // Attempt is single-use: second call with same attemptId is 409
+      const replay = await hCall('/complete', {
+        method: 'POST',
+        body: { attemptId: s1.attemptId, code: 'good-oauth-code-12345#state99' },
+      });
+      assert.equal(replay.status, 409);
+
+      // Verify state file was NOT modified by failed login
+      assert.equal(JSON.parse(readFileSync(stub.stateFile, 'utf8')).loginExpiresAt, '2027-01-16T18:56:13.000Z');
+
+      // Start fresh and complete with valid code -> new dates-only expiry
+      const start2 = await (await hCall('/start', { method: 'POST', body: {} })).json();
+      const goodCode = 'good-oauth-code-12345#state99';
+      const okRes = await hCall('/complete', {
+        method: 'POST',
+        body: { attemptId: start2.attemptId, code: goodCode },
+      });
+      assert.equal(okRes.status, 200);
+      const okJson = await okRes.json();
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.loggedIn, true);
+      assert.equal(okJson.expiresAt, Date.parse('2027-02-16T18:56:13.000Z'));
+
+      // Verify argv log proves ONLY ['auth', 'login', '--claudeai'] was ever spawned for login
+      const argvLines = readFileSync(stub.argvLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      const loginCalls = argvLines.filter((x) => x.args[1] === 'login');
+      assert.equal(loginCalls.length, 2);
+      for (const c of loginCalls) {
+        assert.deepEqual(c.args, ['auth', 'login', '--claudeai']);
+        assert.equal(c.browser, 'true');
+        assert.equal(c.display, null);
+      }
+
+      // L1: helper logs contain ZERO authorize URL, ZERO codes, ZERO tokens
+      const allHelperLogs = helperLogs.join('\n');
+      assert.ok(!allHelperLogs.includes(s1.url));
+      assert.ok(!allHelperLogs.includes(goodCode));
+      assert.ok(!allHelperLogs.includes(wrongCode));
+      assert.ok(!allHelperLogs.includes(secretToken));
+    } finally {
+      await h.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('board end-to-end: L1 no secrets in DB/backups/logs, L2 human-only access, L5 dates-only close, L6 7-day card + ntfy, and mesh/HTTPS transport guard', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-renew-e2e-'));
+  const tokenFile = join(dir, 'box-a.token');
+  const helperTok = 'k'.repeat(48);
+  writeFileSync(tokenFile, helperTok + '\n', { mode: 0o600 });
+
+  const nowMs = Date.parse('2027-01-11T12:00:00Z'); // 5 days before 2027-01-16 -> within 7-day warn window!
+  const stub = makeStubClaude(dir, {
+    initialExpiry: '2027-01-16T18:56:13.000Z',
+    renewedExpiry: '2027-02-16T18:56:13.000Z',
+    expectedCode: 'real-flow-code-998877#state42',
+    authorizeUrl: 'https://claude.ai/oauth/authorize?z-uniqueLink998877',
+  });
+
+  const helper = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    claudeCmd: [process.execPath, stub.scriptPath],
+    log: () => {},
+  });
+  const hAddr = await helper.listen();
+  const helperUrl = `http://127.0.0.1:${hAddr.port}`;
+
+  let currentClientIp = '100.64.0.5'; // CGNAT mesh IP
+  let s = null;
+  try {
+    const booted = await bootBoard(
+      {
+        claudeAuth: {
+          warnDays: 7,
+          requireMeshOrHttps: true,
+          meshUrl: 'http://100.64.0.1:8150',
+          boxes: [{ box: 'box-a', url: helperUrl, tokenFile }],
+        },
+      },
+      { now: () => nowMs, clientIp: () => currentClientIp },
+    );
+    s = booted.s;
+    const { tok, cookie, call, logs, pages } = booted;
+    // 1. Collector posts dates-only expiry (L6); non-collector refused; extra secret fields refused
+    assert.equal((await call('/api/claude-auth', { method: 'POST', token: tok.seat, body: { boxes: [] } })).status, 403);
+    assert.equal((await call('/api/claude-auth', { method: 'POST', token: tok.lead, body: { boxes: [] } })).status, 403);
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: { boxes: [{ box: 'box-a', loggedIn: true, expiresAt: Date.parse('2027-01-16T18:56:13Z'), checkedAt: nowMs, accessToken: 'nope' }] },
+    })).status, 400);
+
+    const postRes = await call('/api/claude-auth', {
+      method: 'POST',
+      token: tok.collector,
+      body: {
+        boxes: [
+          { box: 'box-a', loggedIn: true, expiresAt: Date.parse('2027-01-16T18:56:13Z'), checkedAt: nowMs },
+          { box: 'box-b', loggedIn: true, expiresAt: nowMs + 20 * DAY, checkedAt: nowMs },
+        ],
+      },
+    });
+    assert.equal(postRes.status, 200);
+
+    // 2. L2: seat, foreman, reporter, collector tokens CANNOT read /api/claude-auth or call start/complete/cancel
+    for (const roleTok of [tok.seat, tok.lead, tok.collector, tok.reporter]) {
+      assert.equal((await call('/api/claude-auth', { token: roleTok })).status, 403);
+      assert.equal((await call('/api/claude-auth/box-a/start', { method: 'POST', token: roleTok, body: {} })).status, 403);
+      assert.equal((await call('/api/claude-auth/box-a/complete', { method: 'POST', token: roleTok, body: { attemptId: 'x', code: '12345678' } })).status, 403);
+    }
+    assert.equal((await call('/api/claude-auth')).status, 401);
+    // Foreman GET /api/exceptions must also omit claudeAuth (L2)
+    const exLead = await (await call('/api/exceptions', { token: tok.lead })).json();
+    assert.equal(exLead.claudeAuth, undefined);
+
+    // 3. L6: Short list (/) shows due Renew card for box-a (5 days left), NOT for box-b (20 days left)
+    const homeHtml = await (await call('/', { cookie })).text();
+    assert.match(homeHtml, /data-renew-box="box-a"/);
+    assert.match(homeHtml, /2027-01-16 18:56Z/);
+    assert.doesNotMatch(homeHtml, /data-renew-box="box-b"/);
+    // Setup (/grants) lists both boxes' dates
+    const grantsHtml = await (await call('/grants', { cookie })).text();
+    assert.match(grantsHtml, /box-a/);
+    assert.match(grantsHtml, /box-b/);
+
+    // Tick pages once via ntfy with count only (never box names or secrets)
+    await s.app.tick();
+    assert.equal(pages.length, 1);
+    assert.match(pages[0].title, /Claude sign-in/i);
+    assert.ok(!pages[0].message.includes('box-a'));
+    await s.app.tick();
+    assert.equal(pages.length, 1, 'should not re-page within 24h');
+
+    // 4. Transport guard: plain HTTP from LAN IP (192.168.1.50) is refused (403 transport_not_encrypted)
+    currentClientIp = '192.168.1.50';
+    const lanCardHtml = await (await call('/', { cookie })).text();
+    assert.match(lanCardHtml, /NetBird mesh or HTTPS/i);
+    const lanStart = await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} });
+    assert.equal(lanStart.status, 403);
+    assert.equal((await lanStart.json()).code, 'transport_not_encrypted');
+
+    // Back to CGNAT mesh IP -> start + complete succeeds!
+    currentClientIp = '100.64.0.5';
+    const startRes = await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} });
+    assert.equal(startRes.status, 200);
+    assert.equal(startRes.headers.get('cache-control'), 'no-store');
+    const started = await startRes.json();
+    assert.equal(started.ok, true);
+    assert.equal(started.url, 'https://claude.ai/oauth/authorize?z-uniqueLink998877');
+    assert.ok(started.attemptId);
+
+    const completeRes = await call('/api/claude-auth/box-a/complete', {
+      method: 'POST',
+      cookie,
+      origin: PUBLIC,
+      body: { attemptId: started.attemptId, code: 'real-flow-code-998877#state42' },
+    });
+    assert.equal(completeRes.status, 200);
+    const done = await completeRes.json();
+    assert.equal(done.ok, true);
+    assert.equal(done.loggedIn, true);
+    assert.equal(done.expiresAt, Date.parse('2027-02-16T18:56:13.000Z'));
+
+    // Single-use: replaying attemptId is refused (409)
+    const replay = await call('/api/claude-auth/box-a/complete', {
+      method: 'POST',
+      cookie,
+      origin: PUBLIC,
+      body: { attemptId: started.attemptId, code: 'real-flow-code-998877#state42' },
+    });
+    assert.equal(replay.status, 409);
+
+    // 5. L5: Short list closes due card and shows green confirmation strip with new expiry date
+    const afterHome = await (await call('/', { cookie })).text();
+    assert.doesNotMatch(afterHome, /data-renew-box="box-a"/);
+    assert.match(afterHome, /Renewed.*box-a.*2027-02-16 18:56Z/i);
+
+    // 6. L1 ironclad proof: zero occurrence of URL, code, attemptId, or helper token in DB, backup, or logs!
+    const backup = exportBackup(s.app.store).text;
+    const allEvents = JSON.stringify(s.app.store.allEvents());
+    const allClaudeRows = JSON.stringify(s.app.store.claudeAuth.all());
+    const allLogs = logs.join('\n');
+    for (const secret of [started.url, started.attemptId, 'real-flow-code-998877#state42', helperTok]) {
+      assert.ok(!backup.includes(secret), `backup must never contain ${secret}`);
+      assert.ok(!allEvents.includes(secret), `events must never contain ${secret}`);
+      assert.ok(!allClaudeRows.includes(secret), `claude_auth table must never contain ${secret}`);
+      assert.ok(!allLogs.includes(secret), `logs must never contain ${secret}`);
+    }
+    assert.ok(!backup.includes('box-a'), 'sensor table claude_auth must not travel in backup');
+  } finally {
+    if (s) await s.close();
+    await helper.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('board security edges: malicious helper URL rejected, cancel clears attempt, meshUrl sameOrigin works, and collector script posts dates only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-renew-edges-'));
+  const tokenFile = join(dir, 'box-a.token');
+  const helperTok = 'm'.repeat(48);
+  writeFileSync(tokenFile, helperTok + '\n', { mode: 0o600 });
+
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+  const stub = makeStubClaude(dir, {
+    initialExpiry: '2027-01-16T18:56:13.000Z',
+    renewedExpiry: '2027-02-16T18:56:13.000Z',
+    expectedCode: 'edge-code-12345678',
+    authorizeUrl: 'https://claude.ai/oauth/authorize?z-edgeToken12345',
+  });
+  const helper = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    claudeCmd: [process.execPath, stub.scriptPath],
+    log: () => {},
+  });
+  const hAddr = await helper.listen();
+  const helperUrl = `http://127.0.0.1:${hAddr.port}`;
+
+  let spoofUrl = null;
+  let s = null;
+  try {
+    const booted = await bootBoard(
+      {
+        claudeAuth: {
+          warnDays: 7,
+          requireMeshOrHttps: true,
+          meshUrl: 'http://100.64.0.1:8150',
+          boxes: [{ box: 'box-a', url: helperUrl, tokenFile }],
+        },
+      },
+      {
+        now: () => nowMs,
+        clientIp: () => '100.64.0.2',
+        fetch: async (url, init) => {
+          if (spoofUrl && String(url).endsWith('/start')) {
+            return new Response(JSON.stringify({ ok: true, attemptId: 'a'.repeat(32), url: spoofUrl }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return globalThis.fetch(url, init);
+        },
+      },
+    );
+    s = booted.s;
+    const { base, tok, cookie, call } = booted;
+
+    // 1. Malicious helper URLs (wrong origin, javascript:) are refused with 502
+    for (const bad of ['https://evil.example/oauth/authorize?x=1', 'javascript:alert(1)', 'https://claude.ai/other?x=1']) {
+      spoofUrl = bad;
+      const r = await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} });
+      assert.equal(r.status, 502, `expected 502 for spoofed url ${bad}`);
+    }
+    spoofUrl = null;
+
+    // 2. Cancel removes attempt on both board and helper; subsequent complete is 409
+    const st = await (await call('/api/claude-auth/box-a/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    assert.equal(st.ok, true);
+    const can = await call('/api/claude-auth/box-a/cancel', { method: 'POST', cookie, origin: PUBLIC, body: { attemptId: st.attemptId } });
+    assert.equal(can.status, 200);
+    const afterCan = await call('/api/claude-auth/box-a/complete', {
+      method: 'POST',
+      cookie,
+      origin: PUBLIC,
+      body: { attemptId: st.attemptId, code: 'edge-code-12345678' },
+    });
+    assert.equal(afterCan.status, 409);
+
+    // 3. meshUrl sameOrigin: matching Host + Origin succeeds, mismatched Host is 403 cross_origin
+    const badHost = await call('/api/claude-auth/box-a/start', {
+      method: 'POST',
+      cookie,
+      origin: 'http://100.64.0.1:8150',
+      body: {},
+    });
+    assert.equal(badHost.status, 403);
+    assert.equal((await badHost.json()).code, 'cross_origin');
+
+    // 4. Collector CLI script (--config mode) posts dates-only readings from helper to board
+    const colTokFile = join(dir, 'collector.token');
+    writeFileSync(colTokFile, tok.collector + '\n', { mode: 0o600 });
+    const cfgFile = join(dir, 'muster.config.json');
+    writeFileSync(cfgFile, JSON.stringify({
+      claudeAuth: { boxes: [{ box: 'box-a', url: helperUrl, tokenFile }] },
+    }));
+    // Use async execFile so the in-process helper HTTP server stays responsive on the event loop
+    const { stdout: dryOut } = await execFileAsync(process.execPath, [
+      join(process.cwd(), 'scripts', 'claude-expiry-collector.mjs'),
+      '--config', cfgFile,
+      '--dry-run',
+    ], {
+      env: { ...process.env, MUSTER_URL: base, MUSTER_TOKEN_FILE: colTokFile },
+      encoding: 'utf8',
+    });
+    assert.match(dryOut, /box-a:2027-01-16T18:56:13\.000Z/);
+    assert.ok(!dryOut.includes(helperTok));
+    assert.ok(!dryOut.includes('sk-ant'));
+  } finally {
+    if (s) await s.close();
+    await helper.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('L4 real claude CLI prototype (throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
+  const bin = resolveClaudeBin();
+  if (bin === 'claude') {
+    try { execFileSync('claude', ['--version'], { stdio: 'ignore', timeout: 5000 }); } catch { t.skip('claude CLI not installed on this host'); return; }
+  } else if (!existsSync(bin)) {
+    t.skip('claude CLI not installed on this host');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'muster-l4-real-'));
+  const cfgDir = join(dir, 'claude-cfg');
+  const tokenFile = join(dir, 'helper.token');
+  const helperTok = 'z'.repeat(48);
+  writeFileSync(tokenFile, helperTok + '\n', { mode: 0o600 });
+  const credsPath = join(cfgDir, '.credentials.json');
+  const sentinelCreds = JSON.stringify({
+    claudeAiOauth: {
+      accessToken: 'sk-ant-oat01-throwaway-sentinel',
+      refreshToken: 'sk-ant-ort01-throwaway-sentinel',
+      expiresAt: 1800000000000,
+      refreshTokenExpiresAt: 1800125773201,
+    },
+  });
+  mkdirSync(cfgDir, { recursive: true });
+  writeFileSync(credsPath, sentinelCreds, { mode: 0o600 });
+
+  const helperLogs = [];
+  const helper = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    claudeBin: bin,
+    configDir: cfgDir,
+    startTimeoutMs: 25000,
+    completeTimeoutMs: 25000,
+    log: (m) => helperLogs.push(String(m)),
+  });
+  const addr = await helper.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    const startRes = await fetch(base + '/start', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + helperTok, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(startRes.status, 200);
+    const st = await startRes.json();
+    assert.equal(st.ok, true);
+    assert.match(st.url, /^https:\/\/claude\.ai\/oauth\/authorize\?/);
+
+    const bogusCode = 'invalid-l4-test-code-123456#bogus';
+    const compRes = await fetch(base + '/complete', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + helperTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attemptId: st.attemptId, code: bogusCode }),
+    });
+    assert.equal(compRes.status, 400);
+    // L4: existing credentials file is bit-for-bit untouched by a failed login!
+    assert.equal(readFileSync(credsPath, 'utf8'), sentinelCreds);
+    // L1: helper logs contain zero URL, code, or tokens
+    const joined = helperLogs.join('\n');
+    assert.ok(!joined.includes(st.url));
+    assert.ok(!joined.includes(bogusCode));
+    assert.ok(!joined.includes(helperTok));
+  } finally {
+    await helper.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

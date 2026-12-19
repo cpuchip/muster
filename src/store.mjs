@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL, 
 CREATE TABLE IF NOT EXISTS hub (one INTEGER PRIMARY KEY CHECK (one = 1), at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS box_checks (resource TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS claude_auth (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). It is not backed up: it is a sensor,
@@ -344,5 +345,26 @@ export function openStore(path = ':memory:', opts = {}) {
     all: () => db.prepare('SELECT body, received FROM box_checks ORDER BY resource').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, close: () => db.close() };
+  /* dates-only Claude sign-in status per box (T420): operational telemetry, never backed up and never holds secrets */
+  const claudeAuth = {
+    put(row, now = Date.now()) {
+      const clean = {
+        box: row.box,
+        loggedIn: !!row.loggedIn,
+        expiresAt: Number.isFinite(row.expiresAt) ? Math.round(row.expiresAt) : null,
+        checkedAt: Number.isFinite(row.checkedAt) ? Math.round(row.checkedAt) : now,
+        ...(Number.isFinite(row.renewedAt) ? { renewedAt: Math.round(row.renewedAt) } : {}),
+        ...(Number.isFinite(row.previousExpiresAt) ? { previousExpiresAt: Math.round(row.previousExpiresAt) } : {}),
+      };
+      db.prepare('INSERT INTO claude_auth (box, at, received, body) VALUES (?, ?, ?, ?) ON CONFLICT(box) DO UPDATE SET at = excluded.at, received = excluded.received, body = excluded.body')
+        .run(clean.box, clean.checkedAt, now, JSON.stringify(clean));
+    },
+    get(box) {
+      const r = db.prepare('SELECT body, received FROM claude_auth WHERE box = ?').get(box);
+      return r ? { ...JSON.parse(r.body), received: r.received } : null;
+    },
+    all: () => db.prepare('SELECT body, received FROM claude_auth ORDER BY box').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, close: () => db.close() };
 }

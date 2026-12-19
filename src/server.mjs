@@ -6,7 +6,7 @@
  */
 import { createServer } from 'node:http';
 import { createReadStream, createWriteStream, readFileSync, unlink } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { makeApp } from './app.mjs';
@@ -14,6 +14,7 @@ import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
 import { ticketRef } from './state.mjs';
+import { BOX_RE, CODE_RE, isEncryptedOrMeshIp, validateAuthorizeUrl } from './claude-auth.mjs';
 
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
@@ -94,10 +95,30 @@ export function makeServer(cfg = {}, deps = {}) {
   const app = deps.app || makeApp(cfg, deps);
   const now = deps.now || (() => Date.now());
   const fetchImpl = deps.fetch || globalThis.fetch;
+  const fetchFn = fetchImpl;
   const canvasUrlFile = deps.canvasUrlFile !== undefined ? deps.canvasUrlFile : join(homedir(), '.muster', 'canvas-url');
+  const clientIpOf = typeof deps.clientIp === 'function' ? deps.clientIp : (req) => req.socket?.remoteAddress || '';
+  const isTransportEncrypted = (req) => !!(req.socket && req.socket.encrypted) || isEncryptedOrMeshIp(clientIpOf(req));
+  // Ephemeral in-memory map of active Claude sign-in attempts (L1): never persisted, logged, or backed up.
+  const renewAttempts = new Map();
+  const sweepRenewAttempts = (at = now()) => {
+    for (const [id, att] of renewAttempts) {
+      if (att.expiresAt <= at) renewAttempts.delete(id);
+    }
+  };
+  const readHelperToken = (tokenFile) => {
+    try {
+      const tok = readFileSync(tokenFile, 'utf8').trim();
+      return tok.length >= 32 && !/\s/.test(tok) ? tok : null;
+    } catch {
+      return null;
+    }
+  };
   const secure = String(cfg.publicUrl || '').startsWith('https:');
   let publicOrigin = null;
   try { publicOrigin = cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
+  let meshUrlObj = null;
+  try { meshUrlObj = app.claudeAuthCfg && app.claudeAuthCfg.meshUrl ? new URL(app.claudeAuthCfg.meshUrl) : null; } catch { meshUrlObj = null; }
 
   const send = (res, status, body, headers = {}) => {
     const isText = typeof body === 'string';
@@ -133,11 +154,13 @@ export function makeServer(cfg = {}, deps = {}) {
     return { actor: null, via: null };
   }
 
-  /* a browser's Origin must be the board's own: the configured public address when there is one, and
+  /* a browser's Origin must be the board's own: the configured public address when there is one
+   * (or the configured claudeAuth.meshUrl when the request arrived directly on that host), and
    * otherwise exactly the scheme and host this request came to */
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
     if (typeof origin !== 'string' || !origin) return false;
+    if (meshUrlObj && origin === meshUrlObj.origin && String(req.headers.host || '').toLowerCase() === meshUrlObj.host.toLowerCase()) return true;
     if (publicOrigin) return origin === publicOrigin;
     return origin === `${secure ? 'https' : 'http'}://${req.headers.host}`;
   };
@@ -267,6 +290,112 @@ export function makeServer(cfg = {}, deps = {}) {
         if (actor && actor.role === 'human') app.store.human.signOutAll(actor.name);
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
       }
+      const ca = /^\/api\/claude-auth\/([^/]+)\/(start|complete|cancel)$/.exec(path);
+      if (ca && req.method === 'POST') {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to renew a box' });
+        if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may renew a box' });
+        const caCfg = app.claudeAuthCfg;
+        if (caCfg.requireMeshOrHttps && !isTransportEncrypted(req)) {
+          return send(res, 403, { ok: false, code: 'transport_not_encrypted', message: 'Open the board over the NetBird mesh or HTTPS to renew a Claude sign-in.' });
+        }
+        let box = '';
+        try { box = decodeURIComponent(ca[1]); } catch { return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid box name' }); }
+        if (!BOX_RE.test(box)) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid box name' });
+        const boxCfg = caCfg.boxes.get(box);
+        if (!boxCfg) return send(res, 404, { ok: false, code: 'no_box', message: 'no renew helper is configured for this box' });
+        const helperToken = readHelperToken(boxCfg.tokenFile);
+        if (!helperToken) return send(res, 503, { ok: false, code: 'helper_unconfigured', message: 'helper token file is missing or invalid' });
+        const action = ca[2];
+        const at = now();
+        sweepRenewAttempts(at);
+
+        if (action === 'start') {
+          let hRes, hJson;
+          try {
+            hRes = await fetchFn(boxCfg.url + '/start', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + helperToken, 'Content-Type': 'application/json' },
+              body: '{}',
+              redirect: 'error',
+              signal: AbortSignal.timeout(25000),
+            });
+            hJson = await hRes.json().catch(() => ({}));
+          } catch {
+            return send(res, 502, { ok: false, code: 'helper_unreachable', message: 'Could not reach the renew helper on that box.' });
+          }
+          const validUrl = hRes.ok && hJson && hJson.ok ? validateAuthorizeUrl(hJson.url) : null;
+          const helperAttemptId = hJson && typeof hJson.attemptId === 'string' && hJson.attemptId.length >= 16 && hJson.attemptId.length <= 128 ? hJson.attemptId : null;
+          if (!validUrl || !helperAttemptId) {
+            return send(res, 502, { ok: false, code: 'helper_error', message: (hJson && typeof hJson.message === 'string' && hJson.message.slice(0, 200)) || 'The box helper did not return a valid Anthropic sign-in link.' });
+          }
+          for (const [k, v] of renewAttempts) {
+            if (v.box === box) renewAttempts.delete(k);
+          }
+          if (renewAttempts.size >= 64) {
+            const oldest = renewAttempts.keys().next().value;
+            if (oldest) renewAttempts.delete(oldest);
+          }
+          const boardAttemptId = randomBytes(16).toString('hex');
+          const expiresAt = at + caCfg.attemptTtlMs;
+          renewAttempts.set(boardAttemptId, { box, helperAttemptId, expiresAt, human: actor.name });
+          return send(res, 200, { ok: true, attemptId: boardAttemptId, url: validUrl, expiresAt });
+        }
+
+        if (action === 'complete') {
+          const attemptId = typeof body.attemptId === 'string' ? body.attemptId : '';
+          const trimmedCode = typeof body.code === 'string' ? body.code.trim() : '';
+          if (!CODE_RE.test(trimmedCode)) {
+            return send(res, 400, { ok: false, code: 'bad_code', message: 'Paste the code from Anthropic with no spaces or line breaks.' });
+          }
+          const att = renewAttempts.get(attemptId);
+          if (!att || att.box !== box || att.human !== actor.name || att.expiresAt <= at) {
+            if (att) renewAttempts.delete(attemptId);
+            return send(res, 409, { ok: false, code: 'no_attempt', message: 'That sign-in attempt has expired or was already used. Tap Renew to start a fresh link.' });
+          }
+          // Single-use: consume immediately before forwarding to helper.
+          renewAttempts.delete(attemptId);
+          let hRes, hJson;
+          try {
+            hRes = await fetchFn(boxCfg.url + '/complete', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + helperToken, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ attemptId: att.helperAttemptId, code: trimmedCode }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(30000),
+            });
+            hJson = await hRes.json().catch(() => ({}));
+          } catch {
+            return send(res, 502, { ok: false, code: 'helper_unreachable', message: 'Could not reach the renew helper on that box.' });
+          }
+          if (!hRes.ok || !hJson || !hJson.ok || typeof hJson.loggedIn !== 'boolean') {
+            return send(res, hRes.status === 409 ? 409 : 400, {
+              ok: false,
+              code: (hJson && typeof hJson.code === 'string' ? hJson.code : 'login_failed'),
+              message: 'Sign-in did not complete. Tap Renew to start a fresh link and try again.',
+            });
+          }
+          const expiresAt = Number.isFinite(hJson.expiresAt) ? Math.round(hJson.expiresAt) : null;
+          const checkedAt = Number.isFinite(hJson.checkedAt) ? Math.round(hJson.checkedAt) : now();
+          app.recordClaudeRenew(box, { loggedIn: hJson.loggedIn, expiresAt, checkedAt }, now());
+          return send(res, 200, { ok: true, box, loggedIn: hJson.loggedIn, expiresAt, checkedAt });
+        }
+
+        if (action === 'cancel') {
+          const attemptId = typeof body.attemptId === 'string' ? body.attemptId : '';
+          const att = attemptId ? renewAttempts.get(attemptId) : null;
+          if (att && att.box === box && att.human === actor.name) {
+            renewAttempts.delete(attemptId);
+            await fetchFn(boxCfg.url + '/cancel', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + helperToken, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ attemptId: att.helperAttemptId }),
+              redirect: 'error',
+              signal: AbortSignal.timeout(5000),
+            }).catch(() => {});
+          }
+          return send(res, 200, { ok: true });
+        }
+      }
       const r = app.api(actor, req.method, path + url.search, body);
       // ?download=1 on a file he can already see: the same bytes, offered to keep instead of shown in place
       if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r, url.searchParams.get('download') === '1');
@@ -281,7 +410,8 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     const x = app.exceptions();
-    if (path === '/') return send(res, 200, views.home(x, actor));
+    const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
+    if (path === '/') return send(res, 200, views.home(x, actor, { transportOk }));
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
     if (path === '/crew') return send(res, 200, views.crew(x, actor));
     if (path === '/p') return send(res, 200, views.projects(x, actor));
@@ -317,7 +447,7 @@ export function makeServer(cfg = {}, deps = {}) {
       }, actor), headers);
     }
     if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
-    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
+    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()], { claudeAuth: app.claudeAuthOf(), transportOk }));
     if (path === '/tickets') {
       // what he asked to see: words, a status, a project, a seat. An empty value narrows nothing, so the form can always send all four.
       const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
@@ -366,6 +496,7 @@ export function makeServer(cfg = {}, deps = {}) {
     },
     close() {
       if (timer) clearInterval(timer);
+      renewAttempts.clear();
       // a connection someone left open (a body nobody read) must not hold a shutdown: stop listening, then drop them
       const shut = (s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections(); });
       return Promise.all([server, ...more].map(shut)).then(() => { app.store.close(); });

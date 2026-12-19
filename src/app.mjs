@@ -17,6 +17,7 @@ import { exportBackup, filesOf } from './backup.mjs';
 import { statsOf } from './stats.mjs';
 import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
 import { checkPost, usageView } from './usage.mjs';
+import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView } from './claude-auth.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -71,6 +72,9 @@ export function makeApp(cfg = {}, deps = {}) {
   if (nearMiss) throw new Error('quietHours: the config has "' + nearMiss + '", which the board would ignore; the setting is spelled quietHours');
   const nearGpu = Object.keys(cfg).find((k) => k !== 'gpus' && k !== 'gpusFile' && /^gpus?([_-]?file)?$/i.test(k));
   if (nearGpu) throw new Error('gpus: the config has "' + nearGpu + '", which the board would ignore; use "gpus" or "gpusFile"');
+  const nearClaudeAuth = Object.keys(cfg).find((k) => k !== 'claudeAuth' && /^claude[_-]?auth$/i.test(k));
+  if (nearClaudeAuth) throw new Error('claudeAuth: the config has "' + nearClaudeAuth + '", which the board would ignore; the setting is spelled claudeAuth');
+  const claudeAuthCfg = parseClaudeAuthConfig(cfg);
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
   }
@@ -792,6 +796,7 @@ export function makeApp(cfg = {}, deps = {}) {
       files: { ...store.blobs.usage(), cap: maxFilesBytes, most: maxFileBytes },
       projects: [...projects.values()].sort((a, b) => rank({ project: a.name }) - rank({ project: b.name }) || b.open - a.open || a.name.localeCompare(b.name)),
       wakeQueue: wakeQueue(at),
+      claudeAuth: claudeAuthOf(at),
       // every seat that holds a token is listed, seen or not. holdsToken marks the names a ticket can be given to:
       // a name seen once, or a worker on an old ticket, stays listed after its token is gone
       seats: [...new Set([...seen.keys(), ...holders, ...all.map((t) => t.worker).filter(Boolean)])].sort().map((name) => {
@@ -899,9 +904,9 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
-    // a collector token posts the hub's counts, token counts, and box checks, and does nothing else
-    const collectorMay = method === 'POST' && (((seg[1] === 'hub' || seg[1] === 'usage') && seg.length === 2) || (seg[1] === 'holdings' && seg[2] === 'check' && seg.length === 3));
-    if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, and box checks');
+    // a collector token posts the hub's counts, token counts, box checks, and dates-only Claude auth expiry, and does nothing else
+    const collectorMay = method === 'POST' && (((seg[1] === 'hub' || seg[1] === 'usage' || seg[1] === 'claude-auth') && seg.length === 2) || (seg[1] === 'holdings' && seg[2] === 'check' && seg.length === 3));
+    if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, box checks, and Claude sign-in dates');
     const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
       // the attached files, for the machine that keeps the second copy: the list, then each file by its sha256
@@ -1167,6 +1172,37 @@ export function makeApp(cfg = {}, deps = {}) {
       }
     }
 
+    if (seg[1] === 'claude-auth') {
+      if (seg.length === 2 && method === 'POST') {
+        if (actor.role !== 'collector') return bad(403, 'role', 'Claude sign-in dates are posted by a collector token');
+        const c = checkStatusPost(body, now());
+        if (!c.ok) return bad(400, 'bad_request', c.message);
+        const atNow = now();
+        const stored = [];
+        const older = [];
+        for (const b of c.boxes) {
+          const prev = store.claudeAuth.get(b.box);
+          if (prev && prev.checkedAt > b.checkedAt) {
+            older.push(b.box);
+            continue;
+          }
+          const keepRenewed = prev && Number.isFinite(prev.renewedAt) && b.loggedIn && Number.isFinite(b.expiresAt) && b.expiresAt === prev.expiresAt;
+          store.claudeAuth.put({
+            ...b,
+            ...(keepRenewed ? { renewedAt: prev.renewedAt, previousExpiresAt: prev.previousExpiresAt } : {}),
+          }, atNow);
+          stored.push(b.box);
+        }
+        return { status: 200, body: { ok: true, stored, older } };
+      }
+      if (seg.length === 2 && method === 'GET') {
+        if (actor.role !== 'human') return bad(403, 'role', 'Claude sign-in status and renewal are for the signed-in human only');
+        return { status: 200, body: { ok: true, ...claudeAuthOf() } };
+      }
+      if (actor.role !== 'human') return bad(403, 'role', 'Claude sign-in renewal is for the signed-in human only');
+      return bad(404, 'not_found', 'no such claude-auth path');
+    }
+
     if (seg[1] === 'heartbeat' && method === 'POST') {
       if (actor.role !== 'seat' && actor.role !== 'foreman') return bad(403, 'role', 'seats heartbeat');
       store.seats.touch(actor.name, { vendor: body.vendor, box: body.box }, now());
@@ -1188,7 +1224,9 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the router\'s');
       if (seg[1] === 'stats') return { status: 200, body: { ok: true, ...stats(now() - num(Number(q.get('days')), 7) * DAY) } };
       if (seg[1] === 'wakes') return { status: 200, body: { ok: true, ...wakeQueue() } };
-      return { status: 200, body: { ok: true, ...exceptions() } };
+      const ex = exceptions();
+      if (actor.role !== 'human') delete ex.claudeAuth;
+      return { status: 200, body: { ok: true, ...ex } };
     }
 
     if (seg[1] === 'backup' && method === 'GET') {
@@ -1275,6 +1313,22 @@ export function makeApp(cfg = {}, deps = {}) {
         await ntfy({ title, message, priority: 3, tags: 'ballot_box_with_check', click: cfg.publicUrl || '' });
         wantPage(false);
       } catch (err) { log('page failed: ' + err.message); }
+    }
+    const claudeDue = claudeAuthOf(at).due;
+    if (claudeDue.length) {
+      const lastClaudePage = Number(store.meta.get('claude_auth_last_page') || 0);
+      if (!lastClaudePage || at - lastClaudePage >= DAY) {
+        try {
+          await ntfy({
+            title: claudeDue.length === 1 ? '1 Claude sign-in needs renewal' : `${claudeDue.length} Claude sign-ins need renewal`,
+            message: claudeDue.length === 1 ? 'One box expires soon. Open the board on your phone to renew.' : `${claudeDue.length} boxes expire soon. Open the board on your phone to renew.`,
+            priority: 3,
+            tags: 'key',
+            click: cfg.publicUrl || '',
+          });
+          store.meta.set('claude_auth_last_page', String(at));
+        } catch (err) { log('page failed: ' + err.message); }
+      }
     }
   }
 
@@ -1552,5 +1606,17 @@ export function makeApp(cfg = {}, deps = {}) {
     return { name: best[0], how: 'tickets' };
   };
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  const claudeAuthOf = (at = now()) => buildClaudeAuthView(store.claudeAuth.all(), claudeAuthCfg, at);
+  function recordClaudeRenew(box, status, at = now()) {
+    const prev = store.claudeAuth.get(box);
+    store.claudeAuth.put({
+      box,
+      loggedIn: status.loggedIn === true,
+      expiresAt: Number.isFinite(status.expiresAt) ? status.expiresAt : null,
+      checkedAt: Number.isFinite(status.checkedAt) ? status.checkedAt : at,
+      renewedAt: at,
+      previousExpiresAt: prev && Number.isFinite(prev.expiresAt) ? prev.expiresAt : null,
+    }, at);
+  }
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

@@ -165,6 +165,7 @@ body.wide main,body.wide header.top{max-width:1280px}
 .canvas-bar label{margin:0;white-space:nowrap}
 .canvas-bar select{width:auto;min-width:12rem;flex:0 1 18rem}
 .canvas-frame{width:100%;height:calc(100dvh - 190px);min-height:480px;border:1px solid var(--line);border-radius:12px;background:var(--surface);display:block}
+.renew-step{display:flex;flex-direction:column;gap:10px}
 `;
 
 const JS = `
@@ -202,6 +203,29 @@ function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.fresh!==undefined){fresh(true);return}
+if(b.dataset.renewStart){const rc=b.closest('[data-renew-box]');if(!rc)return;say(rc,'');b.disabled=true;const orig=b.textContent;b.textContent='Starting...';rc.classList.add('renew-active');
+try{const r=await fetch('/api/claude-auth/'+encodeURIComponent(b.dataset.renewStart)+'/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.message||('refused ('+r.status+')'));
+if(typeof j.url!=='string'||j.url.indexOf('https://claude.ai/oauth/authorize?')!==0)throw new Error('Invalid sign-in link returned.');
+rc.dataset.attemptId=j.attemptId||'';const lnk=rc.querySelector('.renew-link');if(lnk)lnk.href=j.url;
+const step=rc.querySelector('.renew-step');if(step)step.hidden=false;const sWrap=rc.querySelector('.renew-start-wrap');if(sWrap)sWrap.hidden=true;
+const inp=rc.querySelector('.renew-code');if(inp)inp.value='';b.disabled=false;b.textContent=orig}
+catch(e){rc.classList.remove('renew-active');b.disabled=false;b.textContent=orig;say(rc,e.message)}return}
+if(b.dataset.renewComplete){const rc=b.closest('[data-renew-box]');if(!rc)return;say(rc,'');const inp=rc.querySelector('.renew-code');const code=((inp&&inp.value)||'').trim();
+if(!code){say(rc,'Paste the code from Anthropic first.');if(inp)inp.focus();return}
+if(inp)inp.value='';b.disabled=true;const orig=b.textContent;b.textContent='Finishing...';const box=b.dataset.renewComplete;const attemptId=rc.dataset.attemptId||'';
+try{const r=await fetch('/api/claude-auth/'+encodeURIComponent(box)+'/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attemptId:attemptId,code:code})});
+let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.message||('refused ('+r.status+')'));
+rc.classList.remove('renew-active');const st=document.createElement('div');st.className='strip';st.setAttribute('role','status');
+const exp=typeof j.expiresAt==='number'?new Date(j.expiresAt).toISOString().replace('T',' ').slice(0,16)+'Z':'updated';
+st.append('Renewed Claude sign-in on ');const bb=document.createElement('b');bb.textContent=box;st.append(bb,' \u00b7 expires '+exp);
+rc.replaceWith(st)}
+catch(e){b.disabled=false;b.textContent=orig;const step=rc.querySelector('.renew-step');const sWrap=rc.querySelector('.renew-start-wrap');
+if(step)step.hidden=true;if(sWrap)sWrap.hidden=false;delete rc.dataset.attemptId;rc.classList.remove('renew-active');say(rc,e.message)}return}
+if(b.dataset.renewCancel){const rc=b.closest('[data-renew-box]');if(!rc)return;say(rc,'');const box=b.dataset.renewCancel;const attemptId=rc.dataset.attemptId||'';
+delete rc.dataset.attemptId;rc.classList.remove('renew-active');const step=rc.querySelector('.renew-step');const sWrap=rc.querySelector('.renew-start-wrap');const inp=rc.querySelector('.renew-code');
+if(inp)inp.value='';if(step)step.hidden=true;if(sWrap)sWrap.hidden=false;
+fetch('/api/claude-auth/'+encodeURIComponent(box)+'/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attemptId:attemptId})}).catch(()=>{});return}
 if(b.dataset.attach){const pickFile=document.createElement('input');pickFile.type='file';pickFile.multiple=true;pickFile.onchange=async()=>{const fs=[...pickFile.files];if(!fs.length)return;
 b.disabled=true;const label=b.dataset.label||b.textContent;b.dataset.label=label;let n=0;
 try{for(const f of fs){n+=1;b.textContent='Sending '+n+' of '+fs.length+'...';
@@ -241,7 +265,7 @@ if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
 if([...document.querySelectorAll('video,audio')].some((m)=>m.currentTime>0&&!m.ended))return false;
-if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden])'))return false;
+if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.renew-active'))return false;
 return !document.fullscreenElement}
 function bar(on){let b=document.querySelector('.fresh');if(!on){if(b)b.remove();return}if(b)return;
 b=document.createElement('div');b.className='fresh';b.setAttribute('role','status');
@@ -542,11 +566,37 @@ function wakeQueueBlock(q, now) {
   return `<section class="stack" id="wake-queue"><h2>Wake queue (${q.queued.length})</h2><p class="small muted">Room pace: ${q.roomUsed} of ${q.roomCap} wakes sent in the last ${Math.round((q.roomWindowMs || 60000) / 1000)} s. Most important first; busy seats wait until free.</p><ul class="rows">${items}</ul></section>`;
 }
 
-export function home(x, who) {
+function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
+  const pillCls = b.loggedIn === false || b.expired ? 'bad' : 'wait';
+  const statusText = b.loggedIn === false
+    ? 'Signed out.'
+    : b.expiresAt
+      ? (b.expired ? `Expired ${utcShort(b.expiresAt)}.` : `Expires ${utcShort(b.expiresAt)} (${span(Math.max(60000, b.expiresAt - now))}).`)
+      : 'No expiry recorded yet.';
+  const action = !b.canRenew
+    ? '<p class="small muted">No renew helper is configured for this box on the board.</p>'
+    : !transportOk
+      ? `<div class="warn">Open the board over the NetBird mesh or HTTPS to renew this sign-in.${meshUrl ? ` <a href="${esc(meshUrl)}">Open over mesh</a>` : ''}</div>`
+      : `<div class="opts renew-start-wrap"><button type="button" class="go" data-renew-start="${esc(b.box)}">Renew ${esc(b.box)}</button></div>
+<div class="renew-step" hidden><a class="preview-btn renew-link" href="#" target="_blank" rel="noreferrer noopener"><span class="preview-lab">1. Open Anthropic sign-in</span><span class="preview-go" aria-hidden="true">&#8599;</span></a>
+<label for="rc-${esc(b.box)}">2. Paste the code Anthropic gives you</label><input id="rc-${esc(b.box)}" type="text" class="renew-code" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste code here">
+<div class="opts"><button type="button" class="go" data-renew-complete="${esc(b.box)}">Finish sign-in</button><button type="button" class="quiet" data-renew-cancel="${esc(b.box)}">Cancel</button></div></div>`;
+  return `<article class="card yours" data-renew-box="${esc(b.box)}">
+<div class="meta"><span class="pill ${pillCls}">Claude sign-in</span><b>${esc(b.box)}</b>${b.expiresAt ? `<span>${esc(utcShort(b.expiresAt))}</span>` : ''}</div>
+<h3>Renew Claude sign-in on ${esc(b.box)}</h3>
+<p class="small muted">${esc(statusText)} The sign-in link and code stay in memory only and are never saved to the board.</p>
+${action}<p class="err" hidden role="alert"></p></article>`;
+}
+
+export function home(x, who, opts = {}) {
   const now = x.at;
-  const n = x.waitingTotal;
+  const ca = x.claudeAuth || { due: [], recentlyRenewed: [], boxes: [], meshUrl: null };
+  const transportOk = opts.transportOk !== false;
+  const renewCards = (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
+  const renewedStrips = (ca.recentlyRenewed || []).map((b) => `<div class="strip">Renewed Claude sign-in on <b>${esc(b.box)}</b> · expires ${esc(utcShort(b.expiresAt))}</div>`).join('');
+  const n = x.waitingTotal + (ca.due || []).length;
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
-  const cards = x.waiting.map((t) => (t.ask ? askCard(t, now) : checkCard(t, now))).join('');
+  const cards = renewCards + x.waiting.map((t) => (t.ask ? askCard(t, now) : checkCard(t, now))).join('');
   const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
@@ -558,6 +608,7 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#todo">${x.todo.length} to do, when you can</a></p>` : ''}</div>
 ${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
 ${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
@@ -930,8 +981,24 @@ ${x.notCounted.length ? `<section><h2>Not counted</h2><ul class="rows">${x.notCo
   return layout('Tokens', '/usage', body, who);
 }
 
-export function grants(list, now, who, projects = []) {
-  const body = `<h1>Setup</h1><section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
+export function grants(list, now, who, projects = [], opts = {}) {
+  const ca = opts.claudeAuth && Array.isArray(opts.claudeAuth.boxes) ? opts.claudeAuth : null;
+  const transportOk = opts.transportOk !== false;
+  const claudeSection = ca && ca.boxes.length
+    ? `<section class="stack"><h2>Claude sign-ins</h2><p class="muted small">Dates-only status per box. A renew card appears on your short list ${ca.warnDays} days before expiry.</p>
+<ul class="rows">${ca.boxes.map((b) => {
+  const pill = b.loggedIn === false ? '<span class="pill bad">signed out</span>'
+    : b.expired ? '<span class="pill bad">expired</span>'
+      : b.due ? '<span class="pill wait">due soon</span>'
+        : b.loggedIn === true ? '<span class="pill ok">ok</span>'
+          : '<span class="pill">not checked</span>';
+  const detail = b.expiresAt ? `expires ${utcShort(b.expiresAt)}` : (b.loggedIn === false ? 'signed out' : 'no date yet');
+  const checked = b.checkedAt ? ` · checked ${ago(b.checkedAt, now)}` : '';
+  const early = b.canRenew ? `<span class="sub"><details class="more"><summary>Renew ${esc(b.box)}</summary>${renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })}</details></span>` : '';
+  return `<li><span class="t"><b>${esc(b.box)}</b></span><span class="small muted">${esc(detail)}${esc(checked)}</span>${pill}${early}</li>`;
+}).join('')}</ul></section>`
+    : '';
+  const body = `<h1>Setup</h1>${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
 <ul class="rows">${list.map((g) => `<li><span class="t"><b>${esc(g.kind)}</b> <span class="muted">${esc(g.scope)}</span></span><span class="small muted">${esc(g.id)} · ${ago(g.at, now)}</span>
 ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class="quiet" data-post="/api/grants/${esc(g.id)}/end">End it</button>`}</li>`).join('') || '<li class="muted">No grants. The router decides nothing.</li>'}</ul></section>
 <section><h2>New grant</h2><form data-post="/api/grants" class="card"><label for="g-kind">Kind (a short name seats put on their asks)</label><input id="g-kind" type="text" name="kind" required maxlength="40">

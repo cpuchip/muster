@@ -26,5 +26,13 @@
     { "resource": "desk-gpu", "box": "desk", "card": "RTX 4090" }
   ],
   "pageGapMinutes": 5,
-  "quietHours": { "from": "23:00", "to": "07:00", "tz": "America/Chicago" }
+  "quietHours": { "from": "23:00", "to": "07:00", "tz": "America/Chicago" },
+  "claudeAuth": {
+    "warnDays": 7,
+    "requireMeshOrHttps": true,
+    "meshUrl": "http://100.64.0.1:8150",
+    "boxes": [
+      { "box": "box-a", "url": "http://100.64.0.10:8192", "tokenFile": "secrets/claude-renew-box-a.token" }
+    ]
+  }
 }

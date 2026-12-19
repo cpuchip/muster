@@ -315,6 +315,25 @@ seat per day, the house per day with its weeks compared, cost per turn, and per 
 - A collector token may post up to 5 MB on this route, enough for one box at every limit the board checks; every other
   route and caller keeps the usual limit.
 
+## Renewing box Claude sign-ins
+
+A box running Claude Code on a subscription sign-in expires periodically. The board can track each box's expiry date
+(dates and booleans only) and let the signed-in human renew a box from his phone with no RDP, ssh or cross-device paste.
+
+- `scripts/claude-renew-helper.mjs` runs on each box, bound strictly to loopback or a mesh address (`100.64.0.0/10`,
+  refusing `0.0.0.0` and `::`), gated by a per-box bearer token file (`--token-file`, at least 32 characters, `0600`).
+  It runs only `<claude> auth status --json` and `<claude> auth login --claudeai` with `shell: false`; nothing in any
+  request can change the binary, arguments, environment or user.
+- `scripts/claude-expiry-collector.mjs` posts dates-only readings (`box`, `loggedIn`, `expiresAt`, `checkedAt`) to
+  `POST /api/claude-auth` with a collector token, either locally on each box (`--local --box <name>`) or centrally from
+  the board config (`--config muster.config.json`). No token value or account identifier leaves the box.
+- Only the signed-in human (cookie session, never a seat, foreman, reporter or collector token) sees renew cards on `/`
+  (shown `warnDays` before expiry, default 7) or the box dates table on `/grants`, and only over the mesh or HTTPS when
+  `claudeAuth.requireMeshOrHttps` is true (default).
+- Authorize links and OAuth codes are held in memory only for a single-use attempt (5 minute TTL), never written to the
+  event log, SQLite, backups, logs or notifications. When login finishes, the board records only the new expiry date
+  in a non-backed-up side table (`claude_auth`) and shows a confirmation strip.
+
 ## Backup and recovery
 
 The event log is the record; everything else is rebuilt from it. A backup is the log as JSON lines with three
