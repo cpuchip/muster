@@ -1610,7 +1610,7 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
   const claudeAuthOf = (at = now()) => buildClaudeAuthView(store.claudeAuth.all(), claudeAuthCfg, at);
-  function recordClaudeRenew(box, status, at = now()) {
+  function recordClaudeRenew(box, status, at = now(), opts = {}) {
     if (!status || status.loggedIn !== true || typeof status.expiresAt !== 'number' || !Number.isFinite(status.expiresAt)) {
       return { ok: false, code: 'status_unverified', message: 'Sign-in did not verify a logged-in status with an expiry date.' };
     }
@@ -1619,7 +1619,11 @@ export function makeApp(cfg = {}, deps = {}) {
       return { ok: false, code: 'status_unverified', message: 'Sign-in did not verify a valid future expiry date.' };
     }
     const prev = store.claudeAuth.get(box);
-    if (prev && Number.isFinite(prev.expiresAt) && expiresAt <= prev.expiresAt) {
+    const hasBaseline = opts && typeof opts === 'object' && Object.hasOwn(opts, 'baselineExpiresAt');
+    const baseline = hasBaseline
+      ? (Number.isFinite(opts.baselineExpiresAt) ? Math.round(opts.baselineExpiresAt) : null)
+      : (prev && Number.isFinite(prev.expiresAt) ? prev.expiresAt : null);
+    if (baseline !== null && expiresAt <= baseline) {
       return { ok: false, code: 'status_unverified', message: 'Sign-in finished, but the expiry date did not advance past the previous one. Tap Renew to try again.' };
     }
     const checkedAt = Number.isFinite(status.checkedAt) ? Math.round(status.checkedAt) : at;
@@ -1629,7 +1633,7 @@ export function makeApp(cfg = {}, deps = {}) {
       expiresAt,
       checkedAt,
       renewedAt: at,
-      previousExpiresAt: prev && Number.isFinite(prev.expiresAt) ? prev.expiresAt : null,
+      previousExpiresAt: baseline,
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }

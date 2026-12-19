@@ -701,6 +701,136 @@ test('helper fail-closed: /complete returns 502 status_unverified when expiry do
   }
 });
 
+test('board + helper start-time baseline: unchanged expiry with no board row fails 502, and mid-renew collector race still succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-baseline-race-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'r'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+
+  // Case A: no board row yet, helper has unchanged expiry (20 days left) -> 502 status_unverified
+  const sameExp = '2027-01-31T12:00:00.000Z';
+  const stubSame = makeStubClaude(dir, {
+    initialExpiry: sameExp,
+    renewedExpiry: sameExp,
+    expectedCode: 'no-row-unchanged-code-1234',
+  });
+  const helperSame = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'cfg-a'),
+    claudeCmd: [process.execPath, stubSame.scriptPath],
+    now: () => nowMs,
+    log: () => {},
+  });
+  const hSameAddr = await helperSame.listen();
+
+  // Case B: real renewal where collector posts the new Feb 16 expiry between helper completion and board recording
+  const oldExp = '2027-01-16T18:56:13.000Z';
+  const newExp = '2027-02-16T18:56:13.000Z';
+  const dirB = join(dir, 'b');
+  mkdirSync(dirB, { recursive: true });
+  const stubRace = makeStubClaude(dirB, {
+    initialExpiry: oldExp,
+    renewedExpiry: newExp,
+    expectedCode: 'collector-race-code-5678',
+  });
+  const helperRace = makeHelperServer({
+    bind: '127.0.0.1',
+    port: 0,
+    tokenFile,
+    configDir: join(dir, 'cfg-b'),
+    claudeCmd: [process.execPath, stubRace.scriptPath],
+    now: () => nowMs,
+    log: () => {},
+  });
+  const hRaceAddr = await helperRace.listen();
+
+  let s = null;
+  let triggerCollectorRace = false;
+  let collectorTok = '';
+  let boardBase = '';
+  try {
+    const booted = await bootBoard(
+      {
+        claudeAuth: {
+          warnDays: 7,
+          requireMeshOrHttps: true,
+          boxes: [
+            { box: 'box-norow', url: `http://127.0.0.1:${hSameAddr.port}`, tokenFile },
+            { box: 'box-race', url: `http://127.0.0.1:${hRaceAddr.port}`, tokenFile },
+          ],
+        },
+      },
+      {
+        now: () => nowMs,
+        clientIp: () => '100.64.0.5',
+        fetch: async (url, init) => {
+          const res = await globalThis.fetch(url, init);
+          if (triggerCollectorRace && String(url).endsWith('/complete')) {
+            triggerCollectorRace = false;
+            // Collector lands the newly renewed expiry BEFORE board records the helper response!
+            const rCol = await globalThis.fetch(boardBase + '/api/claude-auth', {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + collectorTok, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                boxes: [{ box: 'box-race', loggedIn: true, expiresAt: Date.parse(newExp), checkedAt: nowMs + 500 }],
+              }),
+            });
+            assert.equal(rCol.status, 200);
+          }
+          return res;
+        },
+      },
+    );
+    s = booted.s;
+    boardBase = booted.base;
+    collectorTok = booted.tok.collector;
+    const { cookie, call } = booted;
+
+    // A: box-norow has NO board row yet; helper returns unchanged expiry -> 502 status_unverified, never renewed
+    assert.equal(s.app.store.claudeAuth.get('box-norow'), null);
+    const stA = await (await call('/api/claude-auth/box-norow/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    const compA = await call('/api/claude-auth/box-norow/complete', {
+      method: 'POST',
+      cookie,
+      origin: PUBLIC,
+      body: { attemptId: stA.attemptId, code: 'no-row-unchanged-code-1234' },
+    });
+    assert.equal(compA.status, 502);
+    assert.equal((await compA.json()).code, 'status_unverified');
+    assert.equal(s.app.store.claudeAuth.get('box-norow'), null);
+
+    // B: box-race starts at oldExp; collector posts newExp mid-complete; board compares against start-time baseline (oldExp) and succeeds 200!
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: collectorTok,
+      body: { boxes: [{ box: 'box-race', loggedIn: true, expiresAt: Date.parse(oldExp), checkedAt: nowMs }] },
+    })).status, 200);
+    const stB = await (await call('/api/claude-auth/box-race/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    triggerCollectorRace = true;
+    const compB = await call('/api/claude-auth/box-race/complete', {
+      method: 'POST',
+      cookie,
+      origin: PUBLIC,
+      body: { attemptId: stB.attemptId, code: 'collector-race-code-5678' },
+    });
+    assert.equal(compB.status, 200);
+    const doneB = await compB.json();
+    assert.equal(doneB.ok, true);
+    assert.equal(doneB.expiresAt, Date.parse(newExp));
+    const rowB = s.app.store.claudeAuth.get('box-race');
+    assert.equal(rowB.previousExpiresAt, Date.parse(oldExp));
+    assert.ok(Number.isFinite(rowB.renewedAt));
+  } finally {
+    if (s) await s.close();
+    await helperSame.close();
+    await helperRace.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('L4 real claude CLI prototype (throwaway CLAUDE_CONFIG_DIR): authorize URL returned and failed code leaves .credentials.json unchanged', async (t) => {
   const bin = resolveClaudeBin();
   if (bin === 'claude') {

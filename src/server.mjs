@@ -334,9 +334,11 @@ export function makeServer(cfg = {}, deps = {}) {
             const oldest = renewAttempts.keys().next().value;
             if (oldest) renewAttempts.delete(oldest);
           }
+          const prevRow = app.store.claudeAuth.get(box);
+          const prevExpiresAt = prevRow && Number.isFinite(prevRow.expiresAt) ? prevRow.expiresAt : null;
           const boardAttemptId = randomBytes(16).toString('hex');
           const expiresAt = at + caCfg.attemptTtlMs;
-          renewAttempts.set(boardAttemptId, { box, helperAttemptId, expiresAt, human: actor.name });
+          renewAttempts.set(boardAttemptId, { box, helperAttemptId, prevExpiresAt, expiresAt, human: actor.name });
           return send(res, 200, { ok: true, attemptId: boardAttemptId, url: validUrl, expiresAt });
         }
 
@@ -383,7 +385,7 @@ export function makeServer(cfg = {}, deps = {}) {
             });
           }
           const checkedAt = Number.isFinite(hJson.checkedAt) ? Math.round(hJson.checkedAt) : doneNow;
-          const rec = app.recordClaudeRenew(box, { loggedIn: true, expiresAt, checkedAt }, doneNow);
+          const rec = app.recordClaudeRenew(box, { loggedIn: true, expiresAt, checkedAt }, doneNow, { baselineExpiresAt: att.prevExpiresAt });
           if (!rec.ok) {
             return send(res, 502, { ok: false, code: rec.code, message: rec.message });
           }
