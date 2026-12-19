@@ -335,11 +335,12 @@ export function makeServer(cfg = {}, deps = {}) {
             if (oldest) renewAttempts.delete(oldest);
           }
           const prevRow = app.store.claudeAuth.get(box);
-          const prevExpiresAt = prevRow && Number.isFinite(prevRow.expiresAt) ? prevRow.expiresAt : null;
+          const prevExpiresAt = prevRow && prevRow.loggedIn !== false && Number.isFinite(prevRow.expiresAt) ? prevRow.expiresAt : null;
+          const wasSignedOut = hJson.wasSignedOut === true;
           const boardAttemptId = randomBytes(16).toString('hex');
           const expiresAt = at + caCfg.attemptTtlMs;
-          renewAttempts.set(boardAttemptId, { box, helperAttemptId, prevExpiresAt, expiresAt, human: actor.name });
-          return send(res, 200, { ok: true, attemptId: boardAttemptId, url: validUrl, expiresAt });
+          renewAttempts.set(boardAttemptId, { box, helperAttemptId, prevExpiresAt, wasSignedOut, expiresAt, human: actor.name });
+          return send(res, 200, { ok: true, attemptId: boardAttemptId, url: validUrl, expiresAt, wasSignedOut });
         }
 
         if (action === 'complete') {
@@ -369,9 +370,17 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 502, { ok: false, code: 'helper_unreachable', message: 'Could not reach the renew helper on that box.' });
           }
           if (!hRes.ok || !hJson || !hJson.ok) {
+            const errCode = hJson && typeof hJson.code === 'string' ? hJson.code : 'login_failed';
+            if (errCode === 'account_changed') {
+              return send(res, 502, {
+                ok: false,
+                code: 'account_changed',
+                message: 'Account changed: sign-in used a different Claude account than this box was using. Sign in with the box\'s original account and try again.',
+              });
+            }
             return send(res, hRes.status === 409 ? 409 : hRes.status === 502 ? 502 : 400, {
               ok: false,
-              code: (hJson && typeof hJson.code === 'string' ? hJson.code : 'login_failed'),
+              code: errCode,
               message: 'Sign-in did not complete. Tap Renew to start a fresh link and try again.',
             });
           }
@@ -389,7 +398,8 @@ export function makeServer(cfg = {}, deps = {}) {
           if (!rec.ok) {
             return send(res, 502, { ok: false, code: rec.code, message: rec.message });
           }
-          return send(res, 200, { ok: true, box, loggedIn: true, expiresAt: rec.expiresAt, checkedAt: rec.checkedAt });
+          const wasSignedOut = hJson.wasSignedOut === true || att.wasSignedOut === true;
+          return send(res, 200, { ok: true, box, loggedIn: true, expiresAt: rec.expiresAt, checkedAt: rec.checkedAt, wasSignedOut });
         }
 
         if (action === 'cancel') {

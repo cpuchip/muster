@@ -852,7 +852,8 @@ if (args[0] === 'auth' && args[1] === 'status') {
   if (mode === 'error') { process.stderr.write('boom\\n'); process.exit(2); }
   if (mode === 'no-expiry') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: null })); process.exit(0); }
   if (mode === 'logged-out') { console.log(JSON.stringify({ loggedIn: false })); process.exit(1); }
-  if (mode === 'logged-in') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: '2027-02-16T18:56:13.000Z' })); process.exit(0); }
+  if (mode === 'no-identity') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: '2027-01-16T18:56:13.000Z' })); process.exit(0); }
+  if (mode === 'logged-in') { console.log(JSON.stringify({ loggedIn: true, email: 'pre@example.invalid', orgId: 'org-pre-1', loginExpiresAt: '2027-02-16T18:56:13.000Z' })); process.exit(0); }
 }
 if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   process.stdout.write('https://claude.ai/oauth/authorize?z-preStatusOk123\\nPaste code here if prompted > ');
@@ -894,6 +895,12 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     const rNoExp = await post('/start');
     assert.equal(rNoExp.status, 502);
     assert.equal((await rNoExp.json()).code, 'status_unverified');
+
+    // 2b. Pre-status loggedIn:true with expiry but no account identity -> /start fails closed 502 status_unverified
+    writeFileSync(modeFile, 'no-identity');
+    const rNoId = await post('/start');
+    assert.equal(rNoId.status, 502);
+    assert.equal((await rNoId.json()).code, 'status_unverified');
 
     // 3. Confirmed loggedIn:false -> /start succeeds (null baseline allowed) and /complete succeeds to future expiry
     writeFileSync(modeFile, 'logged-out');
@@ -948,6 +955,191 @@ if (args[0] === 'auth' && args[1] === 'status') {
     assert.ok(elapsed < 1800, `expected shared deadline timeout near 1100ms, took ${elapsed}ms`);
   } finally {
     await h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('T421 same-account guard: same account passes, different email/org returns 502 account_changed (no double-renew ratify, recovery works), signed-out start passes, and zero identity leaves box', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t421-acct-'));
+  const tokenFile = join(dir, 'helper.token');
+  const tok = 'a'.repeat(48);
+  writeFileSync(tokenFile, tok + '\n', { mode: 0o600 });
+  const nowMs = Date.parse('2027-01-11T12:00:00Z');
+
+  function makeAccountStub(subDir, initialState) {
+    mkdirSync(subDir, { recursive: true });
+    const stateFile = join(subDir, 'acct-state.json');
+    writeFileSync(stateFile, JSON.stringify(initialState));
+    const scriptPath = join(subDir, 'fake-claude-acct.mjs');
+    writeFileSync(scriptPath, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const stateFile = ${JSON.stringify(stateFile)};
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+  console.log(JSON.stringify(st));
+  process.exit(st.loggedIn ? 0 : 1);
+}
+if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
+  process.stdout.write('https://claude.ai/oauth/authorize?z-t421Token12345\\nPaste code here if prompted > ');
+  process.stdin.setEncoding('utf8');
+  let buf = '';
+  process.stdin.on('data', (c) => {
+    buf += c;
+    if (!buf.includes('\\n')) return;
+    const code = buf.trim();
+    const outcomes = {
+      'code-alice-same-org': { loggedIn: true, email: 'ALICE@Example.Invalid', orgId: 'org-1111', orgName: 'Renamed Org', loginExpiresAt: '2027-02-16T18:56:13.000Z' },
+      'code-bob-other-email': { loggedIn: true, email: 'bob@example.invalid', orgId: 'org-1111', orgName: 'Alice Org', loginExpiresAt: '2027-02-18T18:56:13.000Z' },
+      'code-alice-other-org': { loggedIn: true, email: 'alice@example.invalid', orgId: 'org-2222', orgName: 'Other Org', loginExpiresAt: '2027-02-19T18:56:13.000Z' },
+      'code-alice-recover': { loggedIn: true, email: 'alice@example.invalid', orgId: 'org-1111', orgName: 'Alice Org', loginExpiresAt: '2027-02-20T18:56:13.000Z' },
+      'code-carol-from-out': { loggedIn: true, email: 'carol@example.invalid', orgId: 'org-3333', orgName: 'Carol Org', loginExpiresAt: '2027-02-21T18:56:13.000Z' },
+    };
+    if (!Object.hasOwn(outcomes, code)) { process.exit(1); }
+    writeFileSync(stateFile, JSON.stringify(outcomes[code]));
+    process.exit(0);
+  });
+}
+`);
+    return { scriptPath, stateFile };
+  }
+
+  const helperLogs = [];
+  const stubSame = makeAccountStub(join(dir, 'same'), {
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    orgName: 'Alice Org',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  });
+  const stubDiff = makeAccountStub(join(dir, 'diff'), {
+    loggedIn: true,
+    email: 'alice@example.invalid',
+    orgId: 'org-1111',
+    orgName: 'Alice Org',
+    loginExpiresAt: '2027-01-16T18:56:13.000Z',
+  });
+  const stubOut = makeAccountStub(join(dir, 'out'), {
+    loggedIn: false,
+    loginExpiresAt: null,
+  });
+
+  const hSame = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-same'), claudeCmd: [process.execPath, stubSame.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const hDiff = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-diff'), claudeCmd: [process.execPath, stubDiff.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const hOut = makeHelperServer({ bind: '127.0.0.1', port: 0, tokenFile, configDir: join(dir, 'cfg-out'), claudeCmd: [process.execPath, stubOut.scriptPath], now: () => nowMs, log: (m) => helperLogs.push(String(m)) });
+  const aSame = await hSame.listen();
+  const aDiff = await hDiff.listen();
+  const aOut = await hOut.listen();
+
+  let s = null;
+  try {
+    const booted = await bootBoard(
+      {
+        claudeAuth: {
+          warnDays: 7,
+          requireMeshOrHttps: true,
+          boxes: [
+            { box: 'box-same', url: `http://127.0.0.1:${aSame.port}`, tokenFile },
+            { box: 'box-diff', url: `http://127.0.0.1:${aDiff.port}`, tokenFile },
+            { box: 'box-out', url: `http://127.0.0.1:${aOut.port}`, tokenFile },
+          ],
+        },
+      },
+      { now: () => nowMs, clientIp: () => '100.64.0.5' },
+    );
+    s = booted.s;
+    const { tok: bTok, cookie, call, logs } = booted;
+
+    assert.equal((await call('/api/claude-auth', {
+      method: 'POST',
+      token: bTok.collector,
+      body: {
+        boxes: [
+          { box: 'box-same', loggedIn: true, expiresAt: Date.parse('2027-01-16T18:56:13Z'), checkedAt: nowMs },
+          { box: 'box-diff', loggedIn: true, expiresAt: Date.parse('2027-01-16T18:56:13Z'), checkedAt: nowMs },
+          { box: 'box-out', loggedIn: false, expiresAt: null, checkedAt: nowMs },
+        ],
+      },
+    })).status, 200);
+
+    // L3: signed-out card says signed out / any account without naming any account
+    const preHome = await (await call('/', { cookie })).text();
+    assert.match(preHome, /Signed out \(no prior account; any Claude account will be accepted\)/i);
+
+    // 1. Same account (case-insensitive email + same orgId despite orgName display rename) -> 200
+    const s1 = await (await call('/api/claude-auth/box-same/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    assert.equal(s1.ok, true);
+    assert.equal(s1.wasSignedOut, false);
+    const c1Res = await call('/api/claude-auth/box-same/complete', {
+      method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s1.attemptId, code: 'code-alice-same-org' },
+    });
+    assert.equal(c1Res.status, 200);
+    const c1 = await c1Res.json();
+    assert.equal(c1.ok, true);
+    assert.equal(c1.wasSignedOut, false);
+    assert.equal(c1.expiresAt, Date.parse('2027-02-16T18:56:13.000Z'));
+
+    // 2. Different email -> 502 account_changed, plain message naming account changed, board NOT marked renewed
+    const s2 = await (await call('/api/claude-auth/box-diff/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    const c2Res = await call('/api/claude-auth/box-diff/complete', {
+      method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s2.attemptId, code: 'code-bob-other-email' },
+    });
+    assert.equal(c2Res.status, 502);
+    const c2 = await c2Res.json();
+    assert.equal(c2.ok, false);
+    assert.equal(c2.code, 'account_changed');
+    assert.match(c2.message, /different Claude account/i);
+    assert.equal(s.app.store.claudeAuth.get('box-diff').expiresAt, Date.parse('2027-01-16T18:56:13Z'));
+    assert.equal(s.app.store.claudeAuth.get('box-diff').renewedAt, undefined);
+
+    // 2b. Double-renew ratification blocked: a second Renew with wrong account or wrong org STILL returns 502 account_changed
+    const s2b = await (await call('/api/claude-auth/box-diff/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    const c2bRes = await call('/api/claude-auth/box-diff/complete', {
+      method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s2b.attemptId, code: 'code-alice-other-org' },
+    });
+    assert.equal(c2bRes.status, 502);
+    assert.equal((await c2bRes.json()).code, 'account_changed');
+
+    // 2c. Recovery with original account (alice + org-1111) succeeds 200 and clears mismatch lock
+    const s2c = await (await call('/api/claude-auth/box-diff/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    const c2cRes = await call('/api/claude-auth/box-diff/complete', {
+      method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s2c.attemptId, code: 'code-alice-recover' },
+    });
+    assert.equal(c2cRes.status, 200);
+    assert.equal((await c2cRes.json()).expiresAt, Date.parse('2027-02-20T18:56:13.000Z'));
+
+    // 3. Signed-out start (loggedIn: false) -> any account succeeds 200 with wasSignedOut: true
+    const s3 = await (await call('/api/claude-auth/box-out/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
+    assert.equal(s3.ok, true);
+    assert.equal(s3.wasSignedOut, true);
+    const c3Res = await call('/api/claude-auth/box-out/complete', {
+      method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s3.attemptId, code: 'code-carol-from-out' },
+    });
+    assert.equal(c3Res.status, 200);
+    const c3 = await c3Res.json();
+    assert.equal(c3.ok, true);
+    assert.equal(c3.wasSignedOut, true);
+    assert.equal(c3.expiresAt, Date.parse('2027-02-21T18:56:13.000Z'));
+
+    // L1: zero account email, orgId, orgName, or accountHash ever left the helper or entered responses/DB/backups/logs
+    const allSurfaces = [
+      JSON.stringify(s1), JSON.stringify(c1), JSON.stringify(s2), JSON.stringify(c2),
+      JSON.stringify(s3), JSON.stringify(c3),
+      JSON.stringify(s.app.store.claudeAuth.all()),
+      JSON.stringify(s.app.store.allEvents()),
+      exportBackup(s.app.store).text,
+      logs.join('\n'),
+      helperLogs.join('\n'),
+      preHome,
+    ].join('\n');
+    for (const leak of ['alice@example.invalid', 'bob@example.invalid', 'carol@example.invalid', 'org-1111', 'org-2222', 'org-3333', 'Alice Org', 'Carol Org', 'accountHash']) {
+      assert.ok(!allSurfaces.includes(leak), `account identity must never leave helper: found ${leak}`);
+    }
+  } finally {
+    if (s) await s.close();
+    await hSame.close();
+    await hDiff.close();
+    await hOut.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

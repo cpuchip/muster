@@ -208,6 +208,7 @@ try{const r=await fetch('/api/claude-auth/'+encodeURIComponent(b.dataset.renewSt
 let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.message||('refused ('+r.status+')'));
 if(typeof j.url!=='string'||j.url.indexOf('https://claude.ai/oauth/authorize?')!==0)throw new Error('Invalid sign-in link returned.');
 rc.dataset.attemptId=j.attemptId||'';const lnk=rc.querySelector('.renew-link');if(lnk)lnk.href=j.url;
+const mode=rc.querySelector('.renew-mode');if(mode){mode.textContent=j.wasSignedOut?'Box was signed out before this attempt: signing in will accept any Claude account.':'Renewal checks that sign-in stays on the same Claude account.';mode.hidden=false}
 const step=rc.querySelector('.renew-step');if(step)step.hidden=false;const sWrap=rc.querySelector('.renew-start-wrap');if(sWrap)sWrap.hidden=true;
 const inp=rc.querySelector('.renew-code');if(inp)inp.value='';b.disabled=false;b.textContent=orig}
 catch(e){rc.classList.remove('renew-active');b.disabled=false;b.textContent=orig;say(rc,e.message)}return}
@@ -219,7 +220,9 @@ let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.messag
 if(j.loggedIn!==true||typeof j.expiresAt!=='number'||!isFinite(j.expiresAt))throw new Error('Sign-in did not verify a new expiry date.');
 rc.classList.remove('renew-active');const st=document.createElement('div');st.className='strip';st.setAttribute('role','status');
 const exp=new Date(j.expiresAt).toISOString().replace('T',' ').slice(0,16)+'Z';
-st.append('Renewed Claude sign-in on ');const bb=document.createElement('b');bb.textContent=box;st.append(bb,' \u00b7 expires '+exp);
+const bb=document.createElement('b');bb.textContent=box;
+if(j.wasSignedOut){st.append('Signed in Claude on ',bb,' (started signed out; any account accepted) \u00b7 expires '+exp)}
+else{st.append('Renewed Claude sign-in on ',bb,' (same account verified) \u00b7 expires '+exp)}
 rc.replaceWith(st)}
 catch(e){b.disabled=false;b.textContent=orig;const step=rc.querySelector('.renew-step');const sWrap=rc.querySelector('.renew-start-wrap');
 if(step)step.hidden=true;if(sWrap)sWrap.hidden=false;delete rc.dataset.attemptId;rc.classList.remove('renew-active');say(rc,e.message)}return}
@@ -570,7 +573,7 @@ function wakeQueueBlock(q, now) {
 function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
   const pillCls = b.loggedIn === false || b.expired ? 'bad' : 'wait';
   const statusText = b.loggedIn === false
-    ? 'Signed out.'
+    ? 'Signed out (no prior account; any Claude account will be accepted).'
     : b.unknownExpiry
       ? 'Signed in, but no expiry date could be read.'
       : b.expiresAt
@@ -581,7 +584,7 @@ function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
     : !transportOk
       ? `<div class="warn">Open the board over the NetBird mesh or HTTPS to renew this sign-in.${meshUrl ? ` <a href="${esc(meshUrl)}">Open over mesh</a>` : ''}</div>`
       : `<div class="opts renew-start-wrap"><button type="button" class="go" data-renew-start="${esc(b.box)}">Renew ${esc(b.box)}</button></div>
-<div class="renew-step" hidden><a class="preview-btn renew-link" href="#" target="_blank" rel="noreferrer noopener"><span class="preview-lab">1. Open Anthropic sign-in</span><span class="preview-go" aria-hidden="true">&#8599;</span></a>
+<div class="renew-step" hidden><p class="small muted renew-mode" hidden></p><a class="preview-btn renew-link" href="#" target="_blank" rel="noreferrer noopener"><span class="preview-lab">1. Open Anthropic sign-in</span><span class="preview-go" aria-hidden="true">&#8599;</span></a>
 <label for="rc-${esc(b.box)}">2. Paste the code Anthropic gives you</label><input id="rc-${esc(b.box)}" type="text" class="renew-code" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste code here">
 <div class="opts"><button type="button" class="go" data-renew-complete="${esc(b.box)}">Finish sign-in</button><button type="button" class="quiet" data-renew-cancel="${esc(b.box)}">Cancel</button></div></div>`;
   return `<article class="card yours" data-renew-box="${esc(b.box)}">

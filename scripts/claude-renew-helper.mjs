@@ -97,8 +97,24 @@ function readExpiryFromCredentialsFile(configDir = null) {
   }
 }
 
-/* Runs `<claude> auth status --json` and strips everything except loggedIn, expiresAt, checkedAt. */
-export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000 } = {}) {
+/* Hashes canonical Claude account identity (email + org) inside the helper only (T421 L1).
+ * Raw email/org never leave the helper; prefers stable orgId over orgName so display-name edits do not break renewal. */
+function accountIdentityHash(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const email = typeof parsed.email === 'string' ? parsed.email.trim().toLowerCase() : '';
+  const orgId = typeof parsed.orgId === 'string' && parsed.orgId.trim()
+    ? parsed.orgId.trim()
+    : (typeof parsed.storedLoginOrganizationUuid === 'string' ? parsed.storedLoginOrganizationUuid.trim() : '');
+  const orgName = typeof parsed.orgName === 'string' ? parsed.orgName.trim() : '';
+  if (!email && !orgId && !orgName) return null;
+  const orgKey = orgId ? 'id:' + orgId : (orgName ? 'name:' + orgName : '');
+  return createHash('sha256').update(JSON.stringify([email, orgKey])).digest('hex');
+}
+
+/* Runs `<claude> auth status --json` and strips everything except loggedIn, expiresAt, checkedAt.
+ * Internal helper callers may pass includeAccountHash: true to receive an in-memory SHA-256 hash of
+ * the account identity (never logged, persisted, or returned over HTTP). */
+export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000, includeAccountHash = false } = {}) {
   const cmd = Array.isArray(claudeCmd) && claudeCmd.length ? claudeCmd : [resolveClaudeBin()];
   const [exe, ...baseArgs] = cmd;
   return new Promise((resolveDone, rejectDone) => {
@@ -139,6 +155,10 @@ export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs
       let expiresAt = parseTimestamp(parsed.loginExpiresAt);
       if (loggedIn && expiresAt === null) {
         expiresAt = readExpiryFromCredentialsFile(configDir);
+      }
+      if (includeAccountHash) {
+        const accountHash = loggedIn ? accountIdentityHash(parsed) : null;
+        return finish(null, { ok: true, loggedIn, expiresAt, checkedAt, accountHash });
       }
       return finish(null, { ok: true, loggedIn, expiresAt, checkedAt });
     });
@@ -197,6 +217,9 @@ export function makeHelperServer(opts = {}) {
   let active = null;
   let pending = null;
   let startEpoch = 0;
+  // Set in memory only if /complete detects an account switch, preventing a second Renew from ratifying
+  // the wrong account while allowing recovery back to the original account. Cleared on match or close().
+  let mismatchLock = null;
 
   function killProcess(child) {
     try {
@@ -226,11 +249,11 @@ export function makeHelperServer(opts = {}) {
     const myEpoch = ++startEpoch;
     const deadline = Date.now() + startTimeoutMs;
     clearActive();
-    // Fail-closed pre-login baseline read (dates only): only confirmed loggedIn:false allows a null baseline.
+    // Fail-closed pre-login baseline read: only confirmed loggedIn:false allows a null baseline.
     let before;
     try {
       const preTimeout = Math.max(500, Math.min(10000, deadline - Date.now()));
-      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout });
+      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout, includeAccountHash: true });
     } catch (err) {
       if (Date.now() >= deadline) {
         throw Object.assign(new Error('timed out waiting for pre-login claude auth status'), { status: 504, code: 'start_timeout' });
@@ -238,12 +261,30 @@ export function makeHelperServer(opts = {}) {
       throw Object.assign(new Error('could not read pre-login claude auth status'), { status: 502, code: 'status_failed' });
     }
     let prevExpiresAt = null;
-    if (before.loggedIn === true) {
+    let prevAccountHash = null;
+    let wasSignedOut = false;
+    if (mismatchLock !== null && before.loggedIn === true && typeof before.accountHash === 'string' && safeEqual(before.accountHash, mismatchLock.accountHash)) {
+      // Box was restored to the original account externally (e.g. via SSH); resume normal baseline tracking.
+      mismatchLock = null;
+    }
+    if (mismatchLock !== null) {
+      // A prior attempt moved the box to a different account; keep the original baseline until restored.
+      prevAccountHash = mismatchLock.accountHash;
+      prevExpiresAt = mismatchLock.prevExpiresAt;
+      wasSignedOut = false;
+    } else if (before.loggedIn === true) {
       if (!Number.isFinite(before.expiresAt)) {
         throw Object.assign(new Error('pre-login status is logged in but has no expiry date'), { status: 502, code: 'status_unverified' });
       }
+      if (typeof before.accountHash !== 'string' || before.accountHash.length !== 64) {
+        throw Object.assign(new Error('pre-login status is logged in but has no account identity'), { status: 502, code: 'status_unverified' });
+      }
       prevExpiresAt = before.expiresAt;
-    } else if (before.loggedIn !== false) {
+      prevAccountHash = before.accountHash;
+      wasSignedOut = false;
+    } else if (before.loggedIn === false) {
+      wasSignedOut = true;
+    } else {
       throw Object.assign(new Error('pre-login claude auth status is unknown'), { status: 502, code: 'status_unverified' });
     }
     if (myEpoch !== startEpoch) {
@@ -304,12 +345,12 @@ export function makeHelperServer(opts = {}) {
           if (active && active.id === attemptId) clearActive();
         }, attemptTtlMs);
         ttlTimer.unref();
-        // Store process handle and metadata only; never keep the authorize URL in memory.
+        // Store process handle and metadata only; never keep the authorize URL or raw account identity in memory.
         pending = null;
-        active = { id: attemptId, child, expiresAt, prevExpiresAt, timer: ttlTimer, exitPromise };
+        active = { id: attemptId, child, expiresAt, prevExpiresAt, prevAccountHash, wasSignedOut, timer: ttlTimer, exitPromise };
         // Clear temporary buffer immediately so the URL does not linger in memory.
         scanBuf = '';
-        done(null, { attemptId, url: validUrl, expiresAt });
+        done(null, { attemptId, url: validUrl, expiresAt, wasSignedOut });
       };
 
       child.stdout.setEncoding('utf8');
@@ -437,15 +478,31 @@ export function makeHelperServer(opts = {}) {
         return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
       }
       try {
-        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain });
+        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true });
+        const { accountHash: afterHash, ...publicStatus } = st;
         const nowCheck = now();
-        const advanced = att.prevExpiresAt === null || (Number.isFinite(st.expiresAt) && st.expiresAt > att.prevExpiresAt);
-        if (st.loggedIn !== true || !Number.isFinite(st.expiresAt) || st.expiresAt <= nowCheck || st.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
+        if (publicStatus.loggedIn !== true) {
+          log('claude-renew-helper: POST /complete 502 status_unverified');
+          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but status is not logged in' });
+        }
+        if (typeof afterHash !== 'string' || afterHash.length !== 64) {
+          log('claude-renew-helper: POST /complete 502 status_unverified');
+          return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but post-login account identity could not be read' });
+        }
+        if (att.prevAccountHash !== null && !safeEqual(afterHash, att.prevAccountHash)) {
+          // Lock the original hash in memory until restored so a second Renew cannot ratify the wrong account.
+          mismatchLock = { accountHash: att.prevAccountHash, prevExpiresAt: att.prevExpiresAt };
+          log('claude-renew-helper: POST /complete 502 account_changed');
+          return send(res, 502, { ok: false, code: 'account_changed', message: 'Sign-in completed for a different Claude account than this box was using.' });
+        }
+        const advanced = att.prevExpiresAt === null || (Number.isFinite(publicStatus.expiresAt) && publicStatus.expiresAt > att.prevExpiresAt);
+        if (!Number.isFinite(publicStatus.expiresAt) || publicStatus.expiresAt <= nowCheck || publicStatus.expiresAt > nowCheck + MAX_EXPIRY_MS || !advanced) {
           log('claude-renew-helper: POST /complete 502 status_unverified');
           return send(res, 502, { ok: false, code: 'status_unverified', message: 'sign-in finished, but could not verify a newer future expiry' });
         }
+        mismatchLock = null;
         log('claude-renew-helper: POST /complete 200');
-        return send(res, 200, st);
+        return send(res, 200, { ...publicStatus, wasSignedOut: att.wasSignedOut });
       } catch {
         log('claude-renew-helper: POST /complete 502 status_after_login');
         return send(res, 502, { ok: false, code: 'status_failed', message: 'sign-in succeeded, but reading the new expiry failed' });
@@ -483,6 +540,7 @@ export function makeHelperServer(opts = {}) {
       });
     },
     close() {
+      mismatchLock = null;
       clearActive();
       return new Promise((resolveClose) => {
         server.close(() => resolveClose());
