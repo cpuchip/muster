@@ -182,6 +182,12 @@ and a narrowed list is a link he can keep; with script, a choice in a list shows
 shows the change in place. It never redraws under him: while he is typing, has ticked something, or has a video
 part played, it shows a bar saying something changed and waits until he is done or taps it.
 
+**Canvas (optional).** Set `canvas_url` in `muster.config.json` (or `MUSTER_CANVAS_URL`, or put the address on the first
+line of `~/.muster/canvas-url`) to frame a canvas surface on `/canvas`, defaulting to `house`, with a surface picker
+fetched from `<canvas_url>/api/surfaces`. With nothing configured the page says so and renders no frame. When the board
+is served over HTTPS and `canvas_url` uses HTTP, browsers block an embedded frame as mixed content, so `/canvas` shows a
+warning with a direct link to open the surface in a new tab instead of a dead frame.
+
 **Written text keeps its layout.** In notes, asks, evidence and reasons, line breaks and blank lines are kept, a
 line that starts with `- ` or `* ` gets a bullet, and `**bold**` and `` `code` `` are read. Nothing else is markup.
 

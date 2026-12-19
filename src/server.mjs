@@ -5,8 +5,10 @@
  * site can act with his session. Pages are for the human; seats use /api and /mcp.
  */
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, unlink } from 'node:fs';
+import { createReadStream, createWriteStream, readFileSync, unlink } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
@@ -16,6 +18,52 @@ import { ticketRef } from './state.mjs';
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
+const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+function parseCanvasUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  let u;
+  try { u = new URL(trimmed); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (!u.hostname || u.username || u.password || u.search || u.hash) return null;
+  return { url: trimmed, origin: u.origin, protocol: u.protocol };
+}
+
+function readCanvasUrlFile(file) {
+  if (!file) return '';
+  try { return readFileSync(file, 'utf8').split(/\r?\n/)[0].trim(); } catch { return ''; }
+}
+
+function resolveCanvasUrl(cfg, canvasUrlFile) {
+  if (cfg.canvas_url !== undefined) return parseCanvasUrl(cfg.canvas_url);
+  if (cfg.canvasUrl !== undefined) return parseCanvasUrl(cfg.canvasUrl);
+  return parseCanvasUrl(readCanvasUrlFile(canvasUrlFile));
+}
+
+async function fetchCanvasSurfaces(canvas, fetchImpl) {
+  try {
+    const r = await fetchImpl(`${canvas.url}/api/surfaces`, {
+      redirect: 'manual',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!r.ok) return { ok: false, surfaces: [], error: `status ${r.status}` };
+    const j = await r.json();
+    if (!j || typeof j !== 'object' || !j.surfaces || typeof j.surfaces !== 'object' || Array.isArray(j.surfaces)) {
+      return { ok: false, surfaces: [], error: 'unexpected reply' };
+    }
+    const entries = Object.entries(j.surfaces)
+      .filter(([name]) => CANVAS_SURFACE_RE.test(name))
+      .map(([name, count]) => ({ name, count: Number.isFinite(Number(count)) && Number(count) >= 0 ? Math.floor(Number(count)) : 0 }))
+      .sort((a, b) => (a.name === 'house' ? -1 : b.name === 'house' ? 1 : a.name.localeCompare(b.name)));
+    return { ok: true, surfaces: entries, error: null };
+  } catch (err) {
+    return { ok: false, surfaces: [], error: err?.message || 'unreachable' };
+  }
+}
 // what a browser may show in place: plain pictures, and video and sound it can play. Never anything that can run.
 const SHOWN = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm)|audio\/(mpeg|mp4|wav|x-wav|ogg|webm))$/;
 /* the name endings each shown type goes by; the first is the one added to a name that has none of them */
@@ -45,6 +93,8 @@ function readBody(req, MAX = MAX_BODY) {
 export function makeServer(cfg = {}, deps = {}) {
   const app = deps.app || makeApp(cfg, deps);
   const now = deps.now || (() => Date.now());
+  const fetchImpl = deps.fetch || globalThis.fetch;
+  const canvasUrlFile = deps.canvasUrlFile !== undefined ? deps.canvasUrlFile : join(homedir(), '.muster', 'canvas-url');
   const secure = String(cfg.publicUrl || '').startsWith('https:');
   let publicOrigin = null;
   try { publicOrigin = cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
@@ -53,7 +103,7 @@ export function makeServer(cfg = {}, deps = {}) {
     const isText = typeof body === 'string';
     res.writeHead(status, { 'Content-Type': isText ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-      ...(isText ? { 'Content-Security-Policy': "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" } : {}),
+      ...(isText ? { 'Content-Security-Policy': DEFAULT_CSP } : {}),
       ...headers });
     // a page carries how many events the board held when it was drawn, so its live line knows when it is behind
     res.end(isText ? body.replace('<main>', `<main data-n="${app.store.eventCount()}">`) : JSON.stringify(body));
@@ -245,6 +295,27 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), actor));
     if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), actor));
     if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), actor));
+    if (path === '/canvas') {
+      const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
+      const rawSurface = (url.searchParams.get('surface') || '').trim();
+      const invalidSurface = rawSurface !== '' && !CANVAS_SURFACE_RE.test(rawSurface);
+      const surface = rawSurface === '' ? 'house' : rawSurface;
+      const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const boardHttps = secure || fwdProto === 'https';
+      const mixedContent = Boolean(canvas && boardHttps && canvas.protocol === 'http:');
+      const listed = canvas ? await fetchCanvasSurfaces(canvas, fetchImpl) : { ok: false, surfaces: [], error: null };
+      const headers = canvas && !invalidSurface && !mixedContent
+        ? { 'Content-Security-Policy': `${DEFAULT_CSP}; frame-src ${canvas.origin}` }
+        : {};
+      return send(res, 200, views.canvas({
+        canvas,
+        surface,
+        invalidSurface,
+        mixedContent,
+        surfaces: listed.surfaces,
+        fetchError: canvas && !listed.ok ? listed.error : null,
+      }, actor), headers);
+    }
     if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
     if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()]));
     if (path === '/tickets') {

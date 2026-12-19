@@ -160,6 +160,11 @@ ol.log li,article.card{scroll-margin-top:12px}
 .file .open{flex:1 1 12rem;min-width:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;min-height:48px;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface);text-decoration:none;overflow-wrap:anywhere}
 .file .open b{color:var(--ink);font-weight:600}
 figure.media .name{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+body.wide main,body.wide header.top{max-width:1280px}
+.canvas-bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.canvas-bar label{margin:0;white-space:nowrap}
+.canvas-bar select{width:auto;min-width:12rem;flex:0 1 18rem}
+.canvas-frame{width:100%;height:calc(100dvh - 190px);min-height:480px;border:1px solid var(--line);border-radius:12px;background:var(--surface);display:block}
 `;
 
 const JS = `
@@ -248,6 +253,7 @@ else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
+if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
 `;
 
 /* a fingerprint of the style and script this build serves: an open page compares it with the one it was loaded with */
@@ -259,17 +265,17 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
  * nothing. Added 2026-11-17 for pages open across that day's deploy; take it out a release later. */
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
-function layout(title, active, body, who) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
+function layout(title, active, body, who, { wide = false } = {}) {
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}">
+<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}"${wide ? ' class="wide"' : ''}>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
-<main>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
+<main${wide ? ' class="wide"' : ''}>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
 
 /* every project, seat and ticket is a link to its own page */
@@ -1038,4 +1044,54 @@ ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
 ${section('Who was told', wakeList(t.told, now, 'ticket'))}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${nm(t)} ${t.title}`, '', body, who);
+}
+
+/* Canvas page (T419): frames one canvas surface with a picker from GET <canvas>/api/surfaces.
+ * The canvas address comes from config (canvas_url / MUSTER_CANVAS_URL / ~/.muster/canvas-url), never code.
+ * Uses the wide layout (no main[data-n]) so board ticket events do not reload the live canvas frame. */
+export function canvas(v, who) {
+  if (!v.canvas) {
+    const body = `<div class="stack"><h1>Canvas</h1>
+<section class="card"><p>Canvas is not configured on this board.</p>
+<p class="small muted">Set <code>canvas_url</code> in <code>muster.config.json</code> (or <code>MUSTER_CANVAS_URL</code>), or write the canvas address on the first line of <code>~/.muster/canvas-url</code>.</p></section></div>`;
+    return layout('Canvas · muster', '/canvas', body, who);
+  }
+  const list = Array.isArray(v.surfaces) ? [...v.surfaces] : [];
+  if (!v.invalidSurface && !list.some((s) => s.name === v.surface)) {
+    list.unshift({ name: v.surface, count: null });
+  }
+  if (!list.length) list.push({ name: 'house', count: null });
+  const optionLabel = (s) => (s.count === null ? s.name : `${s.name} (${s.count} ${s.count === 1 ? 'panel' : 'panels'})`);
+  const options = list
+    .map((s) => `<option value="${esc(s.name)}"${!v.invalidSurface && s.name === v.surface ? ' selected' : ''}>${esc(optionLabel(s))}</option>`)
+    .join('');
+  const directUrl = !v.invalidSurface ? `${v.canvas.url}/s/${enc(v.surface)}` : null;
+  const embedUrl = !v.invalidSurface ? `${directUrl}?embed=1` : null;
+  const mixedBox = (hidden) => `<section class="card"${hidden ? ' data-mixed-fallback hidden' : ''}>
+<div class="warn">This board is open over HTTPS, while the configured canvas address uses HTTP, so browsers block an embedded frame as mixed content.</div>
+<p class="small muted">Open the surface directly in a new tab, or point <code>canvas_url</code> at an HTTPS canvas address once available.</p>
+${directUrl ? `<div class="previews"><a class="preview-btn" href="${esc(directUrl)}" target="_blank" rel="noreferrer noopener"><span>Open ${esc(v.surface)} canvas</span><span class="preview-go" aria-hidden="true">&#8599;</span></a></div>` : ''}</section>`;
+
+  const picker = `<form method="get" action="/canvas" data-auto class="canvas-bar">
+<label for="canvas-surface">Surface</label>
+<select id="canvas-surface" name="surface" aria-label="Canvas surface">${options}</select>
+<noscript><button type="submit">Show</button></noscript>
+${directUrl ? `<a class="small" href="${esc(directUrl)}" target="_blank" rel="noreferrer noopener">Open in new tab</a>` : ''}
+</form>`;
+
+  let content;
+  if (v.invalidSurface) {
+    content = `<div class="warn">That surface name is not valid. Use lowercase letters, digits, hyphens or underscores (for example <code>house</code>).</div>`;
+  } else if (v.mixedContent) {
+    content = mixedBox(false);
+  } else {
+    content = `<iframe class="canvas-frame" title="Canvas: ${esc(v.surface)}" src="${esc(embedUrl)}"${v.canvas.protocol === 'http:' ? ` data-http-url="${esc(directUrl)}"` : ''}></iframe>${v.canvas.protocol === 'http:' ? mixedBox(true) : ''}`;
+  }
+
+  const fetchNote = v.fetchError
+    ? `<p class="small muted">Could not load the surface list from the canvas server (${esc(v.fetchError)}); showing <code>${esc(v.invalidSurface ? 'house' : v.surface)}</code> directly.</p>`
+    : '';
+
+  const body = `<div class="stack"><h1>Canvas</h1>${picker}${fetchNote}${content}</div>`;
+  return layout('Canvas · muster', '/canvas', body, who, { wide: true });
 }

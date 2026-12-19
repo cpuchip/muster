@@ -3,6 +3,7 @@
   "port": 8150,
   "db": "muster.db",
   "publicUrl": "http://board.example:8150",
+  "canvas_url": "http://canvas.example:8186",
   "projects": ["first-ranked-project", "second"],
   "leaseMinutes": 60,
   "maxHoldHours": 12,
