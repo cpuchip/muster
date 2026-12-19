@@ -131,8 +131,13 @@ test('helper security: bind guard, token guard, L3 hardcoded command, dates-only
     // Rejects wildcard bind and short token
     assert.throws(() => makeHelperServer({ bind: '0.0.0.0', tokenFile, claudeCmd: [process.execPath, stub.scriptPath] }), /0\.0\.0\.0|mesh|loopback/i);
     const shortTok = join(dir, 'short.token');
-    writeFileSync(shortTok, 'too-short\n');
+    writeFileSync(shortTok, 'too-short\n', { mode: 0o600 });
     assert.throws(() => makeHelperServer({ bind: '127.0.0.1', tokenFile: shortTok, claudeCmd: [process.execPath, stub.scriptPath] }), /32/);
+    if (process.platform !== 'win32') {
+      const looseTok = join(dir, 'loose.token');
+      writeFileSync(looseTok, secretToken + '\n', { mode: 0o644 });
+      assert.throws(() => makeHelperServer({ bind: '127.0.0.1', tokenFile: looseTok, claudeCmd: [process.execPath, stub.scriptPath] }), /0600/);
+    }
     // Token file permission guard on POSIX refuses group/world-readable modes (0644/0640) and accepts 0600/0400
     assert.throws(
       () => readStrictTokenFile(tokenFile, { platform: 'linux', stat: () => ({ isFile: () => true, mode: 0o100644 }), read: () => secretToken }),
