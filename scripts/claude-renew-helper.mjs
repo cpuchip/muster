@@ -98,7 +98,8 @@ function readExpiryFromCredentialsFile(configDir = null) {
 }
 
 /* Hashes canonical Claude account identity (email + org) inside the helper only (T421 L1).
- * Raw email/org never leave the helper; prefers stable orgId over orgName so display-name edits do not break renewal. */
+ * Requires BOTH email and org (orgId preferred over orgName) so partial status fails closed.
+ * Raw email/org never leave the helper. */
 function accountIdentityHash(parsed) {
   if (!parsed || typeof parsed !== 'object') return null;
   const email = typeof parsed.email === 'string' ? parsed.email.trim().toLowerCase() : '';
@@ -106,15 +107,15 @@ function accountIdentityHash(parsed) {
     ? parsed.orgId.trim()
     : (typeof parsed.storedLoginOrganizationUuid === 'string' ? parsed.storedLoginOrganizationUuid.trim() : '');
   const orgName = typeof parsed.orgName === 'string' ? parsed.orgName.trim() : '';
-  if (!email && !orgId && !orgName) return null;
   const orgKey = orgId ? 'id:' + orgId : (orgName ? 'name:' + orgName : '');
+  if (!email || !orgKey) return null;
   return createHash('sha256').update(JSON.stringify([email, orgKey])).digest('hex');
 }
 
 /* Runs `<claude> auth status --json` and strips everything except loggedIn, expiresAt, checkedAt.
  * Internal helper callers may pass includeAccountHash: true to receive an in-memory SHA-256 hash of
  * the account identity (never logged, persisted, or returned over HTTP). */
-export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000, includeAccountHash = false } = {}) {
+export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs = 15000, includeAccountHash = false, now = () => Date.now() } = {}) {
   const cmd = Array.isArray(claudeCmd) && claudeCmd.length ? claudeCmd : [resolveClaudeBin()];
   const [exe, ...baseArgs] = cmd;
   return new Promise((resolveDone, rejectDone) => {
@@ -144,7 +145,7 @@ export function readClaudeStatus({ claudeCmd = null, configDir = null, timeoutMs
     child.stderr.resume();
     child.on('error', (err) => finish(err));
     child.on('close', (code) => {
-      const checkedAt = Date.now();
+      const checkedAt = now();
       let parsed = null;
       try { parsed = JSON.parse(out.trim()); } catch { parsed = null; }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.loggedIn !== 'boolean') {
@@ -253,7 +254,7 @@ export function makeHelperServer(opts = {}) {
     let before;
     try {
       const preTimeout = Math.max(500, Math.min(10000, deadline - Date.now()));
-      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout, includeAccountHash: true });
+      before = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: preTimeout, includeAccountHash: true, now });
     } catch (err) {
       if (Date.now() >= deadline) {
         throw Object.assign(new Error('timed out waiting for pre-login claude auth status'), { status: 504, code: 'start_timeout' });
@@ -392,7 +393,19 @@ export function makeHelperServer(opts = {}) {
 
     if (url.pathname === '/status' && req.method === 'GET') {
       try {
-        const st = await readClaudeStatus({ claudeCmd, configDir });
+        if (mismatchLock !== null) {
+          const st = await readClaudeStatus({ claudeCmd, configDir, includeAccountHash: true, now });
+          const { accountHash, ...publicStatus } = st;
+          if (publicStatus.loggedIn === true && typeof accountHash === 'string' && safeEqual(accountHash, mismatchLock.accountHash)) {
+            // Box was restored to the original account externally; clear lock and resume publishing status.
+            mismatchLock = null;
+            log('claude-renew-helper: GET /status 200');
+            return send(res, 200, publicStatus);
+          }
+          log('claude-renew-helper: GET /status 502 account_changed');
+          return send(res, 502, { ok: false, code: 'account_changed', message: 'box account changed; status withheld until original account is restored' });
+        }
+        const st = await readClaudeStatus({ claudeCmd, configDir, now });
         log('claude-renew-helper: GET /status 200');
         return send(res, 200, st);
       } catch {
@@ -478,7 +491,7 @@ export function makeHelperServer(opts = {}) {
         return send(res, 504, { ok: false, code: 'login_timeout', message: 'sign-in timed out before verifying new expiry' });
       }
       try {
-        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true });
+        const st = await readClaudeStatus({ claudeCmd, configDir, timeoutMs: postRemain, includeAccountHash: true, now });
         const { accountHash: afterHash, ...publicStatus } = st;
         const nowCheck = now();
         if (publicStatus.loggedIn !== true) {

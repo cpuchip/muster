@@ -336,9 +336,11 @@ A box running Claude Code on a subscription sign-in expires periodically. The bo
 - Authorize links and OAuth codes are held in memory only for a single-use attempt (5 minute TTL), never written to the
   event log, SQLite, backups, logs or notifications. Renewal succeeds only when the post-login check confirms
   `loggedIn: true`, a valid future expiry date later than the previous one (within 400 days), and the same Claude
-  account identity (compared via an in-memory SHA-256 hash inside the helper; email and org never leave the box). If
-  the account changes, `/complete` returns `502 account_changed` and refuses to mark the box renewed; a box that starts
-  signed out (`loggedIn: false`) may sign in to any account.
+  account identity (both email and org are required, compared via an in-memory SHA-256 hash inside the helper; email
+  and org never leave the box). If the account changes, `/complete` returns `502 account_changed` and refuses to mark
+  the box renewed, and `/status` withholds the wrong account's expiry until the original account is restored (the
+  in-memory lock clears on helper restart); a box that starts signed out (`loggedIn: false`) may sign in to any
+  account.
 
 ## Backup and recovery
 

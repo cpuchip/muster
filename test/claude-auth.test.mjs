@@ -853,6 +853,8 @@ if (args[0] === 'auth' && args[1] === 'status') {
   if (mode === 'no-expiry') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: null })); process.exit(0); }
   if (mode === 'logged-out') { console.log(JSON.stringify({ loggedIn: false })); process.exit(1); }
   if (mode === 'no-identity') { console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: '2027-01-16T18:56:13.000Z' })); process.exit(0); }
+  if (mode === 'email-only') { console.log(JSON.stringify({ loggedIn: true, email: 'only@example.invalid', loginExpiresAt: '2027-01-16T18:56:13.000Z' })); process.exit(0); }
+  if (mode === 'org-only') { console.log(JSON.stringify({ loggedIn: true, orgId: 'org-only-1', loginExpiresAt: '2027-01-16T18:56:13.000Z' })); process.exit(0); }
   if (mode === 'logged-in') { console.log(JSON.stringify({ loggedIn: true, email: 'pre@example.invalid', orgId: 'org-pre-1', loginExpiresAt: '2027-02-16T18:56:13.000Z' })); process.exit(0); }
 }
 if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
@@ -862,7 +864,10 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
   process.stdin.on('data', (c) => {
     buf += c;
     if (!buf.includes('\\n')) return;
-    writeFileSync(modeFile, 'logged-in');
+    const code = buf.trim();
+    if (code === 'post-email-only') writeFileSync(modeFile, 'email-only');
+    else if (code === 'post-org-only') writeFileSync(modeFile, 'org-only');
+    else writeFileSync(modeFile, 'logged-in');
     process.exit(0);
   });
 }
@@ -896,11 +901,24 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     assert.equal(rNoExp.status, 502);
     assert.equal((await rNoExp.json()).code, 'status_unverified');
 
-    // 2b. Pre-status loggedIn:true with expiry but no account identity -> /start fails closed 502 status_unverified
-    writeFileSync(modeFile, 'no-identity');
-    const rNoId = await post('/start');
-    assert.equal(rNoId.status, 502);
-    assert.equal((await rNoId.json()).code, 'status_unverified');
+    // 2b. Pre-status loggedIn:true with missing identity, email-only, or org-only -> /start fails closed 502 status_unverified
+    for (const badMode of ['no-identity', 'email-only', 'org-only']) {
+      writeFileSync(modeFile, badMode);
+      const rBadId = await post('/start');
+      assert.equal(rBadId.status, 502, `expected 502 for ${badMode}`);
+      assert.equal((await rBadId.json()).code, 'status_unverified');
+    }
+
+    // 2c. Post-login email-only or org-only -> /complete fails closed 502 status_unverified
+    for (const postCode of ['post-email-only', 'post-org-only']) {
+      writeFileSync(modeFile, 'logged-out');
+      const rStart = await post('/start');
+      assert.equal(rStart.status, 200);
+      const stBad = await rStart.json();
+      const rPostBad = await post('/complete', { attemptId: stBad.attemptId, code: postCode });
+      assert.equal(rPostBad.status, 502, `expected 502 for ${postCode}`);
+      assert.equal((await rPostBad.json()).code, 'status_unverified');
+    }
 
     // 3. Confirmed loggedIn:false -> /start succeeds (null baseline allowed) and /complete succeeds to future expiry
     writeFileSync(modeFile, 'logged-out');
@@ -1092,7 +1110,43 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     assert.equal(s.app.store.claudeAuth.get('box-diff').expiresAt, Date.parse('2027-01-16T18:56:13Z'));
     assert.equal(s.app.store.claudeAuth.get('box-diff').renewedAt, undefined);
 
-    // 2b. Double-renew ratification blocked: a second Renew with wrong account or wrong org STILL returns 502 account_changed
+    // 2b. While locked after account_changed, GET /status withholds wrong account's expiry (502 account_changed),
+    // so collector cannot post the wrong account's expiry and turn the board green!
+    const lockedStatusRes = await fetch(`http://127.0.0.1:${aDiff.port}/status`, {
+      headers: { Authorization: 'Bearer ' + tok },
+    });
+    assert.equal(lockedStatusRes.status, 502);
+    const lockedStatusJson = await lockedStatusRes.json();
+    assert.equal(lockedStatusJson.code, 'account_changed');
+    assert.equal(lockedStatusJson.expiresAt, undefined);
+    // Run the real collector script against both box-same and locked box-diff -> posts box-same, skips box-diff, reload stays non-green!
+    const colTokFile = join(dir, 'col.tok');
+    writeFileSync(colTokFile, bTok.collector + '\n', { mode: 0o600 });
+    const colCfgFile = join(dir, 'col.config.json');
+    writeFileSync(colCfgFile, JSON.stringify({
+      claudeAuth: {
+        boxes: [
+          { box: 'box-same', url: `http://127.0.0.1:${aSame.port}`, tokenFile },
+          { box: 'box-diff', url: `http://127.0.0.1:${aDiff.port}`, tokenFile },
+        ],
+      },
+    }));
+    const { stdout: colPostOut } = await execFileAsync(process.execPath, [
+      join(process.cwd(), 'scripts', 'claude-expiry-collector.mjs'),
+      '--config', colCfgFile,
+    ], {
+      env: { ...process.env, MUSTER_URL: booted.base, MUSTER_TOKEN_FILE: colTokFile },
+      encoding: 'utf8',
+    });
+    assert.match(colPostOut, /posted 1 reading/);
+    assert.ok(!colPostOut.includes('box-diff'), `collector must skip locked box-diff, got: ${colPostOut}`);
+    const afterLockedHome = await (await call('/', { cookie })).text();
+    assert.match(afterLockedHome, /data-renew-box="box-diff"/);
+    assert.doesNotMatch(afterLockedHome, /2027-02-18/);
+    const afterLockedGrants = await (await call('/grants', { cookie })).text();
+    assert.doesNotMatch(afterLockedGrants, /2027-02-18/);
+
+    // 2c. Double-renew ratification blocked: a second Renew with wrong account or wrong org STILL returns 502 account_changed
     const s2b = await (await call('/api/claude-auth/box-diff/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
     const c2bRes = await call('/api/claude-auth/box-diff/complete', {
       method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s2b.attemptId, code: 'code-alice-other-org' },
@@ -1100,13 +1154,18 @@ if (args[0] === 'auth' && args[1] === 'login' && args[2] === '--claudeai') {
     assert.equal(c2bRes.status, 502);
     assert.equal((await c2bRes.json()).code, 'account_changed');
 
-    // 2c. Recovery with original account (alice + org-1111) succeeds 200 and clears mismatch lock
+    // 2d. Recovery with original account (alice + org-1111) succeeds 200 and clears mismatch lock (and /status works again)
     const s2c = await (await call('/api/claude-auth/box-diff/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
     const c2cRes = await call('/api/claude-auth/box-diff/complete', {
       method: 'POST', cookie, origin: PUBLIC, body: { attemptId: s2c.attemptId, code: 'code-alice-recover' },
     });
     assert.equal(c2cRes.status, 200);
     assert.equal((await c2cRes.json()).expiresAt, Date.parse('2027-02-20T18:56:13.000Z'));
+    const unlockedStatusRes = await fetch(`http://127.0.0.1:${aDiff.port}/status`, {
+      headers: { Authorization: 'Bearer ' + tok },
+    });
+    assert.equal(unlockedStatusRes.status, 200);
+    assert.equal((await unlockedStatusRes.json()).expiresAt, Date.parse('2027-02-20T18:56:13.000Z'));
 
     // 3. Signed-out start (loggedIn: false) -> any account succeeds 200 with wasSignedOut: true
     const s3 = await (await call('/api/claude-auth/box-out/start', { method: 'POST', cookie, origin: PUBLIC, body: {} })).json();
