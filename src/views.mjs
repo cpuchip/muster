@@ -8,7 +8,7 @@
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
 import { createHash } from 'node:crypto';
-import { LIMITS } from './state.mjs';
+import { LIMITS, READY_FOR_LABELS } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -406,13 +406,20 @@ ${links ? `<details data-k="links-${esc(t.id)}"><summary>${t.links.length} link$
 <span class="when muted">Done when: ${checkWords(t)}</span></div>`;
 }
 
+/* plain label for what an ask or to-do needs from the human (T435); untagged asks count as decision, untagged to-dos say 'not tagged' */
+const readyLabel = (a) => {
+  if (a.ready_for && Object.hasOwn(READY_FOR_LABELS, a.ready_for)) return READY_FOR_LABELS[a.ready_for];
+  return a.action ? 'not tagged' : READY_FOR_LABELS.decision;
+};
+const readyPill = (a) => `<span class="pill" data-ready-for="${esc(a.ready_for || (a.action ? 'untagged' : 'decision'))}">${esc(readyLabel(a))}</span>`;
+
 /* a ticket's open asks (T245), those at the stages named when stages are given */
 const asksAt = (t, stages = null) => (Array.isArray(t.asks) ? t.asks : t.approval ? [t.approval] : []).filter((a) => !stages || stages.includes(a.to));
 const where = (t, a, now) => {
   // the ask the work went on comes with the card (onAsk, read from its events): the latest decided or answered since
   // the ticket was last reopened, and not overturned (the outside reader)
   const on = a ? null : t.onAsk || null;
-  return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="${t.epic ? 'Epic' : 'Ticket'} ${esc(nm(t))}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(nm(t))}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span></div>`;
+  return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="${t.epic ? 'Epic' : 'Ticket'} ${esc(nm(t))}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(nm(t))}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span>${a ? readyPill(a) : ''}</div>`;
 };
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
  * anything else as a link that downloads it */

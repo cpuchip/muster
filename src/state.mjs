@@ -56,10 +56,20 @@ export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 1
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
+export const READY_FOR = ['decision', 'phone', 'office', 'quiet', 'setup', 'time'];
+export const READY_FOR_LABELS = {
+  decision: 'A decision',
+  phone: 'At your phone',
+  office: 'In your office',
+  quiet: 'A quiet room',
+  setup: 'Setting something up',
+  time: 'A block of time',
+};
+
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
-  request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes'],
-  promote: ['approval', 'recommend', 'against'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
+  request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for'],
+  promote: ['approval', 'recommend', 'against', 'ready_for'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim', 'request', 'ticket', 'boxCheck'],
@@ -889,6 +899,10 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (grantKind !== null && !(text(grantKind, LIMITS.kind, true) && NAME.test(grantKind))) return refuse('bad_request', 'grantKind is a short name');
       const expires = req.expiresAt ?? null;
       if (expires !== null && !(Number.isFinite(expires) && expires >= now + 5 * 60 * 1000)) return refuse('bad_request', 'an ask expires at least five minutes from now, or never');
+      const ready_for = req.ready_for === undefined || req.ready_for === null ? null : req.ready_for;
+      if (ready_for !== null && (typeof ready_for !== 'string' || !READY_FOR.includes(ready_for))) {
+        return refuse('bad_request', `ready_for must be one of: ${READY_FOR.join(' | ')}`);
+      }
       // the nearest one who can answer hears it first: the project's lead, then the foreman, then the human
       const to = actor.role === 'human' || actor.role === 'foreman' ? 'human'
         : (lead && lead !== actor.name) ? 'lead' : ctx.hasForeman ? 'foreman' : 'human';
@@ -899,7 +913,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a to-do is numbered D, an ask A, from the one counter (Michael, 2026-12-02: "We need TD or D for my Todos or
       // Dos"); the id lives in the event, so a replay under older code reads it as written
       return accept([ev('request_approval', { approval: { id: (action ? 'D' : 'A') + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
-        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}) } })]);
+        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}), ...(ready_for ? { ready_for } : {}) } })]);
     }
     case 'promote': {
       // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long. Each
@@ -922,12 +936,16 @@ export function decide(S, actor, req, now, ctx = {}) {
       const to = a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human';
       const recommend = req.recommend ?? a.recommend;
       const against = req.against ?? a.against;
+      const ready_for = req.ready_for === undefined || req.ready_for === null ? null : req.ready_for;
+      if (ready_for !== null && (typeof ready_for !== 'string' || !READY_FOR.includes(ready_for))) {
+        return refuse('bad_request', `ready_for must be one of: ${READY_FOR.join(' | ')}`);
+      }
       if (recommend !== null && !a.options.includes(recommend)) return refuse('bad_request', 'the recommendation must be one of the options');
       if (!optText(against, LIMITS.against)) return refuse('bad_request', `against is at most ${LIMITS.against} characters`);
       if (to === 'human' && !a.action && (recommend === null || !text(against, LIMITS.against, true))) {
         return refuse('bad_request', 'an ask goes to the human with a recommendation and the strongest reason against it');
       }
-      return accept([ev('promote', { approval: a.id, to, recommend, against: against || '', auto: false })]);
+      return accept([ev('promote', { approval: a.id, to, recommend, against: against || '', auto: false, ...(ready_for ? { ready_for } : {}) })]);
     }
     case 'answer': {
       // "this one is yours to do": execution with a check behind it is act and report, not an ask. Only an ask at the
@@ -1555,7 +1573,7 @@ export function apply(S, e) {
     case 'promote': {
       // the named ask climbs; an event from before several asks names the only one
       const i = Math.max(0, asksOf(t).findIndex((x) => x.id === e.approval));
-      t.asks = asksOf(t).map((x, j) => (j === i ? { ...x, recommend: e.recommend, against: e.against, to: e.to, stageAt: e.at, promotedBy: e.by, auto: !!e.auto } : x));
+      t.asks = asksOf(t).map((x, j) => (j === i ? { ...x, recommend: e.recommend, against: e.against, to: e.to, stageAt: e.at, promotedBy: e.by, auto: !!e.auto, ...(e.ready_for ? { ready_for: e.ready_for } : {}) } : x));
       t.approval = t.asks[0]; t.state = stageOf(t.asks);
       break;
     }

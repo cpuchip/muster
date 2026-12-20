@@ -1,0 +1,208 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeApp } from '../src/app.mjs';
+import { handle as mcpHandle } from '../src/mcp.mjs';
+import * as views from '../src/views.mjs';
+import { exportBackup, restoreBackup } from '../src/backup.mjs';
+import { openStore } from '../src/store.mjs';
+
+const H = { name: 'human', role: 'human' };
+const T0 = Date.parse('2026-12-20T18:00:00Z');
+const ASK = { what: 'Ship it?', why: 'Ready.', options: ['Yes', 'No'], recommend: 'Yes', against: 'Could wait.' };
+
+function rig(cfg = {}) {
+  let t = T0;
+  const app = makeApp({ asksAtOnce: 100, ...cfg }, { now: () => t });
+  const lead = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', t));
+  const ann = app.store.tokens.verify(app.store.tokens.mint('ann', 'seat', t));
+  assert.equal(app.api(lead, 'POST', '/api/projects', { name: 'alpha', lead: null }).status, 200);
+  assert.equal(app.api(lead, 'POST', '/api/projects', { name: 'beta', lead: null }).status, 200);
+  const tick = (ms) => { t += ms; };
+  const makeTicket = (project = 'alpha', title = 'Work') => {
+    const r = app.api(lead, 'POST', '/api/tickets', { title, project, worker: 'ann' });
+    assert.equal(r.status, 200);
+    assert.equal(app.api(ann, 'POST', `/api/tickets/${r.body.ticket.id}/claim`).status, 200);
+    return r.body.ticket.id;
+  };
+  return { app, lead, ann, tick, now: () => t, makeTicket };
+}
+
+function mcpCall(app, actor, name, args) {
+  const res = mcpHandle(app, actor, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const txt = res?.result?.content?.[0]?.text || '{}';
+  return { isError: !!res?.result?.isError, body: JSON.parse(txt) };
+}
+
+test('T435 validation: ready_for accepts all 6 values on asks/to-dos/promote and MCP tools, refuses invalid values, and survives backup/restore', () => {
+  const { app, lead, ann, makeTicket, now } = rig();
+  const valid = ['decision', 'phone', 'office', 'quiet', 'setup', 'time'];
+
+  // All 6 valid values accepted on POST /ask (regular ask + to-do) with zero ignored fields
+  for (const tag of valid) {
+    const id = makeTicket('alpha', 'ask-' + tag);
+    const r = app.api(lead, 'POST', `/api/tickets/${id}/ask`, { ...ASK, what: `Ask ${tag}?`, ready_for: tag });
+    assert.equal(r.status, 200, `expected 200 for ready_for=${tag}`);
+    assert.equal(r.body.ignored, undefined, `ready_for must not be reported as ignored`);
+    assert.equal(r.body.ticket.approval.ready_for, tag);
+  }
+
+  // Invalid values refused on POST /ask (both regular ask and to-do)
+  const badId = makeTicket('alpha', 'bad-tags');
+  for (const bad of ['later', '', 'DECISION', 'phone ', 42, {}, ['phone']]) {
+    const r1 = app.api(lead, 'POST', `/api/tickets/${badId}/ask`, { ...ASK, ready_for: bad });
+    assert.equal(r1.status, 400, `expected 400 for ask ready_for=${JSON.stringify(bad)}`);
+    assert.equal(r1.body.code, 'bad_request');
+    const r2 = app.api(lead, 'POST', `/api/tickets/${badId}/ask`, { action: true, what: 'Do thing', ready_for: bad });
+    assert.equal(r2.status, 400, `expected 400 for todo ready_for=${JSON.stringify(bad)}`);
+    assert.equal(r2.body.code, 'bad_request');
+  }
+
+  // MCP muster_ask & muster_todo accept valid ready_for and refuse invalid ready_for
+  const mcpAskId = makeTicket('alpha', 'mcp-ask');
+  const mBad = mcpCall(app, ann, 'muster_ask', { id: mcpAskId, what: 'Bad MCP?', options: ['A', 'B'], recommend: 'A', against: 'B', ready_for: 'bogus' });
+  assert.equal(mBad.isError, true);
+  assert.equal(mBad.body.code, 'bad_request');
+  const mOk = mcpCall(app, ann, 'muster_ask', { id: mcpAskId, what: 'Phone MCP?', options: ['A', 'B'], recommend: 'A', against: 'B', ready_for: 'phone' });
+  assert.equal(mOk.isError, false);
+  assert.equal(mOk.body.ticket.approval.ready_for, 'phone');
+  assert.equal(mOk.body.ignored, undefined);
+
+  // Router may change ready_for when promoting, and refuse invalid ready_for on promote
+  const askId = mOk.body.ticket.approval.id;
+  const pBad = app.api(lead, 'POST', `/api/tickets/${mcpAskId}/promote`, { approval: askId, recommend: 'A', against: 'B', ready_for: 'nope' });
+  assert.equal(pBad.status, 400);
+  assert.equal(pBad.body.code, 'bad_request');
+  const pChange = app.api(lead, 'POST', `/api/tickets/${mcpAskId}/promote`, { approval: askId, recommend: 'A', against: 'B', ready_for: 'office' });
+  assert.equal(pChange.status, 200);
+  assert.equal(pChange.body.ignored, undefined);
+  assert.equal(pChange.body.ticket.approval.ready_for, 'office');
+
+  // Router may set ready_for on an untagged ask/to-do when promoting (including via MCP muster_promote)
+  const untagId = makeTicket('alpha', 'untagged-todo');
+  const mTodo = mcpCall(app, ann, 'muster_todo', { id: untagId, what: 'Record audio clip', why: 'Need voice sample' });
+  assert.equal(mTodo.isError, false);
+  assert.equal(mTodo.body.ticket.approval.ready_for, undefined);
+  const todoAskId = mTodo.body.ticket.approval.id;
+  const mProm = mcpCall(app, lead, 'muster_promote', { id: untagId, approval: todoAskId, ready_for: 'quiet' });
+  assert.equal(mProm.isError, false);
+  assert.equal(mProm.body.ticket.approval.ready_for, 'quiet');
+
+  // Promoting without ready_for preserves the earlier ready_for
+  const keepId = makeTicket('alpha', 'keep-tag');
+  const mKeep = mcpCall(app, ann, 'muster_todo', { id: keepId, what: 'Configure box', ready_for: 'setup' });
+  assert.equal(mKeep.isError, false);
+  const pKeep = app.api(lead, 'POST', `/api/tickets/${keepId}/promote`, { approval: mKeep.body.ticket.approval.id });
+  assert.equal(pKeep.status, 200);
+  assert.equal(pKeep.body.ticket.approval.ready_for, 'setup');
+
+  // Backup and restore preserves ready_for from both request_approval and promote events
+  const { text } = exportBackup(app.store, now());
+  const fresh = openStore(':memory:');
+  try {
+    assert.equal(restoreBackup(text, fresh).ok, true);
+    assert.equal(fresh.S.tickets.get(mcpAskId).approval.ready_for, 'office');
+    assert.equal(fresh.S.tickets.get(untagId).approval.ready_for, 'quiet');
+    assert.equal(fresh.S.tickets.get(keepId).approval.ready_for, 'setup');
+  } finally {
+    fresh.close();
+  }
+});
+
+test('T435 sort and labels: home page and Yours to do sort by ready_for order then oldest first (untagged ask as decision, untagged to-do between setup and time) and show exact plain labels', () => {
+  const { app, lead, tick, makeTicket, now } = rig({ projects: ['alpha', 'beta'] });
+
+  // Create asks in deliberately scrambled order + cross-project ages to prove ready_for > oldest > project
+  const askSpec = [
+    ['t-time', 'alpha', 'time'],
+    ['t-setup', 'alpha', 'setup'],
+    ['t-quiet', 'alpha', 'quiet'],
+    ['t-phone-old', 'beta', 'phone'],
+    ['t-office', 'alpha', 'office'],
+    ['t-untagged-old', 'beta', undefined],
+    ['t-phone-new', 'alpha', 'phone'],
+    ['t-decision-new', 'alpha', 'decision'],
+  ];
+  const askIds = {};
+  for (const [label, proj, tag] of askSpec) {
+    const id = makeTicket(proj, label);
+    const body = { ...ASK, what: `Question ${label}?`, ...(tag ? { ready_for: tag } : {}) };
+    assert.equal(app.api(lead, 'POST', `/api/tickets/${id}/ask`, body).status, 200);
+    askIds[label] = id;
+    tick(60_000);
+  }
+
+  // Create to-dos in deliberately scrambled order including two untagged to-dos (must land after setup, before time)
+  const todoSpec = [
+    ['d-time', 'alpha', 'time'],
+    ['d-untagged-old', 'beta', undefined],
+    ['d-setup', 'alpha', 'setup'],
+    ['d-quiet', 'alpha', 'quiet'],
+    ['d-untagged-new', 'alpha', undefined],
+    ['d-office', 'alpha', 'office'],
+    ['d-phone', 'alpha', 'phone'],
+    ['d-decision', 'alpha', 'decision'],
+  ];
+  const todoIds = {};
+  for (const [label, proj, tag] of todoSpec) {
+    const id = makeTicket(proj, label);
+    const body = { action: true, what: `Chore ${label}`, ...(tag ? { ready_for: tag } : {}) };
+    assert.equal(app.api(lead, 'POST', `/api/tickets/${id}/ask`, body).status, 200);
+    todoIds[label] = id;
+    tick(60_000);
+  }
+
+  const ex = app.exceptions();
+  assert.deepEqual(
+    ex.waiting.map((c) => c.title),
+    ['t-untagged-old', 't-decision-new', 't-phone-old', 't-phone-new', 't-office', 't-quiet', 't-setup', 't-time'],
+    'home page waiting must sort by ready_for order (untagged ask as decision), then oldest first',
+  );
+  assert.deepEqual(
+    ex.todo.map((c) => c.title),
+    ['d-decision', 'd-phone', 'd-office', 'd-quiet', 'd-setup', 'd-untagged-old', 'd-untagged-new', 'd-time'],
+    'Yours to do must sort by ready_for order with untagged to-dos after setup and before time, then oldest first',
+  );
+
+  // Render home page HTML and verify every label and card order
+  const html = views.home(ex, H);
+  const expectedLabels = [
+    ['Question t-untagged-old?', 'A decision'],
+    ['Question t-decision-new?', 'A decision'],
+    ['Question t-phone-old?', 'At your phone'],
+    ['Question t-office?', 'In your office'],
+    ['Question t-quiet?', 'A quiet room'],
+    ['Question t-setup?', 'Setting something up'],
+    ['Question t-time?', 'A block of time'],
+    ['Chore d-decision', 'A decision'],
+    ['Chore d-phone', 'At your phone'],
+    ['Chore d-office', 'In your office'],
+    ['Chore d-quiet', 'A quiet room'],
+    ['Chore d-setup', 'Setting something up'],
+    ['Chore d-untagged-old', 'not tagged'],
+    ['Chore d-time', 'A block of time'],
+  ];
+  const cards = html.split('<article class="card yours"').slice(1);
+  for (const [heading, label] of expectedLabels) {
+    const card = cards.find((c) => c.includes(`<h3>${heading}</h3>`));
+    assert.ok(card, `missing card for ${heading}`);
+    assert.ok(card.includes(`>${label}<`), `card for ${heading} must show label "${label}"`);
+  }
+
+  // Verify visual DOM order on home page matches the sorted order
+  const posOf = (s) => html.indexOf(`<h3>${s}</h3>`);
+  assert.ok(posOf('Question t-untagged-old?') < posOf('Question t-decision-new?'));
+  assert.ok(posOf('Question t-decision-new?') < posOf('Question t-phone-old?'));
+  assert.ok(posOf('Question t-phone-old?') < posOf('Question t-phone-new?'));
+  assert.ok(posOf('Question t-phone-new?') < posOf('Question t-office?'));
+  assert.ok(posOf('Question t-office?') < posOf('Question t-quiet?'));
+  assert.ok(posOf('Question t-quiet?') < posOf('Question t-setup?'));
+  assert.ok(posOf('Question t-setup?') < posOf('Question t-time?'));
+
+  assert.ok(posOf('Chore d-decision') < posOf('Chore d-phone'));
+  assert.ok(posOf('Chore d-phone') < posOf('Chore d-office'));
+  assert.ok(posOf('Chore d-office') < posOf('Chore d-quiet'));
+  assert.ok(posOf('Chore d-quiet') < posOf('Chore d-setup'));
+  assert.ok(posOf('Chore d-setup') < posOf('Chore d-untagged-old'));
+  assert.ok(posOf('Chore d-untagged-old') < posOf('Chore d-untagged-new'));
+  assert.ok(posOf('Chore d-untagged-new') < posOf('Chore d-time'));
+});

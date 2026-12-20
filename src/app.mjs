@@ -191,10 +191,18 @@ export function makeApp(cfg = {}, deps = {}) {
       '\\buntil he (picks|says|decides|reads)\\b', `\\bon (${N}|him) (putting|picking|to)\\b`, `\\bthen on (${N}'s|his)\\b`];
     return pats.some((p) => [...s.matchAll(new RegExp(p, 'gi'))].some((m) => !/\bnothing\b[^.]{0,20}$/i.test(s.slice(Math.max(0, m.index - 25), m.index))));
   };
-  // what is his to do, not to decide: kept apart from the short list, oldest first
+  // what is his to do, not to decide: kept apart from the short list. Both lists sort by ready_for
+  // (decision | phone | office | quiet | setup | [untagged to-do] | time), then oldest first, then project order.
+  // An untagged ask counts as decision; an untagged to-do sorts after setup and before time (T435).
   // a card keeps its place when something is said on it: it is ordered by when it came to him, not by its last event
+  const READY_RANK = { decision: 0, phone: 1, office: 2, quiet: 3, setup: 4, time: 6 };
+  const readyRank = (x) => {
+    if (!x.a) return READY_RANK.decision;
+    if (x.a.ready_for && Object.hasOwn(READY_RANK, x.a.ready_for)) return READY_RANK[x.a.ready_for];
+    return x.a.action ? 5 : READY_RANK.decision;
+  };
   const cameAt = (x) => (x.a ? x.a.stageAt : x.t.doneNote ? x.t.doneNote.at : x.t.updated);
-  const byPlace = (x, y) => rank(x.t) - rank(y.t) || cameAt(x) - cameAt(y);
+  const byPlace = (x, y) => readyRank(x) - readyRank(y) || cameAt(x) - cameAt(y) || rank(x.t) - rank(y.t);
   const todos = () => asksWhere((a) => a.to === 'human' && a.action === true).sort(byPlace);
   const waiting = () => asksWhere((a) => a.to === 'human' && a.action !== true, true).sort((x, y) => fyi(x) - fyi(y) || byPlace(x, y));
   const triaging = (stage) => asksWhere((a) => a.to === stage);

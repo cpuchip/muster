@@ -53,7 +53,8 @@ holds one role. The pages and the board's replies call the foreman
 role **the router**; the token role, the state `needs_foreman` and the records keep the word `foreman`.
 
 An ask must fit a phone: what is asked in 200 characters, why and the case against in 600 each, two to four short
-options.
+options, and an optional `ready_for` tag (`decision`, `phone`, `office`, `quiet`, `setup`, or `time`) that orders the
+human's home page and to-do list.
 
 ## Run it
 
