@@ -824,7 +824,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const all = [...S.tickets.values()];
     const s = exceptions().seats.find((x) => x.name === name);
     const touches = all.some((t) => t.worker === name || t.reviewer === name || (t.readers || []).includes(name) || t.workedBy.includes(name));
-    if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector')) return null;
+    if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector' && r.role !== 'viewer')) return null;
     return { at, name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.lastSeen || null, live: !!s?.live, wakes: s?.wakes || 0,
       leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
@@ -919,6 +919,13 @@ export function makeApp(cfg = {}, deps = {}) {
       return { status: 200, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: 'application/octet-stream', name: f.sha256 };
     }
     if (actor.role === 'reporter' && !reporterMay) return bad(403, 'role', 'a reporter token only fetches backups and records drills');
+    // a viewer token is read-only (stage painter, dashboards): GET tickets, one ticket, projects and holdings only; never writes and never counts as a seat
+    const viewerMay = method === 'GET' && (
+      (seg[1] === 'tickets' && (seg.length === 2 || seg.length === 3)) ||
+      (seg[1] === 'projects' && seg.length === 2) ||
+      (seg[1] === 'holdings' && seg.length === 2)
+    );
+    if (actor.role === 'viewer' && !viewerMay) return bad(403, 'role', 'a viewer token only reads tickets, projects and holdings');
     if (actor.role === 'seat' || actor.role === 'foreman') store.seats.touch(actor.name, {}, now());
     const forbidden = new Set(['role', 'own_work', 'own_ask', 'own_reviewer', 'no_grant', 'outside_grant', 'held']);
     const status = (r) => (r.code === 'no_ticket' || r.code === 'no_request' ? 404 : forbidden.has(r.code) ? 403 : r.code === 'bad_request' ? 400 : 409);

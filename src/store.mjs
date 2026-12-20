@@ -32,9 +32,10 @@ CREATE TABLE IF NOT EXISTS box_checks (resource TEXT PRIMARY KEY, at INTEGER NOT
 CREATE TABLE IF NOT EXISTS claude_auth (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
-/* collector: posts the hub's message counts and nothing else (src/hub.mjs). It is not backed up: it is a sensor,
- * made again after a restore, and leaving it out keeps a backup one that an older muster can restore. */
-export const TOKEN_ROLES = ['seat', 'foreman', 'reporter', 'collector'];
+/* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
+ * holdings and never writes or counts as a seat. Neither is backed up: both are operational/display tokens made
+ * again after a restore, and leaving them out keeps a backup one that an older muster can restore. */
+export const TOKEN_ROLES = ['seat', 'foreman', 'reporter', 'collector', 'viewer'];
 const BACKUP_ROLES = ['seat', 'foreman', 'reporter'];
 /* the sha256 of a file on disk, read a piece at a time so a large file is never held whole */
 export function sha256OfFile(path) {
@@ -112,7 +113,7 @@ export function openStore(path = ':memory:', opts = {}) {
   const tokens = {
     mint(name, role, now = Date.now(), opts = {}) {
       if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
-      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman, reporter or collector');
+      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman, reporter, collector or viewer');
       if (humanNames().includes(name)) throw new Error(`${name} is the human's name`);
       const other = db.prepare('SELECT role FROM tokens WHERE name = ? AND revoked IS NULL AND role != ?').get(name, role);
       if (other) throw new Error(`${name} already holds a ${other.role} token; one name, one role`);

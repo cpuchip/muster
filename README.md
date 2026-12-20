@@ -46,7 +46,9 @@ States: `queued`, `claimed`, `needs_lead`, `needs_foreman`, `needs_human`, `bloc
 Roles: **seat** (works tickets; may open one for itself with a `commit` or `ci` check; steers a project it leads),
 **foreman** (makes projects and names their leads; steers every project; triages asks; decides only under a
 grant), **human** (decides anything; signs in on a browser, never holds a token), **reporter** (fetches backups and
-records restore drills, nothing else), **collector** (posts the hub's message counts and the token counts, nothing else). One name
+records restore drills, nothing else), **collector** (posts the hub's message counts and the token counts, nothing else),
+**viewer** (read-only: `GET /api/tickets`, `/api/tickets/Tn`, `/api/projects` and `/api/holdings` only; refused every write,
+never touched as a seat and never listed as one). One name
 holds one role. The pages and the board's replies call the foreman
 role **the router**; the token role, the state `needs_foreman` and the records keep the word `foreman`.
 
