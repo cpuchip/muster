@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { makeApp } from '../src/app.mjs';
 import { handle as mcpHandle } from '../src/mcp.mjs';
 import * as views from '../src/views.mjs';
-import { exportBackup, restoreBackup } from '../src/backup.mjs';
+import { exportBackup, restoreBackup, verifyBackup, stateHash } from '../src/backup.mjs';
+import { RULES, replay } from '../src/state.mjs';
 import { openStore } from '../src/store.mjs';
 
 const H = { name: 'human', role: 'human' };
@@ -335,4 +336,61 @@ test('T436 tag action: sets ready_for only on any open ask/to-do at any stage (i
   const tagWithdrawn = app.api(lead, 'POST', `/api/tickets/${tW}/tag`, { approval: aW, ready_for: 'phone' });
   assert.equal(tagWithdrawn.status, 409);
   assert.equal(tagWithdrawn.body.code, 'no_approval');
+});
+
+test('T436 rules 14: RULES is 14, ready_for hashes in stateHash, rules-13 backups still verify/restore, and newer-rules logs are refused whole without throwing', () => {
+  assert.equal(RULES, 14, 'RULES must be bumped to 14 for T432/T435/T436');
+
+  const { app, lead, makeTicket, now } = rig();
+  const id = makeTicket('alpha', 'Versioned ask');
+  const aRes = app.api(lead, 'POST', `/api/tickets/${id}/ask`, { ...ASK, what: 'Ready?' });
+  assert.equal(aRes.status, 200);
+  const askId = aRes.body.ticket.approval.id;
+
+  // Before any ready_for tag: rules 13 and rules 14 produce the exact same stateHash (no new fields on untagged tickets/asks)
+  const beforeHash = stateHash(app.store.S);
+  assert.equal(stateHash(app.store.S, 13), stateHash(app.store.S, 14));
+
+  // A rules-13 backup (all events v:13, header rules:13) verifies and restores cleanly under rules 14
+  const v13Events = app.store.allEvents().map((e) => ({ ...e, v: 13 }));
+  const s13 = openStore(':memory:');
+  try {
+    s13.restoreAll({ tokens: [], drills: [], events: v13Events });
+    const exp13 = exportBackup(s13, now());
+    const asRules13 = exp13.text
+      .replace(`"rules":${RULES}`, '"rules":13')
+      .replace(exp13.trailer.state_sha256, stateHash(s13.S, 13));
+    const v13 = verifyBackup(asRules13);
+    assert.equal(v13.ok, true, v13.reason);
+    const r13 = openStore(':memory:');
+    try {
+      assert.equal(restoreBackup(asRules13, r13).ok, true);
+    } finally {
+      r13.close();
+    }
+  } finally {
+    s13.close();
+  }
+
+  // Tagging with ready_for records a v:14 tag_approval event and changes stateHash (proving ready_for is in the fingerprint)
+  assert.equal(app.api(lead, 'POST', `/api/tickets/${id}/tag`, { approval: askId, ready_for: 'phone' }).status, 200);
+  const tagEv = app.store.eventsOf(id).find((e) => e.kind === 'tag_approval');
+  assert.equal(tagEv.v, 14);
+  assert.notEqual(stateHash(app.store.S), beforeHash, 'ready_for must be covered by stateHash');
+
+  const exp14 = exportBackup(app.store, now());
+  assert.match(exp14.text.split('\n')[0], /"rules":14/);
+  assert.equal(verifyBackup(exp14.text).ok, true);
+
+  // A copy on older rules refuses a log with a newer rules version whole (never throws unknown event)
+  const futureHeader = exp14.text.replace('"rules":14', '"rules":15');
+  const vFuture = verifyBackup(futureHeader);
+  assert.equal(vFuture.ok, false);
+  assert.match(vFuture.reason, /written under rules 15; this muster reads rules 2 to 14\. Update this copy of muster\./);
+
+  // Even if a header claimed rules 14, an event stamped v:15 is refused by replay as wrong rules (not unknown event)
+  assert.throws(
+    () => replay([{ kind: 'future_event', v: 15, at: now() }]),
+    /written under other rules \(rules 15\); this muster reads rules 2 to 14/,
+  );
 });
