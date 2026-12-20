@@ -580,17 +580,21 @@ function wakeQueueBlock(q, now) {
 function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
   const pillCls = b.loggedIn === false || b.expired ? 'bad' : 'wait';
   const statusText = b.loggedIn === false
-    ? 'Signed out (no prior account; any Claude account will be accepted).'
+    ? (b.canRenew ? 'Signed out (no prior account; any Claude account will be accepted).' : 'Signed out.')
     : b.unknownExpiry
       ? 'Signed in, but no expiry date could be read.'
       : b.expiresAt
         ? (b.expired ? `Expired ${utcShort(b.expiresAt)}.` : `Expires ${utcShort(b.expiresAt)} (${span(Math.max(60000, b.expiresAt - now))}).`)
         : 'No expiry recorded yet.';
-  const action = !b.canRenew
-    ? '<p class="small muted">No renew helper is configured for this box on the board.</p>'
-    : !transportOk
-      ? `<div class="warn">Open the board over the NetBird mesh or HTTPS to renew this sign-in.${meshUrl ? ` <a href="${esc(meshUrl)}">Open over mesh</a>` : ''}</div>`
-      : `<div class="opts renew-start-wrap"><button type="button" class="go" data-renew-start="${esc(b.box)}">Renew ${esc(b.box)}</button></div>
+  if (!b.canRenew) {
+    return `<article class="card yours" data-renew-box="${esc(b.box)}">
+<div class="meta"><span class="pill ${pillCls}">Claude sign-in</span><b>${esc(b.box)}</b>${b.expiresAt ? `<span>${esc(utcShort(b.expiresAt))}</span>` : ''}</div>
+<h3>Claude sign-in on ${esc(b.box)}</h3>
+<p class="small muted">${esc(statusText)} Sign in on ${esc(b.box)} directly to renew it.</p></article>`;
+  }
+  const action = !transportOk
+    ? `<div class="warn">Open the board over the NetBird mesh or HTTPS to renew this sign-in.${meshUrl ? ` <a href="${esc(meshUrl)}">Open over mesh</a>` : ''}</div>`
+    : `<div class="opts renew-start-wrap"><button type="button" class="go" data-renew-start="${esc(b.box)}">Renew ${esc(b.box)}</button></div>
 <div class="renew-step" hidden><p class="small muted renew-mode" hidden></p><a class="preview-btn renew-link" href="#" target="_blank" rel="noreferrer noopener"><span class="preview-lab">1. Open Anthropic sign-in</span><span class="preview-go" aria-hidden="true">&#8599;</span></a>
 <label for="rc-${esc(b.box)}">2. Paste the code Anthropic gives you</label><input id="rc-${esc(b.box)}" type="text" class="renew-code" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste code here">
 <div class="opts"><button type="button" class="go" data-renew-complete="${esc(b.box)}">Finish sign-in</button><button type="button" class="quiet" data-renew-cancel="${esc(b.box)}">Cancel</button></div></div>`;
@@ -1007,9 +1011,10 @@ export function grants(list, now, who, projects = [], opts = {}) {
           : b.loggedIn === true && b.expiresAt !== null ? '<span class="pill ok">ok</span>'
             : '<span class="pill">not checked</span>';
   const detail = b.expiresAt ? `expires ${utcShort(b.expiresAt)}` : (b.loggedIn === false ? 'signed out' : b.unknownExpiry ? 'signed in, no expiry date' : 'no date yet');
+  const mode = b.canRenew ? '' : ' · status only';
   const checked = b.checkedAt ? ` · checked ${ago(b.checkedAt, now)}` : '';
   const early = b.canRenew ? `<span class="sub"><details class="more"><summary>Renew ${esc(b.box)}</summary>${renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })}</details></span>` : '';
-  return `<li><span class="t"><b>${esc(b.box)}</b></span><span class="small muted">${esc(detail)}${esc(checked)}</span>${pill}${early}</li>`;
+  return `<li><span class="t"><b>${esc(b.box)}</b></span><span class="small muted">${esc(detail)}${esc(mode)}${esc(checked)}</span>${pill}${early}</li>`;
 }).join('')}</ul></section>`
     : '';
   const body = `<h1>Setup</h1>${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>

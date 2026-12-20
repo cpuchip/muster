@@ -330,9 +330,14 @@ A box running Claude Code on a subscription sign-in expires periodically. The bo
   `shell: false`; nothing in any request can change the binary, arguments, environment or user.
 - `scripts/claude-expiry-collector.mjs` posts dates-only readings (`box`, `loggedIn`, `expiresAt`, `checkedAt`) to
   `POST /api/claude-auth` with a collector token (optionally pinned to one collector token name via
-  `claudeAuth.collector`), either locally on each box (`--local --box <name>`) or centrally from the board config
-  (`--config muster.config.json`). Unconfigured boxes and expiries more than 400 days out are refused, and a logged-in
-  box with no expiry date is treated fail-closed as due. No token value or account identifier leaves the box.
+  `claudeAuth.collector`, or per box via `claudeAuth.boxes[].collector` so a box's local collector token can post only
+  for its own box), either locally on each box (`--local --box <name>`) or centrally from the board config
+  (`--config muster.config.json`). A box that only needs expiry watch and paging without a remote renew helper may be
+  configured with `{ "box": "<name>", "statusOnly": true }` (with optional `"collector"` and no `url` or `tokenFile`);
+  central `--config` runs skip `statusOnly` boxes, renew endpoints return `404 no_box`, and `/` and `/grants` show a
+  status-only card and row with no renew button. Unconfigured boxes and expiries more than 400 days out are refused,
+  and a logged-in box with no expiry date is treated fail-closed as due. No token value or account identifier leaves
+  the box.
 - Only the signed-in human (cookie session, never a seat, foreman, reporter or collector token) sees renew cards on `/`
   (shown `warnDays` before expiry, default 7) or the box dates table on `/grants`, and only over the mesh or HTTPS when
   `claudeAuth.requireMeshOrHttps` is true (default).

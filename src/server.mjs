@@ -301,7 +301,9 @@ export function makeServer(cfg = {}, deps = {}) {
         try { box = decodeURIComponent(ca[1]); } catch { return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid box name' }); }
         if (!BOX_RE.test(box)) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid box name' });
         const boxCfg = caCfg.boxes.get(box);
-        if (!boxCfg) return send(res, 404, { ok: false, code: 'no_box', message: 'no renew helper is configured for this box' });
+        if (!boxCfg || boxCfg.statusOnly || !boxCfg.url || !boxCfg.tokenFile) {
+          return send(res, 404, { ok: false, code: 'no_box', message: 'no renew helper is configured for this box' });
+        }
         const helperToken = readHelperToken(boxCfg.tokenFile);
         if (!helperToken) return send(res, 503, { ok: false, code: 'helper_unconfigured', message: 'helper token file is missing or invalid' });
         const action = ca[2];

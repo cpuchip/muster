@@ -47,6 +47,8 @@ async function collectFromConfig(configPath) {
   if (!parsed.boxes.size) die('no claudeAuth.boxes configured', 2);
   const out = [];
   for (const b of parsed.boxes.values()) {
+    if (b.statusOnly || !b.url || !b.tokenFile) continue;
+    if (b.collector && b.collector !== parsed.collector) continue;
     let tok;
     try {
       tok = readStrictTokenFile(b.tokenFile);

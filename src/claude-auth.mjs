@@ -178,20 +178,38 @@ export function parseClaudeAuthConfig(cfg = {}) {
     }
     for (const entry of raw.boxes) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        throw new Error('claudeAuth.boxes: each entry must be an object { box, url, tokenFile }');
+        throw new Error('claudeAuth.boxes: each entry must be an object { box, url, tokenFile } or { box, statusOnly: true }');
       }
-      const extra = Object.keys(entry).filter((k) => !['box', 'url', 'tokenFile'].includes(k));
+      const extra = Object.keys(entry).filter((k) => !['box', 'url', 'tokenFile', 'statusOnly', 'collector'].includes(k));
       if (extra.length) throw new Error(`claudeAuth.boxes: unknown field "${extra[0]}"`);
       if (typeof entry.box !== 'string' || !BOX_RE.test(entry.box)) {
         throw new Error('claudeAuth.boxes: each box name must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/');
       }
       if (boxes.has(entry.box)) throw new Error(`claudeAuth.boxes: duplicate box "${entry.box}"`);
+      if (entry.statusOnly !== undefined && typeof entry.statusOnly !== 'boolean') {
+        throw new Error(`claudeAuth.boxes[${entry.box}].statusOnly: must be true or false`);
+      }
+      const statusOnly = entry.statusOnly === true;
+      let boxCollector = null;
+      if (entry.collector !== undefined && entry.collector !== null && entry.collector !== '') {
+        if (typeof entry.collector !== 'string' || !BOX_RE.test(entry.collector)) {
+          throw new Error(`claudeAuth.boxes[${entry.box}].collector: must be a valid collector token name`);
+        }
+        boxCollector = entry.collector;
+      }
+      if (statusOnly) {
+        if ((entry.url !== undefined && entry.url !== null && entry.url !== '') || (entry.tokenFile !== undefined && entry.tokenFile !== null && entry.tokenFile !== '')) {
+          throw new Error(`claudeAuth.boxes[${entry.box}]: statusOnly box must not set url or tokenFile`);
+        }
+        boxes.set(entry.box, { box: entry.box, statusOnly: true, url: null, tokenFile: null, collector: boxCollector });
+        continue;
+      }
       const url = parseHelperUrl(entry.url);
       if (!url) throw new Error(`claudeAuth.boxes[${entry.box}].url: must be https:// or http:// on loopback or 100.64.0.0/10 mesh`);
       if (typeof entry.tokenFile !== 'string' || !entry.tokenFile.trim()) {
         throw new Error(`claudeAuth.boxes[${entry.box}].tokenFile: must be a non-empty file path`);
       }
-      boxes.set(entry.box, { box: entry.box, url, tokenFile: entry.tokenFile.trim() });
+      boxes.set(entry.box, { box: entry.box, statusOnly: false, url, tokenFile: entry.tokenFile.trim(), collector: boxCollector });
     }
   }
   return {
@@ -271,7 +289,8 @@ export function buildClaudeAuthView(rows = [], cfg = null, now = Date.now()) {
   const names = [...configuredBoxes.keys()].sort((a, b) => a.localeCompare(b));
   const boxes = names.map((box) => {
     const r = byBox.get(box) || null;
-    const canRenew = configuredBoxes.has(box);
+    const boxCfg = configuredBoxes.get(box);
+    const canRenew = Boolean(boxCfg && !boxCfg.statusOnly && boxCfg.url && boxCfg.tokenFile);
     const loggedIn = r ? !!r.loggedIn : null;
     const expiresAt = r && Number.isFinite(r.expiresAt) ? r.expiresAt : null;
     const checkedAt = r && Number.isFinite(r.checkedAt) ? r.checkedAt : null;

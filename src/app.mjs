@@ -1190,11 +1190,31 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[1] === 'claude-auth') {
       if (seg.length === 2 && method === 'POST') {
         if (actor.role !== 'collector') return bad(403, 'role', 'Claude sign-in dates are posted by a collector token');
-        if (claudeAuthCfg.collector && actor.name !== claudeAuthCfg.collector) {
-          return bad(403, 'role', 'only the configured claudeAuth.collector token may post Claude sign-in dates');
+        const allowedFor = (boxCfg) => {
+          const expected = boxCfg.collector || claudeAuthCfg.collector;
+          return !expected || actor.name === expected;
+        };
+        if (claudeAuthCfg.boxes.size === 0) {
+          if (claudeAuthCfg.collector && actor.name !== claudeAuthCfg.collector) {
+            return bad(403, 'role', 'only the configured claudeAuth.collector token may post Claude sign-in dates');
+          }
+        } else {
+          let canPostAny = false;
+          for (const boxCfg of claudeAuthCfg.boxes.values()) {
+            if (allowedFor(boxCfg)) { canPostAny = true; break; }
+          }
+          if (!canPostAny) {
+            return bad(403, 'role', 'only a configured claudeAuth collector token may post Claude sign-in dates');
+          }
         }
         const c = checkStatusPost(body, now(), { allowedBoxes: claudeAuthCfg.boxes });
         if (!c.ok) return bad(400, 'bad_request', c.message);
+        for (const b of c.boxes) {
+          const boxCfg = claudeAuthCfg.boxes.get(b.box);
+          if (!boxCfg || !allowedFor(boxCfg)) {
+            return bad(403, 'role', 'this collector token may not post Claude sign-in dates for that box');
+          }
+        }
         const atNow = now();
         const stored = [];
         const older = [];
@@ -1336,10 +1356,13 @@ export function makeApp(cfg = {}, deps = {}) {
     if (claudeDue.length) {
       const lastClaudePage = Number(store.meta.get('claude_auth_last_page') || 0);
       if (!lastClaudePage || at - lastClaudePage >= DAY) {
+        const anyRenew = claudeDue.some((b) => b.canRenew);
         try {
           await ntfy({
             title: claudeDue.length === 1 ? '1 Claude sign-in needs renewal' : `${claudeDue.length} Claude sign-ins need renewal`,
-            message: claudeDue.length === 1 ? 'One box expires soon. Open the board on your phone to renew.' : `${claudeDue.length} boxes expire soon. Open the board on your phone to renew.`,
+            message: claudeDue.length === 1
+              ? (anyRenew ? 'One box expires soon. Open the board on your phone to renew.' : 'One box expires soon. Open the board to check.')
+              : (anyRenew ? `${claudeDue.length} boxes expire soon. Open the board on your phone to renew.` : `${claudeDue.length} boxes expire soon. Open the board to check.`),
             priority: 3,
             tags: 'key',
             click: cfg.publicUrl || '',
@@ -1626,6 +1649,10 @@ export function makeApp(cfg = {}, deps = {}) {
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
   const claudeAuthOf = (at = now()) => buildClaudeAuthView(store.claudeAuth.all(), claudeAuthCfg, at);
   function recordClaudeRenew(box, status, at = now(), opts = {}) {
+    const boxCfg = claudeAuthCfg.boxes.get(box);
+    if (boxCfg && boxCfg.statusOnly) {
+      return { ok: false, code: 'no_box', message: 'no renew helper is configured for this box' };
+    }
     if (!status || status.loggedIn !== true || typeof status.expiresAt !== 'number' || !Number.isFinite(status.expiresAt)) {
       return { ok: false, code: 'status_unverified', message: 'Sign-in did not verify a logged-in status with an expiry date.' };
     }
