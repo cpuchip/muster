@@ -1079,6 +1079,7 @@ export function ticket(t, events, now, who) {
       })(), reassign: `reassigned${e.from ? ' from ' + e.from : ''} to ${e.to}`,
       request_approval: `asked ${e.approval?.to === 'foreman' ? 'the router' : e.approval?.to === 'lead' ? 'its lead' : 'you'}${n ? ' (ask ' + n + ')' : ''}: ${e.approval?.what}`,
       promote: e.auto ? `nobody triaged ${n ? 'ask ' + n : 'it'} in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took ${n ? 'ask ' + n : 'the ask'} to you${e.recommend ? ', recommending "' + e.recommend + '"' : ''}` : `passed ${n ? 'ask ' + n : 'the ask'} up to the router`,
+      tag_approval: `tagged${n ? ' ask ' + n : ''} as ${READY_FOR_LABELS[e.to] || e.to} (was ${e.from ? (READY_FOR_LABELS[e.from] || e.from) : 'not tagged'})`,
       answer: `answered ${n ? 'ask ' + n : 'the ask'} as the seat's own to do · ${e.note}`,
       decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,

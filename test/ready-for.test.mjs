@@ -206,3 +206,133 @@ test('T435 sort and labels: home page and Yours to do sort by ready_for order th
   assert.ok(posOf('Chore d-untagged-old') < posOf('Chore d-untagged-new'));
   assert.ok(posOf('Chore d-untagged-new') < posOf('Chore d-time'));
 });
+
+test('T436 tag action: sets ready_for only on any open ask/to-do at any stage (including human), enforces asker/lead/router/human auth, rejects closed/decided/invalid, records event and re-sorts', () => {
+  const { app, lead, ann, tick, makeTicket, now } = rig();
+  const projLead = app.store.tokens.verify(app.store.tokens.mint('projlead', 'seat', now()));
+  const otherLead = app.store.tokens.verify(app.store.tokens.mint('otherlead', 'seat', now()));
+  const bystander = app.store.tokens.verify(app.store.tokens.mint('bystander', 'seat', now()));
+  const viewer = app.store.tokens.verify(app.store.tokens.mint('stage-board', 'viewer', now()));
+  assert.equal(app.api(lead, 'POST', '/api/projects', { name: 'Room', lead: 'projlead' }).status, 200);
+  assert.equal(app.api(lead, 'POST', '/api/projects', { name: 'Other', lead: 'otherlead' }).status, 200);
+
+  // Ticket in Room: ann asks -> goes to lead -> promote to foreman -> promote to human (untagged)
+  const t1 = makeTicket('Room', 'Human-stage ask');
+  const askRes = app.api(ann, 'POST', `/api/tickets/${t1}/ask`, { ...ASK, what: 'Already with Michael?' });
+  assert.equal(askRes.status, 200);
+  const a1 = askRes.body.ticket.approval.id;
+  assert.equal(askRes.body.ticket.approval.to, 'lead');
+
+  // 1. Tag works at lead stage (by asker), foreman stage (by project lead), and human stage (by router and human)
+  const tagLead = app.api(ann, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'phone' });
+  assert.equal(tagLead.status, 200, 'asker must be able to tag at lead stage');
+  assert.equal(tagLead.body.ticket.approval.ready_for, 'phone');
+  assert.deepEqual(tagLead.body.events, ['tag_approval']);
+
+  assert.equal(app.api(projLead, 'POST', `/api/tickets/${t1}/promote`, { approval: a1 }).status, 200);
+  assert.equal(app.api(lead, 'POST', `/api/tickets/${t1}/promote`, { approval: a1, recommend: 'Yes', against: 'Wait.' }).status, 200);
+  const beforeTag = app.api(lead, 'GET', `/api/tickets/${t1}`).body.ticket.approval;
+  assert.equal(beforeTag.to, 'human');
+  const stageAtBefore = beforeTag.stageAt;
+  tick(60_000);
+
+  // Router re-tags ask already on Michael's list (also passes stray field 'what' to prove ready_for-only!)
+  const tagHuman = app.api(lead, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'office', what: 'HIJACK?' });
+  assert.equal(tagHuman.status, 200, 'router must be able to tag human-stage ask');
+  assert.deepEqual(tagHuman.body.ignored, ['what']);
+  assert.equal(tagHuman.body.ticket.approval.ready_for, 'office');
+  assert.equal(tagHuman.body.ticket.approval.what, 'Already with Michael?', 'tag must only change ready_for');
+  assert.equal(tagHuman.body.ticket.approval.stageAt, stageAtBefore, 'tag must not alter stageAt');
+  assert.equal(tagHuman.body.ticket.approval.to, 'human');
+
+  // Project lead and human can also tag human-stage ask; MCP muster_tag works too
+  const tagByLead = app.api(projLead, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'quiet' });
+  assert.equal(tagByLead.status, 200);
+  assert.equal(tagByLead.body.ticket.approval.ready_for, 'quiet');
+
+  const tagByHuman = app.api(H, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'setup' });
+  assert.equal(tagByHuman.status, 200);
+  assert.equal(tagByHuman.body.ticket.approval.ready_for, 'setup');
+
+  const tagViaMcp = mcpCall(app, lead, 'muster_tag', { id: t1, approval: a1, ready_for: 'time' });
+  assert.equal(tagViaMcp.isError, false);
+  assert.equal(tagViaMcp.body.ticket.approval.ready_for, 'time');
+
+  // 2. Unauthorized callers refused with 403 role
+  for (const [who, actor] of [['bystander', bystander], ['otherLead', otherLead], ['viewer', viewer]]) {
+    const r = app.api(actor, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'decision' });
+    assert.equal(r.status, 403, `expected 403 for ${who}, got ${r.status}`);
+    assert.equal(r.body.code, 'role');
+  }
+  // Even the worker cannot tag an ask made by someone else
+  const tWorkerNotAsker = makeTicket('Other', 'Router asked');
+  const dRouter = app.api(lead, 'POST', `/api/tickets/${tWorkerNotAsker}/ask`, { action: true, what: 'Setup device' });
+  assert.equal(dRouter.status, 200);
+  const dId = dRouter.body.ticket.approval.id;
+  const workerTag = app.api(ann, 'POST', `/api/tickets/${tWorkerNotAsker}/tag`, { approval: dId, ready_for: 'setup' });
+  assert.equal(workerTag.status, 403, 'worker who did not ask must not tag');
+  assert.equal(workerTag.body.code, 'role');
+
+  // 3. Invalid ready_for values refused with 400 bad_request
+  for (const bad of ['bogus', '', null, undefined, 99, {}]) {
+    const r = app.api(lead, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: bad });
+    assert.equal(r.status, 400, `expected 400 for ready_for=${JSON.stringify(bad)}`);
+    assert.equal(r.body.code, 'bad_request');
+  }
+
+  // 4. Event recorded with who, from, to; visible on ticket page; survives backup/restore
+  const evs = app.store.eventsOf(t1).filter((e) => e.kind === 'tag_approval');
+  assert.equal(evs.length, 5);
+  assert.deepEqual(
+    evs.map((e) => ({ by: e.by, approval: e.approval, from: e.from, to: e.to })),
+    [
+      { by: 'ann', approval: a1, from: null, to: 'phone' },
+      { by: 'lead', approval: a1, from: 'phone', to: 'office' },
+      { by: 'projlead', approval: a1, from: 'office', to: 'quiet' },
+      { by: 'human', approval: a1, from: 'quiet', to: 'setup' },
+      { by: 'lead', approval: a1, from: 'setup', to: 'time' },
+    ],
+  );
+  const ticketHtml = views.ticket(app.api(H, 'GET', `/api/tickets/${t1}`).body.ticket, app.store.eventsOf(t1), now(), H);
+  assert.match(ticketHtml, /tagged ask A1 as At your phone \(was not tagged\)/);
+  assert.match(ticketHtml, /tagged ask A1 as In your office \(was At your phone\)/);
+
+  // Re-tagging re-sorts Michael's home page immediately
+  const t2 = makeTicket('Room', 'Second ask');
+  const a2 = app.api(lead, 'POST', `/api/tickets/${t2}/ask`, { ...ASK, what: 'Desk work?', ready_for: 'office' }).body.ticket.approval.id;
+  assert.deepEqual(app.exceptions().waiting.map((c) => c.id), [t2, t1]); // office before time
+  assert.equal(app.api(lead, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'decision' }).status, 200);
+  assert.deepEqual(app.exceptions().waiting.map((c) => c.id), [t1, t2]); // decision now before office
+
+  // Backup and restore preserves tag_approval result
+  const { text } = exportBackup(app.store, now());
+  const fresh = openStore(':memory:');
+  try {
+    assert.equal(restoreBackup(text, fresh).ok, true);
+    assert.equal(fresh.S.tickets.get(t1).approval.ready_for, 'decision');
+  } finally {
+    fresh.close();
+  }
+
+  // 5. Refused for decided, withdrawn, unknown, or closed-ticket asks
+  assert.equal(app.api(H, 'POST', `/api/tickets/${t1}/decide`, { approval: a1, choice: 'Yes' }).status, 200);
+  const tagDecided = app.api(lead, 'POST', `/api/tickets/${t1}/tag`, { approval: a1, ready_for: 'phone' });
+  assert.equal(tagDecided.status, 409);
+  assert.equal(tagDecided.body.code, 'no_approval');
+
+  const tagUnknown = app.api(lead, 'POST', `/api/tickets/${t2}/tag`, { approval: 'A9999', ready_for: 'phone' });
+  assert.equal(tagUnknown.status, 409);
+  assert.equal(tagUnknown.body.code, 'no_approval');
+
+  assert.equal(app.api(H, 'POST', `/api/tickets/${t2}/cancel`, { reason: 'done' }).status, 200);
+  const tagClosed = app.api(lead, 'POST', `/api/tickets/${t2}/tag`, { approval: a2, ready_for: 'phone' });
+  assert.equal(tagClosed.status, 409);
+  assert.equal(tagClosed.body.code, 'no_approval');
+
+  const tW = makeTicket('Room', 'Withdrawn ask');
+  const aW = app.api(ann, 'POST', `/api/tickets/${tW}/ask`, { ...ASK, what: 'Withdraw me?' }).body.ticket.approval.id;
+  assert.equal(app.api(ann, 'POST', `/api/tickets/${tW}/withdraw`, { approval: aW, reason: 'settled' }).status, 200);
+  const tagWithdrawn = app.api(lead, 'POST', `/api/tickets/${tW}/tag`, { approval: aW, ready_for: 'phone' });
+  assert.equal(tagWithdrawn.status, 409);
+  assert.equal(tagWithdrawn.body.code, 'no_approval');
+});

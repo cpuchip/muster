@@ -26,7 +26,7 @@ const MIN = 60 * 1000;
 
 const VERBS = {
   claim: 'claim', heartbeat: 'heartbeat', note: 'note', link: 'link', set: 'set', reassign: 'reassign',
-  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', answer: 'answer', withdraw: 'withdraw_approval',
+  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', tag: 'tag_approval', answer: 'answer', withdraw: 'withdraw_approval',
   decide: 'decide_approval', overturn: 'overturn', reopen: 'reopen', block: 'block', unblock: 'unblock', done: 'done',
   'check-result': 'check_result', fail: 'fail', cancel: 'cancel', 'open-reads': 'reads_open',
 };
@@ -725,7 +725,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const SAID = { done: ['done: ', 'marked it done', 'evidence'], unblock: [null, 'lifted the hold on it'], answer: ['answered the ask: ', 'answered the ask', 'note'],
       withdraw_approval: ['took back its ask: ', 'took back its ask', 'reason'], decide_approval: ['decided: ', 'decided it', 'choice'], claim: [null, 'took it up'],
       reopen: ['reopened it: ', 'reopened it', 'note'], block: ['parked it: ', 'parked it', 'reason'], gate_close: [null, 'gate opened at its scheduled time'] };
-    const PASSED_OVER = new Set(['attach', 'link', 'set']);
+    const PASSED_OVER = new Set(['attach', 'link', 'set', 'tag_approval']);
     const story = (t) => {
       const hit = lastLines.get(t.id);
       if (hit && hit.seq === t.seq) return hit;

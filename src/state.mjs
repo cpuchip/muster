@@ -69,7 +69,7 @@ export const READY_FOR_LABELS = {
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for'],
-  promote: ['approval', 'recommend', 'against', 'ready_for'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
+  promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim', 'request', 'ticket', 'boxCheck'],
@@ -947,6 +947,17 @@ export function decide(S, actor, req, now, ctx = {}) {
       }
       return accept([ev('promote', { approval: a.id, to, recommend, against: against || '', auto: false, ...(ready_for ? { ready_for } : {}) })]);
     }
+    case 'tag_approval': {
+      // sets ready_for only, on any open ask or to-do at any stage (lead, foreman, or human; T436)
+      const a = WAITING.has(t.state) ? asksOf(t).find((x) => x.id === req.approval) : null;
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
+      const allowed = actor.role === 'human' || actor.role === 'foreman' || isLead || (actor.role === 'seat' && a.by === actor.name);
+      if (!allowed) return refuse('role', 'only the asker, the project lead, the router or the human tags an open ask');
+      if (typeof req.ready_for !== 'string' || !READY_FOR.includes(req.ready_for)) {
+        return refuse('bad_request', `ready_for must be one of: ${READY_FOR.join(' | ')}`);
+      }
+      return accept([ev('tag_approval', { approval: a.id, from: a.ready_for ?? null, to: req.ready_for })]);
+    }
     case 'answer': {
       // "this one is yours to do": execution with a check behind it is act and report, not an ask. Only an ask at the
       // answerer's own stage, named by its id: the lead's at the lead, the router's at the router (T245)
@@ -1575,6 +1586,11 @@ export function apply(S, e) {
       const i = Math.max(0, asksOf(t).findIndex((x) => x.id === e.approval));
       t.asks = asksOf(t).map((x, j) => (j === i ? { ...x, recommend: e.recommend, against: e.against, to: e.to, stageAt: e.at, promotedBy: e.by, auto: !!e.auto, ...(e.ready_for ? { ready_for: e.ready_for } : {}) } : x));
       t.approval = t.asks[0]; t.state = stageOf(t.asks);
+      break;
+    }
+    case 'tag_approval': {
+      t.asks = asksOf(t).map((x) => (x.id === e.approval ? { ...x, ready_for: e.to } : x));
+      t.approval = t.asks[0];
       break;
     }
     case 'answer': {
