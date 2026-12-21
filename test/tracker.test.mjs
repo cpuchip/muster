@@ -324,7 +324,7 @@ test('T245: a ticket holds several open asks, each with its own id, options and 
   const two = ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'second?', options: ['p', 'q', 'r'], recommend: 'p', against: 'b' })).ticket; // A2, while A1 waits
   assert.deepEqual(two.asks.map((a) => [a.id, a.to]), [['A1', 'lead'], ['A2', 'lead']]);
   assert.equal(two.state, 'needs_lead'); assert.equal(two.approval.id, 'A1');
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A2' }));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A2' }));
   assert.equal(app.S.tickets.get('T1').state, 'needs_foreman'); // the stage nearest him
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A2', recommend: 'q', against: 'c' }));
   const t = app.S.tickets.get('T1');
@@ -386,8 +386,7 @@ test('T245: every verb that reaches an ask checks that ask: its stage, its asker
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'other', project: 'beta', worker: 'cat', check: { kind: 'human' } })); // T2
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)); // A1 to bob
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' })); // A1 with him
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' })); // A1 straight to him (T446)
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'release?', grantKind: 'releases' })); // A2 with bob
   // the lead reaches only what is at its stage: not the ask with him, through either verb
   refused(app.api(as('bob'), 'POST', '/api/tickets/T1/answer', { approval: 'A1', note: 'mine' }), 409, 'wrong_state');
@@ -419,8 +418,8 @@ test('T245: every verb that reaches an ask checks that ask: its stage, its asker
   assert.match(app.store.inbox.pending('bob').map((w) => w.text).join('\n'), /stepped in and decided "release\?": "Yes"/);
   // a seat that is not the worker, a reviewer or a steerer asks nothing; the worker's lease still fences it
   refused(app.api(as('cat'), 'POST', '/api/tickets/T1/ask', ASK), 403, 'role');
-  // the lead promotes only an ask at its own stage: A5 is with the router
-  refused(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A5' }), 403, 'role');
+  // a seat that is neither the asker nor the project lead cannot promote A5
+  refused(app.api(as('cat'), 'POST', '/api/tickets/T1/promote', { approval: 'A5' }), 403, 'role');
   // what decides an ask is that ask's: a grant of its kind when it is not the first one open, and a to-do only he says he did
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'tag it?', grantKind: 'releases' })); // A6, behind A1
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'press the button' })); // D7
@@ -477,10 +476,8 @@ test('T245: a to-do that climbs to him behind an ask does not buzz his phone; th
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)); // A1, first, a decision
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { action: true, what: 'plug it in' })); // D2
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'D2' }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'D2' }));
   assert.notEqual(app.store.meta.get('page_wanted'), '1');
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
   assert.equal(app.store.meta.get('page_wanted'), '1');
 });
 
@@ -556,8 +553,7 @@ function twoAsks() {
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'x', project: 'beta', worker: 'ann', check: { kind: 'human' } })); // T1
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', ASK)); // A1, to bob
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A1' })); // straight to him (T446)
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { ...ASK, what: 'tag the release?', grantKind: 'releases' })); // A2, to bob
   assert.equal(app.S.tickets.get('T1').state, 'needs_human');
   return r;

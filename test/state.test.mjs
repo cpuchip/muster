@@ -237,14 +237,14 @@ test('asks climb one step at a time: the lead, then the foreman, then the human'
   assert.equal(t().state, 'claimed');
   assert.equal(t().decisions[0].answered, true); assert.equal(t().decisions[0].by, 'lee');
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'publish under his name?', options: ['yes', 'no'] }));
-  no(go(A, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'role');
-  no(go(C, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'role');
+  no(go(C, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'x' }), 'role');
   no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1' }), 'no_approval'); // the old ask's id
   no(go(SVC, { kind: 'promote', ticket: 'T1' }, T0 + 59 * MIN), 'not_due');
-  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2' })); // to the foreman, no recommendation needed yet
+  no(go(A, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'bad_request'); // asker promotes straight to human: needs recommend + against
+  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'bad_request'); // lead promotes straight to human: needs recommend + against
+  ok(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2' })); // foreman pulling lead-stage ask still lands at foreman
   assert.equal(t().state, 'needs_foreman'); assert.equal(t().approval.to, 'foreman');
-  no(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'x' }), 'role'); // past the lead now
-  no(go(L, { kind: 'answer', ticket: 'T1', approval: 'A2', note: 'yours' }), 'role');
+  no(go(L, { kind: 'answer', ticket: 'T1', approval: 'A2', note: 'yours' }), 'role'); // lead still answers only at its own stage
   no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2' }), 'bad_request'); // to the human: no recommendation
   no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes' }), 'bad_request'); // no case against
   no(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'perhaps', against: 'x' }), 'bad_request');
@@ -623,8 +623,7 @@ test('the one who asked takes an unanswered ask back, with a reason; no one else
   no(back(A, 'A1', 'again'), 'no_approval'); // it is gone
   // an ask that has reached the human can still be taken back, and his card goes with it
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'publish under his name?', options: ['yes', 'no'] }));
-  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2' }));
-  ok(go(F, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'it cannot be unpublished' }));
+  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A2', recommend: 'yes', against: 'it cannot be unpublished' }));
   assert.equal(t().state, 'needs_human');
   no(back(F, 'A2', 'I passed it up, it is not mine'), 'role'); // the one who passed it up is not the one who asked
   ok(back(A, 'A2', 'the page was taken down; nothing to publish'));
@@ -688,7 +687,7 @@ test('replay rebuilds the same store from the log, whatever the settings of the 
   ok(go(H, { kind: 'grant_create', kindName: 'releases', scope: 'x' }, T0));
   ok(go(A, { kind: 'claim', ticket: 'T1' }, T0));
   ok(go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }, T0));
-  ok(go(L, { kind: 'promote', ticket: 'T1', approval: 'A1' }, at(1)));
+  ok(go(F, { kind: 'promote', ticket: 'T1', approval: 'A1' }, at(1)));
   ok(go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }, at(2)));
   ok(go(F, { kind: 'request_approval', ticket: 'T1', ...ASK }, at(3)));
   ok(go(H, { kind: 'decide_approval', ticket: 'T1', approval: 'A2', choice: 'yes' }, at(4)));

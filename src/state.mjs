@@ -921,7 +921,9 @@ export function decide(S, actor, req, now, ctx = {}) {
         options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}), ...(ready_for ? { ready_for } : {}) } })]);
     }
     case 'promote': {
-      // an ask moves one step up: lead to foreman, foreman to human. The board does it when a step sits too long. Each
+      // an ask climbs to the human. Auto-promote still steps one stage at a time (lead to foreman, foreman to human)
+      // when a stage sits too long. Manually, the ask's own asker or the ticket's project lead may promote it from
+      // the lead or foreman stage straight to the human (T446); the foreman keeps its existing promote behavior. Each
       // ask climbs on its own: the one named, from its own stage, on its own clock (T245)
       const triage = asksOf(t).filter((x) => x.to === 'lead' || x.to === 'foreman');
       if (!WAITING.has(t.state) || !triage.length) return refuse('wrong_state', `${t.id} has no ask waiting to be triaged`);
@@ -933,12 +935,13 @@ export function decide(S, actor, req, now, ctx = {}) {
         if (now < dueAt(a)) return refuse('not_due', 'the triager still has time');
         return accept([ev('promote', { approval: a.id, to: a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human', recommend: a.recommend, against: a.against, auto: true })]);
       }
-      if (!(steersAll || isLead)) return refuse('role', 'the lead, the router or the human promotes an ask');
+      if (!(steersAll || actor.role === 'seat')) return refuse('role', 'only the asker, the project lead, the router or the human promotes an ask');
       const a = asksOf(t).find((x) => x.id === req.approval);
       if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}; its open asks are ${asksOf(t).map((x) => x.id).join(', ')}`);
+      const isAsker = actor.role === 'seat' && a.by === actor.name;
+      if (!(steersAll || isLead || isAsker)) return refuse('role', 'only the asker, the project lead, the router or the human promotes an ask');
       if (a.to !== 'lead' && a.to !== 'foreman') return refuse('wrong_state', `${a.id} is with the human; he decides it, nobody passes it up`);
-      if (!(steersAll || a.to === 'lead')) return refuse('role', 'the router or the human promotes this ask');
-      const to = a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human';
+      const to = actor.role === 'seat' ? 'human' : (a.to === 'lead' && ctx.hasForeman ? 'foreman' : 'human');
       const recommend = req.recommend ?? a.recommend;
       const against = req.against ?? a.against;
       const ready_for = req.ready_for === undefined || req.ready_for === null ? null : req.ready_for;

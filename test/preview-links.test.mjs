@@ -208,9 +208,6 @@ test('L1 & L3: previews render under title before why/evidence on askCard, check
   ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/promote`, {
     approval: 'A1', recommend: 'Ship it', against: 'May want one more pass.',
   }));
-  ok(app.api(as('router'), 'POST', `/api/tickets/${t.id}/promote`, {
-    approval: 'A1', recommend: 'Ship it', against: 'May want one more pass.',
-  }));
 
   const homeNoPreview = views.home(app.exceptions(), H);
   assert.ok(!homeNoPreview.includes('class="previews"'), 'no empty previews box when ticket has no previews');

@@ -230,8 +230,7 @@ test('T436 tag action: sets ready_for only on any open ask/to-do at any stage (i
   assert.equal(tagLead.body.ticket.approval.ready_for, 'phone');
   assert.deepEqual(tagLead.body.events, ['tag_approval']);
 
-  assert.equal(app.api(projLead, 'POST', `/api/tickets/${t1}/promote`, { approval: a1 }).status, 200);
-  assert.equal(app.api(lead, 'POST', `/api/tickets/${t1}/promote`, { approval: a1, recommend: 'Yes', against: 'Wait.' }).status, 200);
+  assert.equal(app.api(projLead, 'POST', `/api/tickets/${t1}/promote`, { approval: a1, recommend: 'Yes', against: 'Wait.' }).status, 200);
   const beforeTag = app.api(lead, 'GET', `/api/tickets/${t1}`).body.ticket.approval;
   assert.equal(beforeTag.to, 'human');
   const stageAtBefore = beforeTag.stageAt;

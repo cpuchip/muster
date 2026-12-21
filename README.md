@@ -93,8 +93,8 @@ docker run -d --name muster --restart unless-stopped --network host --user "$(id
 Any of three ways, all with the seat's token as `Authorization: Bearer`:
 
 - **MCP** at `POST /mcp` (streamable HTTP). Tools: `muster_me`, `muster_open`, `muster_claim`, `muster_note`,
-  `muster_ask`, `muster_withdraw`, `muster_done`, `muster_review`, `muster_inbox` and more; a lead or the foreman also uses
-  `muster_set`, `muster_reassign`, `muster_answer`, `muster_promote`, `muster_cancel`; the foreman alone
+  `muster_ask`, `muster_promote`, `muster_tag`, `muster_withdraw`, `muster_done`, `muster_review`, `muster_inbox` and more; a lead or the foreman also uses
+  `muster_set`, `muster_reassign`, `muster_answer`, `muster_cancel`; the foreman alone
   `muster_decide` and `muster_project`.
 - **HTTP JSON**: `GET /api/me`, `POST /api/tickets`, `POST /api/tickets/T1/claim`, `.../note`, `.../ask`,
   `.../done`, `.../check-result`, `POST /api/heartbeat`, `GET /api/inbox`.

@@ -213,18 +213,19 @@ test('a project\'s lead hears its crew first: it answers what is theirs to do an
   const ex = ok(app.api(H, 'GET', '/api/exceptions'));
   assert.equal(ex.calls.length, 1); assert.equal(ex.calls[0].by, 'bob'); assert.equal(ex.calls[0].answered, true); // he sees a lead's answers too
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'publish it?', options: ['Yes', 'No'] }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A2' }));
-  clock.t += 4 * MIN;
-  await app.tick();
-  assert.ok(sent.dm.some((m) => m.to === 'lead' && /an ask came up to you from bob: "publish it\?"/.test(m.text)));
-  // left alone for an hour, a lane's ask climbs to the foreman by itself
-  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A2', note: 'yours' }));
+  // lead promotes straight to human (with recommend + against, T446); auto-promote still climbs lead -> foreman
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/promote', { approval: 'A2', recommend: 'Yes', against: 'cannot unpublish' }));
+  assert.equal(app.S.tickets.get('T1').state, 'needs_human');
+  ok(app.api(H, 'POST', '/api/tickets/T1/decide', { approval: 'A2', choice: 'Yes' }));
+  // left alone for an hour, a lane's ask climbs to the foreman by itself, and the foreman can answer it
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/ask', { what: 'and this?', options: ['Yes', 'No'] }));
   clock.t += 61 * MIN;
   await app.tick();
   assert.equal(app.S.tickets.get('T1').state, 'needs_foreman');
+  assert.ok(sent.dm.some((m) => m.to === 'lead' && /an ask came up to you.*and this\?/.test(m.text)));
+  ok(app.api(as('lead'), 'POST', '/api/tickets/T1/answer', { approval: 'A3', note: 'yours' }));
   const st = ok(app.api(H, 'GET', '/api/stats'));
-  assert.deepEqual([st.asks.made, st.asks.answeredByLead, st.asks.answeredByForeman, st.asks.autoPromoted, st.asks.reachedHuman], [3, 1, 1, 1, 0]);
+  assert.deepEqual([st.asks.made, st.asks.answeredByLead, st.asks.answeredByForeman, st.asks.autoPromoted, st.asks.reachedHuman], [3, 1, 1, 1, 1]);
   // a stale ticket in a lane goes to its lead, not to the foreman
   ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'second', project: 'beta', worker: 'cat' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
@@ -816,7 +817,8 @@ test('an ask passed up from a lead to the foreman does not page him again for an
   ok(app.api(as('bob'), 'POST', '/api/tickets', { title: 'b', project: 'beta', worker: 'cat' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T2/claim'));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T2/ask', { what: 'ok?', options: ['y', 'n'] }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/promote', { approval: 'A2' }));
+  clock.t += 61 * MIN;
+  await app.tick();
   assert.equal(app.S.tickets.get('T2').state, 'needs_foreman');
   clock.t += 6 * MIN;
   await app.tick();
@@ -1235,9 +1237,8 @@ test('yours to do, not to decide: it climbs like an ask, needs no recommendation
   // asked with nothing but what and why: it goes to the project's lead first, like any ask
   const a = ok(app.api(as('ann'), 'POST', `/api/tickets/${t.id}/ask`, { action: true, what: 'Watch both cuts on the TV and say which reads better', why: 'Only your eyes can judge it.' })).ticket;
   assert.equal(a.state, 'needs_lead'); assert.equal(a.approval.action, true); assert.deepEqual(a.approval.options, ['Done', 'Not doing this', 'Find another way']);
-  // the lead passes it up with no recommendation and no case against, and so does the foreman
-  ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id }));
-  const up = ok(app.api(as('lead'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id })).ticket;
+  // the lead promotes a to-do straight to him with no recommendation and no case against (T446)
+  const up = ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.approval.id })).ticket;
   assert.equal(up.state, 'needs_human');
   await app.tick(); await app.deliver();
   assert.equal(sent.ntfy.length, 0); // it reached him and his phone stayed quiet
@@ -1283,7 +1284,7 @@ test('the nudge about something for him to do never offers a grant, and says wha
   await app.deliver();
   const toLead = sent.dm.filter((m) => m.to === 'bob').map((m) => m.text).join(' ');
   assert.match(toLead, /waits on something only the human can do: "Watch both cuts"/); assert.doesNotMatch(toLead, /grant|options:/);
-  ok(app.api(as('bob'), 'POST', `/api/tickets/${t.id}/promote`, { approval: a.id }));
+  clock.t += 61 * MIN;
   await app.tick(); await app.deliver();
   const toForeman = sent.dm.filter((m) => m.to === 'lead').map((m) => m.text).join(' ');
   assert.match(toForeman, /It is something for the human to do: promote it to him/); assert.doesNotMatch(toForeman, /under a grant/);

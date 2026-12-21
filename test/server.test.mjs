@@ -223,7 +223,9 @@ test('mcp: initialize, list tools, call them as the token\'s seat; no token, no 
     assert.equal(asked.data.ticket.state, 'needs_foreman');
     assert.ok(asked.data.ticket.approval.expires > Date.now());
     assert.equal((await callTool(tok.lead, 'muster_decide', { id: 'T1', approval: 'A1', choice: 'y', grant: 'G1' })).isError, true); // no grant
-    assert.equal((await callTool(tok.ann, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y', against: 'x' })).isError, true); // not a seat's
+    const other = s.app.store.tokens.mint('other', 'seat');
+    assert.equal((await callTool(other, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y', against: 'x' })).isError, true); // not asker or lead
+    assert.equal((await callTool(tok.ann, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y' })).isError, true); // missing against
     assert.equal((await callTool(tok.lead, 'muster_promote', { id: 'T1', recommend: 'y', against: 'it is late' })).data.code, 'no_approval'); // it names the ask
     assert.equal((await callTool(tok.lead, 'muster_promote', { id: 'T1', approval: 'A1', recommend: 'y', against: 'it is late' })).data.ticket.state, 'needs_human');
     assert.equal((await callTool(tok.ann, 'muster_claim', { id: { a: 1 } })).isError, true);
