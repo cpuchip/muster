@@ -8,7 +8,7 @@
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
 import { createHash } from 'node:crypto';
-import { LIMITS, READY_FOR_LABELS } from './state.mjs';
+import { LIMITS, READY_FOR_LABELS, effectText } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -97,6 +97,7 @@ button{font:inherit;border-radius:8px;border:1px solid var(--line);background:va
 .opts button{width:100%;overflow-wrap:anywhere}
 button.rec{border-color:var(--accent);background:var(--accent-soft)}
 button .tag{display:block;font-size:13px;font-weight:600;color:var(--accent);letter-spacing:.06em}
+button .eff{display:block;font-size:13px;color:var(--muted);margin-top:2px}
 button.go{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600;text-align:center}
 button.quiet{color:var(--muted);min-height:44px}
 button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -465,7 +466,10 @@ function askCard(t, now) {
   const a = t.approval;
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
-  const opts = order.map((o) => `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}</button>`).join('');
+  const opts = order.map((o) => {
+    const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
+    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}${eff ? `<span class="eff">sets ${esc(eff)}</span>` : ''}</button>`;
+  }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
@@ -614,7 +618,7 @@ export function home(x, who, opts = {}) {
   const n = x.waitingTotal + (ca.due || []).length;
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
   const cards = renewCards + x.waiting.map((t) => (t.ask ? askCard(t, now) : checkCard(t, now))).join('');
-  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · set ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
 <div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
@@ -1086,7 +1090,7 @@ export function ticket(t, events, now, who) {
       promote: e.auto ? `nobody triaged ${n ? 'ask ' + n : 'it'} in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took ${n ? 'ask ' + n : 'the ask'} to you${e.recommend ? ', recommending "' + e.recommend + '"' : ''}` : `passed ${n ? 'ask ' + n : 'the ask'} up to the router`,
       tag_approval: `tagged${n ? ' ask ' + n : ''} as ${READY_FOR_LABELS[e.to] || e.to} (was ${e.from ? (READY_FOR_LABELS[e.from] || e.from) : 'not tagged'})`,
       answer: `answered ${n ? 'ask ' + n : 'the ask'} as the seat's own to do · ${e.note}`,
-      decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.note ? ' · ' + e.note : ''}`,
+      decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.applied ? ' · set ' + effectText(e.applied) : ''}${e.note ? ' · ' + e.note : ''}`,
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,
       approval_expire: `${n ? 'ask ' + n : 'the ask'} expired with no decision; the ticket is held`, block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}${e.answers ? ` · answered ${e.answers.length} limit${e.answers.length === 1 ? '' : 's'}, spent ${hrs(e.spent.hours)}` : ''}`,

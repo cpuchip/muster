@@ -5,7 +5,7 @@
  * heartbeats, notes and links wake no one. A wake is a nudge, not a ruling: the ticket is the record, and a seat
  * acts on the ticket. The human is never "woken" here; he is paged, and only for what has reached him.
  */
-import { openBlockers, leadOf, OPEN, WAITING, asksOf, isWaitingTime } from './state.mjs';
+import { openBlockers, leadOf, OPEN, WAITING, asksOf, isWaitingTime, effectText } from './state.mjs';
 
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
 const readyAtTime = (t, at) => !Number.isFinite(t.notBefore) || at >= t.notBefore;
@@ -128,7 +128,7 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
         ? `${label(t)}: ${e.by} says this waits on something only the human can do: "${a.what}" (ask ${a.id}). Promote it if it is his to do, or answer it if it is not.`
         : `${label(t)}: ${e.by} asks "${a.what}" (ask ${a.id}; options: ${a.options.join(' | ')}${a.recommend ? '; recommends "' + a.recommend + '"' : ''}). Answer it if it is theirs to do, or promote it.`;
       if (a.to === 'lead') tell(lead, 'triage', text);
-      else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + (a.action ? '' : ' You may also decide it under a grant.'));
+      else if (a.to === 'foreman') for (const f of foremen) tell(f, 'triage', text + (a.action || a.effects ? '' : ' You may also decide it under a grant.'));
       else {
         const g = a.grantKind && [...S.grants.values()].find((x) => !x.ended && x.kind === a.grantKind && (x.ends === null || x.ends === undefined || e.at < x.ends));
         if (g) for (const f of foremen) tell(f, 'grant_call', `${label(t)} asks "${a.what}". It is a ${g.kind} call, yours under grant ${g.id}.`);
@@ -139,7 +139,7 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
       if (e.to === 'foreman') {
         const ask = askIn(t, e.approval);
         const what = ask ? ask.what : '';
-        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). ${ask && ask.action ? 'It is something for the human to do: promote it to him, or answer it if it is not his.' : 'Answer it, decide it under a grant, or promote it to the human.'}`);
+        for (const f of foremen) tell(f, 'triage', `${label(t)}: an ask came up to you${e.auto ? ' (its lead did not triage it in time)' : ' from ' + e.by}: "${what}" (ask ${e.approval}). ${ask && ask.action ? 'It is something for the human to do: promote it to him, or answer it if it is not his.' : ask && ask.effects ? 'Answer it or promote it to the human.' : 'Answer it, decide it under a grant, or promote it to the human.'}`);
       }
       break;
     case 'answer':
@@ -149,8 +149,9 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
       const asked = askIn(before, e.approval);
       const what = asked ? asked.what : '';
       const note = e.note ? ` Note: "${e.note}"` : '';
+      const applied = e.applied ? ` Applied: ${effectText(e.applied)}.` : '';
       const who = e.under ? `${e.by} decided under grant ${e.under}` : `${e.by} decided`;
-      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${note}${e.ends ? ' The ticket is canceled.' : next(t, ' Your lease is fresh; carry on.')}`);
+      tell(t.worker, 'decided', `${label(t)}: ${who} "${what}": "${e.choice}".${applied}${note}${e.ends ? ' The ticket is canceled.' : next(t, ' Your lease is fresh; carry on.')}`);
       // his to-do done: every open ticket that waits on this one hears it now, not only when this one closes
       if (asked && asked.action && e.choice === 'Done') {
         for (const u of S.tickets.values()) {

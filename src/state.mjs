@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 14; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+export const RULES = 15; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
 // 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
 //   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
 //     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
@@ -40,6 +40,10 @@ export const RULES = 14; // 3: a ticket keeps its files (attach). 4: an asker ta
 //   T435 ready_for: optional tag (decision | phone | office | quiet | setup | time) on request_approval and promote;
 //     omitted when unset so older tickets without ready_for fold identically to rules 13.
 //   T436 tag_approval: event kind ({ approval, from, to }) setting ready_for only on any open ask or to-do at any stage.
+// 15, human decision effects on asks (T447, 2026-12-21):
+//   Optional effects map on request_approval ({ [option]: { check?, reviewer? } }), decided only by the human (never
+//   under a grant) and applied atomically in decide_approval (applied) setting check/checkBy and/or reviewer/reviewerBy.
+//   Omitted when unset so earlier rules 2..14 records fold identically.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -73,7 +77,7 @@ export const READY_FOR_LABELS = {
 
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
-  request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for'],
+  request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
@@ -295,6 +299,80 @@ function cleanCheck(c, repos) {
     return out;
   }
   return { kind: c.kind };
+}
+
+/* Format a check/reviewer decision effect for UI cards, ticket history, and worker wakes (T447). */
+export function effectText(eff) {
+  if (!eff || typeof eff !== 'object') return '';
+  const parts = [];
+  if (Object.hasOwn(eff, 'check') && eff.check) {
+    const ck = eff.check;
+    if (ck.kind === 'commit') {
+      parts.push(`check: commit ${String(ck.commit).slice(0, 9)} on ${ck.branch} (${ck.repo})`);
+    } else if (ck.kind === 'ci') {
+      parts.push(`check: ci "${ck.workflow}" on ${String(ck.commit).slice(0, 9)} (${ck.repo})`);
+    } else if (ck.kind === 'human') {
+      const ack = ck.mode === 'ack';
+      const labels = ck.yes || ck.no ? ` [${ck.yes || (ack ? 'Got it' : 'Looks right')} / ${ck.no || (ack ? 'Not what I asked' : 'Send it back')}]` : '';
+      parts.push(`check: human${ack ? ' (ack)' : ''}${labels}`);
+    } else {
+      parts.push('check: ' + ck.kind);
+    }
+  }
+  if (Object.hasOwn(eff, 'reviewer')) {
+    parts.push('reviewer: ' + (eff.reviewer === null ? 'none' : eff.reviewer));
+  }
+  return parts.join(', ');
+}
+
+/* Validate per-option check/reviewer effects on request_approval (T447). */
+function cleanEffects(raw, options, t, repos) {
+  if (raw === undefined || raw === null) return { effects: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { error: 'effects must be an object mapping option labels to { check, reviewer }' };
+  }
+  const keys = Object.keys(raw);
+  if (!keys.length) return { error: 'effects must name at least one option' };
+  const out = {};
+  for (const opt of keys) {
+    if (!options.includes(opt)) return { error: `effects key ${short(opt)} must match one of the options` };
+    const eff = raw[opt];
+    if (!eff || typeof eff !== 'object' || Array.isArray(eff)) {
+      return { error: `effects[${short(opt)}] must be an object with check and/or reviewer` };
+    }
+    const eKeys = Object.keys(eff);
+    const badKey = eKeys.find((k) => k !== 'check' && k !== 'reviewer');
+    if (badKey) return { error: `effects[${short(opt)}] may set only check and reviewer, not ${short(badKey)}` };
+    if (!eKeys.length) return { error: `effects[${short(opt)}] must set check and/or reviewer` };
+    const cleaned = {};
+    if (Object.hasOwn(eff, 'check')) {
+      if (eff.check === null) return { error: `effects[${short(opt)}].check must name a check (commit, ci, review or human)` };
+      const ck = cleanCheck(eff.check, repos);
+      if (typeof ck === 'string') return { error: ck };
+      if (t.gate === true) return { error: 'a gate ticket closes itself at notBefore and cannot carry a check' };
+      if (t.goal && !READ_CHECKS.has(ck.kind)) {
+        return { error: 'a goal ticket is checked by someone who reads its answers: a review or the human' };
+      }
+      cleaned.check = ck;
+    }
+    if (Object.hasOwn(eff, 'reviewer')) {
+      if (eff.reviewer === null) {
+        cleaned.reviewer = null;
+      } else {
+        if (!validName(eff.reviewer)) return { error: `effects[${short(opt)}].reviewer must be a seat name or null` };
+        if (t.gate === true) return { error: 'a gate ticket has no reviewer' };
+        if (t.worker && eff.reviewer === t.worker) {
+          return { code: 'reviewer_is_worker', error: "a ticket's reviewer cannot be its worker" };
+        }
+        if (t.workedBy.includes(eff.reviewer)) {
+          return { code: 'reviewer_is_worker', error: `${eff.reviewer} worked ${t.id} and cannot review it` };
+        }
+        cleaned.reviewer = eff.reviewer;
+      }
+    }
+    Object.defineProperty(out, opt, { value: cleaned, enumerable: true, writable: true, configurable: true });
+  }
+  return { effects: out };
 }
 
 /* A goal: the objective in one sentence, the limits that must still hold when it is reached (the answer to work that
@@ -908,6 +986,14 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (ready_for !== null && (typeof ready_for !== 'string' || !READY_FOR.includes(ready_for))) {
         return refuse('bad_request', `ready_for must be one of: ${READY_FOR.join(' | ')}`);
       }
+      let effects = null;
+      if (req.effects !== undefined && req.effects !== null) {
+        if (action) return refuse('bad_request', 'a to-do does not carry check or reviewer effects');
+        if (grantKind !== null) return refuse('bad_request', 'an ask that sets a ticket\'s check or reviewer is decided by the human, never under a grant');
+        const ce = cleanEffects(req.effects, o, t, ctx.repos);
+        if (ce.error) return refuse(ce.code || 'bad_request', ce.error);
+        effects = ce.effects;
+      }
       // the nearest one who can answer hears it first: the project's lead, then the foreman, then the human
       const to = actor.role === 'human' || actor.role === 'foreman' ? 'human'
         : (lead && lead !== actor.name) ? 'lead' : ctx.hasForeman ? 'foreman' : 'human';
@@ -918,7 +1004,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       // a to-do is numbered D, an ask A, from the one counter (Michael, 2026-12-02: "We need TD or D for my Todos or
       // Dos"); the id lives in the event, so a replay under older code reads it as written
       return accept([ev('request_approval', { approval: { id: (action ? 'D' : 'A') + S.nextApproval, by: actor.name, what: req.what, why: req.why || '',
-        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}), ...(ready_for ? { ready_for } : {}) } })]);
+        options: [...o], recommend, against, grantKind, expires, to, askedAt: now, stageAt: now, ...(action ? { action: true } : {}), ...(reask ? { reask: true } : {}), ...(ready_for ? { ready_for } : {}), ...(effects ? { effects } : {}) } })]);
     }
     case 'promote': {
       // an ask climbs to the human. Auto-promote still steps one stage at a time (lead to foreman, foreman to human)
@@ -995,8 +1081,22 @@ export function decide(S, actor, req, now, ctx = {}) {
       const lease = ends ? null : freesWork(t) ? nextLease(t.worker) : undefined;
       const closing = ends ? closingOver(S, t, a.id, `${actor.name} decided "${a.what}": "${req.choice}", which ended the ticket`) : {};
       const base = { approval: a.id, choice: req.choice, note: req.note || '', ends, ...(lease !== undefined ? { lease } : {}), ...closing };
-      if (actor.role === 'human') return accept([ev('decide_approval', { ...base, under: null })]);
+      if (actor.role === 'human') {
+        const eff = !ends && a.effects && Object.hasOwn(a.effects, req.choice) ? a.effects[req.choice] : null;
+        if (eff) {
+          if (t.gate === true) return refuse('bad_request', 'a gate ticket cannot carry a check or reviewer');
+          if (Object.hasOwn(eff, 'check') && t.goal && !READ_CHECKS.has(eff.check.kind)) {
+            return refuse('bad_request', 'a goal ticket is checked by someone who reads its answers: a review or the human');
+          }
+          if (Object.hasOwn(eff, 'reviewer') && eff.reviewer) {
+            if (t.worker && eff.reviewer === t.worker) return refuse('reviewer_is_worker', "a ticket's reviewer cannot be its worker");
+            if (t.workedBy.includes(eff.reviewer)) return refuse('reviewer_is_worker', `${eff.reviewer} worked ${t.id} and cannot review it`);
+          }
+        }
+        return accept([ev('decide_approval', { ...base, ...(eff ? { applied: eff } : {}), under: null })]);
+      }
       if (a.action) return refuse('role', 'only the human says whether he did it');
+      if (a.effects) return refuse('role', 'only the human decides an ask that sets a ticket\'s check or reviewer');
       if (actor.role === 'foreman') {
         const g = typeof req.grant === 'string' ? S.grants.get(req.grant) : null;
         if (!liveGrant(g, now)) return refuse('no_grant', 'the router decides only under a live grant the human created');
@@ -1609,7 +1709,11 @@ export function apply(S, e) {
     }
     case 'decide_approval': {
       const a = closeAsk(e.approval);
-      t.decisions.push({ approval: e.approval, what: a ? a.what : '', choice: e.choice, note: e.note || '', by: e.by, byHuman: e.role === 'human', under: e.under, at: e.at });
+      t.decisions.push({ approval: e.approval, what: a ? a.what : '', choice: e.choice, note: e.note || '', by: e.by, byHuman: e.role === 'human', under: e.under, at: e.at, ...(e.applied ? { applied: e.applied } : {}) });
+      if (e.applied && !e.ends) {
+        if (Object.hasOwn(e.applied, 'check')) { t.check = e.applied.check; t.checkBy = e.applied.check ? e.by : null; }
+        if (Object.hasOwn(e.applied, 'reviewer')) { t.reviewer = e.applied.reviewer; t.reviewerBy = e.applied.reviewer ? e.by : null; }
+      }
       if (e.ends) { t.state = 'canceled'; t.lease = null; dropAsks(); } else settle(e.lease);
       break;
     }

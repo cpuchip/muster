@@ -226,8 +226,26 @@ export function makeApp(cfg = {}, deps = {}) {
     const tk = typeof req.ticket === 'string' ? S.tickets.get(req.ticket) : null;
     // a set that repeats the name a ticket already carries names nobody new, so it is not asked about
     const readers = (list) => (Array.isArray(list) ? list : []).map((n) => ['reader', n]);
+    const effectReviewers = () => {
+      if (req.kind === 'request_approval' && req.effects && typeof req.effects === 'object' && !Array.isArray(req.effects)) {
+        return Object.values(req.effects)
+          .filter((eff) => eff && typeof eff === 'object' && typeof eff.reviewer === 'string' && eff.reviewer)
+          .map((eff) => ['reviewer', eff.reviewer]);
+      }
+      if (req.kind === 'decide_approval' && actor && actor.role === 'human' && req.ends !== true && tk) {
+        const asks = Array.isArray(tk.asks) ? tk.asks : (tk.approval ? [tk.approval] : []);
+        const a = asks.find((x) => x.id === req.approval);
+        const eff = a && a.effects && typeof req.choice === 'string' && Object.hasOwn(a.effects, req.choice) ? a.effects[req.choice] : null;
+        if (eff && typeof eff.reviewer === 'string' && eff.reviewer && tk.reviewer !== eff.reviewer) {
+          return [['reviewer', eff.reviewer]];
+        }
+      }
+      return [];
+    };
     const named = (req.kind === 'open' ? [['worker', req.worker], ['reviewer', req.reviewer], ...readers(req.readers)]
-      : f ? [['worker', f.worker], ['reviewer', f.reviewer], ...readers(f.readers)] : req.kind === 'reassign' ? [['worker', req.to]] : [])
+      : f ? [['worker', f.worker], ['reviewer', f.reviewer], ...readers(f.readers)]
+      : req.kind === 'reassign' ? [['worker', req.to]]
+      : effectReviewers())
       .filter(([k, n]) => typeof n === 'string' && n && !(f && tk && (k === 'reader' ? (tk.readers || []).includes(n) : tk[k] === n)));
     if (!named.length) return null;
     // only those who may give a ticket to a seat are told a name is no seat; anyone else meets the rules' own
