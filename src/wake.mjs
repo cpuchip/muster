@@ -468,6 +468,7 @@ export function wakeText(items, boardUrl) {
   const head = items.length === 1 ? '[muster] ' + items[0].text : `[muster] ${items.length} things for you:\n` + lines.join('\n');
   if (items.length === 1 && items[0].kind === 'liberty') return head + '\nNo reply needed.';
   if (items.every((i) => i.kind === 'watcher')) return head + '\nNo reply needed.'; // no ticket to point at
+  const first = items.find((i) => i.ticket); // watcher news has no ticket and may sort first
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
-    + (boardUrl && items[0].ticket ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${items[0].ticket})` : '') + '. No reply needed.';
+    + (boardUrl && first ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${first.ticket})` : '') + '. No reply needed.';
 }

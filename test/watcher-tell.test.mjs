@@ -8,6 +8,7 @@ import { makeApp } from '../src/app.mjs';
 import { makeServer } from '../src/server.mjs';
 import { exportBackup } from '../src/backup.mjs';
 import { parseWatchersConfig } from '../src/watchers.mjs';
+import { wakeText } from '../src/wake.mjs';
 
 const MIN = 60 * 1000;
 const NOON = Date.UTC(2026, 11, 22, 20, 0, 0); // 14:00 in Chicago
@@ -144,6 +145,29 @@ test('T463 beside a ticket wake: the ticket wake is settled as before, only the 
   assert.ok(r.room.got.some((m) => m.text.includes('second')));
   assert.ok(r.room.got.some((m) => m.text.includes('stopped reporting')), 'not kept waiting for the half hour');
   assert.deepEqual(watcherOwed(), []);
+});
+
+test('T463 other wakes to a seat that is away do not bring the news round sooner than every half hour', async () => {
+  const r = rig([TOLD]);
+  const lead = r.app.store.tokens.verify(r.app.store.tokens.mint('lead', 'foreman', r.clock.t));
+  r.app.store.tokens.mint('ann', 'seat', r.clock.t);
+  r.app.api(lead, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  r.checkIn(); r.room.away.add('ann'); await r.pass(155);
+  for (let k = 0; k < 18; k++) { // 6 h, another wake every 20 min
+    assert.equal(r.app.api(lead, 'POST', '/api/tickets', { title: 'job ' + k, project: 'alpha', worker: 'ann' }).status, 200);
+    await r.pass(20);
+  }
+  assert.ok(r.room.tried.filter((m) => m.text.includes('job ')).length >= 12, 'the other wakes did go out');
+  const news = r.room.tried.filter((m) => m.text.includes('stopped reporting')).map((m) => m.at);
+  assert.ok(news.length >= 8, 'still tried: ' + news.length);
+  for (let k = 1; k < news.length; k++) assert.ok(news[k] - news[k - 1] >= 30 * MIN, `try ${k} came ${(news[k] - news[k - 1]) / MIN} min after the last`);
+});
+
+test('T463 news that shares a message with a ticket wake leaves the ticket its link', () => {
+  const news = { kind: 'watcher', ticket: null, text: 'box-a: restart-watch stopped reporting' };
+  const wake = { kind: 'assigned', ticket: 'T7', text: 'T7 is yours' };
+  for (const items of [[news, wake], [wake, news], [news, news, wake]]) assert.match(wakeText(items, 'http://board.example/'), /\(http:\/\/board\.example\/api\/tickets\/T7\)\. No reply needed\.$/);
+  assert.ok(!wakeText([news, news], 'http://board.example').includes('/api/tickets/'));
 });
 
 test('T463 without tell nothing changes: the phone is paged, no seat is told, and other wakes count as sent to a seat that is away', async () => {

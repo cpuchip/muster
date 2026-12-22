@@ -1379,7 +1379,7 @@ export function makeApp(cfg = {}, deps = {}) {
           const owed = handed === 0 ? g.items.filter((i) => i.kind === 'watcher') : [];
           store.inbox.markDelivered(g.items.filter((i) => !owed.includes(i)).map((i) => i.id), at);
           if (owed.length) { watcherRetryAt.set(g.key, at + WATCHER_RETRY); log(g.key + ' is away; its watcher news stays owed'); }
-          else watcherRetryAt.delete(g.key);
+          else if (handed !== 0) watcherRetryAt.delete(g.key); // a wake nobody got says nothing about the seat being back
           wakeFails.delete(g.key);
         } catch (err) {
           const n = (wakeFails.get(g.key) || 0) + 1;
