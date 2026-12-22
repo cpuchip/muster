@@ -407,8 +407,8 @@ fingerprints: a hash of the log, a hash of the state the log folds to, and a has
   other kind is refused.
 
 Every event carries the version of the rules it was written under. A log or a backup written under other rules is
-refused with a plain message, never folded into something its writers did not mean. The rules are at version 4
-(2: the first kept; 3: a ticket keeps its files; 4: an asker takes back its own ask). This code reads 2 to 4. A
+refused with a plain message, never folded into something its writers did not mean. `src/state.mjs` holds the
+version in force (`RULES`), what each version added, and the oldest one this code still reads (`OLDEST_RULES`). A
 copy of muster that only knows earlier rules refuses a newer backup and says "Update this copy of muster", so
 the machine that runs the restore drill is updated before the board is, or right after.
 
