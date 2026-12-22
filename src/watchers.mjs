@@ -1,9 +1,9 @@
 /* watchers.mjs: operational check-ins from periodic box watchers (T457 step 1).
  *
- * Each configured watcher entry ties ONE existing token name to ONE box, so a token can report only for its own
- * box (collector, reporter, or seat token; zero new tokens needed). Check-ins live strictly in an operational
- * SQLite table and metadata (never in events, never in backups, RULES stays unchanged) and never touch seat
- * presence, heartbeats, leases, or T433 liberty qualification.
+ * Each configured watcher entry ties ONE existing collector or reporter token name to ONE box, so a token can
+ * report only for its own box (zero new tokens needed, zero seat tokens accepted). Check-ins live strictly in an
+ * operational SQLite table and metadata (never in events, never in backups, RULES stays unchanged) and never touch
+ * seat presence, heartbeats, leases, or T433 liberty qualification.
  */
 
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -97,7 +97,10 @@ export function checkWatcherPost(body, actor, watchersCfg, at) {
   if (!entry) {
     return { ok: false, status: 403, code: 'role', message: 'this box is not configured for watcher check-ins' };
   }
-  if (actor.role === 'viewer' || actor.name !== entry.token) {
+  if (actor.role !== 'collector' && actor.role !== 'reporter') {
+    return { ok: false, status: 403, code: 'role', message: 'watcher check-ins require a configured collector or reporter token' };
+  }
+  if (actor.name !== entry.token) {
     return { ok: false, status: 403, code: 'role', message: 'this token may not report for that watcher box' };
   }
 

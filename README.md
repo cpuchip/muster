@@ -174,10 +174,11 @@ sends duplicates. Turning `liberty` on after that day's configured `at` hour sen
 Optional `exclude` lists seat names to skip, and `brief` overrides the default message.
 
 **Box watchers (optional, off by default)**: set `watchers` (`{ "boxes": [{ "box": "box-a", "token": "box-a-collector", "everyMinutes": 5 }] }`)
-to accept periodic `POST /api/watchers` check-ins tied one-to-one between an existing token name and its box
-(collector, reporter, or seat token; never touches seat presence, heartbeats, leases, or liberty qualification).
-When a configured box stops reporting past `graceMinutes` (default `max(15, everyMinutes * 3)`), the board pages
-once (obeying `quietHours`) and pages once again when reports return. Operational SQLite only; never enters backups.
+to accept periodic `POST /api/watchers` check-ins tied one-to-one between an existing collector or reporter token name
+and its box (seat, foreman, and viewer tokens are refused; never touches seat presence, heartbeats, leases, or liberty
+qualification). When a configured box stops reporting past `graceMinutes` (default `max(15, everyMinutes * 3)`), the
+board pages once (obeying `quietHours`) and pages once again when reports return. Operational SQLite only; never enters
+backups.
 
 **Quiet writes.** Any write may carry `"quiet": true` (the MCP steering tools take `quiet` too): no seat is woken
 and nobody is paged for it, and the event itself records `quiet: true`, so the ticket's history says no one was

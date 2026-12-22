@@ -84,12 +84,12 @@ test('T457 POST /api/watchers: token-to-box binding, role coverage, and zero pro
   const otherSeat = app.store.tokens.verify(app.store.tokens.mint('other', 'seat', clock.t));
   const viewer = app.store.tokens.verify(app.store.tokens.mint('stage', 'viewer', clock.t));
 
-  // Each configured token posts for its own box
+  // Each configured collector/reporter token posts for its own box
   assert.equal(app.api(colA, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', everyMinutes: 5, ok: true, checked: 10, stalled: 0 }).status, 200);
   assert.equal(app.api(repB, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-b', everyMinutes: 5, ok: true, checked: 4, stalled: 0 }).status, 200);
-  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true, checked: 2, stalled: 1 }).status, 200);
 
-  // Cross-box, unconfigured seat, and viewer are all refused (403)
+  // Seat tokens (even if named in config!), cross-box, unconfigured seat, and viewer are all refused (403)
+  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true, checked: 2, stalled: 1 }).status, 403);
   assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', ok: true }).status, 403);
   assert.equal(app.api(colA, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-b', ok: true }).status, 403);
   assert.equal(app.api(otherSeat, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', ok: true }).status, 403);
@@ -106,7 +106,7 @@ test('T457 POST /api/watchers: token-to-box binding, role coverage, and zero pro
   assert.equal(view.body.watchers.length, 3);
 });
 
-test('T457 dead-seat isolation: seat-token check-in gives no presence, no heartbeat, no lease renewal, and no T433 liberty', async () => {
+test('T457 dead-seat isolation: refused seat-token check-in never touches presence, lease, unanswered, or T433 liberty', async () => {
   // Start at Day 1 10:00 CST = 16:00Z
   const { app, clock, sent } = rig({
     watchers: { boxes: [{ box: 'box-c', token: 'seat-c', everyMinutes: 5 }] },
@@ -123,10 +123,10 @@ test('T457 dead-seat isolation: seat-token check-in gives no presence, no heartb
   const seenBefore = app.store.seats.list().find((s) => s.name === 'seat-c').last_seen;
   const leaseBefore = app.S.tickets.get(tid).lease.expires;
 
-  // For the next 2 hours, ONLY stall-watch posts /api/watchers using seat-c's token every 5 min
+  // For the next 2 hours, seat-c's token hits POST /api/watchers every 5 min -> refused 403 and NEVER touches last_seen!
   for (let m = 5; m <= 120; m += 5) {
     clock.t = Date.UTC(2026, 11, 21, 16, 0, 0) + m * MIN;
-    assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true, checked: 1, stalled: 0 }).status, 200);
+    assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true, checked: 1, stalled: 0 }).status, 403);
   }
 
   // 1. No presence / last_seen update
@@ -144,14 +144,13 @@ test('T457 dead-seat isolation: seat-token check-in gives no presence, no heartb
   assert.ok(tid2);
   await app.tick();
   clock.t += 40 * MIN;
-  // Post another check-in right before unanswered check
-  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true }).status, 200);
+  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true }).status, 403);
   await app.tick();
   assert.ok(app.store.inbox.ofSeat('lead', 20).some((x) => x.kind === 'unanswered' && x.text.includes('seat-c')), 'watcher check-in must not mask unanswered wake');
 
-  // 4. Advance 24 hours (Day 2 21:00 CST = Dec 23 03:00Z) with ONLY watcher check-ins in the last 18h -> NO T433 liberty wake!
+  // 4. Advance 24 hours (Day 2 21:00 CST = Dec 23 03:00Z) with ONLY watcher calls in the last 18h -> NO T433 liberty wake!
   clock.t = Date.UTC(2026, 11, 23, 2, 55, 0);
-  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true }).status, 200);
+  assert.equal(app.api(seatC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', everyMinutes: 5, ok: true }).status, 403);
   sent.dm.length = 0;
   clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
   await app.tick();
@@ -219,6 +218,17 @@ test('T457 silence/return alerts: once when reports stop, survives restart, once
     assert.equal(r2.app.api(colA2, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', everyMinutes: 5, ok: true, checked: 5, stalled: 0 }).status, 200);
     await r2.app.tick();
     assert.equal(r2.sent.ntfy.length, 1);
+
+    // Second outage on the SAME UTC day (lepton #27422 point 3): must alert again, not be silenced by daily dedup!
+    r2.clock.t += 20 * MIN;
+    await r2.app.tick();
+    assert.equal(r2.sent.ntfy.length, 2, 'second outage on the same UTC day must alert again');
+    assert.match(r2.sent.ntfy[1].body, /box-a: stall-watch stopped reporting/);
+    r2.clock.t += 10 * MIN;
+    assert.equal(r2.app.api(colA2, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', everyMinutes: 5, ok: true }).status, 200);
+    await r2.app.tick();
+    assert.equal(r2.sent.ntfy.length, 3, 'second return on the same UTC day must alert again');
+    assert.match(r2.sent.ntfy[2].body, /box-a: stall-watch is reporting again/);
 
     // Quiet hours: box stops reporting at 01:00 CST (07:00Z) -> held overnight, sent at 07:00 CST (13:00Z)
     r2.sent.ntfy.length = 0;
