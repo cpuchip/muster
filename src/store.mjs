@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS hub (one INTEGER PRIMARY KEY CHECK (one = 1), at INTE
 CREATE TABLE IF NOT EXISTS usage (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS box_checks (resource TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS claude_auth (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watchers (key TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
@@ -371,5 +372,28 @@ export function openStore(path = ':memory:', opts = {}) {
     all: () => db.prepare('SELECT body, received FROM claude_auth ORDER BY box').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, close: () => db.close() };
+  /* periodic box watcher check-ins (T457 step 1): operational telemetry only, never backed up and never touches seat presence */
+  const watchers = {
+    put(row, now = Date.now()) {
+      const key = `${row.watcher}:${row.box}`;
+      const clean = {
+        watcher: row.watcher,
+        box: row.box,
+        ok: !!row.ok,
+        checked: Number.isInteger(row.checked) ? row.checked : 0,
+        stalled: Number.isInteger(row.stalled) ? row.stalled : 0,
+        by: row.by,
+        at: Number.isFinite(row.at) ? Math.round(row.at) : now,
+      };
+      db.prepare('INSERT INTO watchers (key, at, received, body) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at, received = excluded.received, body = excluded.body')
+        .run(key, clean.at, now, JSON.stringify(clean));
+    },
+    get(watcher, box) {
+      const r = db.prepare('SELECT body, received FROM watchers WHERE key = ?').get(`${watcher}:${box}`);
+      return r ? { ...JSON.parse(r.body), received: r.received } : null;
+    },
+    all: () => db.prepare('SELECT body, received FROM watchers ORDER BY key').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
 }

@@ -28,6 +28,11 @@
   "pageGapMinutes": 5,
   "quietHours": { "from": "23:00", "to": "07:00", "tz": "America/Chicago" },
   "liberty": { "enabled": false, "at": "21:00", "tz": "America/Chicago", "windowHours": 18 },
+  "watchers": {
+    "boxes": [
+      { "box": "box-a", "token": "box-a-collector", "everyMinutes": 5 }
+    ]
+  },
   "claudeAuth": {
     "warnDays": 7,
     "requireMeshOrHttps": true,

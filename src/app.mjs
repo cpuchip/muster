@@ -19,6 +19,7 @@ import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
 import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
+import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -77,6 +78,7 @@ export function makeApp(cfg = {}, deps = {}) {
   if (nearClaudeAuth) throw new Error('claudeAuth: the config has "' + nearClaudeAuth + '", which the board would ignore; the setting is spelled claudeAuth');
   const claudeAuthCfg = parseClaudeAuthConfig(cfg);
   const libertyCfg = parseLibertyConfig(cfg);
+  const watchersCfg = parseWatchersConfig(cfg);
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
   }
@@ -299,9 +301,13 @@ export function makeApp(cfg = {}, deps = {}) {
     return r;
   }
 
+  function queueUrgent(text) {
+    if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); }
+  }
+
   function problem(key, text) {
     const k = key + ':' + new Date(now()).toISOString().slice(0, 10);
-    if (!urgentTold.has(k)) { urgentTold.add(k); if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); } }
+    if (!urgentTold.has(k)) { urgentTold.add(k); queueUrgent(text); }
   }
 
   /* blind reads (rules 10, T214): a sealed note stays sealed until the reads open. They open when every named reader
@@ -932,6 +938,21 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
+    // periodic box watcher check-ins (T457 step 1): handled before role gates and before seats.touch so a seat token
+    // reporting for its box never counts as seat presence, heartbeat, lease renewal, or T433 liberty activity
+    if (seg[1] === 'watchers' && seg.length === 2 && method === 'POST') {
+      if (actor.role === 'viewer') return bad(403, 'role', 'a viewer token only reads tickets, projects and holdings');
+      const at = now();
+      const c = checkWatcherPost(body, actor, watchersCfg, at);
+      if (!c.ok) return bad(c.status, c.code, c.message);
+      store.watchers.put(c.row, at);
+      const stateKey = `watcher_state_${c.row.key}`;
+      if (store.meta.get(stateKey) === 'down' && c.row.ok) {
+        store.meta.set(stateKey, 'up');
+        queueUrgent(`${c.row.box}: ${c.row.watcher} is reporting again`);
+      }
+      return { status: 200, body: { ok: true, watcher: c.row.watcher, box: c.row.box, received: at } };
+    }
     // a collector token posts the hub's counts, token counts, box checks, and dates-only Claude auth expiry, and does nothing else
     const collectorMay = method === 'POST' && (((seg[1] === 'hub' || seg[1] === 'usage' || seg[1] === 'claude-auth') && seg.length === 2) || (seg[1] === 'holdings' && seg[2] === 'check' && seg.length === 3));
     if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, box checks, and Claude sign-in dates');
@@ -1278,10 +1299,11 @@ export function makeApp(cfg = {}, deps = {}) {
 
     if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats.filter((s) => !own || s.name === actor.name) } };
 
-    if ((seg[1] === 'exceptions' || seg[1] === 'stats' || seg[1] === 'wakes') && method === 'GET') {
+    if ((seg[1] === 'exceptions' || seg[1] === 'stats' || seg[1] === 'wakes' || seg[1] === 'watchers') && method === 'GET') {
       if (actor.role !== 'human' && actor.role !== 'foreman') return bad(403, 'role', 'this view is the human\'s and the router\'s');
       if (seg[1] === 'stats') return { status: 200, body: { ok: true, ...stats(now() - num(Number(q.get('days')), 7) * DAY) } };
       if (seg[1] === 'wakes') return { status: 200, body: { ok: true, ...wakeQueue() } };
+      if (seg[1] === 'watchers') return { status: 200, body: { ok: true, watchers: watchersView(now()) } };
       const ex = exceptions();
       if (actor.role !== 'human') delete ex.claudeAuth;
       return { status: 200, body: { ok: true, ...ex } };
@@ -1655,6 +1677,33 @@ export function makeApp(cfg = {}, deps = {}) {
           store.meta.set('liberty_last_day', day);
         }
       } catch (err) { log('liberty sweep failed: ' + err.message); }
+      if (watchersCfg.entries.size) try {
+        for (const entry of watchersCfg.entries.values()) {
+          const stateKey = `watcher_state_${entry.key}`;
+          const sinceKey = `watcher_since_${entry.key}`;
+          if (!store.meta.get(sinceKey)) store.meta.set(sinceKey, String(at));
+          const firstSeen = Number(store.meta.get(sinceKey)) || at;
+          const row = store.watchers.get(entry.watcher, entry.box);
+          const alertState = store.meta.get(stateKey) || 'up';
+          const graceMs = entry.graceMinutes * MIN;
+          if (row) {
+            if (at - row.received > graceMs) {
+              if (alertState !== 'down') {
+                store.meta.set(stateKey, 'down');
+                const mins = Math.round((at - row.received) / MIN);
+                queueUrgent(`${entry.box}: ${entry.watcher} stopped reporting (last check-in ${mins} min ago)`);
+              }
+            } else if (alertState === 'down' && row.ok) {
+              store.meta.set(stateKey, 'up');
+              queueUrgent(`${entry.box}: ${entry.watcher} is reporting again`);
+            }
+          } else if (at - firstSeen > graceMs && alertState !== 'down') {
+            store.meta.set(stateKey, 'down');
+            const mins = Math.round((at - firstSeen) / MIN);
+            queueUrgent(`${entry.box}: ${entry.watcher} has never reported (${mins} min since watch started)`);
+          }
+        }
+      } catch (err) { log('watcher sweep failed: ' + err.message); }
       if (cfg.backupDir) {
         const d = new Date(at);
         const lastTry = Number(store.meta.get('last_backup_try') || 0);
@@ -1696,6 +1745,23 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   const usageOf = () => usageView(store.usage.all(), knownSeats(), now(), undefined, projectOf);
   const claudeAuthOf = (at = now()) => buildClaudeAuthView(store.claudeAuth.all(), claudeAuthCfg, at);
+  const watchersView = (at = now()) => [...watchersCfg.entries.values()].map((entry) => {
+    const row = store.watchers.get(entry.watcher, entry.box);
+    const alertState = store.meta.get(`watcher_state_${entry.key}`) || 'up';
+    const graceMs = entry.graceMinutes * MIN;
+    return {
+      watcher: entry.watcher,
+      box: entry.box,
+      everyMinutes: entry.everyMinutes,
+      graceMinutes: entry.graceMinutes,
+      lastAt: row ? row.received : null,
+      ok: row ? row.ok : null,
+      checked: row ? row.checked : null,
+      stalled: row ? row.stalled : null,
+      stale: row ? (at - row.received > graceMs) : (alertState === 'down'),
+      alertState,
+    };
+  });
   function recordClaudeRenew(box, status, at = now(), opts = {}) {
     const boxCfg = claudeAuthCfg.boxes.get(box);
     if (boxCfg && boxCfg.statusOnly) {
