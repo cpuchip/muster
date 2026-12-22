@@ -285,3 +285,77 @@ test('T457 silence/return alerts: once when reports stop, survives restart, once
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('T457 board downtime grace: reopening after 60m downtime does not falsely accuse boxes or clear pre-existing down alerts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t457-down-'));
+  const db = join(dir, 'muster.db');
+  let b1; let b2;
+  try {
+    const cfg = {
+      watchers: {
+        boxes: [
+          { box: 'box-a', token: 'col-a', everyMinutes: 5, graceMinutes: 15 },
+          { box: 'box-b', token: 'col-b', everyMinutes: 5, graceMinutes: 15 },
+          { box: 'box-c', token: 'col-c', everyMinutes: 5, graceMinutes: 15 },
+          { box: 'box-never', token: 'col-n', everyMinutes: 5, graceMinutes: 15 },
+          { box: 'box-dead', token: 'col-d', everyMinutes: 5, graceMinutes: 15 },
+        ],
+      },
+    };
+    const t0 = Date.UTC(2026, 11, 22, 18, 0, 0); // 12:00 CST (daytime)
+    b1 = rig(cfg, { startAt: t0, db });
+    const rawA = b1.app.store.tokens.mint('col-a', 'collector', t0);
+    const rawB = b1.app.store.tokens.mint('col-b', 'collector', t0);
+    const rawC = b1.app.store.tokens.mint('col-c', 'collector', t0);
+    b1.app.store.tokens.mint('col-n', 'collector', t0);
+    const rawD = b1.app.store.tokens.mint('col-d', 'collector', t0);
+
+    const tokA = b1.app.store.tokens.verify(rawA);
+    const tokB = b1.app.store.tokens.verify(rawB);
+    const tokC = b1.app.store.tokens.verify(rawC);
+    const tokD = b1.app.store.tokens.verify(rawD);
+
+    // box-dead reports at t0 and then goes silent so it is ALREADY marked 'down' before board closes
+    assert.equal(b1.app.api(tokD, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-dead', ok: true }).status, 200);
+    b1.clock.t = t0 + 16 * MIN;
+    assert.equal(b1.app.api(tokA, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', ok: true }).status, 200);
+    assert.equal(b1.app.api(tokB, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-b', ok: true }).status, 200);
+    assert.equal(b1.app.api(tokC, 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-c', ok: true }).status, 200);
+    await b1.app.tick();
+    assert.equal(b1.sent.ntfy.length, 1);
+    assert.match(b1.sent.ntfy[0].body, /box-dead: stall-watch stopped reporting/);
+    b1.app.store.close();
+    b1 = null;
+
+    // Board itself is down for 60 minutes, then reopens at t0 + 76 min
+    const reopenAt = t0 + 76 * MIN;
+    b2 = rig(cfg, { startAt: reopenAt, db });
+    // First tick immediately after reopen -> ZERO alerts (neither false down for a/b/c/never, nor false recovery for box-dead!)
+    await b2.app.tick();
+    assert.equal(b2.sent.ntfy.length, 0, 'reopen after 60m downtime must not accuse boxes or falsely recover box-dead');
+
+    // 5 min later, box-a and box-b report normally -> STILL zero alerts
+    b2.clock.t = reopenAt + 5 * MIN;
+    assert.equal(b2.app.api(b2.app.store.tokens.verify(rawA), 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', ok: true }).status, 200);
+    assert.equal(b2.app.api(b2.app.store.tokens.verify(rawB), 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-b', ok: true }).status, 200);
+    await b2.app.tick();
+    assert.equal(b2.sent.ntfy.length, 0);
+
+    // 16 min after reopen, box-c (still silent) and box-never (still never reported) alert once; box-dead stays already-down
+    b2.clock.t = reopenAt + 16 * MIN;
+    assert.equal(b2.app.api(b2.app.store.tokens.verify(rawA), 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-a', ok: true }).status, 200);
+    assert.equal(b2.app.api(b2.app.store.tokens.verify(rawB), 'POST', '/api/watchers', { watcher: 'stall-watch', box: 'box-b', ok: true }).status, 200);
+    await b2.app.tick();
+    assert.equal(b2.sent.ntfy.length, 1);
+    assert.match(b2.sent.ntfy[0].body, /box-c: stall-watch stopped reporting/);
+    assert.match(b2.sent.ntfy[0].body, /box-never: stall-watch has never reported/);
+    assert.ok(!b2.sent.ntfy[0].body.includes('box-dead'));
+
+    b2.app.store.close();
+    b2 = null;
+  } finally {
+    if (b1) b1.app.store.close();
+    if (b2) b2.app.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

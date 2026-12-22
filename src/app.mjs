@@ -68,6 +68,7 @@ export function makeApp(cfg = {}, deps = {}) {
   // where each ticket stands, in one line, kept until the ticket's next event (the home page asks on every draw)
   const lastLines = new Map();
   const now = deps.now || (() => Date.now());
+  const startedAt = now();
   const log = deps.log || (() => {});
   // a near miss in the name ("quiteHours") would be ignored and the nights would be loud, so it stops the board too
   const nearMiss = Object.keys(cfg).find((k) => k !== 'quietHours' && /qui(et|te).?hour/i.test(k));
@@ -1687,20 +1688,24 @@ export function makeApp(cfg = {}, deps = {}) {
           const alertState = store.meta.get(stateKey) || 'up';
           const graceMs = entry.graceMinutes * MIN;
           if (row) {
-            if (at - row.received > graceMs) {
+            const silentSince = Math.max(row.received, startedAt);
+            if (at - silentSince > graceMs) {
               if (alertState !== 'down') {
                 store.meta.set(stateKey, 'down');
                 const mins = Math.round((at - row.received) / MIN);
                 queueUrgent(`${entry.box}: ${entry.watcher} stopped reporting (last check-in ${mins} min ago)`);
               }
-            } else if (alertState === 'down' && row.ok) {
+            } else if (alertState === 'down' && row.ok && at - row.received <= graceMs) {
               store.meta.set(stateKey, 'up');
               queueUrgent(`${entry.box}: ${entry.watcher} is reporting again`);
             }
-          } else if (at - firstSeen > graceMs && alertState !== 'down') {
-            store.meta.set(stateKey, 'down');
-            const mins = Math.round((at - firstSeen) / MIN);
-            queueUrgent(`${entry.box}: ${entry.watcher} has never reported (${mins} min since watch started)`);
+          } else {
+            const silentSince = Math.max(firstSeen, startedAt);
+            if (at - silentSince > graceMs && alertState !== 'down') {
+              store.meta.set(stateKey, 'down');
+              const mins = Math.round((at - firstSeen) / MIN);
+              queueUrgent(`${entry.box}: ${entry.watcher} has never reported (${mins} min since watch started)`);
+            }
           }
         }
       } catch (err) { log('watcher sweep failed: ' + err.message); }
