@@ -218,9 +218,9 @@ export function openStore(path = ':memory:', opts = {}) {
     ack: (seat, upTo, now = Date.now()) => db.prepare('UPDATE inbox SET acked = ? WHERE seat = ? AND id <= ? AND acked IS NULL').run(now, seat, upTo).changes,
     /* how often each seat was told something since a time: the wake census */
     countsSince: (since) => new Map(db.prepare('SELECT seat, COUNT(*) c FROM inbox WHERE at >= ? GROUP BY seat').all(since).map((r) => [r.seat, r.c])),
-    /* latest delivered or acked timestamp of a liberty wake per seat, for non-recursive qualification across restarts (T433) */
+    /* latest delivered timestamp of a liberty wake per seat, falling back to acked only when never delivered or gave up (T433) */
     lastLibertyDelivered: () => Object.fromEntries(
-      db.prepare("SELECT seat, MAX(MAX(CASE WHEN gave_up IS NULL THEN COALESCE(delivered, 0) ELSE 0 END, COALESCE(acked, 0))) AS at FROM inbox WHERE kind = 'liberty' AND ((delivered IS NOT NULL AND gave_up IS NULL) OR acked IS NOT NULL) GROUP BY seat").all().map((r) => [r.seat, r.at]),
+      db.prepare("SELECT seat, MAX(CASE WHEN delivered IS NOT NULL AND gave_up IS NULL THEN delivered ELSE acked END) AS at FROM inbox WHERE kind = 'liberty' AND ((delivered IS NOT NULL AND gave_up IS NULL) OR acked IS NOT NULL) GROUP BY seat").all().map((r) => [r.seat, r.at]),
     ),
   };
 

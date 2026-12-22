@@ -1627,7 +1627,7 @@ export function makeApp(cfg = {}, deps = {}) {
           settle(r, at);
         }
       } catch (err) { log('the sent-and-nothing-since sweep failed: ' + err.message); }
-      if (libertyCfg.enabled) {
+      if (libertyCfg.enabled) try {
         const { day, minute } = localClock(at, libertyCfg.tz);
         if (minute >= libertyCfg.targetMinute && store.meta.get('liberty_last_day') !== day) {
           let sentMap = {};
@@ -1654,7 +1654,7 @@ export function makeApp(cfg = {}, deps = {}) {
           }
           store.meta.set('liberty_last_day', day);
         }
-      }
+      } catch (err) { log('liberty sweep failed: ' + err.message); }
       if (cfg.backupDir) {
         const d = new Date(at);
         const lastTry = Number(store.meta.get('last_backup_try') || 0);

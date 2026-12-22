@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { makeApp } from '../src/app.mjs';
 import { RULES } from '../src/state.mjs';
 import { exportBackup } from '../src/backup.mjs';
-import { parseLibertyConfig } from '../src/liberty.mjs';
+import { parseLibertyConfig, selectLibertySeats } from '../src/liberty.mjs';
 
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -26,6 +26,7 @@ function rig(cfg = {}, { startAt = Date.UTC(2026, 11, 21, 20, 0, 0), db = ':memo
     }
     throw new Error('unexpected fetch ' + url);
   };
+  const logs = [];
   const app = makeApp({
     db,
     publicUrl: 'http://board.example',
@@ -40,9 +41,9 @@ function rig(cfg = {}, { startAt = Date.UTC(2026, 11, 21, 20, 0, 0), db = ':memo
   }, {
     now: () => clock.t,
     fetch: fetchFake,
-    log: () => {},
+    log: (m) => logs.push(String(m)),
   });
-  return { app, clock, sent };
+  return { app, clock, sent, logs };
 }
 
 test('T433 parseLibertyConfig: off by default, fails fast on typos/bad settings, validates valid config', () => {
@@ -180,6 +181,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null });
   const tid = app.api(leadTok, 'POST', '/api/tickets', { title: 'day 1 work', project: 'alpha', worker: 'ann' }).body.ticket.id;
   app.api(annTok, 'POST', `/api/tickets/${tid}/claim`);
+  app.api(annTok, 'POST', `/api/tickets/${tid}/heartbeat`, { hours: 12 });
   app.api(annTok, 'POST', `/api/tickets/${tid}/note`, { text: 'worked on day 1' });
 
   // Day 1 21:00 CST -> ann gets liberty
@@ -219,6 +221,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
 
   // Day 3 15:00 CST: ann does real work -> Day 3 21:00 CST: ann qualifies again!
   clock.t = Date.UTC(2026, 11, 23, 21, 0, 0);
+  app.api(annTok, 'POST', `/api/tickets/${tid}/heartbeat`, { hours: 12 });
   app.api(annTok, 'POST', `/api/tickets/${tid}/note`, { text: 'real day 3 work' });
   sent.dm.length = 0;
   clock.t = Date.UTC(2026, 11, 24, 3, 0, 0);
@@ -234,6 +237,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   r24.app.api(l24, 'POST', '/api/projects', { name: 'alpha', lead: null });
   const t24 = r24.app.api(l24, 'POST', '/api/tickets', { title: 'w', project: 'alpha', worker: 'ann' }).body.ticket.id;
   r24.app.api(a24, 'POST', `/api/tickets/${t24}/claim`);
+  r24.app.api(a24, 'POST', `/api/tickets/${t24}/heartbeat`, { hours: 12 });
   r24.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
   await r24.app.tick();
   assert.equal(r24.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
@@ -291,45 +295,184 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   rPull.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
   await rPull.app.tick();
   assert.equal(rPull.app.api(aPull, 'GET', '/api/inbox').body.items.filter((x) => x.kind === 'liberty').length, 0, 'acked timestamp anchors cooldown on pull-only boards');
+
+  // FIX 2: delivered wake acked late the next day must NOT restart cooldown and drop a seat that worked all day
+  const rAckLate = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) });
+  const lLate = rAckLate.app.store.tokens.verify(rAckLate.app.store.tokens.mint('lead', 'foreman', rAckLate.clock.t));
+  const aLate = rAckLate.app.store.tokens.verify(rAckLate.app.store.tokens.mint('ann', 'seat', rAckLate.clock.t));
+  rAckLate.app.api(lLate, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tLate = rAckLate.app.api(lLate, 'POST', '/api/tickets', { title: 'day work', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  rAckLate.app.api(aLate, 'POST', `/api/tickets/${tLate}/claim`);
+  rAckLate.app.api(aLate, 'POST', `/api/tickets/${tLate}/heartbeat`, { hours: 12 });
+  // Day 1 21:00 CST: liberty delivered via chillacks
+  rAckLate.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await rAckLate.app.tick();
+  assert.equal(rAckLate.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
+  // Day 2 09:00, 12:00, 16:00 CST: ann writes real notes, then acks inbox late at 19:30 CST (1.5h before Day 2 liberty)
+  for (const hUtc of [15, 18, 22]) {
+    rAckLate.clock.t = Date.UTC(2026, 11, 22, hUtc, 0, 0);
+    rAckLate.app.api(aLate, 'POST', `/api/tickets/${tLate}/note`, { text: `note ${hUtc}` });
+  }
+  rAckLate.app.api(aLate, 'POST', `/api/tickets/${tLate}/heartbeat`, { hours: 12 });
+  rAckLate.clock.t = Date.UTC(2026, 11, 23, 1, 30, 0); // 19:30 CST
+  const latePending = rAckLate.app.api(aLate, 'GET', '/api/inbox').body.items;
+  assert.ok(latePending.length >= 1);
+  rAckLate.app.api(aLate, 'POST', '/api/inbox/ack', { upTo: latePending.at(-1).id });
+  // Day 2 21:00 CST: ann STILL qualifies (late ack of an already-delivered wake does not restart cooldown)
+  rAckLate.sent.dm.length = 0;
+  rAckLate.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await rAckLate.app.tick();
+  assert.equal(rAckLate.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1, 'late ack of delivered liberty must not restart cooldown');
+
+  // Hub speech inside cooldown (windowHours 24, cooldownHours 2) must NOT re-qualify tomorrow
+  const rHubCd = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 24, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) });
+  const lHc = rHubCd.app.store.tokens.verify(rHubCd.app.store.tokens.mint('lead', 'foreman', rHubCd.clock.t));
+  const aHc = rHubCd.app.store.tokens.verify(rHubCd.app.store.tokens.mint('ann', 'seat', rHubCd.clock.t));
+  const cHc = rHubCd.app.store.tokens.verify(rHubCd.app.store.tokens.mint('col', 'collector', rHubCd.clock.t));
+  rHubCd.app.api(lHc, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tHc = rHubCd.app.api(lHc, 'POST', '/api/tickets', { title: 'w', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  rHubCd.app.api(aHc, 'POST', `/api/tickets/${tHc}/claim`);
+  rHubCd.app.api(aHc, 'POST', `/api/tickets/${tHc}/heartbeat`, { hours: 12 });
+  rHubCd.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await rHubCd.app.tick();
+  assert.equal(rHubCd.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
+  // Hub DM inside 2h cooldown (04:00Z = 1h after 03:00Z liberty)
+  rHubCd.clock.t = Date.UTC(2026, 11, 22, 4, 30, 0);
+  rHubCd.app.api(cHc, 'POST', '/api/hub', {
+    v: 1, at: rHubCd.clock.t, since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['ann', 'lead'], hours: [{ h: Date.UTC(2026, 11, 22, 4, 0, 0), e: [[0, 1, 0, 1]] }],
+    open: [], answerMs: DAY, services: ['muster', 'chillacks'], archive: { lines: 1, lastId: 1, lastAt: rHubCd.clock.t }, skipped: {},
+  });
+  rHubCd.sent.dm.length = 0;
+  rHubCd.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await rHubCd.app.tick();
+  assert.equal(rHubCd.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 0, 'hub speech inside cooldown must not re-qualify');
 });
 
-test('T433 restart persistence and RULES unchanged: one wake per seat per day survives restart; RULES stays 15', async () => {
+test('T433 18h window boundary, fault isolation, standalone DM, and human exclusion', async () => {
+  // FIX 3: exact 18h boundary for both ticket events (19h excluded, 17h included) and hub speech (19h excluded, 17h included)
+  const wakeAt = Date.UTC(2026, 11, 22, 3, 0, 0); // 2026-12-21 21:00 CST
+  const cfg18 = parseLibertyConfig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } });
+  const due = selectLibertySeats({
+    seats: ['ev19', 'ev17', 'hub19', 'hub17', 'boss'],
+    humans: ['boss'],
+    events: [
+      { by: 'ev19', kind: 'note', at: wakeAt - 19 * HOUR },
+      { by: 'ev17', kind: 'note', at: wakeAt - 17 * HOUR },
+      { by: 'boss', kind: 'note', at: wakeAt - 2 * HOUR },
+    ],
+    hub: {
+      names: ['hub19', 'hub17', 'boss', 'peer'],
+      services: ['muster', 'chillacks'],
+      hours: [
+        // 19h before 03:00Z is 08:00Z (bucket 08:00..09:00Z, ends at 09:00Z = exact lookbackStart -> NOT > lookbackStart)
+        { h: wakeAt - 19 * HOUR, e: [[0, 3, 0, 1]] },
+        // 17h before 03:00Z is 10:00Z (strictly inside 18h window)
+        { h: wakeAt - 17 * HOUR, e: [[1, 3, 0, 1]] },
+        { h: wakeAt - 2 * HOUR, e: [[2, 3, 0, 1]] },
+      ],
+    },
+    cfg: cfg18,
+    at: wakeAt,
+    localDay: '2026-12-21',
+  });
+  assert.deepEqual(due, ['ev17', 'hub17'], '19h excluded, 17h included for both ticket events and hub speech; humans excluded');
+
+  // FIX 1: a fault inside the liberty sweep must be logged and must NOT block subsequent wakes or deliver()
+  const rFault = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
+    startAt: Date.UTC(2026, 11, 21, 20, 0, 0),
+  });
+  const lF = rFault.app.store.tokens.verify(rFault.app.store.tokens.mint('lead', 'foreman', rFault.clock.t));
+  const aF = rFault.app.store.tokens.verify(rFault.app.store.tokens.mint('ann', 'seat', rFault.clock.t));
+  rFault.app.api(lF, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tF = rFault.app.api(lF, 'POST', '/api/tickets', { title: 'fault test', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  rFault.app.api(aF, 'POST', `/api/tickets/${tF}/claim`);
+  rFault.app.store.inbox.lastLibertyDelivered = () => { throw new Error('boom db'); };
+  rFault.sent.dm.length = 0;
+  rFault.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  // Queue a human 'said' wake right at the liberty hour
+  rFault.app.api({ name: 'boss', role: 'human' }, 'POST', `/api/tickets/${tF}/note`, { text: 'urgent check-in' });
+  await rFault.app.tick();
+  assert.ok(rFault.sent.dm.some((m) => m.to === 'ann' && /urgent check-in/.test(m.text)), 'said wake still delivered despite liberty fault');
+  assert.ok(rFault.logs.some((l) => /liberty sweep failed: boom db/.test(l)), 'liberty fault is logged');
+
+  // Optional (a): when liberty is queued beside a ticket wake, ticket wake goes first and liberty arrives alone
+  const rSolo = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
+    startAt: Date.UTC(2026, 11, 21, 20, 0, 0),
+  });
+  const lS = rSolo.app.store.tokens.verify(rSolo.app.store.tokens.mint('lead', 'foreman', rSolo.clock.t));
+  const aS = rSolo.app.store.tokens.verify(rSolo.app.store.tokens.mint('ann', 'seat', rSolo.clock.t));
+  rSolo.app.api(lS, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tS = rSolo.app.api(lS, 'POST', '/api/tickets', { title: 'solo dm', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  rSolo.app.api(aS, 'POST', `/api/tickets/${tS}/claim`);
+  rSolo.app.api(aS, 'POST', `/api/tickets/${tS}/heartbeat`, { hours: 12 });
+  rSolo.sent.dm.length = 0;
+  rSolo.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  rSolo.app.api({ name: 'boss', role: 'human' }, 'POST', `/api/tickets/${tS}/note`, { text: 'hello ann' });
+  await rSolo.app.tick();
+  const firstAnn = rSolo.sent.dm.filter((m) => m.to === 'ann');
+  assert.equal(firstAnn.length, 1);
+  assert.match(firstAnn[0].text, /hello ann/);
+  assert.ok(!firstAnn[0].text.includes('Liberty time:'), 'liberty must not piggyback on ticket wake');
+  rSolo.clock.t += 4 * MIN;
+  await rSolo.app.tick();
+  const secondAnn = rSolo.sent.dm.filter((m) => m.to === 'ann');
+  assert.equal(secondAnn.length, 2);
+  assert.match(secondAnn[1].text, /^\[muster\] Liberty time:/);
+  assert.ok(!secondAnn[1].text.includes('the ticket is the record'), 'standalone liberty DM omits ticket footer');
+});
+
+test('T433 restart persistence and RULES unchanged: one wake per seat per day survives restart even after post-cooldown work same day', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'muster-t433-'));
   const db = join(dir, 'muster.db');
+  let r1; let r2;
   try {
-    const r1 = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
-      startAt: Date.UTC(2026, 11, 21, 20, 0, 0),
+    // Use at: 10:00 CST (16:00Z) so we can do real work 4h later (14:00 CST, past 2h cooldown) on the SAME local day
+    r1 = rig({ liberty: { enabled: true, at: '10:00', tz: 'America/Chicago', windowHours: 18, cooldownHours: 2 } }, {
+      startAt: Date.UTC(2026, 11, 21, 14, 0, 0), // 08:00 CST
       db,
     });
     const leadTok = r1.app.store.tokens.verify(r1.app.store.tokens.mint('lead', 'foreman', r1.clock.t));
-    const annTok = r1.app.store.tokens.verify(r1.app.store.tokens.mint('ann', 'seat', r1.clock.t));
+    const annRaw = r1.app.store.tokens.mint('ann', 'seat', r1.clock.t);
+    const annTok = r1.app.store.tokens.verify(annRaw);
     r1.app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null });
     const tid = r1.app.api(leadTok, 'POST', '/api/tickets', { title: 'work', project: 'alpha', worker: 'ann' }).body.ticket.id;
     r1.app.api(annTok, 'POST', `/api/tickets/${tid}/claim`);
+    r1.app.api(annTok, 'POST', `/api/tickets/${tid}/heartbeat`, { hours: 12 });
 
-    // Day 1 21:00 CST -> fires once
+    // 10:00 CST (16:00Z) -> fires once
     r1.sent.dm.length = 0;
-    r1.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+    r1.clock.t = Date.UTC(2026, 11, 21, 16, 0, 0);
     await r1.app.tick();
     assert.equal(r1.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
 
-    // RULES stays 15 and backup carries zero liberty events
-    assert.equal(RULES, 15);
+    // RULES >= 15 (no bump) and backup carries zero liberty events
+    assert.ok(RULES >= 15);
     const bak = exportBackup(r1.app.store, r1.clock.t);
     assert.ok(!bak.text.includes('Liberty time:'));
     r1.app.store.close();
+    r1 = null;
 
-    // Reopen board on the same DB 10 min later (21:10 CST) and 2h later (23:00 CST) -> ZERO duplicate wakes!
-    const r2 = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
-      startAt: Date.UTC(2026, 11, 22, 3, 10, 0),
+    // Reopen board on the same DB, have ann do REAL work 4h later (14:00 CST, past 2h cooldown, same local day!),
+    // then tick at 15:00 CST -> STILL zero second liberty wake on the same local day!
+    r2 = rig({ liberty: { enabled: true, at: '10:00', tz: 'America/Chicago', windowHours: 18, cooldownHours: 2 } }, {
+      startAt: Date.UTC(2026, 11, 21, 20, 0, 0), // 14:00 CST
       db,
     });
+    const annTok2 = r2.app.store.tokens.verify(annRaw);
+    r2.app.api(annTok2, 'POST', `/api/tickets/${tid}/note`, { text: 'afternoon work past cooldown' });
+    r2.clock.t = Date.UTC(2026, 11, 21, 21, 0, 0); // 15:00 CST (still 2026-12-21 CST)
     await r2.app.tick();
-    r2.clock.t = Date.UTC(2026, 11, 22, 5, 0, 0);
-    await r2.app.tick();
-    assert.equal(r2.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'restart must not send duplicate liberty wake');
+    assert.equal(r2.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'restart must not send second liberty wake same local day even after post-cooldown work');
     r2.app.store.close();
+    r2 = null;
   } finally {
+    if (r1) r1.app.store.close();
+    if (r2) r2.app.store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

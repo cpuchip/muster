@@ -170,7 +170,8 @@ to send one daily free-time wake with no ticket, no lease and no follow-up to ev
 (non-heartbeat events) or spoke on the hub (DM or channel, not acks) within `windowHours` (default 18) before the
 scheduled local hour. Liberty wakes and activity inside the post-liberty cooldown (`cooldownHours`, default 2) never
 count toward the next day's qualification, and per-day tracking lives in SQLite metadata so a board restart never
-sends duplicates. Optional `exclude` lists seat names to skip, and `brief` overrides the default message.
+sends duplicates. Turning `liberty` on after that day's configured `at` hour sends that day's wake on the next tick.
+Optional `exclude` lists seat names to skip, and `brief` overrides the default message.
 
 **Quiet writes.** Any write may carry `"quiet": true` (the MCP steering tools take `quiet` too): no seat is woken
 and nobody is paged for it, and the event itself records `quiet: true`, so the ticket's history says no one was

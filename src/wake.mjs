@@ -436,8 +436,18 @@ export function planPacedWakes(items, {
       continue;
     }
     if (used < roomSlots) {
-      const batch = maxItemsPerDm > 0 ? g.items.slice(0, maxItemsPerDm) : g.items;
-      const rest = maxItemsPerDm > 0 ? g.items.slice(maxItemsPerDm) : [];
+      // Keep liberty wakes standalone: if a seat has ticket wakes beside a liberty wake, send ticket wakes first
+      // and leave liberty for the next slot so it arrives in its own clean DM with no ticket footer.
+      const nonLiberty = g.items.filter((i) => i.kind !== 'liberty');
+      const libertyItems = g.items.filter((i) => i.kind === 'liberty');
+      let batch; let rest;
+      if (nonLiberty.length && libertyItems.length) {
+        batch = maxItemsPerDm > 0 ? nonLiberty.slice(0, maxItemsPerDm) : nonLiberty;
+        rest = [...(maxItemsPerDm > 0 ? nonLiberty.slice(maxItemsPerDm) : []), ...libertyItems];
+      } else {
+        batch = maxItemsPerDm > 0 ? g.items.slice(0, maxItemsPerDm) : g.items;
+        rest = maxItemsPerDm > 0 ? g.items.slice(maxItemsPerDm) : [];
+      }
       sendNow.push({ key: g.seat, seat: g.seat, items: batch, tier: g.score.tier, project });
       used += 1;
       queue.push({ seat: g.seat, status: 'ready', tier: g.score.tier, project, readyAt: now, items: batch });
