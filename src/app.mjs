@@ -18,6 +18,7 @@ import { statsOf } from './stats.mjs';
 import { checkSnapshot, hubView, WINDOWS } from './hub.mjs';
 import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
+import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -75,6 +76,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const nearClaudeAuth = Object.keys(cfg).find((k) => k !== 'claudeAuth' && /^claude[_-]?auth$/i.test(k));
   if (nearClaudeAuth) throw new Error('claudeAuth: the config has "' + nearClaudeAuth + '", which the board would ignore; the setting is spelled claudeAuth');
   const claudeAuthCfg = parseClaudeAuthConfig(cfg);
+  const libertyCfg = parseLibertyConfig(cfg);
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
   }
@@ -1625,6 +1627,34 @@ export function makeApp(cfg = {}, deps = {}) {
           settle(r, at);
         }
       } catch (err) { log('the sent-and-nothing-since sweep failed: ' + err.message); }
+      if (libertyCfg.enabled) {
+        const { day, minute } = localClock(at, libertyCfg.tz);
+        if (minute >= libertyCfg.targetMinute && store.meta.get('liberty_last_day') !== day) {
+          let sentMap = {};
+          try {
+            const parsed = JSON.parse(store.meta.get('liberty_sent') || '{}');
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sentMap = parsed;
+          } catch { sentMap = {}; }
+          const deliveredMap = store.inbox.lastLibertyDelivered ? store.inbox.lastLibertyDelivered() : {};
+          const dueSeats = selectLibertySeats({
+            seats: seatNames(),
+            humans: store.human.names(),
+            events: store.allEvents(),
+            hub: store.hub.get(),
+            libertySent: sentMap,
+            deliveredLiberty: deliveredMap,
+            cfg: libertyCfg,
+            at,
+            localDay: day,
+          });
+          for (const seat of dueSeats) {
+            store.inbox.push(seat, { ticket: null, kind: 'liberty', text: libertyCfg.brief }, at);
+            sentMap[seat] = { day, at };
+            store.meta.set('liberty_sent', JSON.stringify(sentMap));
+          }
+          store.meta.set('liberty_last_day', day);
+        }
+      }
       if (cfg.backupDir) {
         const d = new Date(at);
         const lastTry = Number(store.meta.get('last_backup_try') || 0);

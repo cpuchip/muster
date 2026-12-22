@@ -165,6 +165,13 @@ A burst is one wake: a seat's message is held while things keep arriving for it,
 come for `wakeSettleSeconds` (45 unless set; 0 sends at once) or when its oldest item has waited
 `wakeGapMinutes`, whichever is first. So five cards answered in a minute wake their seat once.
 
+**Liberty (optional, off by default)**: set `liberty` (`{ "enabled": true, "at": "21:00", "tz": "America/Chicago", "windowHours": 18 }`)
+to send one daily free-time wake with no ticket, no lease and no follow-up to every seat that worked on a ticket
+(non-heartbeat events) or spoke on the hub (DM or channel, not acks) within `windowHours` (default 18) before the
+scheduled local hour. Liberty wakes and activity inside the post-liberty cooldown (`cooldownHours`, default 2) never
+count toward the next day's qualification, and per-day tracking lives in SQLite metadata so a board restart never
+sends duplicates. Optional `exclude` lists seat names to skip, and `brief` overrides the default message.
+
 **Quiet writes.** Any write may carry `"quiet": true` (the MCP steering tools take `quiet` too): no seat is woken
 and nobody is paged for it, and the event itself records `quiet: true`, so the ticket's history says no one was
 told. It is for backfills and bulk moves. Only the human, the foreman, or the lead of the ticket's project may

@@ -1,0 +1,335 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { makeApp } from '../src/app.mjs';
+import { RULES } from '../src/state.mjs';
+import { exportBackup } from '../src/backup.mjs';
+import { parseLibertyConfig } from '../src/liberty.mjs';
+
+const MIN = 60 * 1000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+function rig(cfg = {}, { startAt = Date.UTC(2026, 11, 21, 20, 0, 0), db = ':memory:' } = {}) {
+  const clock = { t: startAt };
+  const sent = { dm: [], ntfy: [] };
+  const fetchFake = async (url, init = {}) => {
+    if (String(url).includes('/send')) {
+      sent.dm.push({ ...JSON.parse(init.body), at: clock.t });
+      return { ok: true, status: 200 };
+    }
+    if (String(url).startsWith('https://ntfy.example')) {
+      sent.ntfy.push({ url, headers: init.headers, body: init.body });
+      return { ok: true, status: 200 };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  const app = makeApp({
+    db,
+    publicUrl: 'http://board.example',
+    projects: ['alpha'],
+    ntfy: { url: 'https://ntfy.example', topic: 'test' },
+    chillacks: { url: 'http://hub.example', from: 'muster', token: 'ht' },
+    wakeSettleSeconds: 0,
+    wakeGapMinutes: 0,
+    wakeRoomPerMinute: 20,
+    unansweredMinutes: 30,
+    ...cfg,
+  }, {
+    now: () => clock.t,
+    fetch: fetchFake,
+    log: () => {},
+  });
+  return { app, clock, sent };
+}
+
+test('T433 parseLibertyConfig: off by default, fails fast on typos/bad settings, validates valid config', () => {
+  assert.equal(parseLibertyConfig({}).enabled, false);
+  assert.equal(parseLibertyConfig({ liberty: null }).enabled, false);
+  assert.equal(parseLibertyConfig({ liberty: false }).enabled, false);
+  assert.equal(parseLibertyConfig({ liberty: { enabled: false } }).enabled, false);
+  assert.equal(parseLibertyConfig({ liberty: { enabled: false, at: '21:00', tz: 'America/Chicago' } }).enabled, false);
+  assert.throws(() => parseLibertyConfig({ liberty: { enabled: false, at: '99:00' } }), /at/i);
+
+  const ok = parseLibertyConfig({ liberty: { at: '21:00', tz: 'America/Chicago' } });
+  assert.equal(ok.enabled, true);
+  assert.equal(ok.targetMinute, 21 * 60);
+  assert.equal(ok.windowHours, 18);
+  assert.equal(ok.cooldownHours, 2);
+  assert.deepEqual(ok.exclude, []);
+  assert.ok(ok.brief.length > 40);
+
+  assert.throws(() => parseLibertyConfig({ libery: { at: '21:00', tz: 'UTC' } }), /spelled liberty/i);
+  assert.throws(() => parseLibertyConfig({ liberty: '21:00' }), /object/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', bogus: 1 } }), /unknown/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '25:00', tz: 'UTC' } }), /at/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'Mars/Olympus' } }), /tz/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', windowHours: 0 } }), /windowHours/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', windowHours: 25 } }), /windowHours/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', cooldownHours: 0 } }), /cooldownHours/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', cooldownHours: -1 } }), /cooldownHours/i);
+  assert.throws(() => parseLibertyConfig({ liberty: { at: '21:00', tz: 'UTC', exclude: ['bad seat!'] } }), /exclude/i);
+});
+
+test('T433 qualification: 18h board events or hub speech, no cap, excludes non-workers/non-seats, no lease/follow-up, busy-safe', async () => {
+  // 2026-12-21 in America/Chicago is CST (UTC-6), so 21:00 CST = 2026-12-22 03:00:00Z
+  const { app, clock, sent } = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18, exclude: ['excl'] },
+  }, { startAt: Date.UTC(2026, 11, 21, 18, 0, 0) }); // 12:00 CST
+
+  const leadTok = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  assert.equal(app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null }).status, 200);
+
+  // 8 seats that will qualify (7 via ticket work + 1 via hub speech), proving no cap
+  const workers = ['s1', 's2', 's3', 's4', 's5', 's6', 's7'];
+  const toks = {};
+  for (const name of [...workers, 'hubtalk', 'idle1', 'hbonly', 'ackonly', 'assignedonly', 'excl', 'revoked']) {
+    toks[name] = app.store.tokens.verify(app.store.tokens.mint(name, 'seat', clock.t));
+  }
+  const colTok = app.store.tokens.verify(app.store.tokens.mint('hubcol', 'collector', clock.t));
+  app.store.tokens.mint('stage', 'viewer', clock.t);
+  app.store.tokens.mint('rep', 'reporter', clock.t);
+  app.store.tokens.revoke('revoked', clock.t);
+
+  // s1..s7 work tickets at 15:00 CST (21:00Z, 6h before 21:00 CST wake). Keep s1 claimed (busy!) at 21:00 CST.
+  clock.t = Date.UTC(2026, 11, 21, 21, 0, 0); // 15:00 CST
+  for (const name of workers) {
+    const tid = app.api(leadTok, 'POST', '/api/tickets', { title: `work ${name}`, project: 'alpha', worker: name }).body.ticket.id;
+    assert.equal(app.api(toks[name], 'POST', `/api/tickets/${tid}/claim`).status, 200);
+    if (name === 's1') {
+      assert.equal(app.api(toks[name], 'POST', `/api/tickets/${tid}/heartbeat`, { hours: 12 }).status, 200);
+    } else {
+      assert.equal(app.api(toks[name], 'POST', `/api/tickets/${tid}/note`, { text: 'progress' }).status, 200);
+    }
+  }
+  // excl also worked, but is in exclude list
+  const tExcl = app.api(leadTok, 'POST', '/api/tickets', { title: 'excl work', project: 'alpha', worker: 'excl' }).body.ticket.id;
+  assert.equal(app.api(toks.excl, 'POST', `/api/tickets/${tExcl}/claim`).status, 200);
+  // assignedonly has a ticket assigned by foreman, never touched by assignedonly
+  app.api(leadTok, 'POST', '/api/tickets', { title: 'untouched', project: 'alpha', worker: 'assignedonly' });
+  // hbonly only heartbeats and reads /api/me
+  assert.equal(app.api(toks.hbonly, 'POST', '/api/heartbeat', {}).status, 200);
+  assert.equal(app.api(toks.hbonly, 'GET', '/api/me').status, 200);
+
+  // hub snapshot at 20:30 CST (2026-12-22 02:30Z): hubtalk sent a DM at 22:00Z (16:00 CST), ackonly only sent an ack (kind 1)
+  clock.t = Date.UTC(2026, 11, 22, 2, 30, 0);
+  const hubRes = app.api(colTok, 'POST', '/api/hub', {
+    v: 1,
+    at: clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['hubtalk', 'ackonly', 's1', 'muster'],
+    hours: [
+      { h: Date.UTC(2026, 11, 21, 22, 0, 0), e: [[0, 2, 0, 1], [1, 2, 1, 3], [1, 3, 0, 1]] },
+    ],
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 5, lastId: 5, lastAt: clock.t },
+    skipped: {},
+  });
+  assert.equal(hubRes.status, 200);
+
+  // At 20:59 CST (02:59Z), liberty must NOT have fired yet
+  clock.t = Date.UTC(2026, 11, 22, 2, 59, 0);
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0);
+
+  // At 21:00 CST (03:00Z), liberty queues for lead + s1..s7 + hubtalk (9 seats, no cap!), and nobody else
+  // (s2..s7 just received a stale nudge at 02:59Z so their per-seat wakeGap paces delivery by 3 min)
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await app.tick();
+  clock.t = Date.UTC(2026, 11, 22, 3, 4, 0);
+  await app.tick();
+  const libDms = sent.dm.filter((m) => /Liberty time:/i.test(m.text));
+  const recipients = libDms.map((m) => m.to).sort();
+  assert.deepEqual(recipients, ['hubtalk', 'lead', 's1', 's2', 's3', 's4', 's5', 's6', 's7']);
+  for (const m of libDms) {
+    assert.ok(!m.text.includes('the ticket is the record'), 'liberty DM has no ticket footer');
+    assert.match(m.text, /No reply needed\./);
+  }
+
+  // No follow-up unanswered wake to foreman 45 minutes later for any liberty wake (hubtalk had ONLY liberty)
+  sent.dm.length = 0;
+  clock.t += 45 * MIN;
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'lead' && /hubtalk|liberty/i.test(m.text)).length, 0);
+  const hubInbox = app.store.inbox.ofSeat('hubtalk', 10).filter((r) => r.kind === 'liberty');
+  assert.equal(hubInbox.length, 1);
+  assert.equal(hubInbox[0].nudged, 0, 'liberty wake is settled with no router nudge');
+
+  // Disabled liberty config never fires
+  const off = rig({ liberty: { enabled: false, at: '21:00', tz: 'America/Chicago' } }, { startAt: Date.UTC(2026, 11, 22, 3, 0, 0) });
+  const offLead = off.app.store.tokens.verify(off.app.store.tokens.mint('lead', 'foreman', off.clock.t));
+  off.app.api(offLead, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  await off.app.tick();
+  assert.equal(off.sent.dm.length, 0);
+});
+
+test('T433 non-recursivity: liberty-only activity never qualifies a seat for the next day (18h window AND cooldown)', async () => {
+  // Day 1: 2026-12-21, 21:00 CST = 2026-12-22 03:00:00Z
+  const { app, clock, sent } = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) }); // Day 1 14:00 CST
+
+  const leadTok = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  const annTok = app.store.tokens.verify(app.store.tokens.mint('ann', 'seat', clock.t));
+  const colTok = app.store.tokens.verify(app.store.tokens.mint('hubcol', 'collector', clock.t));
+  app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tid = app.api(leadTok, 'POST', '/api/tickets', { title: 'day 1 work', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  app.api(annTok, 'POST', `/api/tickets/${tid}/claim`);
+  app.api(annTok, 'POST', `/api/tickets/${tid}/note`, { text: 'worked on day 1' });
+
+  // Day 1 21:00 CST -> ann gets liberty
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await app.tick();
+  assert.deepEqual(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).map((m) => m.to).sort(), ['ann', 'lead']);
+
+  // Day 1 21:20 CST (during liberty): ann reacts with heartbeat, inbox ack, a hub DM, AND even a board note/ask!
+  clock.t = Date.UTC(2026, 11, 22, 3, 20, 0);
+  app.api(annTok, 'POST', '/api/heartbeat', {});
+  const pending = app.api(annTok, 'GET', '/api/inbox').body.items;
+  if (pending.length) app.api(annTok, 'POST', '/api/inbox/ack', { upTo: pending.at(-1).id });
+  app.api(annTok, 'POST', `/api/tickets/${tid}/note`, { text: 'liberty tool idea' });
+  app.api(colTok, 'POST', '/api/hub', {
+    v: 1,
+    at: clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['ann', 'lead'],
+    hours: [{ h: Date.UTC(2026, 11, 22, 3, 0, 0), e: [[0, 1, 0, 2]] }],
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 2, lastId: 2, lastAt: clock.t },
+    skipped: {},
+  });
+
+  // Day 2 14:00 CST: ann only sends a heartbeat (no real work)
+  clock.t = Date.UTC(2026, 11, 22, 20, 0, 0);
+  app.api(annTok, 'POST', '/api/heartbeat', {});
+
+  // Day 2 21:00 CST (2026-12-23 03:00Z): ann's only activity was from Day 1's liberty -> NOT woken again!
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'liberty must not be recursive');
+
+  // Day 3 15:00 CST: ann does real work -> Day 3 21:00 CST: ann qualifies again!
+  clock.t = Date.UTC(2026, 11, 23, 21, 0, 0);
+  app.api(annTok, 'POST', `/api/tickets/${tid}/note`, { text: 'real day 3 work' });
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 24, 3, 0, 0);
+  await app.tick();
+  assert.deepEqual(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).map((m) => m.to), ['ann']);
+
+  // Cooldown check even if windowHours is 24: activity 20 min after Day 3 liberty still excluded by 2h cooldown
+  const r24 = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 24, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) });
+  const l24 = r24.app.store.tokens.verify(r24.app.store.tokens.mint('lead', 'foreman', r24.clock.t));
+  const a24 = r24.app.store.tokens.verify(r24.app.store.tokens.mint('ann', 'seat', r24.clock.t));
+  r24.app.api(l24, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const t24 = r24.app.api(l24, 'POST', '/api/tickets', { title: 'w', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  r24.app.api(a24, 'POST', `/api/tickets/${t24}/claim`);
+  r24.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await r24.app.tick();
+  assert.equal(r24.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
+  // 20 min after liberty, ann writes a note inside cooldown
+  r24.clock.t = Date.UTC(2026, 11, 22, 3, 20, 0);
+  r24.app.api(a24, 'POST', `/api/tickets/${t24}/note`, { text: 'liberty spillover' });
+  r24.sent.dm.length = 0;
+  r24.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await r24.app.tick();
+  assert.equal(r24.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 0, 'cooldown blocks liberty-window recursion even at windowHours 24');
+
+  // Non-aligned tick (:15s) does not drop hub speech inside the first hour of the 18h window (03:55 -> bucket 03:00Z, tick at 21:00:15 CST = 03:00:15Z)
+  const rHub = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 },
+  }, { startAt: Date.UTC(2026, 11, 21, 9, 55, 0) }); // 03:55 CST
+  const hSeat = rHub.app.store.tokens.verify(rHub.app.store.tokens.mint('early', 'seat', rHub.clock.t));
+  const hCol = rHub.app.store.tokens.verify(rHub.app.store.tokens.mint('col', 'collector', rHub.clock.t));
+  assert.ok(hSeat);
+  rHub.clock.t = Date.UTC(2026, 11, 22, 2, 50, 0);
+  assert.equal(rHub.app.api(hCol, 'POST', '/api/hub', {
+    v: 1,
+    at: rHub.clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['early', 'peer'],
+    hours: [{ h: Date.UTC(2026, 11, 21, 9, 0, 0), e: [[0, 1, 0, 1]] }], // 03:00-03:59 CST
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 1, lastId: 1, lastAt: rHub.clock.t },
+    skipped: {},
+  }).status, 200);
+  rHub.clock.t = Date.UTC(2026, 11, 22, 3, 0, 15); // 21:00:15 CST
+  await rHub.app.tick();
+  assert.deepEqual(rHub.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).map((m) => m.to), ['early']);
+
+  // Pull-only inbox (no chillacks): acking a liberty wake hours later anchors cooldown at acked timestamp
+  const rPull = rig({
+    chillacks: null,
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 24, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) });
+  const lPull = rPull.app.store.tokens.verify(rPull.app.store.tokens.mint('lead', 'foreman', rPull.clock.t));
+  const aPull = rPull.app.store.tokens.verify(rPull.app.store.tokens.mint('ann', 'seat', rPull.clock.t));
+  rPull.app.api(lPull, 'POST', '/api/projects', { name: 'alpha', lead: null });
+  const tPull = rPull.app.api(lPull, 'POST', '/api/tickets', { title: 'w', project: 'alpha', worker: 'ann' }).body.ticket.id;
+  rPull.app.api(aPull, 'POST', `/api/tickets/${tPull}/claim`);
+  rPull.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await rPull.app.tick();
+  // Seat polls and acks liberty 5h later, then writes a note 20m after ack -> still inside cooldown!
+  rPull.clock.t = Date.UTC(2026, 11, 22, 8, 0, 0);
+  const pullItems = rPull.app.api(aPull, 'GET', '/api/inbox').body.items;
+  assert.equal(pullItems.filter((x) => x.kind === 'liberty').length, 1);
+  rPull.app.api(aPull, 'POST', '/api/inbox/ack', { upTo: pullItems.at(-1).id });
+  rPull.clock.t = Date.UTC(2026, 11, 22, 8, 20, 0);
+  rPull.app.api(aPull, 'POST', `/api/tickets/${tPull}/note`, { text: 'late pull liberty note' });
+  rPull.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await rPull.app.tick();
+  assert.equal(rPull.app.api(aPull, 'GET', '/api/inbox').body.items.filter((x) => x.kind === 'liberty').length, 0, 'acked timestamp anchors cooldown on pull-only boards');
+});
+
+test('T433 restart persistence and RULES unchanged: one wake per seat per day survives restart; RULES stays 15', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-t433-'));
+  const db = join(dir, 'muster.db');
+  try {
+    const r1 = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
+      startAt: Date.UTC(2026, 11, 21, 20, 0, 0),
+      db,
+    });
+    const leadTok = r1.app.store.tokens.verify(r1.app.store.tokens.mint('lead', 'foreman', r1.clock.t));
+    const annTok = r1.app.store.tokens.verify(r1.app.store.tokens.mint('ann', 'seat', r1.clock.t));
+    r1.app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null });
+    const tid = r1.app.api(leadTok, 'POST', '/api/tickets', { title: 'work', project: 'alpha', worker: 'ann' }).body.ticket.id;
+    r1.app.api(annTok, 'POST', `/api/tickets/${tid}/claim`);
+
+    // Day 1 21:00 CST -> fires once
+    r1.sent.dm.length = 0;
+    r1.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+    await r1.app.tick();
+    assert.equal(r1.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 1);
+
+    // RULES stays 15 and backup carries zero liberty events
+    assert.equal(RULES, 15);
+    const bak = exportBackup(r1.app.store, r1.clock.t);
+    assert.ok(!bak.text.includes('Liberty time:'));
+    r1.app.store.close();
+
+    // Reopen board on the same DB 10 min later (21:10 CST) and 2h later (23:00 CST) -> ZERO duplicate wakes!
+    const r2 = rig({ liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18 } }, {
+      startAt: Date.UTC(2026, 11, 22, 3, 10, 0),
+      db,
+    });
+    await r2.app.tick();
+    r2.clock.t = Date.UTC(2026, 11, 22, 5, 0, 0);
+    await r2.app.tick();
+    assert.equal(r2.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'restart must not send duplicate liberty wake');
+    r2.app.store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
