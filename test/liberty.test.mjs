@@ -217,7 +217,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   sent.dm.length = 0;
   clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
   await app.tick();
-  assert.equal(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'liberty must not be recursive');
+  assert.equal(app.store.inbox.ofSeat('ann', 50).filter((x) => x.kind === 'liberty' && x.at === clock.t).length, 0, 'liberty must not be recursive');
 
   // Day 3 15:00 CST: ann does real work -> Day 3 21:00 CST: ann qualifies again!
   clock.t = Date.UTC(2026, 11, 23, 21, 0, 0);
@@ -247,7 +247,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   r24.sent.dm.length = 0;
   r24.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
   await r24.app.tick();
-  assert.equal(r24.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 0, 'cooldown blocks liberty-window recursion even at windowHours 24');
+  assert.equal(r24.app.store.inbox.ofSeat('ann', 50).filter((x) => x.kind === 'liberty' && x.at === r24.clock.t).length, 0, 'cooldown blocks liberty-window recursion even at windowHours 24');
 
   // Non-aligned tick (:15s) does not drop hub speech inside the first hour of the 18h window (03:55 -> bucket 03:00Z, tick at 21:00:15 CST = 03:00:15Z)
   const rHub = rig({
@@ -350,7 +350,7 @@ test('T433 non-recursivity: liberty-only activity never qualifies a seat for the
   rHubCd.sent.dm.length = 0;
   rHubCd.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
   await rHubCd.app.tick();
-  assert.equal(rHubCd.sent.dm.filter((m) => m.to === 'ann' && /Liberty time:/i.test(m.text)).length, 0, 'hub speech inside cooldown must not re-qualify');
+  assert.equal(rHubCd.app.store.inbox.ofSeat('ann', 50).filter((x) => x.kind === 'liberty' && x.at === rHubCd.clock.t).length, 0, 'hub speech inside cooldown must not re-qualify');
 });
 
 test('T433 18h window boundary, fault isolation, standalone DM, and human exclusion', async () => {
