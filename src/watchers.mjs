@@ -4,11 +4,17 @@
  * report only for its own box (zero new tokens needed, zero seat tokens accepted). Check-ins live strictly in an
  * operational SQLite table and metadata (never in events, never in backups, RULES stays unchanged) and never touch
  * seat presence, heartbeats, leases, or T433 liberty qualification.
+ *
+ * An entry may name a seat in `tell`: silence and return then go to that seat as a wake of kind 'watcher', which stays
+ * owed until the room hands it over, and never to the human's phone. Without `tell` the board pages, as before.
+ *
+ * `"only": true` on an entry keeps its token to check-ins: the board refuses it everywhere else (a collector may
+ * otherwise post counts, box checks and sign-in dates too).
  */
 
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const ALLOWED_TOP_KEYS = new Set(['boxes']);
-const ALLOWED_ENTRY_KEYS = new Set(['box', 'token', 'watcher', 'everyMinutes', 'graceMinutes']);
+const ALLOWED_ENTRY_KEYS = new Set(['box', 'token', 'watcher', 'everyMinutes', 'graceMinutes', 'tell', 'only']);
 const ALLOWED_POST_KEYS = new Set(['watcher', 'box', 'everyMinutes', 'ok', 'checked', 'stalled']);
 
 export function parseWatchersConfig(cfg = {}) {
@@ -50,6 +56,13 @@ export function parseWatchersConfig(cfg = {}) {
       throw new Error(`watchers.boxes[${i}].graceMinutes: must be an integer from 1 to 2880`);
     }
 
+    const tell = item.tell === undefined ? null : item.tell;
+    if (tell !== null && !(typeof tell === 'string' && SAFE_ID.test(tell))) {
+      throw new Error(`watchers.boxes[${i}].tell: must be a seat name matching ${SAFE_ID}`);
+    }
+
+    if (item.only !== undefined && typeof item.only !== 'boolean') throw new Error(`watchers.boxes[${i}].only: must be true or false`);
+
     const key = `${watcher}:${box}`;
     if (entries.has(key)) throw new Error(`watchers.boxes[${i}]: duplicate watcher entry "${key}"`);
     let tokMap = seenTokens.get(watcher);
@@ -58,7 +71,7 @@ export function parseWatchersConfig(cfg = {}) {
       throw new Error(`watchers.boxes[${i}]: token "${token}" may report for only one box (already tied to "${tokMap.get(token)}")`);
     }
     tokMap.set(token, box);
-    entries.set(key, { key, watcher, box, token, everyMinutes, graceMinutes });
+    entries.set(key, { key, watcher, box, token, everyMinutes, graceMinutes, tell, only: item.only === true });
   }
   return { entries };
 }

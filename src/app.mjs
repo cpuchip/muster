@@ -80,6 +80,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const claudeAuthCfg = parseClaudeAuthConfig(cfg);
   const libertyCfg = parseLibertyConfig(cfg);
   const watchersCfg = parseWatchersConfig(cfg);
+  const checkInOnly = new Set([...watchersCfg.entries.values()].filter((e) => e.only).map((e) => e.token));
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
   }
@@ -131,6 +132,12 @@ export function makeApp(cfg = {}, deps = {}) {
   let quietNow = false; // set for the length of one api() call whose body said quiet: true
   const listeners = new Set(); // told after every write, so an open page can show it
   const wakeFails = new Map(); // seat -> sends that failed in a row
+  // a watcher's news for a seat (`tell`) stays owed until the room hands it over. Each try is kept by the room for good,
+  // so a seat that is away is tried again only this often, or as soon as another wake has reached it
+  const WATCHER_RETRY = 30 * MIN;
+  const watcherRetryAt = new Map(); // seat -> when its watcher news may be sent again
+  const watcherWaits = (i, at) => i.kind === 'watcher' && at < (watcherRetryAt.get(i.seat) || 0);
+  if (!dm && [...watchersCfg.entries.values()].some((e) => e.tell)) log('watchers: "tell" is set but the board has no room to send through; that news waits in the seat\'s inbox');
   // how long a seat has to act on a wake before the router hears (0 turns it off), and which wakes expect an act
   const unansweredMs = cfg.unansweredMinutes === 0 ? 0 : num(cfg.unansweredMinutes, 30) * MIN;
   const ACT_KINDS = new Set(['assigned', 'review', 'said', 'decided', 'check_failed', 'triage', 'answered', 'unblocked', 'reopened']);
@@ -304,6 +311,12 @@ export function makeApp(cfg = {}, deps = {}) {
 
   function queueUrgent(text) {
     if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); }
+  }
+
+  /* a watcher went silent or came back: the seat its entry names, or the human's page when it names none */
+  function watcherNews(entry, text) {
+    if (entry.tell) store.inbox.push(entry.tell, { ticket: null, kind: 'watcher', text }, now());
+    else queueUrgent(text);
   }
 
   function problem(key, text) {
@@ -501,7 +514,7 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   /* the paced wake queue and its exact send order, visible on the board and at GET /api/wakes (E276) */
   const wakeQueue = (at = now()) => {
-    const items = store.inbox.undelivered().filter((i) => !obsoleteWake(i, at));
+    const items = store.inbox.undelivered().filter((i) => !obsoleteWake(i, at) && !watcherWaits(i, at));
     const plan = planPacedWakes(items, {
       S, now: at, lastSent: lastWake, roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
       projectOrder, gapMs: wakeGap, settleMs: wakeSettle, maxWaitMs: wakeGap,
@@ -939,6 +952,10 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
+    // a token an entry marks `only` does check-ins and nothing else, whatever its role may do
+    if (checkInOnly.has(actor.name) && actor.role !== 'human' && !(seg[1] === 'watchers' && seg.length === 2 && method === 'POST')) {
+      return bad(403, 'role', 'this token only posts watcher check-ins');
+    }
     // periodic box watcher check-ins (T457 step 1): handled before role gates and before seats.touch so a seat token
     // reporting for its box never counts as seat presence, heartbeat, lease renewal, or T433 liberty activity
     if (seg[1] === 'watchers' && seg.length === 2 && method === 'POST') {
@@ -950,7 +967,7 @@ export function makeApp(cfg = {}, deps = {}) {
       const stateKey = `watcher_state_${c.row.key}`;
       if (store.meta.get(stateKey) === 'down' && c.row.ok) {
         store.meta.set(stateKey, 'up');
-        queueUrgent(`${c.row.box}: ${c.row.watcher} is reporting again`);
+        watcherNews(c.entry, `${c.row.box}: ${c.row.watcher} is reporting again`);
       }
       return { status: 200, body: { ok: true, watcher: c.row.watcher, box: c.row.box, received: at } };
     }
@@ -1343,7 +1360,7 @@ export function makeApp(cfg = {}, deps = {}) {
       const live = [];
       for (const i of raw) {
         if (obsoleteWake(i, at)) obsoleteIds.push(i.id);
-        else live.push(i);
+        else if (!watcherWaits(i, at)) live.push(i);
       }
       if (obsoleteIds.length) {
         store.inbox.markDelivered(obsoleteIds, at);
@@ -1357,16 +1374,20 @@ export function makeApp(cfg = {}, deps = {}) {
       for (const g of plan.sendNow) {
         lastWake.set(g.key, at); // a failed send also waits out the gap before it is tried again
         try {
-          await dm(g.key, wakeText(g.items, cfg.publicUrl));
+          const handed = await dm(g.key, wakeText(g.items, cfg.publicUrl));
           roomWakeTimes.push(at); // only successful sends consume room-wide wake slots
-          store.inbox.markDelivered(g.items.map((i) => i.id), at);
+          const owed = handed === 0 ? g.items.filter((i) => i.kind === 'watcher') : [];
+          store.inbox.markDelivered(g.items.filter((i) => !owed.includes(i)).map((i) => i.id), at);
+          if (owed.length) { watcherRetryAt.set(g.key, at + WATCHER_RETRY); log(g.key + ' is away; its watcher news stays owed'); }
+          else watcherRetryAt.delete(g.key);
           wakeFails.delete(g.key);
         } catch (err) {
           const n = (wakeFails.get(g.key) || 0) + 1;
           wakeFails.set(g.key, n);
           log('wake failed for ' + g.key + ': ' + err.message);
           if (n >= 5) { // a name the hub will not take: stop sending; the items still wait in the seat's inbox
-            store.inbox.markGaveUp(g.items.map((i) => i.id), at);
+            store.inbox.markGaveUp(g.items.filter((i) => i.kind !== 'watcher').map((i) => i.id), at);
+            watcherRetryAt.set(g.key, at + WATCHER_RETRY); // never given up on: tried again, less often
             wakeFails.delete(g.key);
             log('gave up waking ' + g.key + ' after 5 tries; its items stay in its inbox');
           }
@@ -1693,18 +1714,18 @@ export function makeApp(cfg = {}, deps = {}) {
               if (alertState !== 'down') {
                 store.meta.set(stateKey, 'down');
                 const mins = Math.round((at - row.received) / MIN);
-                queueUrgent(`${entry.box}: ${entry.watcher} stopped reporting (last check-in ${mins} min ago)`);
+                watcherNews(entry, `${entry.box}: ${entry.watcher} stopped reporting (last check-in ${mins} min ago)`);
               }
             } else if (alertState === 'down' && row.ok && at - row.received <= graceMs) {
               store.meta.set(stateKey, 'up');
-              queueUrgent(`${entry.box}: ${entry.watcher} is reporting again`);
+              watcherNews(entry, `${entry.box}: ${entry.watcher} is reporting again`);
             }
           } else {
             const silentSince = Math.max(firstSeen, startedAt);
             if (at - silentSince > graceMs && alertState !== 'down') {
               store.meta.set(stateKey, 'down');
               const mins = Math.round((at - firstSeen) / MIN);
-              queueUrgent(`${entry.box}: ${entry.watcher} has never reported (${mins} min since watch started)`);
+              watcherNews(entry, `${entry.box}: ${entry.watcher} has never reported (${mins} min since watch started)`);
             }
           }
         }
@@ -1759,6 +1780,7 @@ export function makeApp(cfg = {}, deps = {}) {
       box: entry.box,
       everyMinutes: entry.everyMinutes,
       graceMinutes: entry.graceMinutes,
+      tell: entry.tell,
       lastAt: row ? row.received : null,
       ok: row ? row.ok : null,
       checked: row ? row.checked : null,

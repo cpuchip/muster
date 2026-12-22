@@ -42,6 +42,11 @@ export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) throw new Error('chillacks ' + res.status);
-    return true;
+    // how many seats the room handed it to: 0 when the seat is away (the room keeps it on record but does not send it
+    // later), null when the room does not say
+    try {
+      const n = JSON.parse(await res.text()).delivered_to;
+      return Number.isInteger(n) ? n : null;
+    } catch { return null; }
   };
 }

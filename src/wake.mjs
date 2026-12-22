@@ -325,7 +325,7 @@ const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said'
 const ACTIVE_KINDS = new Set([
   'decided', 'answered', 'check_failed', 'released', 'triage', 'grant_call',
   'review', 'reopened', 'withdrawn', 'expired', 'stepped_in', 'dropped', 'stale',
-  'hold_granted', 'hold_overrun', 'hold_refused',
+  'hold_granted', 'hold_overrun', 'hold_refused', 'watcher',
 ]);
 const WORK_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'read', 'reassigned', 'lead', 'passed', 'unanswered']);
 
@@ -467,6 +467,7 @@ export function wakeText(items, boardUrl) {
   const lines = items.map((i) => '- ' + i.text);
   const head = items.length === 1 ? '[muster] ' + items[0].text : `[muster] ${items.length} things for you:\n` + lines.join('\n');
   if (items.length === 1 && items[0].kind === 'liberty') return head + '\nNo reply needed.';
+  if (items.every((i) => i.kind === 'watcher')) return head + '\nNo reply needed.'; // no ticket to point at
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
     + (boardUrl && items[0].ticket ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${items[0].ticket})` : '') + '. No reply needed.';
 }
