@@ -21,6 +21,7 @@
 import { readFileSync } from 'node:fs';
 
 export const REPORT_LABEL = 'crew-report';
+export const FREE_TIME_AUDIO_LABEL = 'free-time-audio';
 export const MAX_REPORT_JSON_BYTES = 64 * 1024;
 export const MAX_SHORT_WORDS = 100;
 export const OLDER_REPORTS_LIMIT = 5;
@@ -28,6 +29,9 @@ export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'
 
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const PASS_HASH_LINE_RE = /^[ \t]*crew-report-json:[ \t]*([0-9a-f]{64})[ \t]*$/i;
+const PASS_FREE_DAY_LINE_RE = /^[ \t]*free-time-day:[ \t]*(\d{4}-\d{2}-\d{2})[ \t]*$/i;
+const PASS_FREE_AUDIO_LINE_RE = /^[ \t]*free-time-audio:[ \t]*([0-9a-f]{64})[ \t]*$/i;
+const PASS_FREE_SECONDS_LINE_RE = /^[ \t]*free-time-seconds:[ \t]*(\d+(?:\.\d+)?)[ \t]*$/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TICKET_REF_RE = /^[TE]\d+$/;
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -56,6 +60,28 @@ export function extractReportJsonSha(evidence) {
     if (m) found.push(m[1].toLowerCase());
   }
   return found.length === 1 ? found[0] : null;
+}
+
+export function extractFreeTimeAudioRef(evidence) {
+  if (typeof evidence !== 'string' || !evidence) return null;
+  const days = [];
+  const shas = [];
+  const secs = [];
+  for (const line of evidence.split(/\r?\n/)) {
+    const dm = PASS_FREE_DAY_LINE_RE.exec(line);
+    if (dm) days.push(dm[1]);
+    const am = PASS_FREE_AUDIO_LINE_RE.exec(line);
+    if (am) shas.push(am[1].toLowerCase());
+    const sm = PASS_FREE_SECONDS_LINE_RE.exec(line);
+    if (sm) secs.push(Number(sm[1]));
+  }
+  if (days.length !== 1 || shas.length !== 1) return null;
+  if (!isRealCalendarDate(days[0])) return null;
+  let seconds = null;
+  if (secs.length === 1 && Number.isFinite(secs[0]) && secs[0] >= 0 && secs[0] <= 86400) {
+    seconds = secs[0];
+  }
+  return { day: days[0], audioSha: shas[0], seconds };
 }
 
 function cleanEntryList(raw, { withTickets = false } = {}) {
@@ -162,30 +188,51 @@ function ticketNum(id) {
   return m ? Number(m[1]) : 0;
 }
 
-export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
+function isPeerReviewedPass(t, label) {
+  if (!Array.isArray(t.labels) || !t.labels.includes(label)) return false;
+  if (!t.check || t.check.kind !== 'review') return false;
+  if (t.state !== 'checked_done' || t.closedHow !== 'peer' || t.closedSelf) return false;
+  const lc = t.lastCheck;
+  if (!lc || lc.pass !== true || lc.self) return false;
+  if (typeof lc.by !== 'string' || !lc.by.trim()) return false;
+  if (lc.by === t.worker || (Array.isArray(t.workedBy) && t.workedBy.includes(lc.by))) return false;
+  return true;
+}
+
+function comparePassesDesc(a, b) {
+  const dt = (Number(b.lc.at) || 0) - (Number(a.lc.at) || 0);
+  if (dt !== 0) return dt;
+  const dn = ticketNum(b.t.id) - ticketNum(a.t.id);
+  if (dn !== 0) return dn;
+  return String(b.t.id).localeCompare(String(a.t.id));
+}
+
+export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel = FREE_TIME_AUDIO_LABEL } = {}) {
   const candidates = [];
+  const freeCandidates = [];
   for (const t of S.tickets.values()) {
-    if (!Array.isArray(t.labels) || !t.labels.includes(label)) continue;
-    if (!t.check || t.check.kind !== 'review') continue;
-    if (t.state !== 'checked_done' || t.closedHow !== 'peer' || t.closedSelf) continue;
-    const lc = t.lastCheck;
-    if (!lc || lc.pass !== true || lc.self) continue;
-    if (typeof lc.by !== 'string' || !lc.by.trim()) continue;
-    if (lc.by === t.worker || (Array.isArray(t.workedBy) && t.workedBy.includes(lc.by))) continue;
-    const jsonSha = extractReportJsonSha(lc.evidence);
-    if (!jsonSha) continue;
-    const fileMeta = (t.files || []).find((f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === jsonSha);
-    if (!fileMeta) continue;
-    candidates.push({ t, lc, jsonSha, fileMeta });
+    if (isPeerReviewedPass(t, label)) {
+      const lc = t.lastCheck;
+      const jsonSha = extractReportJsonSha(lc.evidence);
+      if (jsonSha) {
+        const fileMeta = (t.files || []).find((f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === jsonSha);
+        if (fileMeta) candidates.push({ t, lc, jsonSha, fileMeta });
+      }
+    }
+    if (freeAudioLabel && isPeerReviewedPass(t, freeAudioLabel)) {
+      const lc = t.lastCheck;
+      const ref = extractFreeTimeAudioRef(lc.evidence);
+      if (ref) {
+        const af = (t.files || []).find(
+          (f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === ref.audioSha && f.type === 'audio/mpeg',
+        );
+        if (af) freeCandidates.push({ t, lc, ref, af });
+      }
+    }
   }
 
-  candidates.sort((a, b) => {
-    const dt = (Number(b.lc.at) || 0) - (Number(a.lc.at) || 0);
-    if (dt !== 0) return dt;
-    const dn = ticketNum(b.t.id) - ticketNum(a.t.id);
-    if (dn !== 0) return dn;
-    return String(b.t.id).localeCompare(String(a.t.id));
-  });
+  candidates.sort(comparePassesDesc);
+  freeCandidates.sort(comparePassesDesc);
 
   const byDay = new Map();
   const unplacedBroken = [];
@@ -219,15 +266,20 @@ export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
         if (!byDay.has(parsed.day)) {
           byDay.set(parsed.day, {
             broken: true,
+            freeOnly: false,
             day: parsed.day,
             checkedBy: lc.by,
             checkedAt: lc.at,
             reason: parsed.reason,
             hasAudio: false,
             audioSeconds: null,
+            hasFreeAudio: false,
+            freeAudioSeconds: null,
+            freeAudioCheckedBy: null,
             seatCount: 0,
             readSeconds: 0,
             _audioBlob: null,
+            _freeAudioBlob: null,
           });
         }
       } else {
@@ -255,6 +307,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
 
     byDay.set(parsed.day, {
       broken: false,
+      freeOnly: false,
       day: parsed.day,
       title: parsed.title,
       short: parsed.short,
@@ -265,10 +318,56 @@ export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
       readSeconds: parsed.short ? estimateTextReadSeconds(parsed.short) : estimateReadSeconds(parsed.report),
       hasAudio: Boolean(audioBlob),
       audioSeconds: audioBlob ? parsed.audio.seconds : null,
+      hasFreeAudio: false,
+      freeAudioSeconds: null,
+      freeAudioCheckedBy: null,
       checkedBy: lc.by,
       checkedAt: lc.at,
       _audioBlob: audioBlob,
+      _freeAudioBlob: null,
     });
+  }
+
+  const seenFreeDays = new Set();
+  for (const { lc, ref, af } of freeCandidates) {
+    if (seenFreeDays.has(ref.day)) continue;
+    const aloc = blobs.where(af.sha256.toLowerCase());
+    if (!aloc || !Number.isFinite(aloc.size) || aloc.size <= 0) continue;
+    const freeAudioBlob = {
+      type: 'audio/mpeg',
+      size: aloc.size,
+      ...(aloc.bytes !== undefined ? { bytes: aloc.bytes } : { file: aloc.path }),
+    };
+    seenFreeDays.add(ref.day);
+    const existing = byDay.get(ref.day);
+    if (existing) {
+      existing.hasFreeAudio = true;
+      existing.freeAudioSeconds = ref.seconds;
+      existing.freeAudioCheckedBy = lc.by;
+      existing._freeAudioBlob = freeAudioBlob;
+    } else {
+      byDay.set(ref.day, {
+        broken: false,
+        freeOnly: true,
+        day: ref.day,
+        title: '',
+        short: null,
+        report: [],
+        free: [],
+        work: [],
+        seatCount: 0,
+        readSeconds: 0,
+        hasAudio: false,
+        audioSeconds: null,
+        hasFreeAudio: true,
+        freeAudioSeconds: ref.seconds,
+        freeAudioCheckedBy: lc.by,
+        checkedBy: lc.by,
+        checkedAt: lc.at,
+        _audioBlob: null,
+        _freeAudioBlob: freeAudioBlob,
+      });
+    }
   }
 
   const days = [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day));
@@ -502,6 +601,17 @@ html, body {
   display: flex; flex-direction: column; gap: 10px;
   scroll-margin-top: 12px;
 }
+.audio-card-dual {
+  padding: 12px 16px;
+  gap: 10px;
+}
+.audio-track {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.audio-track + .audio-track {
+  padding-top: 10px;
+  border-top: var(--sb-border-subtle);
+}
 .audio-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
@@ -595,15 +705,59 @@ function avatarHtml(seat, hasPortrait) {
   return `<span class="avatar" aria-hidden="true">${esc(monogram(seat))}</span>`;
 }
 
+function renderAudioSection(entry, { hasShort = false } = {}) {
+  const hasMain = Boolean(entry.hasAudio);
+  const hasFree = Boolean(entry.hasFreeAudio);
+  if (!hasMain && !hasFree) return '';
+  if (hasMain && !hasFree) {
+    const audioTitle = hasShort ? 'Listen to the whole report' : 'Listen';
+    return `<section id="listen" class="sb-panel audio-card">
+<div class="audio-head"><span class="audio-title">${esc(audioTitle)}</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
+<audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
+</section>`;
+  }
+  const freeLen = entry.freeAudioSeconds !== null && entry.freeAudioSeconds !== undefined
+    ? `<span class="audio-len">${esc(fmtClock(entry.freeAudioSeconds))}</span>`
+    : '';
+  const freeTrack = `<div class="audio-track">
+<div class="audio-head"><span class="audio-title">Free time</span>${freeLen}</div>
+<audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/free-audio"></audio>
+</div>`;
+  if (!hasMain) {
+    return `<section id="listen" class="sb-panel audio-card audio-card-dual">
+${freeTrack}
+</section>`;
+  }
+  const mainTrack = `<div class="audio-track">
+<div class="audio-head"><span class="audio-title">Crew report</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
+<audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
+</div>`;
+  return `<section id="listen" class="sb-panel audio-card audio-card-dual">
+${mainTrack}${freeTrack}
+</section>`;
+}
+
 function renderReportCard(entry, hasPortrait) {
   const dateLabel = fmtShortDate(entry.day);
+  if (entry.freeOnly) {
+    const heading = `Free time · ${dateLabel}`;
+    const pill = entry.freeAudioSeconds !== null && entry.freeAudioSeconds !== undefined
+      ? `Free time · ${fmtDurationWords(entry.freeAudioSeconds)}`
+      : 'Free time';
+    const audioHtml = renderAudioSection(entry);
+    return `<section class="sb-panel report-card">
+<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta"><span class="report-pill">${esc(pill)}</span></div></div>
+<p class="checked-meta">Checked by ${esc(entry.freeAudioCheckedBy || entry.checkedBy)}</p>
+</section>${audioHtml}`;
+  }
   const heading = entry.title && !entry.broken ? `${entry.title} · ${dateLabel}` : dateLabel;
   if (entry.broken) {
+    const freeAudioHtml = entry.hasFreeAudio ? renderAudioSection({ ...entry, hasAudio: false }) : '';
     return `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1></div>
 <p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
 <p>This report can't be shown.</p>
-</section>`;
+</section>${freeAudioHtml}`;
   }
 
   const hasShort = Boolean(entry.short);
@@ -611,10 +765,13 @@ function renderReportCard(entry, hasPortrait) {
   if (entry.hasAudio && !hasShort) {
     if (entry.readSeconds > 0) metaParts.push(`<span class="report-pill">${esc(fmtDurationWords(entry.readSeconds))} read</span>`);
     metaParts.push(`<a class="listen-link" href="#listen">Listen ${esc(fmtDurationWords(entry.audioSeconds))}</a>`);
+  } else if (!entry.hasAudio && entry.hasFreeAudio && !hasShort) {
+    if (entry.readSeconds > 0) metaParts.push(`<span class="report-pill">${esc(fmtDurationWords(entry.readSeconds))} read</span>`);
+    metaParts.push(`<a class="listen-link" href="#listen">Listen to free time</a>`);
   } else {
     const pillBits = [];
     if (entry.readSeconds > 0) pillBits.push(`${fmtDurationWords(entry.readSeconds)} read`);
-    if (!entry.hasAudio) pillBits.push('text only');
+    if (!entry.hasAudio && !entry.hasFreeAudio) pillBits.push('text only');
     if (pillBits.length) metaParts.push(`<span class="report-pill">${esc(pillBits.join(' · '))}</span>`);
   }
 
@@ -622,13 +779,7 @@ function renderReportCard(entry, hasPortrait) {
     ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${esc(it.text)}</div></li>`).join('')}</ul>`
     : '<p class="checked-meta">No entries in this report.</p>';
 
-  const audioTitle = hasShort ? 'Listen to the whole report' : 'Listen';
-  const audioHtml = entry.hasAudio
-    ? `<section id="listen" class="sb-panel audio-card">
-<div class="audio-head"><span class="audio-title">${esc(audioTitle)}</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
-<audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
-</section>`
-    : '';
+  const audioHtml = renderAudioSection(entry, { hasShort });
 
   let extraHtml = '';
   const workCount = (entry.work || []).length;
@@ -675,9 +826,17 @@ function renderOlderList(older, { basePath = '/reports', showAll = false, totalC
   if (!older.length) return '';
   const visible = showAll ? older : older.slice(0, OLDER_REPORTS_LIMIT);
   const rows = visible.map((d) => {
-    const sub = d.broken
-      ? "Can't be shown"
-      : `${d.seatCount} ${d.seatCount === 1 ? 'seat' : 'seats'} · ${d.hasAudio ? `${fmtDurationWords(d.audioSeconds)} audio` : 'text only'}`;
+    let sub;
+    if (d.freeOnly) {
+      sub = d.freeAudioSeconds !== null && d.freeAudioSeconds !== undefined
+        ? `Free time · ${fmtDurationWords(d.freeAudioSeconds)} audio`
+        : 'Free time audio';
+    } else if (d.broken) {
+      sub = d.hasFreeAudio ? "Can't be shown · free time audio" : "Can't be shown";
+    } else {
+      sub = `${d.seatCount} ${d.seatCount === 1 ? 'seat' : 'seats'} · ${d.hasAudio ? `${fmtDurationWords(d.audioSeconds)} audio` : 'text only'}`;
+      if (d.hasFreeAudio) sub += ' · free time audio';
+    }
     return `<li class="sb-panel older-row"><div class="older-info"><div class="older-day">${esc(fmtLongDate(d.day))}</div><div class="older-sub">${esc(sub)}</div></div><a class="sb-btn" href="/reports/${enc(d.day)}">Read</a></li>`;
   }).join('');
   const moreLink = !showAll && older.length > OLDER_REPORTS_LIMIT

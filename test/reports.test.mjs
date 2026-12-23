@@ -7,6 +7,7 @@ import { makeServer } from '../src/server.mjs';
 import {
   MAX_REPORT_JSON_BYTES,
   collectReports,
+  extractFreeTimeAudioRef,
   extractReportJsonSha,
   isRealCalendarDate,
   parseReportJson,
@@ -633,6 +634,186 @@ test('reports short summary: order, 30s read time, escaping, source stripping, f
       assert.match(body, new RegExp(`GOOD_CREW_BODY_${c.day}`));
       assert.match(body, /<a class="listen-link" href="#listen">Listen 1m 5s<\/a>/);
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+function publishFreeAudioTicket(app, {
+  title = 'Free time audio ticket',
+  labels = ['free-time-audio'],
+  day = '2026-12-23',
+  seconds = 130,
+  audioBytes = Buffer.from('ID3-FREE-AUDIO-DEFAULT', 'utf8'),
+  audioType = 'audio/mpeg',
+  audioName = 'free.mp3',
+  pass = true,
+  evidenceOverride = null,
+  skipReview = false,
+  reviewer = REVIEWER,
+  checkKind = 'review',
+} = {}) {
+  const opened = app.api(FOREMAN, 'POST', '/api/tickets', {
+    title,
+    why: 'free time audio',
+    project: 'Ops',
+    labels,
+    worker: WRITER.name,
+    reviewer: checkKind === 'review' ? reviewer.name : null,
+    check: checkKind ? { kind: checkKind } : null,
+  });
+  assert.equal(opened.status, 200, `open failed: ${JSON.stringify(opened)}`);
+  const id = opened.body.ticket.id;
+  assert.equal(app.api(WRITER, 'POST', `/api/tickets/${id}/claim`, {}).status, 200);
+  const aRes = app.api(WRITER, 'POST', `/api/tickets/${id}/attach`, {
+    name: audioName,
+    type: audioType,
+    data: b64(audioBytes),
+  });
+  assert.equal(aRes.status, 200, `audio attach failed: ${JSON.stringify(aRes)}`);
+  const audioSha = aRes.body.ticket.files.at(-1).sha256;
+  assert.equal(app.api(WRITER, 'POST', `/api/tickets/${id}/done`, { evidence: 'attached' }).status, 200);
+  if (!skipReview && checkKind === 'review') {
+    const secLine = seconds !== null && seconds !== undefined ? `\nfree-time-seconds: ${seconds}` : '';
+    const ev = evidenceOverride !== null
+      ? evidenceOverride
+      : `Listened.\nfree-time-day: ${day}\nfree-time-audio: ${audioSha}${secLine}`;
+    const rev = app.api(reviewer, 'POST', `/api/tickets/${id}/check-result`, { pass, evidence: ev });
+    assert.equal(rev.status, 200, `review failed: ${JSON.stringify(rev)}`);
+  }
+  return { id, audioSha };
+}
+
+test('reports free-time audio: own-line parsing, auth walls, peer gate, dual player, newest pass, label removal, and free-time-only day', async () => {
+  const h1 = 'c'.repeat(64);
+  const h2 = 'd'.repeat(64);
+  assert.deepEqual(extractFreeTimeAudioRef(`ok\nfree-time-day: 2026-12-23\nfree-time-audio: ${h1.toUpperCase()}\nfree-time-seconds: 125.5`), {
+    day: '2026-12-23',
+    audioSha: h1,
+    seconds: 125.5,
+  });
+  assert.deepEqual(extractFreeTimeAudioRef(`free-time-day: 2026-12-23\nfree-time-audio: ${h1}`), {
+    day: '2026-12-23',
+    audioSha: h1,
+    seconds: null,
+  });
+  assert.equal(extractFreeTimeAudioRef(`free-time-day: 2026-02-30\nfree-time-audio: ${h1}`), null);
+  assert.equal(extractFreeTimeAudioRef(`free-time-day: 2026-12-23\nfree-time-audio: ${h1}\nfree-time-audio: ${h2}`), null);
+  assert.equal(extractFreeTimeAudioRef(`free-time-day: 2026-12-23\nfree-time-day: 2026-12-24\nfree-time-audio: ${h1}`), null);
+  assert.equal(extractFreeTimeAudioRef(`free-time-day: 2026-12-23`), null);
+
+  const { srv, app, writerTok, viewerTok, collectorTok } = setupBoard();
+  const addr = await srv.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const cookie = await signInHuman(baseUrl, srv);
+
+    // Free-time-only day opens cleanly even before any crew-report exists on the board
+    const freeOnlyBytes = Buffer.from('ID3-FREE-ONLY-DAY-24-BYTES', 'utf8');
+    const freeOnlyT = publishFreeAudioTicket(app, {
+      title: 'Free time only 2026-12-24',
+      day: '2026-12-24',
+      seconds: 95,
+      audioBytes: freeOnlyBytes,
+    });
+
+    const freeOnlyPage = await fetch(`${baseUrl}/reports`, { headers: { Cookie: cookie } });
+    assert.equal(freeOnlyPage.status, 200);
+    assertStrictReportsCsp(freeOnlyPage.headers.get('content-security-policy'));
+    const freeOnlyHtml = await freeOnlyPage.text();
+    assert.match(freeOnlyHtml, /Free time · Dec 24, 2026/);
+    assert.match(freeOnlyHtml, /Checked by checker/);
+    assert.match(freeOnlyHtml, /src="\/reports\/2026-12-24\/free-audio"/);
+    assert.doesNotMatch(freeOnlyHtml, /src="\/reports\/2026-12-24\/audio"/);
+    assert.ok(!freeOnlyHtml.includes(freeOnlyT.audioSha), 'free audio hash must never appear in HTML');
+    assert.ok(!freeOnlyHtml.includes('/api/'), 'no /api/ URLs in HTML');
+    assert.equal((await fetch(`${baseUrl}/reports/2026-12-24/audio`, { headers: { Cookie: cookie } })).status, 404);
+    assert.equal((await fetch(`${baseUrl}/reports/2026-12-24/free-audio`, { headers: { Cookie: cookie } })).status, 200);
+
+    // Auth walls on /free-audio: 401 without T475 bounce, 403 for non-human tokens, 405 on POST
+    const unauthedFree = await fetch(`${baseUrl}/reports/2026-12-24/free-audio`);
+    assert.equal(unauthedFree.status, 401);
+    assert.doesNotMatch(await unauthedFree.text(), /_r=1/, 'free-audio must not carry page retry bounce');
+    for (const tok of [writerTok, viewerTok, collectorTok]) {
+      assert.equal((await fetch(`${baseUrl}/reports/2026-12-24/free-audio`, { headers: { Authorization: `Bearer ${tok}` } })).status, 403);
+    }
+    assert.equal(
+      (await fetch(`${baseUrl}/reports/2026-12-24/free-audio`, { method: 'POST', headers: { Cookie: cookie, Origin: baseUrl, 'Content-Type': 'application/json' }, body: '{}' })).status,
+      405,
+    );
+
+    // Non-qualifying free-time tickets (draft, failed, human check, wrong label, wrong MIME, cross-ticket sha, self-check)
+    publishFreeAudioTicket(app, { day: '2026-12-10', skipReview: true });
+    publishFreeAudioTicket(app, { day: '2026-12-11', pass: false });
+    publishFreeAudioTicket(app, { day: '2026-12-12', checkKind: 'human' });
+    publishFreeAudioTicket(app, { day: '2026-12-13', labels: ['other'] });
+    publishFreeAudioTicket(app, { day: '2026-12-14', audioType: 'text/html', audioName: 'bad.html' });
+    publishFreeAudioTicket(app, { day: '2026-12-15', evidenceOverride: `free-time-day: 2026-12-15\nfree-time-audio: ${freeOnlyT.audioSha}` });
+    const selfFree = publishFreeAudioTicket(app, { day: '2026-12-16' });
+    app.S.tickets.get(selfFree.id).closedSelf = true;
+    app.S.tickets.get(selfFree.id).lastCheck.self = true;
+
+    for (const badDay of ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13', '2026-12-14', '2026-12-15', '2026-12-16']) {
+      assert.equal((await fetch(`${baseUrl}/reports/${badDay}`, { headers: { Cookie: cookie } })).status, 404, `non-qualifying free day ${badDay} must 404`);
+      assert.equal((await fetch(`${baseUrl}/reports/${badDay}/free-audio`, { headers: { Cookie: cookie } })).status, 404, `non-qualifying free-audio ${badDay} must 404`);
+    }
+
+    // Combined day (2026-12-23): crew-report with short + main audio AND free-time-audio
+    const mainBytes = Buffer.from('ID3-MAIN-REPORT-23-BYTES', 'utf8');
+    const freeV1Bytes = Buffer.from('ID3-FREE-V1-BYTES-0123456789', 'utf8');
+    const freeV2Bytes = Buffer.from('ID3-FREE-V2-BYTES-ABCDEFGHIJ', 'utf8');
+    publishReportTicket(app, {
+      title: 'Crew report 2026-12-23',
+      audioBytes: mainBytes,
+      jsonObj: {
+        day: '2026-12-23',
+        title: 'Crew report',
+        short: { text: 'Short summary for the day.', sources: ['#1'] },
+        report: [{ seat: 'alpha', text: 'Did good work today.', sources: ['#2'] }],
+        audio: { file: 'main.mp3', seconds: 153 },
+      },
+    });
+
+    // Before free-time-audio is added: looks unchanged ("Listen to the whole report", no /free-audio)
+    const beforeFreeHtml = await (await fetch(`${baseUrl}/reports/2026-12-23`, { headers: { Cookie: cookie } })).text();
+    assert.match(beforeFreeHtml, /<span class="audio-title">Listen to the whole report<\/span>/);
+    assert.doesNotMatch(beforeFreeHtml, /\/free-audio/);
+    assert.equal((await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie } })).status, 404);
+
+    // Add free-time-audio v1 -> dual player ("Crew report" + "Free time")
+    const freeV1 = publishFreeAudioTicket(app, { day: '2026-12-23', seconds: 132, audioBytes: freeV1Bytes });
+    const dualHtml = await (await fetch(`${baseUrl}/reports/2026-12-23`, { headers: { Cookie: cookie } })).text();
+    assert.match(dualHtml, /<span class="audio-title">Crew report<\/span>/);
+    assert.match(dualHtml, /<span class="audio-title">Free time<\/span>/);
+    assert.match(dualHtml, /src="\/reports\/2026-12-23\/audio"/);
+    assert.match(dualHtml, /src="\/reports\/2026-12-23\/free-audio"/);
+    assert.ok(dualHtml.indexOf('In short') < dualHtml.indexOf('Crew report</span>') && dualHtml.indexOf('Crew report</span>') < dualHtml.indexOf('Free time</span>') && dualHtml.indexOf('Free time</span>') < dualHtml.indexOf('From the crew'));
+
+    const faRes = await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie } });
+    assert.equal(faRes.status, 200);
+    assert.equal(faRes.headers.get('content-type'), 'audio/mpeg');
+    assert.equal(faRes.headers.get('cache-control'), 'private, no-store');
+    assert.equal(faRes.headers.get('accept-ranges'), 'bytes');
+    assert.deepEqual(Buffer.from(await faRes.arrayBuffer()), freeV1Bytes);
+
+    const faRange = await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie, Range: 'bytes=0-3' } });
+    assert.equal(faRange.status, 206);
+    assert.equal(faRange.headers.get('content-range'), `bytes 0-3/${freeV1Bytes.length}`);
+    assert.deepEqual(Buffer.from(await faRange.arrayBuffer()), freeV1Bytes.subarray(0, 4));
+    assert.equal((await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie, Range: 'bytes=99999-' } })).status, 416);
+
+    // Newer passed free-time-audio ticket wins; removing its label falls back to v1; removing both restores single-player look
+    const freeV2 = publishFreeAudioTicket(app, { day: '2026-12-23', seconds: 140, audioBytes: freeV2Bytes });
+    assert.deepEqual(Buffer.from(await (await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie } })).arrayBuffer()), freeV2Bytes);
+
+    assert.equal(app.api(FOREMAN, 'POST', `/api/tickets/${freeV2.id}/set`, { fields: { labels: [] } }).status, 200);
+    assert.deepEqual(Buffer.from(await (await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie } })).arrayBuffer()), freeV1Bytes);
+
+    assert.equal(app.api(FOREMAN, 'POST', `/api/tickets/${freeV1.id}/set`, { fields: { labels: [] } }).status, 200);
+    assert.equal((await fetch(`${baseUrl}/reports/2026-12-23/free-audio`, { headers: { Cookie: cookie } })).status, 404);
+    const afterRemoveHtml = await (await fetch(`${baseUrl}/reports/2026-12-23`, { headers: { Cookie: cookie } })).text();
+    assert.match(afterRemoveHtml, /<span class="audio-title">Listen to the whole report<\/span>/);
+    assert.doesNotMatch(afterRemoveHtml, /\/free-audio/);
   } finally {
     await srv.close();
   }

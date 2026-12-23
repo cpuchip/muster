@@ -94,7 +94,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/[^/]+\/audio$/.test(path)) return false;
+  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -533,6 +533,14 @@ export function makeServer(cfg = {}, deps = {}) {
       try { day = decodeURIComponent(repAudio[1]); } catch { return send(res, 404, views.signedOut('Not found.')); }
       const audio = app.reportAudio(day);
       if (!audio) return send(res, 404, views.signedOut('No audio for this report.'));
+      return sendReportAudio(req, res, audio);
+    }
+    const repFreeAudio = /^\/reports\/([^/]+)\/free-audio$/.exec(path);
+    if (repFreeAudio) {
+      let day = '';
+      try { day = decodeURIComponent(repFreeAudio[1]); } catch { return send(res, 404, views.signedOut('Not found.')); }
+      const audio = app.reportFreeAudio(day);
+      if (!audio) return send(res, 404, views.signedOut('No free-time audio for this report.'));
       return sendReportAudio(req, res, audio);
     }
     const clean = stripRetryParam(req.url, url);
