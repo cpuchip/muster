@@ -650,7 +650,7 @@ export function home(x, who, opts = {}) {
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
-  const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
+  const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0);
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#${restTodo ? 'todo' : his.fresh.some((t) => t.ask && t.ask.action) ? 'new' : 'next'}">${x.todo.length} to do, when you can</a></p>` : ''}</div>
 ${nextBlock}
@@ -664,6 +664,7 @@ ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) 
 ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
 ${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
 ${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
+${x.door && x.door.problems.length ? `<section><h2>The HTTPS address</h2><div class="warn">${x.door.problems.map(esc).join('; ')}. The http address still works.</div></section>` : ''}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
 ${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.${t.state === 'blocked' && t.blocked ? ' It was parked: ' + esc(t.blocked) : ''}`))}
@@ -1048,7 +1049,9 @@ export function grants(list, now, who, projects = [], opts = {}) {
   return `<li><span class="t"><b>${esc(b.box)}</b></span><span class="small muted">${esc(detail)}${esc(mode)}${esc(checked)}</span>${pill}${early}</li>`;
 }).join('')}</ul></section>`
     : '';
-  const body = `<h1>Setup</h1>${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
+  const d = opts.door;
+  const doorSection = d ? `<section><h2>HTTPS address</h2><ul class="rows"><li><span class="t"><a href="${esc(d.origin)}/">${esc(d.origin)}</a></span><span class="small muted">${d.until ? `certificate good until ${utcShort(d.until)}, ${d.days} day${d.days === 1 ? '' : 's'} left` : 'no date for its certificate'}</span>${d.problems.length ? `<span class="pill bad">needs a look</span><span class="sub">${d.problems.map(esc).join('; ')}</span>` : '<span class="pill ok">ok</span>'}</li></ul></section>` : '';
+  const body = `<h1>Setup</h1>${doorSection}${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
 <ul class="rows">${list.map((g) => `<li><span class="t"><b>${esc(g.kind)}</b> <span class="muted">${esc(g.scope)}</span></span><span class="small muted">${esc(g.id)} · ${ago(g.at, now)}</span>
 ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class="quiet" data-post="/api/grants/${esc(g.id)}/end">End it</button>`}</li>`).join('') || '<li class="muted">No grants. The router decides nothing.</li>'}</ul></section>
 <section><h2>New grant</h2><form data-post="/api/grants" class="card"><label for="g-kind">Kind (a short name seats put on their asks)</label><input id="g-kind" type="text" name="kind" required maxlength="40">

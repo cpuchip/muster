@@ -7,7 +7,9 @@
  *                                        its owner can read, and print nothing; --own limits a seat token to
  *                                        the tickets its seat works, reviews or owns
  *   muster token revoke <name> | muster token list
- *   muster signin <name> [--page]        a one-time sign-in link for the human; --page sends it to his phone
+ *   muster signin <name> [--page] [--https]
+ *                                        a one-time sign-in link for the human; --page sends it to his phone;
+ *                                        --https makes it a link to the HTTPS door
  *                                        through ntfy and prints nothing
  *   muster stats [--days N]              the numbers a trial is judged by, counted from the event log
  *   muster backup [dir]                  write a backup now
@@ -24,6 +26,7 @@ import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import { openStore } from '../src/store.mjs';
 import { exportBackup, verifyBackup, restoreBackup } from '../src/backup.mjs';
+import { parseHttpsDoor } from '../src/door.mjs';
 import { makeNtfy } from '../src/notify.mjs';
 import { statsOf } from '../src/stats.mjs';
 
@@ -52,7 +55,7 @@ async function main() {
     const cfg = config();
     const s = makeServer(cfg, { log: (m) => console.error(new Date().toISOString() + ' ' + m) });
     const a = await s.listen();
-    console.error(`muster listening on ${a.addresses.map((x) => x.address + ':' + x.port).join(' and ')} (db ${cfg.db})`);
+    console.error(`muster listening on ${a.addresses.map((x) => x.address + ':' + x.port).join(' and ')}${a.door ? ' and behind ' + a.door : ''} (db ${cfg.db})`);
     const stop = () => s.close().then(() => process.exit(0));
     process.on('SIGINT', stop); process.on('SIGTERM', stop);
     return;
@@ -96,9 +99,11 @@ async function main() {
     } else if (cmd === 'token' && sub === 'list') {
       for (const t of store.tokens.list()) console.log(`${t.name}\t${t.role}${t.scope === 'own' ? ' (own tickets only)' : ''}\t${t.revoked ? 'revoked' : 'active'}`);
     } else if (cmd === 'signin') {
-      const name = sub || die('signin <name> [--page]');
+      const name = sub || die('signin <name> [--page] [--https]');
+      const door = flag('https') ? parseHttpsDoor(cfg) : null;
+      if (flag('https') && !door) die('no httpsDoor in the configuration');
       const code = store.human.signinCode(name);
-      const link = `${(cfg.publicUrl || `http://${cfg.bind || '127.0.0.1'}:${cfg.port || 8150}`).replace(/\/+$/, '')}/signin?code=${code}`;
+      const link = `${((door && door.origin) || cfg.publicUrl || `http://${cfg.bind || '127.0.0.1'}:${cfg.port || 8150}`).replace(/\/+$/, '')}/signin?code=${code}`;
       if (flag('page')) {
         const page = makeNtfy(cfg.ntfy);
         if (!page) die('no ntfy in the configuration to page with');

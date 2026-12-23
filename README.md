@@ -220,6 +220,25 @@ board by default (`humanRequireMeshOrHttps: true`), even when `callScreen` is of
 `403` with a page pointing to `publicUrl`; seat, foreman, collector, reporter, viewer, and `call_feed` Bearer tokens
 over the LAN continue to work unchanged.
 
+**HTTPS door (optional, off by default).** Set `httpsDoor` to give the human an `https://` address beside the plain one:
+`{ "origin": "https://board.example", "socket": "/data/door/board.sock", "certFile": "/data/door/cert.pem" }`. TLS ends in
+a small program of your choice in front of the board (stunnel, say) that passes the bytes on unchanged to that socket file;
+the board never sees the private key. What arrives on the socket came through the door, and nothing else did: no
+`X-Forwarded-*` header is read to decide it. Give the socket a folder of its own that only the board and the TLS program can
+open, because whoever can open the socket is treated as having come over HTTPS.
+
+- Each door has its own sign-in. Browsers share cookies between the ports of one name, so the HTTPS door uses
+  `__Host-muster_session` (Secure) and the plain one keeps `muster_session`; neither opens the other. `muster signin <name>
+  --https` makes a link to the HTTPS door.
+- A change made with a cookie must come from the address of the door it came through, and from no other.
+- The board never sends `Strict-Transport-Security`. A browser applies it to every port of the name, so it would turn the
+  plain address off in his browser and close the way back.
+- `certFile` is the public certificate only. Its days left are on the Setup page, and from `warnDays` (14 unless set) the
+  short list page says no renewal has come. Renewing is the TLS side's job; the board reads the file again within a minute.
+- If the socket cannot be opened, the board starts anyway, serves http as before, and says so on his page.
+- Links and pages keep using `publicUrl`. To move them to https later, set `publicUrl` to it and put the http address in
+  `httpsDoor.httpOrigin`; the board will not start without it, because the plain door would refuse every tap made on it.
+
 **Call screen (optional, off by default).** Set `callScreen` (`{ "enabled": true }`) to serve `/call` under the
 human's own board sign-in. A dedicated `call_feed` token (`muster token mint <name> --role call_feed --out <file>`)
 may only post full call state (`POST /api/call/feed`, 1 MB body cap), clear it (`POST /api/call/clear`), and read

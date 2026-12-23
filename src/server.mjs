@@ -14,6 +14,7 @@ import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
+import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
@@ -23,6 +24,7 @@ import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFil
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
+const DOOR_COOKIE = '__Host-muster_session'; // the HTTPS door's own: a browser shares cookies between the ports of one name
 const RETRY_PARAM = '_r';
 const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -148,7 +150,12 @@ export function makeServer(cfg = {}, deps = {}) {
     return s.pipe(res);
   };
   const clientIpOf = typeof deps.clientIp === 'function' ? deps.clientIp : (req) => req.socket?.remoteAddress || '';
-  const isTransportEncrypted = (req) => !!(req.socket && req.socket.encrypted) || isEncryptedOrMeshIp(clientIpOf(req));
+  const door = parseHttpsDoor(cfg);
+  const certView = makeCertView(door);
+  const doorSockets = new WeakSet(); // connections that came in on the door's own socket
+  let doorProblem = null;
+  const viaDoor = (req) => !!req.socket && doorSockets.has(req.socket);
+  const isTransportEncrypted = (req) => viaDoor(req) || !!(req.socket && req.socket.encrypted) || isEncryptedOrMeshIp(clientIpOf(req));
   const humanRequireMeshOrHttps = cfg.humanRequireMeshOrHttps !== false;
   const isHumanTransportAllowed = (req) => !humanRequireMeshOrHttps || isTransportEncrypted(req);
   const callCfg = parseCallScreenConfig(cfg);
@@ -168,9 +175,11 @@ export function makeServer(cfg = {}, deps = {}) {
       return null;
     }
   };
-  const secure = String(cfg.publicUrl || '').startsWith('https:');
+  // with a door, http is http whatever publicUrl says: a Secure cookie there would never come back
+  const secure = !door && String(cfg.publicUrl || '').startsWith('https:');
   let publicOrigin = null;
-  try { publicOrigin = cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
+  try { publicOrigin = door ? door.httpOrigin : cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
+  const setCookie = (req, value, maxAge) => `${viaDoor(req) ? DOOR_COOKIE : COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${viaDoor(req) || (secure && value) ? '; Secure' : ''}`;
   let meshUrlObj = null;
   try { meshUrlObj = app.claudeAuthCfg && app.claudeAuthCfg.meshUrl ? new URL(app.claudeAuthCfg.meshUrl) : null; } catch { meshUrlObj = null; }
 
@@ -347,17 +356,19 @@ export function makeServer(cfg = {}, deps = {}) {
   function whoIs(req) {
     const auth = String(req.headers.authorization || '');
     if (auth.startsWith('Bearer ')) return { actor: app.store.tokens.verify(auth.slice(7).trim()), via: 'token', session: null, sessionHash: null };
-    const s = cookies(req)[COOKIE];
+    const s = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
     if (s) return { actor: app.store.human.verify(s, now()), via: 'cookie', session: s, sessionHash: sha256Hex(s) };
     return { actor: null, via: null, session: null, sessionHash: null };
   }
 
-  /* a browser's Origin must be the board's own: the configured public address when there is one
+  /* a browser's Origin must be the board's own, by the door it came through: on the HTTPS door that door's address
+   * and no other; on http the configured public address when there is one
    * (or the configured claudeAuth.meshUrl when the request arrived directly on that host), and
    * otherwise exactly the scheme and host this request came to */
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
     if (typeof origin !== 'string' || !origin) return false;
+    if (viaDoor(req)) return origin === door.origin && String(req.headers.host || '').toLowerCase() === door.host;
     if (meshUrlObj && origin === meshUrlObj.origin && String(req.headers.host || '').toLowerCase() === meshUrlObj.host.toLowerCase()) return true;
     if (publicOrigin) return origin === publicOrigin;
     return origin === `${secure ? 'https' : 'http'}://${req.headers.host}`;
@@ -479,7 +490,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const got = app.store.human.redeem(code, now());
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
       const maxAge = Math.floor((got.expires - now()) / 1000);
-      return send(res, 303, '', { Location: '/', 'Set-Cookie': `${COOKIE}=${got.session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}` });
+      return send(res, 303, '', { Location: '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
     }
 
     const { actor, via, session, sessionHash } = whoIs(req);
@@ -529,7 +540,7 @@ export function makeServer(cfg = {}, deps = {}) {
             closeStreamsForHuman(actor.name);
           }
         }
-        return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+        return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
       }
       if (path === '/api/signout-all' && req.method === 'POST') {
         if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
@@ -537,7 +548,7 @@ export function makeServer(cfg = {}, deps = {}) {
           app.store.human.signOutAll(actor.name);
           closeStreamsForHuman(actor.name);
         }
-        return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+        return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
       }
       if (path.startsWith('/api/call/')) {
         if (!callCfg.enabled) return send(res, 404, { ok: false, code: 'not_found', message: 'call screen is not enabled' });
@@ -836,6 +847,7 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     const x = app.exceptions();
+    x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') return send(res, 200, views.home(x, actor, { transportOk }));
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
@@ -857,7 +869,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const invalidSurface = rawSurface !== '' && !CANVAS_SURFACE_RE.test(rawSurface);
       const surface = rawSurface === '' ? 'house' : rawSurface;
       const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-      const boardHttps = secure || fwdProto === 'https';
+      const boardHttps = door ? viaDoor(req) : secure || fwdProto === 'https';
       const mixedContent = Boolean(canvas && boardHttps && canvas.protocol === 'http:');
       const listed = canvas ? await fetchCanvasSurfaces(canvas, fetchImpl) : { ok: false, surfaces: [], error: null };
       const headers = canvas && !invalidSurface && !mixedContent
@@ -873,7 +885,7 @@ export function makeServer(cfg = {}, deps = {}) {
       }, actor), headers);
     }
     if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
-    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()], { claudeAuth: app.claudeAuthOf(), transportOk }));
+    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()], { claudeAuth: app.claudeAuthOf(), transportOk, door: x.door }));
     if (path === '/tickets') {
       // what he asked to see: words, a status, a project, a seat. An empty value narrows nothing, so the form can always send all four.
       const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
@@ -903,6 +915,13 @@ export function makeServer(cfg = {}, deps = {}) {
   // a client that asks before sending a body is answered by the same handler, which says go on or refuses
   const listenTo = (srv) => { srv.on('checkContinue', handler); return srv; };
   const server = listenTo(createServer(handler));
+  const doorServer = door ? listenTo(createServer(handler)) : null;
+  if (doorServer) doorServer.on('connection', (s) => doorSockets.add(s));
+  const doorView = () => {
+    if (!door) return null;
+    const cert = certView(now());
+    return { origin: door.origin, until: cert ? cert.until : null, days: cert ? cert.days : null, problems: [doorProblem, cert && cert.problem].filter(Boolean) };
+  };
   const more = []; // one listener per extra address, all serving the same board
   let timer = null;
   const open = (srv, port, host) => new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(port, host, () => { srv.off('error', reject); resolve(srv.address()); }); });
@@ -916,9 +935,13 @@ export function makeServer(cfg = {}, deps = {}) {
       const first = await open(server, port, hosts[0]);
       const addresses = [first];
       for (const h of hosts.slice(1)) { const s = listenTo(createServer(handler)); more.push(s); addresses.push(await open(s, first.port, h)); }
+      // the door never keeps the board from starting: without it, http serves as before and his page says so
+      if (doorServer) {
+        try { await openDoor(doorServer, door.socket); } catch (err) { doorProblem = 'the HTTPS door did not open'; (deps.log || console.error)('the HTTPS door did not open: ' + err.message); }
+      }
       timer = setInterval(() => app.tick().catch((e) => (deps.log || console.error)('tick failed: ' + e.message)), (cfg.tickSeconds || 20) * 1000);
       timer.unref();
-      return { ...first, addresses };
+      return { ...first, addresses, door: doorServer && !doorProblem ? door.origin : null };
     },
     close() {
       if (timer) clearInterval(timer);
@@ -930,7 +953,7 @@ export function makeServer(cfg = {}, deps = {}) {
       renewAttempts.clear();
       // a connection someone left open (a body nobody read) must not hold a shutdown: stop listening, then drop them
       const shut = (s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections(); });
-      return Promise.all([server, ...more].map(shut)).then(() => { app.store.close(); });
+      return Promise.all([server, ...more, ...(doorServer ? [doorServer] : [])].map(shut)).then(() => { app.store.close(); });
     },
   };
 }
