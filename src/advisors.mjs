@@ -170,6 +170,7 @@ html, body {
   flex: 1; min-height: 0;
   display: grid;
   grid-template-columns: 360px 1fr 360px;
+  grid-template-rows: minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
 }
@@ -185,10 +186,10 @@ html, body {
   max-width: 860px; width: 100%; margin: 0 auto;
 }
 
-.advisor-col { display: flex; flex-direction: column; min-height: 0; gap: 8px; }
+.advisor-col { display: flex; flex-direction: column; min-height: 0; gap: 8px; overflow: hidden; }
 .advisor-stage-fig {
   display: flex; flex-direction: column;
-  flex: 1 1 180px; min-height: 110px;
+  flex: 1 1 180px; min-height: 96px;
   border-radius: var(--sb-radius-lg);
   border: 1.5px solid var(--sb-gold);
   overflow: hidden;
@@ -203,7 +204,7 @@ html, body {
 }
 .advisor-img-box img {
   width: 100%; height: 100%;
-  object-fit: cover; object-position: center 22%;
+  object-fit: contain; object-position: center center;
   display: block;
 }
 .advisor-col.right-facing .advisor-img-box img { transform: scaleX(-1); }
@@ -323,7 +324,7 @@ html, body {
 }
 .confirm-bar {
   display: none; flex-direction: column; align-items: stretch; gap: 8px;
-  padding-top: 8px; border-top: 1px solid rgba(212, 168, 83, 0.35);
+  padding-bottom: 8px; border-bottom: 1px solid rgba(212, 168, 83, 0.35);
 }
 .confirm-bar.show { display: flex; }
 .confirm-top {
@@ -418,6 +419,18 @@ html, body {
   .answer-dock.compact-phone.expanded .ans-opt { display: inline-flex; }
   .answer-dock.compact-phone .phone-all-toggle { display: inline-flex; width: 100%; }
 }
+@media (max-height: 680px) and (min-width: 901px) {
+  .council-shell { padding: 8px 14px 10px; gap: 6px; }
+  .top-line { padding: 4px 12px; }
+  .q-bar { padding: 6px 12px; gap: 2px; }
+  .q-text { font-size: 15px; line-height: 1.3; }
+  .stage { gap: 10px; }
+  .advisor-col { gap: 6px; }
+  .advisor-stage-fig { flex: 0 1 92px; min-height: 76px; }
+  .advisor-nameplate { padding: 3px 10px; }
+  .speech-bubble { min-height: 54px; padding: 8px 12px; }
+  .answer-dock { padding: 8px 12px; gap: 6px; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
@@ -483,21 +496,28 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
   const forSeat = view.forSeat || a.by || 'asker';
   const hasAgainst = Boolean(a.against && a.against.trim());
   const againstSeat = hasAgainst ? (view.againstSeat || forSeat) : null;
+  const recommendSeat = a.recommend && !a.action ? (view.recommendSeat || forSeat) : null;
+  const recommendByOther = Boolean(recommendSeat && recommendSeat !== forSeat);
   const twoDifferent = Boolean(hasAgainst && againstSeat && againstSeat !== forSeat);
   const singleSeat = !twoDifferent;
   const images = view.images || [];
   const hasPics = images.length > 0;
+  const initialPic = hasPics ? images.length - 1 : 0;
   const stageClasses = ['stage', singleSeat ? 'single-seat' : '', hasPics ? '' : 'no-pic', twoDifferent ? 'has-tabs' : ''].filter(Boolean).join(' ');
 
-  const forTitle = a.recommend && !a.action ? `For · ${a.recommend}` : (a.action ? 'What is needed' : 'For');
-  const forBody = (a.why && a.why.trim()) ? a.why : (a.recommend ? `Recommends: ${a.recommend}` : 'No additional reason given.');
+  const forTitle = a.action
+    ? 'What is needed'
+    : recommendByOther
+      ? (view.askedRecommend && view.askedRecommend !== a.recommend ? `Asker's case · originally ${view.askedRecommend}` : "Asker's case")
+      : (a.recommend ? `For · ${a.recommend}` : 'For');
+  const forBody = (a.why && a.why.trim()) ? a.why : (a.recommend && !recommendByOther ? `Recommends: ${a.recommend}` : 'No additional reason given.');
 
   let centerHtml = '';
   if (hasPics) {
-    const first = images[0];
+    const first = images[initialPic];
     const firstUrl = `/api/tickets/${enc(tid)}/files/${enc(first.sha256)}`;
     const thumbs = images.length > 1
-      ? `<div class="pic-thumbs" id="pic-thumbs">${images.map((img, i) => `<button type="button" class="pic-thumb-btn${i === 0 ? ' on' : ''}" data-pic-idx="${i}">Pic ${i + 1}</button>`).join('')}</div>`
+      ? `<div class="pic-thumbs" id="pic-thumbs">${images.map((img, i) => `<button type="button" class="pic-thumb-btn${i === initialPic ? ' on' : ''}" data-pic-idx="${i}">Pic ${i + 1}</button>`).join('')}</div>`
       : '';
     centerHtml = `<article class="sb-panel center-focus"><div class="center-hdr"><span id="pic-name">${esc(first.name)}</span><span>${images.length > 1 ? `${images.length} pictures · Tap to enlarge` : 'Tap to enlarge'}</span></div>
 <button type="button" class="center-img-btn" id="center-img-btn" aria-label="Open picture larger"><img id="center-img" src="${firstUrl}" alt="${esc(first.name)}"></button>${thumbs}</article>`;
@@ -505,11 +525,12 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
 
   let stageInner = '';
   if (twoDifferent) {
-    stageInner = `<div class="advisor-col" id="col-for">${figureHtml(forSeat, 'For', hasPortrait(forSeat))}${bubbleHtml(forTitle, forBody, false)}</div>`
+    const leftRole = recommendByOther ? 'Asker' : 'For';
+    stageInner = `<div class="advisor-col" id="col-for">${figureHtml(forSeat, leftRole, hasPortrait(forSeat))}${bubbleHtml(forTitle, forBody, false)}</div>`
       + centerHtml
       + `<div class="advisor-col against right-facing phone-hidden" id="col-against">${figureHtml(againstSeat, 'Against', hasPortrait(againstSeat))}${bubbleHtml('Against', a.against, true)}</div>`;
   } else {
-    const roleLabel = hasAgainst ? 'both sides' : (a.action ? 'asker' : 'For');
+    const roleLabel = hasAgainst ? 'both sides' : (a.action || recommendByOther ? 'Asker' : 'For');
     const bubbles = bubbleHtml(forTitle, forBody, false, { id: 'col-for', scrollable: false }) + (hasAgainst ? bubbleHtml('Against', a.against, true, { id: 'col-against', scrollable: false }) : '');
     stageInner = `<div class="single-wrap">${figureHtml(forSeat, roleLabel, hasPortrait(forSeat))}<div class="bubble-stack-wrap"><div class="bubble-stack" tabindex="0" role="region" aria-label="Advisor reasons" data-scroll-box>${bubbles}</div><div class="more-mark" data-more-mark hidden>More below (scroll or arrow keys) &#8595;</div></div></div>${centerHtml}`;
   }
@@ -519,12 +540,13 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     : [...a.options];
   const featuredOpt = a.recommend && a.options.includes(a.recommend) ? a.recommend : order[0];
   const needsCompactPhone = order.length >= 4 || order.some((o) => o.length > 36);
+  const recLabel = recommendByOther ? `recommended by ${recommendSeat}` : 'recommended';
 
   const optionBtns = order.map((opt, idx) => {
     const isRec = Boolean(a.recommend === opt && !a.action);
     const isFeatured = opt === featuredOpt;
     const eff = a.effects && Object.hasOwn(a.effects, opt) ? effectSummary(a.effects[opt]) : '';
-    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">(sets ${esc(eff)})</span>` : ''}${isRec ? '<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>recommended</span></span>' : ''}</button>`;
+    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">(sets ${esc(eff)})</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
   }).join('');
 
   const stageNote = view.stage && view.stage !== 'human'
@@ -532,24 +554,28 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     : a.action
       ? `<div class="notice-banner">For you to do, not to decide. ${esc(view.ticket.worker || 'The seat')} works on other things until you answer.</div>`
       : '';
-
-  const extraFilesNote = view.otherFilesCount > 0
-    ? ` · <a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}#files">${view.otherFilesCount} other file${view.otherFilesCount === 1 ? '' : 's'} on ticket</a>`
+  const recNote = recommendByOther
+    ? `<div class="notice-banner" id="rec-by-banner">Recommended by <strong>${esc(recommendSeat)}</strong>: ${esc(a.recommend)}</div>`
     : '';
 
-  const singleHeaderLabel = hasAgainst ? `${forSeat} · For & Against` : (a.action ? `Asked by ${forSeat}` : `For (${forSeat})`);
+  const contextLinks = [];
+  if (view.otherFilesCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}#files">${view.otherFilesCount} other file${view.otherFilesCount === 1 ? '' : 's'} on ticket</a>`);
+  if (view.previewCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}">${view.previewCount} preview link${view.previewCount === 1 ? '' : 's'}</a>`);
+  if (view.notesSinceAskCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}">${view.notesSinceAskCount} note${view.notesSinceAskCount === 1 ? '' : 's'} since ask</a>`);
+  const extraMeta = contextLinks.length ? ` · ${contextLinks.join(' · ')}` : '';
+
+  const singleHeaderLabel = hasAgainst ? `${forSeat} · For & Against` : (a.action ? `Asked by ${forSeat}` : (recommendByOther ? `Asker (${forSeat})` : `For (${forSeat})`));
+  const leftTabLabel = recommendByOther ? `Asker (${forSeat})` : `For (${forSeat})`;
   const phoneTabs = twoDifferent
-    ? `<div class="phone-tabs has-both" role="tablist" aria-label="Advisor views"><button type="button" class="sb-btn sb-pri" id="tab-for" role="tab" aria-selected="true">For (${esc(forSeat)})</button><button type="button" class="sb-btn" id="tab-against" role="tab" aria-selected="false">Against (${esc(againstSeat)})</button></div>`
+    ? `<div class="phone-tabs has-both" role="tablist" aria-label="Advisor views"><button type="button" class="sb-btn sb-pri" id="tab-for" role="tab" aria-selected="true">${esc(leftTabLabel)}</button><button type="button" class="sb-btn" id="tab-against" role="tab" aria-selected="false">Against (${esc(againstSeat)})</button></div>`
     : `<div class="phone-tabs single-seat-row"><div class="sb-panel phone-seat-bar">${esc(singleHeaderLabel)}</div></div>`;
 
   const body = `${header}
-<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraFilesNote}</span></div><p class="q-text">${esc(a.what)}</p></section>
-${stageNote}
+<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraMeta}</span></div><p class="q-text">${esc(a.what)}</p></section>
+${stageNote}${recNote}
 ${phoneTabs}
 <section class="${stageClasses}" id="council-stage" aria-label="Advisors">${stageInner}</section>
 <section class="sb-panel answer-dock${needsCompactPhone ? ' compact-phone' : ''}" id="answer-dock" aria-label="Choose an answer">
-  <div class="answer-row" id="answer-row">${optionBtns}</div>
-  ${needsCompactPhone ? `<button type="button" class="sb-btn phone-all-toggle" id="btn-all-answers">All answers (${order.length})</button>` : ''}
   <div class="confirm-bar" id="confirm-bar" aria-live="polite">
     <div class="confirm-top"><span class="confirm-label" id="confirm-label"></span></div>
     <textarea class="confirm-note" id="confirm-note" rows="1" aria-label="Optional note" placeholder="Optional note to ${esc(view.ticket.worker || forSeat)}"></textarea>
@@ -560,6 +586,8 @@ ${phoneTabs}
     </div>
   </div>
   <p class="err-line" id="err-line" hidden role="alert"></p>
+  <div class="answer-row" id="answer-row">${optionBtns}</div>
+  ${needsCompactPhone ? `<button type="button" class="sb-btn phone-all-toggle" id="btn-all-answers">All answers (${order.length})</button>` : ''}
 </section>
 <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged picture">
   <img id="lb-img" alt="Enlarged preview">
@@ -569,6 +597,7 @@ ${phoneTabs}
   const clientData = {
     decidePath: `/api/tickets/${enc(tid)}/decide`,
     approval: a.id,
+    initialPic,
     options: order.map((opt) => ({
       text: opt,
       effect: a.effects && Object.hasOwn(a.effects, opt) ? effectSummary(a.effects[opt]) : '',
@@ -581,7 +610,7 @@ ${phoneTabs}
 
   const script = `(function(){
 var D=${jsJson(clientData)};
-var activePic=0,picked=null,sending=false,armTimer=null,armed=false;
+var activePic=D.initialPic||0,picked=null,sending=false,armTimer=null,armed=false;
 var tabFor=document.getElementById('tab-for'),tabAg=document.getElementById('tab-against');
 function setTab(which){
   var f=document.getElementById('col-for'),a=document.getElementById('col-against');
@@ -597,7 +626,7 @@ var cBtn=document.getElementById('center-img-btn'),cImg=document.getElementById(
 var lb=document.getElementById('lightbox'),lbImg=document.getElementById('lb-img'),lbClose=document.getElementById('lb-close');
 if(cBtn&&lb&&lbImg){cBtn.addEventListener('click',function(){if(!D.pics[activePic])return;lbImg.src=D.pics[activePic].url;lbImg.alt=D.pics[activePic].name;lb.classList.add('show')});}
 if(lbClose&&lb){lbClose.addEventListener('click',function(){lb.classList.remove('show')});}
-if(lb){lb.addEventListener('click',function(ev){if(ev.target===lb)lb.classList.remove('show')});document.addEventListener('keydown',function(ev){if(ev.key==='Escape')lb.classList.remove('show')});}
+if(lb){lb.addEventListener('click',function(ev){if(ev.target===lb)lb.classList.remove('show')});}
 var thumbs=document.getElementById('pic-thumbs');
 if(thumbs&&cImg&&pName){thumbs.addEventListener('click',function(ev){
   var b=ev.target.closest('[data-pic-idx]');if(!b)return;
@@ -621,6 +650,26 @@ if(window.requestAnimationFrame)requestAnimationFrame(syncMore);
 var bar=document.getElementById('confirm-bar'),lbl=document.getElementById('confirm-label'),noteEl=document.getElementById('confirm-note');
 var btnGo=document.getElementById('btn-confirm'),btnNo=document.getElementById('btn-cancel'),errEl=document.getElementById('err-line'),hushEl=document.getElementById('hush');
 function showErr(m){if(!errEl)return;errEl.textContent=m||'';errEl.hidden=!m}
+function clearPick(){
+  if(sending)return;
+  if(armTimer){clearTimeout(armTimer);armTimer=null}
+  picked=null;armed=false;showErr('');
+  if(btnGo){btnGo.disabled=true;btnGo.textContent='Send answer'}
+  if(row)row.querySelectorAll('.ans-opt').forEach(function(x){x.classList.remove('selected')});
+  if(bar)bar.classList.remove('show');
+  if(dock)dock.classList.remove('confirming');
+}
+document.addEventListener('keydown',function(ev){
+  if(ev.key!=='Escape')return;
+  if(lb&&lb.classList.contains('show')){lb.classList.remove('show');return;}
+  if(picked)clearPick();
+});
+document.addEventListener('click',function(ev){
+  if(!picked||sending)return;
+  if(dock&&dock.contains(ev.target))return;
+  if(lb&&lb.contains(ev.target))return;
+  clearPick();
+});
 if(btnAll&&dock){btnAll.addEventListener('click',function(){
   var exp=dock.classList.toggle('expanded');
   btnAll.textContent=exp?'Hide extra answers':'All answers ('+D.options.length+')';
@@ -639,28 +688,23 @@ if(row){row.addEventListener('click',function(ev){
   if(dock)dock.classList.add('confirming');
   armTimer=setTimeout(function(){armTimer=null;if(picked&&!sending){armed=true;if(btnGo)btnGo.disabled=false}},450);
 });}
-if(btnNo){btnNo.addEventListener('click',function(){
-  if(sending)return;
-  if(armTimer){clearTimeout(armTimer);armTimer=null}
-  picked=null;armed=false;showErr('');
-  if(btnGo){btnGo.disabled=true;btnGo.textContent='Send answer'}
-  if(row)row.querySelectorAll('.ans-opt').forEach(function(x){x.classList.remove('selected')});
-  if(bar)bar.classList.remove('show');
-  if(dock)dock.classList.remove('confirming');
-});}
+if(btnNo){btnNo.addEventListener('click',clearPick);}
 if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
   if(sending||!picked||!armed)return;
   sending=true;showErr('');btnGo.disabled=true;btnGo.textContent='Sending...';
   try{
     var body={approval:D.approval,choice:picked.text,note:(noteEl&&noteEl.value)||''};
     if(hushEl&&hushEl.checked)body.quiet=true;
-    var r=await fetch(D.decidePath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    var r;
+    try{r=await fetch(D.decidePath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});}
+    catch(_){throw {net:true};}
     var j={};try{j=await r.json()}catch(_){}
     if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));
     location.reload();
   }catch(e){
     sending=false;btnGo.disabled=false;btnGo.textContent='Send answer';
-    showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');
+    if(e&&e.net){showErr('The board did not answer. Reload to see if it arrived.');}
+    else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
 })();`;

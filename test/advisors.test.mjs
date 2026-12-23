@@ -4,11 +4,17 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeServer } from '../src/server.mjs';
+import { isInside } from '../src/theme.mjs';
 
 const PUBLIC = 'http://board.example';
+const EXPECTED_ADVISORS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 // 1x1 transparent PNG
 const TINY_PNG = Buffer.from(
   '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+  'hex',
+);
+const TINY_PNG_2 = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cf0000000300015e8a2e620000000049454e44ae426082',
   'hex',
 );
 
@@ -87,19 +93,20 @@ test('advisors page: auth walls, honest attribution (two seats, same seat, no ag
     assert.equal(idx.status, 303);
     assert.equal(idx.headers.get('location'), `/advisors/${a1}`);
 
-    // Signed-in render of two-advisor ask: both seats attributed honestly, XSS escaped, CSP self-only, image served from /api/tickets/...
+    // Signed-in render of two-advisor ask: both seats attributed honestly, XSS escaped, exact CSP header, image served from /api/tickets/...
     const res = await call(`/advisors/${a1}`, { cookie });
     assert.equal(res.status, 200);
-    const csp = res.headers.get('content-security-policy');
-    assert.match(csp, /default-src 'none'/);
-    assert.match(csp, /img-src 'self'/);
-    assert.match(csp, /style-src 'self' 'unsafe-inline'/);
+    assert.equal(res.headers.get('content-security-policy'), EXPECTED_ADVISORS_CSP);
     const html = await res.text();
     assert.match(html, /class="stage has-tabs" id="council-stage"/);
     assert.match(html, /id="col-for"[\s\S]*<strong>ann<\/strong><span>For<\/span>/);
     assert.match(html, /id="col-against"[\s\S]*<strong>ben<\/strong><span>Against<\/span>/);
     assert.match(html, /tabindex="0" role="region"[^>]*data-scroll-box/);
     assert.match(html, /data-more-mark/);
+    assert.ok(html.indexOf('id="confirm-bar"') < html.indexOf('id="answer-row"'), 'confirm bar sits above answer row');
+    assert.ok(html.includes('if(sending||!picked||!armed)return;'), 'confirm handler guards on armed');
+    assert.ok(html.includes('},450);'), 'arming delay is 450 ms');
+    assert.ok(html.includes('The board did not answer. Reload to see if it arrived.'), 'network-drop message does not falsely claim unsent');
     assert.ok(!html.includes('<script>alert(1)</script>'), 'what is escaped');
     assert.ok(!html.includes('<img src=x onerror=alert(2)>'), 'against is escaped');
     assert.ok(!html.includes('<b>fast</b>'), 'why is plain text, not HTML');
@@ -153,18 +160,91 @@ test('advisors page: auth walls, honest attribution (two seats, same seat, no ag
   } finally { await s.close(); }
 });
 
+test('advisors page: promoter changing or adding recommend never puts it in asker mouth, script-breakout escaped, newest picture opens first, and context counts shown', async () => {
+  const { s, tok, cookie, call } = await boot();
+  try {
+    // Case 1: ann recommends Keep; ben promotes changing recommend to Move -> ann must NOT show "For · Move"
+    const t1 = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'Changed recommend', project: 'alpha', worker: 'ann', preview: [{ label: 'demo', url: 'http://preview.example/1' }] } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t1.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    assert.equal((await call(`/api/tickets/${t1.id}/upload?name=older.png`, { method: 'POST', token: tok.ann, body: TINY_PNG, type: 'image/png' })).status, 200);
+    assert.equal((await call(`/api/tickets/${t1.id}/attach`, { method: 'POST', token: tok.ann, body: { name: 'newest</script><img src=x>.png', type: 'image/png', data: TINY_PNG_2.toString('base64') } })).status, 200);
+    const a1 = (await (await call(`/api/tickets/${t1.id}/ask`, {
+      method: 'POST', token: tok.ann,
+      body: {
+        what: 'Keep or move?',
+        why: 'Moving breaks the links.',
+        options: ['Keep', 'Move</script><svg onload=1>'],
+        recommend: 'Keep',
+      },
+    })).json()).ticket.approval.id;
+    assert.equal((await call(`/api/tickets/${t1.id}/note`, { method: 'POST', token: tok.ann, body: { text: 'follow-up measurement' } })).status, 200);
+    assert.equal((await call(`/api/tickets/${t1.id}/promote`, {
+      method: 'POST', token: tok.ben,
+      body: { approval: a1, recommend: 'Move</script><svg onload=1>', against: 'Links need redirects.' },
+    })).status, 200);
+
+    const h1 = await (await call(`/advisors/${a1}`, { cookie })).text();
+    const colFor1 = h1.slice(h1.indexOf('id="col-for"'), h1.indexOf('id="col-against"'));
+    assert.doesNotMatch(colFor1, /For · Move/);
+    assert.match(colFor1, /<strong>ann<\/strong><span>Asker<\/span>/);
+    assert.match(colFor1, /Asker&#39;s case · originally Keep/);
+    assert.match(h1, /id="rec-by-banner">Recommended by <strong>ben<\/strong>: Move&lt;\/script&gt;&lt;svg onload=1&gt;<\/div>/);
+    assert.match(h1, /recommended by ben/);
+    // </script> in option and picture name must be escaped inside <script>
+    const scriptBody = h1.slice(h1.indexOf('<script>') + 8, h1.lastIndexOf('</script>'));
+    assert.ok(!scriptBody.includes('</script>'), 'raw </script> must not appear inside script tag');
+    assert.ok(scriptBody.includes('\\u003c/script\\u003e'), 'jsJson escapes < in option and picture name');
+    // Newest picture (Pic 2) opens by default while order stays Pic 1, Pic 2
+    assert.match(h1, /id="pic-name">newest&lt;\/script&gt;&lt;img src=x&gt;\.png<\/span>/);
+    assert.match(h1, /data-pic-idx="0">Pic 1<\/button><button type="button" class="pic-thumb-btn on" data-pic-idx="1">Pic 2<\/button>/);
+    // Preview link and note since ask counts shown
+    assert.match(h1, /1 preview link/);
+    assert.match(h1, /1 note since ask/);
+
+    // Case 2: ann asks with NO recommend; ben promotes adding recommend -> ann must NOT show "For · Move"
+    const t2 = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'Added recommend', project: 'alpha', worker: 'ann' } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t2.id}/claim`, { method: 'POST', token: tok.ann, body: {} })).status, 200);
+    const a2 = (await (await call(`/api/tickets/${t2.id}/ask`, {
+      method: 'POST', token: tok.ann,
+      body: {
+        what: 'Pick a color?',
+        why: 'Need to order paint.',
+        options: ['Blue', 'Green'],
+      },
+    })).json()).ticket.approval.id;
+    assert.equal((await call(`/api/tickets/${t2.id}/promote`, {
+      method: 'POST', token: tok.ben,
+      body: { approval: a2, recommend: 'Green', against: 'Green shows dust.' },
+    })).status, 200);
+
+    const h2 = await (await call(`/advisors/${a2}`, { cookie })).text();
+    const colFor2 = h2.slice(h2.indexOf('id="col-for"'), h2.indexOf('id="col-against"'));
+    assert.doesNotMatch(colFor2, /For · Green/);
+    assert.match(colFor2, /Asker&#39;s case/);
+    assert.match(h2, /id="rec-by-banner">Recommended by <strong>ben<\/strong>: Green<\/div>/);
+    assert.match(h2, /recommended by ben/);
+  } finally { await s.close(); }
+});
+
 test('theme_dir: serves private style, backdrop, and seat portraits behind login only, and blocks traversal and symlink escapes', async () => {
   const root = mkdtempSync(join(tmpdir(), 'muster-theme-'));
   const outside = mkdtempSync(join(tmpdir(), 'muster-outside-'));
+  const sibling = `${root}-sibling`;
+  mkdirSync(sibling, { recursive: true });
+  // Direct separator guard check (runs on every OS, even without symlink privilege)
+  assert.equal(isInside(root, join(sibling, 'secret.png')), false, 'sibling prefix without separator must be outside');
+  assert.equal(isInside(root, join(root, 'seats', 'ann.png')), true);
   try {
     mkdirSync(join(root, 'seats'));
     writeFileSync(join(root, 'style.css'), ':root { --sb-gold: #ffaa00; }\n');
     writeFileSync(join(root, 'backdrop.png'), TINY_PNG);
     writeFileSync(join(root, 'seats', 'ann.png'), TINY_PNG);
     writeFileSync(join(outside, 'secret.png'), TINY_PNG);
+    writeFileSync(join(sibling, 'secret.png'), TINY_PNG);
     let symCreated = false;
     try {
       symlinkSync(join(outside, 'secret.png'), join(root, 'seats', 'escape.png'));
+      symlinkSync(join(sibling, 'secret.png'), join(root, 'seats', 'sibling.png'));
       symCreated = true;
     } catch { /* Windows without symlink privilege */ }
 
@@ -205,6 +285,7 @@ test('theme_dir: serves private style, backdrop, and seat portraits behind login
       }
       if (symCreated) {
         assert.equal((await call('/theme/seats/escape', { cookie })).status, 404, 'symlink outside theme_dir refused');
+        assert.equal((await call('/theme/seats/sibling', { cookie })).status, 404, 'symlink to sibling prefix folder refused');
       }
 
       // Advisors page references /theme/style.css, bg-backdrop, and /theme/seats/ann
@@ -222,5 +303,6 @@ test('theme_dir: serves private style, backdrop, and seat portraits behind login
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+    rmSync(sibling, { recursive: true, force: true });
   }
 });

@@ -883,29 +883,43 @@ export function makeApp(cfg = {}, deps = {}) {
       wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
   }
 
-  /* honest attribution for an ask: trace who actually wrote the against text from the ticket's event log,
-   * never lending another seat's words to a promoter who merely passed the ask up unchanged */
+  /* honest attribution for an ask: trace who actually wrote the against text and who set the
+   * current recommendation from the ticket's event log, never lending one seat's words or
+   * recommendation to another seat */
   function askAttribution(ticketId, ask) {
     const forSeat = ask.by || null;
     let againstSeat = null;
     let prevAgainst = '';
+    let recommendSeat = null;
+    let prevRecommend = '';
+    let askedRecommend = null;
     let seen = false;
     for (const e of store.eventsOf(ticketId)) {
       if (e.kind === 'request_approval' && e.approval && e.approval.id === ask.id) {
         seen = true;
         prevAgainst = String(e.approval.against || '');
         againstSeat = prevAgainst.trim() ? (e.by || forSeat) : null;
+        prevRecommend = String(e.approval.recommend || '');
+        askedRecommend = prevRecommend.trim() ? prevRecommend : null;
+        recommendSeat = askedRecommend ? (e.by || forSeat) : null;
       } else if (seen && e.kind === 'promote' && !e.auto && (e.approval === ask.id || !e.approval)) {
         const nextAgainst = String(e.against || '');
         if (nextAgainst !== prevAgainst) {
           prevAgainst = nextAgainst;
           againstSeat = nextAgainst.trim() ? (e.by || forSeat) : null;
         }
+        const nextRecommend = String(e.recommend || '');
+        if (nextRecommend && nextRecommend !== prevRecommend) {
+          prevRecommend = nextRecommend;
+          recommendSeat = e.by || forSeat;
+        }
       }
     }
     if (!String(ask.against || '').trim()) againstSeat = null;
     else if (!againstSeat) againstSeat = forSeat;
-    return { forSeat, againstSeat };
+    if (!String(ask.recommend || '').trim()) recommendSeat = null;
+    else if (!recommendSeat) recommendSeat = forSeat;
+    return { forSeat, againstSeat, recommendSeat, askedRecommend };
   }
 
   function nextHumanAskId(excludeId = null) {
@@ -927,9 +941,11 @@ export function makeApp(cfg = {}, deps = {}) {
     for (const t of S.tickets.values()) {
       const openAsk = asksOf(t).find((x) => x.id === id);
       if (openAsk) {
-        const { forSeat, againstSeat } = askAttribution(t.id, openAsk);
+        const { forSeat, againstSeat, recommendSeat, askedRecommend } = askAttribution(t.id, openAsk);
         const allFiles = t.files || [];
         const images = allFiles.filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
+        const askedAt = Number(openAsk.askedAt || 0);
+        const notesSinceAskCount = store.eventsOf(t.id).filter((e) => e.kind === 'note' && e.at >= askedAt).length;
         return {
           kind: 'open',
           id: openAsk.id,
@@ -938,8 +954,12 @@ export function makeApp(cfg = {}, deps = {}) {
           ask: openAsk,
           forSeat,
           againstSeat,
+          recommendSeat,
+          askedRecommend,
           images,
           otherFilesCount: allFiles.length - images.length,
+          previewCount: (t.preview || []).length,
+          notesSinceAskCount,
           nextAskId: nextHumanAskId(openAsk.id),
         };
       }

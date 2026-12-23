@@ -74,6 +74,7 @@ built to face the internet. `bind` may be a list (a mesh address and a LAN addre
 listened on and no other, so seats have a second road to the board when the first goes quiet. Set `publicUrl` to the address the human's browser uses: a signed-in browser may act
 only from that address. Set `forge.repos` to the repositories a commit or CI check may name (`"owner/*"` or
 `"owner/name"`); left unset, a check may name any repository the forge token can read.
+Set `theme_dir` (or `MUSTER_THEME_DIR`) to a private folder containing optional `style.css`, `backdrop.{jpg,png,webp}`, and `seats/<name>.{jpg,png,webp}` files served behind human login for `/advisors`; left unset, `/advisors` uses built-in neutral styling and monograms.
 
 The sign-in link opens a page with one button, and the code is spent when the button is pressed, so a link preview
 cannot use it up. `signin --page` sends the link to the human's phone through ntfy instead of printing it; the link

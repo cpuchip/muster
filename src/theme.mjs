@@ -22,7 +22,7 @@ const IMAGE_EXTS = [
 const MAX_CSS_BYTES = 256 * 1024;
 const MAX_IMG_BYTES = 8 * 1024 * 1024;
 
-function isInside(rootReal, targetReal) {
+export function isInside(rootReal, targetReal) {
   const r = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
   const t = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
   const prefix = r.endsWith(sep) ? r : r + sep;
