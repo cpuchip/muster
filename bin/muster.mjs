@@ -2,7 +2,7 @@
 /* muster: the operator's command.
  *
  *   muster serve                         run the board
- *   muster token mint <name> [--role seat|foreman|reporter|collector|viewer] [--own] [--out <file>]
+ *   muster token mint <name> [--role seat|foreman|reporter|collector|viewer|call_feed] [--own] [--out <file>]
  *                                        print a new token, once; with --out, write it to a new file that only
  *                                        its owner can read, and print nothing; --own limits a seat token to
  *                                        the tickets its seat works, reviews or owns
@@ -83,7 +83,7 @@ async function main() {
   const store = openStore(cfg.db);
   try {
     if (cmd === 'token' && sub === 'mint') {
-      const name = args[2]; if (!name || name.startsWith('--')) die('token mint <name> [--role seat|foreman|reporter|collector|viewer] [--out <file>]');
+      const name = args[2]; if (!name || name.startsWith('--')) die('token mint <name> [--role seat|foreman|reporter|collector|viewer|call_feed] [--out <file>]');
       const r = flag('role'); const role = r && r !== true ? r : 'seat';
       const out = flag('out');
       if (out === true) die('--out needs a file name');

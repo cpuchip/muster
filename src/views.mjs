@@ -28,6 +28,8 @@ const refs = (s) => s.replace(/(^|[^\w/#.:=-])([TADE][1-9]\d{0,5})(?![\w-])/g, (
  * or no repo, they stay text. */
 let forgeWeb = null;
 export const setForge = (base) => { forgeWeb = typeof base === 'string' && base ? base : null; };
+let callNavEnabled = false;
+export const setCallEnabled = (on) => { callNavEnabled = Boolean(on); };
 // a word that names a ticket or an ask the board knows (D123456 is also hex) is that, not a commit: the two passes
 // never both link one word, so no link sits inside another
 const REF_WORD = /^[TADE][1-9]\d{0,5}$/;
@@ -300,7 +302,7 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who, { wide = false, head = '' } = {}) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
@@ -540,6 +542,12 @@ export function signedOut(message = '', { retry = '' } = {}) {
   const bounce = safe ? `<script>(function(){try{var u=new URL(${jsLit}+location.hash,location.origin);if(u.origin===location.origin)location.replace(u.href);}catch(_){}})();</script>` : '';
   return layout('muster', '', `<h1>Sign in</h1><p>This board is read with a one-time sign-in link.</p>
 <p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}${bounce}`, null, { head });
+}
+
+export function meshOnly(publicUrl = '') {
+  const safe = typeof publicUrl === 'string' && /^https?:\/\/[^\s"'<>]+$/i.test(publicUrl.trim()) ? publicUrl.trim() : '';
+  const link = safe ? `<p>Open the board at <a href="${esc(safe)}">${esc(safe)}</a>.</p>` : '';
+  return layout('muster', '', `<h1>Mesh or HTTPS required</h1><p>Open the board over the NetBird mesh or HTTPS to sign in or use browser pages. Plain LAN HTTP is refused for human sessions.</p>${link}<p class="muted">Seat tokens on the LAN are unchanged.</p>`, null);
 }
 
 /* a list that shows its first few rows and folds the rest, so a long section never pushes the next one off a phone.

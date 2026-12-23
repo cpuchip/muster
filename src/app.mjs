@@ -912,7 +912,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const all = [...S.tickets.values()];
     const s = exceptions().seats.find((x) => x.name === name);
     const touches = all.some((t) => t.worker === name || t.reviewer === name || (t.readers || []).includes(name) || t.workedBy.includes(name));
-    if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector' && r.role !== 'viewer')) return null;
+    if (!s && !touches && !store.tokens.list().some((r) => r.name === name && r.role !== 'collector' && r.role !== 'viewer' && r.role !== 'call_feed')) return null;
     return { at, name, vendor: s?.vendor || null, box: s?.box || null, lastSeen: s?.lastSeen || null, live: !!s?.live, wakes: s?.wakes || 0,
       leads: [...S.projects.values()].filter((p) => p.lead === name).map((p) => p.name),
       holds: all.filter((t) => t.worker === name && OPEN.has(t.state)).map((t) => brief(t, at)),
@@ -1142,6 +1142,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
+    // a call_feed token only feeds, clears and reads typed call messages (handled in server.mjs) and touches nothing else
+    if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only feeds, clears and reads typed call messages');
     // a token an entry marks `only` does check-ins and nothing else, whatever its role may do
     if (checkInOnly.has(actor.name) && actor.role !== 'human' && !(seg[1] === 'watchers' && seg.length === 2 && method === 'POST')) {
       return bad(403, 'role', 'this token only posts watcher check-ins');

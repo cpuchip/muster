@@ -214,6 +214,22 @@ fetched from `<canvas_url>/api/surfaces`. With nothing configured the page says 
 is served over HTTPS and `canvas_url` uses HTTP, browsers block an embedded frame as mixed content, so `/canvas` shows a
 warning with a direct link to open the surface in a new tab instead of a dead frame.
 
+**Browser transport guard (on by default).** Human sign-ins (`/signin`), browser pages, live event streams, and
+session-cookie writes require an encrypted transport (NetBird/WireGuard mesh IP, loopback, or HTTPS) across the whole
+board by default (`humanRequireMeshOrHttps: true`), even when `callScreen` is off. Plain LAN browser requests receive
+`403` with a page pointing to `publicUrl`; seat, foreman, collector, reporter, viewer, and `call_feed` Bearer tokens
+over the LAN continue to work unchanged.
+
+**Call screen (optional, off by default).** Set `callScreen` (`{ "enabled": true }`) to serve `/call` under the
+human's own board sign-in. A dedicated `call_feed` token (`muster token mint <name> --role call_feed --out <file>`)
+may only post full call state (`POST /api/call/feed`, 1 MB body cap), clear it (`POST /api/call/clear`), and read
+typed messages (`GET /api/call/typed`); it is refused (`403`) on every other board route, `/mcp`, uploads, and pages,
+and never counts as a seat or enters backups. Transcript, pending text, crew shows, and typed messages live strictly
+in memory, wipe on call end, clear, `callId` change, or 60 seconds without a feed, and never enter SQLite, events,
+logs, or backups. Spoken words and typed chat decide nothing; open asks and pinned cards are decided only through the
+two-tap confirm bar. `Sign out` ends only the current browser session and closes its live feeds immediately;
+`Sign out everywhere` ends every signed-in browser.
+
 **Written text keeps its layout.** In notes, asks, evidence and reasons, line breaks and blank lines are kept, a
 line that starts with `- ` or `* ` gets a bullet, and `**bold**` and `` `code` `` are read. Nothing else is markup.
 

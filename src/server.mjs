@@ -13,6 +13,7 @@ import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, reportsPage } from './reports.mjs';
+import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
@@ -148,6 +149,11 @@ export function makeServer(cfg = {}, deps = {}) {
   };
   const clientIpOf = typeof deps.clientIp === 'function' ? deps.clientIp : (req) => req.socket?.remoteAddress || '';
   const isTransportEncrypted = (req) => !!(req.socket && req.socket.encrypted) || isEncryptedOrMeshIp(clientIpOf(req));
+  const humanRequireMeshOrHttps = cfg.humanRequireMeshOrHttps !== false;
+  const isHumanTransportAllowed = (req) => !humanRequireMeshOrHttps || isTransportEncrypted(req);
+  const callCfg = parseCallScreenConfig(cfg);
+  const callHub = makeCallHub({ now, staleTtlMs: callCfg.staleTtlMs });
+  const sha256Hex = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
   // Ephemeral in-memory map of active Claude sign-in attempts (L1): never persisted, logged, or backed up.
   const renewAttempts = new Map();
   const sweepRenewAttempts = (at = now()) => {
@@ -180,26 +186,170 @@ export function makeServer(cfg = {}, deps = {}) {
 
   /* live pages: one open line for each page he has open. Each is told the board's event count when it opens
    * and again whenever anything is written; the page compares that with the count it was drawn at and fetches
-   * itself again. Server-sent events: one way, plain HTTP, and the browser reconnects by itself. */
+   * itself again. Server-sent events: one way, plain HTTP, and the browser reconnects by itself.
+   * Every open stream tracks its session so sign-out immediately ends it, and re-verifies before every write. */
   const streams = new Set();
-  if (app.onChange) app.onChange(() => { const n = app.pageMark(); for (const r of streams) r.write(`data: ${n}\n\n`); });
-  function events(req, res) {
+  const callStreams = new Set();
+  let canvasPollTimer = null;
+  let callSweepTimer = null;
+  let lastCanvasJson = '';
+  let lastCardsJson = '[]';
+
+  const ensureCallSweep = () => {
+    if (!callCfg.enabled || callSweepTimer) return;
+    const step = Math.min(2000, Math.max(25, Math.floor(callCfg.staleTtlMs / 4)));
+    callSweepTimer = setInterval(() => {
+      const snap = callHub.snapshot();
+      if (!snap.active && callSweepTimer) {
+        clearInterval(callSweepTimer);
+        callSweepTimer = null;
+      }
+    }, step);
+    callSweepTimer.unref();
+  };
+
+  const dropStream = (set, entry) => {
+    if (!set.has(entry)) return;
+    set.delete(entry);
+    if (entry.beat) clearInterval(entry.beat);
+    try { if (!entry.res.writableEnded) entry.res.end(); } catch {}
+    if (set === callStreams && callStreams.size === 0 && canvasPollTimer) {
+      clearInterval(canvasPollTimer);
+      canvasPollTimer = null;
+      lastCanvasJson = '';
+    }
+  };
+  const verifyAndWrite = (set, entry, chunk) => {
+    if (!entry.session || !app.store.human.verify(entry.session, now())) {
+      dropStream(set, entry);
+      return false;
+    }
+    try {
+      if (entry.res.writableEnded) { dropStream(set, entry); return false; }
+      entry.res.write(chunk);
+      return true;
+    } catch {
+      dropStream(set, entry);
+      return false;
+    }
+  };
+  const closeStreamsForSession = (sessionHash) => {
+    if (!sessionHash) return;
+    for (const set of [streams, callStreams]) {
+      for (const entry of [...set]) {
+        if (entry.sessionHash === sessionHash) dropStream(set, entry);
+      }
+    }
+  };
+  const closeStreamsForHuman = (humanName) => {
+    if (!humanName) return;
+    for (const set of [streams, callStreams]) {
+      for (const entry of [...set]) {
+        if (entry.humanName === humanName) dropStream(set, entry);
+      }
+    }
+  };
+
+  async function fetchSanitizedCanvas() {
+    const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
+    if (!canvas) return [];
+    try {
+      const r = await fetchImpl(`${canvas.url}/api/state?surface=call`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!r || !r.ok) return [];
+      const data = await r.json().catch(() => null);
+      return sanitizeCanvasPanels(data && data.panels);
+    } catch {
+      return [];
+    }
+  }
+
+  function ensureCanvasPoll() {
+    if (!callCfg.enabled || canvasPollTimer || callStreams.size === 0) return;
+    if (!resolveCanvasUrl(cfg, canvasUrlFile)) return;
+    canvasPollTimer = setInterval(async () => {
+      if (callStreams.size === 0) return;
+      const panels = await fetchSanitizedCanvas();
+      const serialized = JSON.stringify(panels);
+      if (serialized === lastCanvasJson) return;
+      lastCanvasJson = serialized;
+      const chunk = `event: canvas\ndata: ${serialized}\n\n`;
+      for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
+    }, callCfg.canvasPollMs);
+    canvasPollTimer.unref();
+  }
+
+  if (app.onChange) app.onChange(() => {
+    const n = app.pageMark();
+    for (const entry of [...streams]) verifyAndWrite(streams, entry, `data: ${n}\n\n`);
+    if (callCfg.enabled && callStreams.size > 0) {
+      const chunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, callHub.snapshot().cards))}\n\n`;
+      for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
+    }
+  });
+  callHub.onChange(() => {
+    if (!callCfg.enabled) return;
+    const snap = callHub.snapshot();
+    if (snap.active) {
+      ensureCallSweep();
+    } else if (callSweepTimer) {
+      clearInterval(callSweepTimer);
+      callSweepTimer = null;
+    }
+    const cardsJson = JSON.stringify(snap.cards || []);
+    const cardsChanged = cardsJson !== lastCardsJson;
+    lastCardsJson = cardsJson;
+    if (callStreams.size === 0) return;
+    const chunk = `event: call\ndata: ${JSON.stringify(snap)}\n\n`;
+    for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
+    if (cardsChanged) {
+      const asksChunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, snap.cards))}\n\n`;
+      for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, asksChunk);
+    }
+  });
+
+  function events(req, res, actor, session, sessionHash) {
     if (streams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+    const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
+    streams.add(entry);
     res.write(`retry: 3000\ndata: ${app.pageMark()}\n\n`);
-    streams.add(res);
-    const beat = setInterval(() => res.write(': still here\n\n'), 25000);
-    beat.unref();
-    res.on('close', () => { clearInterval(beat); streams.delete(res); });
+    entry.beat = setInterval(() => { verifyAndWrite(streams, entry, ': still here\n\n'); }, 25000);
+    entry.beat.unref();
+    res.on('close', () => dropStream(streams, entry));
+    return undefined;
+  }
+
+  async function callEvents(req, res, actor, session, sessionHash) {
+    if (callStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
+    const canvas = await fetchSanitizedCanvas();
+    if (!session || !app.store.human.verify(session, now())) {
+      return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in to view the call' });
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+    const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
+    callStreams.add(entry);
+    lastCanvasJson = JSON.stringify(canvas);
+    const callSnap = callHub.snapshot();
+    const snap = { call: callSnap, asks: buildAsksSnapshot(app, callSnap.cards), canvas };
+    res.write(`retry: 3000\nevent: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+    entry.beat = setInterval(() => { verifyAndWrite(callStreams, entry, ': still here\n\n'); }, 25000);
+    entry.beat.unref();
+    res.on('close', () => dropStream(callStreams, entry));
+    ensureCanvasPoll();
     return undefined;
   }
 
   function whoIs(req) {
     const auth = String(req.headers.authorization || '');
-    if (auth.startsWith('Bearer ')) return { actor: app.store.tokens.verify(auth.slice(7).trim()), via: 'token' };
+    if (auth.startsWith('Bearer ')) return { actor: app.store.tokens.verify(auth.slice(7).trim()), via: 'token', session: null, sessionHash: null };
     const s = cookies(req)[COOKIE];
-    if (s) return { actor: app.store.human.verify(s, now()), via: 'cookie' };
-    return { actor: null, via: null };
+    if (s) return { actor: app.store.human.verify(s, now()), via: 'cookie', session: s, sessionHash: sha256Hex(s) };
+    return { actor: null, via: null, session: null, sessionHash: null };
   }
 
   /* a browser's Origin must be the board's own: the configured public address when there is one
@@ -319,6 +469,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/healthz') return send(res, 200, { ok: true });
 
     if (path === '/signin') {
+      if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
       // the link only shows a button; the code is spent by the POST the button makes, so a link preview
       // or a server that fetches addresses it sees cannot use it up or sign in with it
       if (req.method === 'GET') return send(res, 200, views.signinConfirm(url.searchParams.get('code') || ''));
@@ -331,7 +482,10 @@ export function makeServer(cfg = {}, deps = {}) {
       return send(res, 303, '', { Location: '/', 'Set-Cookie': `${COOKIE}=${got.session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}` });
     }
 
-    const { actor, via } = whoIs(req);
+    const { actor, via, session, sessionHash } = whoIs(req);
+    if (path.startsWith('/api/') && via === 'cookie' && !isHumanTransportAllowed(req)) {
+      return send(res, 403, { ok: false, code: 'transport_not_encrypted', message: 'Open the board over the NetBird mesh or HTTPS to act with a browser session.' });
+    }
     const up = /^\/api\/tickets\/([^/]+)\/upload$/.exec(path);
     if (up && req.method === 'POST') return upload(req, res, actor, via, decodeURIComponent(up[1]), url);
     if (req.headers.expect !== undefined) res.writeContinue(); // every other route takes its small body as it comes
@@ -344,8 +498,10 @@ export function makeServer(cfg = {}, deps = {}) {
       const big = path === '/api/intake' || /^\/api\/tickets\/[^/]+\/attach$/.test(path);
       // and the token counts, one box at a time, from a collector token only
       const counts = path === '/api/usage' && actor && actor.role === 'collector';
-      try { const raw = await readBody(req, big ? MAX_UPLOAD : counts ? MAX_POST : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
-        return send(res, err.status || 400, { ok: false, code: 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
+      // live call feed carries full state up to 1 MB, from a call_feed token only
+      const callFeed = path === '/api/call/feed' && actor && via === 'token' && actor.role === 'call_feed';
+      try { const raw = await readBody(req, big ? MAX_UPLOAD : counts ? MAX_POST : callFeed ? MAX_CALL_FEED_BYTES : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
+        return send(res, err.status || 400, { ok: false, code: err.status === 413 ? 'too_large' : 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
       }
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
     }
@@ -353,6 +509,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/mcp') {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON-RPC here' }, { Allow: 'POST' });
       if (!actor || via !== 'token') return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'send a seat token as a Bearer token' } });
+      if (actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
       const many = Array.isArray(body);
       if (many && (body.length === 0 || body.length > 50)) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'a batch holds 1 to 50 requests' } });
       const answers = (many ? body : [body]).map((m) => mcpHandle(app, actor, m)).filter(Boolean);
@@ -362,8 +519,80 @@ export function makeServer(cfg = {}, deps = {}) {
 
     if (path.startsWith('/api/')) {
       if (path === '/api/signout' && req.method === 'POST') {
-        if (actor && actor.role === 'human') app.store.human.signOutAll(actor.name);
+        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+        if (actor && actor.role === 'human') {
+          if (via === 'cookie' && session) {
+            app.store.human.signOutOne(session);
+            closeStreamsForSession(sessionHash);
+          } else {
+            app.store.human.signOutAll(actor.name);
+            closeStreamsForHuman(actor.name);
+          }
+        }
         return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+      }
+      if (path === '/api/signout-all' && req.method === 'POST') {
+        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+        if (actor && actor.role === 'human') {
+          app.store.human.signOutAll(actor.name);
+          closeStreamsForHuman(actor.name);
+        }
+        return send(res, 200, { ok: true }, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+      }
+      if (path.startsWith('/api/call/')) {
+        if (!callCfg.enabled) return send(res, 404, { ok: false, code: 'not_found', message: 'call screen is not enabled' });
+        if (path === '/api/call/feed') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'send a call_feed token as a Bearer token' });
+          if (via !== 'token' || actor.role !== 'call_feed') {
+            return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token may post call updates' });
+          }
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          const r = callHub.applyFeed(body);
+          return r.ok ? send(res, 200, { ok: true, version: r.version }) : send(res, r.status, { ok: false, code: r.code, message: r.message });
+        }
+        if (path === '/api/call/clear') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'send a call_feed token as a Bearer token' });
+          if (via !== 'token' || actor.role !== 'call_feed') {
+            return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token may clear call state' });
+          }
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          const r = callHub.clear(body);
+          return r.ok ? send(res, 200, { ok: true, version: r.version }) : send(res, r.status, { ok: false, code: r.code, message: r.message });
+        }
+        if (path === '/api/call/typed') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'send a call_feed token as a Bearer token' });
+          if (via !== 'token' || actor.role !== 'call_feed') {
+            return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token may read typed call notes' });
+          }
+          if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+          const r = callHub.readTyped({
+            sinceRaw: url.searchParams.has('since') ? url.searchParams.get('since') : null,
+            callIdParam: url.searchParams.has('callId') ? url.searchParams.get('callId') : null,
+          });
+          if (!r.ok) {
+            return send(res, r.status, { ok: false, code: r.code, ...(r.callId !== undefined ? { callId: r.callId } : {}), message: r.message });
+          }
+          return send(res, 200, { ok: true, callId: r.callId, items: r.items });
+        }
+        if (path === '/api/call/say') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to send a typed note' });
+          if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may send typed call notes' });
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          const r = callHub.addTyped(body, actor.name);
+          return r.ok ? send(res, 200, { ok: true, item: r.item }) : send(res, r.status, { ok: false, code: r.code, message: r.message });
+        }
+        if (path === '/api/call/state') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to read the call screen' });
+          if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may read the call screen' });
+          if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+          const canvas = await fetchSanitizedCanvas();
+          const callSnap = callHub.snapshot();
+          return send(res, 200, { ok: true, call: callSnap, asks: buildAsksSnapshot(app, callSnap.cards), canvas }, { 'Cache-Control': 'private, no-store' });
+        }
+        if (actor && actor.role === 'call_feed') {
+          return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such call endpoint' });
       }
       const ca = /^\/api\/claude-auth\/([^/]+)\/(start|complete|cancel)$/.exec(path);
       if (ca && req.method === 'POST') {
@@ -505,11 +734,26 @@ export function makeServer(cfg = {}, deps = {}) {
 
     // pages: the human's
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
+    if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
     if (!actor || actor.role !== 'human') {
       const retry = !actor && via === null ? sameBoardRetry(req.url, url) : '';
       return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry }));
     }
-    if (path === '/events') return events(req, res);
+    if (path === '/events') return events(req, res, actor, session, sessionHash);
+    if (path === '/call/events') {
+      if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
+      return callEvents(req, res, actor, session, sessionHash);
+    }
+    if (path === '/call.js') {
+      if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(CALL_JS);
+    }
+    if (path === '/call.css') {
+      if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(CALL_CSS);
+    }
     if (path.startsWith('/theme/')) {
       if (path === '/theme/style.css') {
         const css = theme.readStyle();
@@ -545,6 +789,13 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     const clean = stripRetryParam(req.url, url);
     if (clean) return send(res, 303, '', { Location: clean });
+    if (path === '/call' || path === '/call/') {
+      if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
+      return send(res, 200, callPageHtml({ hasThemeStyle: theme.hasStyle() }), {
+        'Content-Security-Policy': CALL_CSP,
+        'Cache-Control': 'private, no-store',
+      });
+    }
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       return send(res, 200, reportsPage(view, {
@@ -583,6 +834,7 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
+    views.setCallEnabled(callCfg.enabled);
     const x = app.exceptions();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') return send(res, 200, views.home(x, actor, { transportOk }));
@@ -670,6 +922,11 @@ export function makeServer(cfg = {}, deps = {}) {
     },
     close() {
       if (timer) clearInterval(timer);
+      if (canvasPollTimer) { clearInterval(canvasPollTimer); canvasPollTimer = null; }
+      if (callSweepTimer) { clearInterval(callSweepTimer); callSweepTimer = null; }
+      for (const entry of [...streams]) dropStream(streams, entry);
+      for (const entry of [...callStreams]) dropStream(callStreams, entry);
+      callHub.clear();
       renewAttempts.clear();
       // a connection someone left open (a body nobody read) must not hold a shutdown: stop listening, then drop them
       const shut = (s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections(); });

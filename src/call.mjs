@@ -1,0 +1,1538 @@
+/* call.mjs: signed-in call screen on the board's own origin (T493/T495).
+ *
+ * Security & privacy invariants:
+ * - Off by default (cfg.callScreen.enabled === true required).
+ * - Only a dedicated call_feed token may feed, clear, or read typed messages; it cannot read or touch any other route.
+ * - Transcript, pending words, crew shows, and typed messages live STRICTLY in memory: never written to SQLite,
+ *   events, tickets, logs, or backups, and wiped immediately on call end, clear, callId change, or 60 s timeout.
+ * - Strict contract: unknown keys return 400 unknown_field; oversize payloads return 413 too_large (never cut);
+ *   unread typed messages are never silently dropped (429 queue_full past 20 unread).
+ * - Spoken words and typed chat approve nothing; decisions only happen via same-origin human
+ *   POST /api/tickets/<id>/decide after a two-tap confirm bar.
+ * - Canvas room panels are quarantined in their own marked view-only box as plain text (length limits, max 8 panels,
+ *   zero links, zero buttons, zero HTML).
+ * - /call serves CALL_CSP with script-src 'self' and style-src 'self' (zero inline scripts or inline styles).
+ */
+import { asksOf, WAITING } from './state.mjs';
+
+export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+export const MAX_CALL_FEED_BYTES = 1024 * 1024;
+const MAX_CALL_ID = 128;
+const MAX_NAME = 64;
+const MAX_SEATS = 16;
+const MAX_LINES = 80;
+const MAX_TEXT = 30000;
+const MAX_SHOW = 16;
+const MAX_SHOW_TEXT = 8000;
+const MAX_CARDS = 20;
+const MAX_TYPED = 20;
+const MAX_CANVAS_PANELS = 8;
+const MAX_CANVAS_TITLE = 80;
+const MAX_CANVAS_BODY = 500;
+const DEFAULT_STALE_TTL_MS = 60 * 1000;
+const DEFAULT_CANVAS_POLL_MS = 5000;
+
+const CONFIG_KEYS = new Set(['enabled', 'staleTtlMs', 'canvasPollMs']);
+const FEED_KEYS = new Set(['active', 'callId', 'seats', 'talking', 'speaking', 'lastMinute', 'endsAt', 'pending', 'lines', 'show', 'cards']);
+const SEAT_KEYS = new Set(['name', 'state']);
+const PENDING_KEYS = new Set(['text', 'mode', 'why', 'goesAt']);
+const PENDING_MODES = new Set(['countdown', 'waiting', 'held']);
+const PENDING_WHYS = new Set(['limit', 'silence', 'mic', 'key']);
+const LINE_KEYS = new Set(['who', 'text', 'at']);
+const SHOW_KEYS = new Set(['who', 'text']);
+const SAY_KEYS = new Set(['text']);
+const EMPTY_KEYS = new Set();
+const CARD_ID_RE = /^[AD][1-9]\d{0,7}$/;
+const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+const cleanDisplay = (v, max) => {
+  if (typeof v !== 'string') return '';
+  return v.replace(CTRL_RE, ' ').trim().slice(0, max);
+};
+
+function checkKeys(obj, allowed, label) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, status: 400, code: 'bad_request', message: `${label} must be a JSON object` };
+  }
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) {
+      return { ok: false, status: 400, code: 'unknown_field', message: `unknown field "${k}" in ${label}` };
+    }
+  }
+  return null;
+}
+
+function reqStr(val, max, label) {
+  if (typeof val !== 'string' || !val.isWellFormed()) {
+    return { ok: false, status: 400, code: 'bad_request', message: `${label} must be a string` };
+  }
+  if (val.length > max) {
+    return { ok: false, status: 413, code: 'too_large', message: `${label} exceeds ${max} characters` };
+  }
+  const clean = val.replace(CTRL_RE, ' ').trim();
+  if (!clean) {
+    return { ok: false, status: 400, code: 'bad_request', message: `${label} must not be empty` };
+  }
+  if (clean.length > max) {
+    return { ok: false, status: 413, code: 'too_large', message: `${label} exceeds ${max} characters` };
+  }
+  return { ok: true, value: clean };
+}
+
+function optStr(val, max, label) {
+  if (val === undefined || val === null) return { ok: true, value: null };
+  return reqStr(val, max, label);
+}
+
+function optTime(val, label) {
+  if (val === undefined || val === null) return { ok: true, value: null };
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    return { ok: false, status: 400, code: 'bad_request', message: `${label} must be a finite epoch ms number or null` };
+  }
+  return { ok: true, value: Math.round(val) };
+}
+
+function optBool(val, label) {
+  if (val === undefined) return { ok: true, value: false };
+  if (typeof val !== 'boolean') {
+    return { ok: false, status: 400, code: 'bad_request', message: `${label} must be true or false` };
+  }
+  return { ok: true, value: val };
+}
+
+export function parseCallScreenConfig(cfg = {}) {
+  const nearMiss = Object.keys(cfg || {}).find((k) => k !== 'callScreen' && /^call[_-]?screen$/i.test(k));
+  if (nearMiss) {
+    throw new Error(`callScreen: config has "${nearMiss}", which the board would ignore; the setting is spelled callScreen`);
+  }
+  const raw = cfg && cfg.callScreen;
+  if (raw === undefined || raw === null) {
+    return { enabled: false, staleTtlMs: DEFAULT_STALE_TTL_MS, canvasPollMs: DEFAULT_CANVAS_POLL_MS };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('callScreen: must be an object');
+  }
+  for (const k of Object.keys(raw)) {
+    if (!CONFIG_KEYS.has(k)) {
+      throw new Error(`callScreen: unknown setting "${k}" (allowed: enabled, staleTtlMs, canvasPollMs; feed auth uses a call_feed token)`);
+    }
+  }
+  const enabled = raw.enabled === true;
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
+    throw new Error('callScreen.enabled: must be true or false');
+  }
+  const staleTtlMs = typeof raw.staleTtlMs === 'number' && Number.isFinite(raw.staleTtlMs) && raw.staleTtlMs >= 50
+    ? raw.staleTtlMs
+    : DEFAULT_STALE_TTL_MS;
+  const canvasPollMs = typeof raw.canvasPollMs === 'number' && Number.isFinite(raw.canvasPollMs) && raw.canvasPollMs >= 200
+    ? raw.canvasPollMs
+    : DEFAULT_CANVAS_POLL_MS;
+  return { enabled, staleTtlMs, canvasPollMs };
+}
+
+/* Pure in-memory hub for live call state, crew shows, card pins, and typed chat.
+ * Never persisted to disk, SQLite, events, logs, or backups. */
+export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE_TTL_MS } = {}) {
+  let version = 0;
+  let nextLineId = 1;
+  // Typed message IDs start from epoch ms so a board restart never resets IDs to 1 and breaks desk since=.
+  let lastTypedId = Math.max(0, Math.floor(now()) - 1);
+  let ackedTypedId = 0;
+  let state = emptyState(0);
+  let typed = [];
+  const listeners = new Set();
+
+  function emptyState(at) {
+    return {
+      active: false,
+      callId: null,
+      updatedAt: at,
+      seats: [],
+      talking: false,
+      speaking: null,
+      lastMinute: false,
+      endsAt: null,
+      pending: null,
+      lines: [],
+      show: [],
+      cards: [],
+    };
+  }
+
+  function notify() {
+    version += 1;
+    for (const fn of listeners) {
+      try { fn(version); } catch {}
+    }
+  }
+
+  function wipeNow() {
+    state = emptyState(now());
+    typed = [];
+    ackedTypedId = 0;
+    notify();
+    return { ok: true, version };
+  }
+
+  function clear(body) {
+    if (body !== undefined) {
+      const bad = checkKeys(body, EMPTY_KEYS, 'clear body');
+      if (bad) return bad;
+    }
+    return wipeNow();
+  }
+
+  function sweep() {
+    if (state.active && now() - state.updatedAt > staleTtlMs) {
+      wipeNow();
+      return true;
+    }
+    return false;
+  }
+
+  function applyFeed(body) {
+    const badTop = checkKeys(body, FEED_KEYS, 'feed body');
+    if (badTop) return badTop;
+    if (typeof body.active !== 'boolean') {
+      return { ok: false, status: 400, code: 'bad_request', message: 'active must be true or false' };
+    }
+    if (!body.active) {
+      return wipeNow();
+    }
+
+    const cid = reqStr(body.callId, MAX_CALL_ID, 'callId');
+    if (!cid.ok) return cid;
+
+    const talking = optBool(body.talking, 'talking');
+    if (!talking.ok) return talking;
+    const lastMinute = optBool(body.lastMinute, 'lastMinute');
+    if (!lastMinute.ok) return lastMinute;
+    const speaking = optStr(body.speaking, MAX_NAME, 'speaking');
+    if (!speaking.ok) return speaking;
+    const endsAt = optTime(body.endsAt, 'endsAt');
+    if (!endsAt.ok) return endsAt;
+
+    const seats = [];
+    if (body.seats !== undefined) {
+      if (!Array.isArray(body.seats)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'seats must be an array' };
+      }
+      if (body.seats.length > MAX_SEATS) {
+        return { ok: false, status: 413, code: 'too_large', message: `seats exceeds ${MAX_SEATS} entries` };
+      }
+      for (const item of body.seats) {
+        const bad = checkKeys(item, SEAT_KEYS, 'seat entry');
+        if (bad) return bad;
+        const name = reqStr(item.name, MAX_NAME, 'seat.name');
+        if (!name.ok) return name;
+        const st = reqStr(item.state, MAX_NAME, 'seat.state');
+        if (!st.ok) return st;
+        seats.push({ name: name.value, state: st.value });
+      }
+    }
+
+    let pending = null;
+    if (body.pending !== undefined && body.pending !== null) {
+      const bad = checkKeys(body.pending, PENDING_KEYS, 'pending');
+      if (bad) return bad;
+      const text = reqStr(body.pending.text, MAX_TEXT, 'pending.text');
+      if (!text.ok) return text;
+      if (typeof body.pending.mode !== 'string' || !PENDING_MODES.has(body.pending.mode)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'pending.mode must be countdown, waiting, or held' };
+      }
+      let why = null;
+      if (body.pending.why !== undefined && body.pending.why !== null) {
+        if (typeof body.pending.why !== 'string' || !PENDING_WHYS.has(body.pending.why)) {
+          return { ok: false, status: 400, code: 'bad_request', message: 'pending.why must be limit, silence, mic, key, or null' };
+        }
+        if (body.pending.mode !== 'held') {
+          return { ok: false, status: 400, code: 'bad_request', message: 'pending.why is only allowed when pending.mode is held' };
+        }
+        why = body.pending.why;
+      }
+      const goesAt = optTime(body.pending.goesAt, 'pending.goesAt');
+      if (!goesAt.ok) return goesAt;
+      pending = { text: text.value, mode: body.pending.mode, why, goesAt: goesAt.value };
+    }
+
+    const at = now();
+    const lines = [];
+    if (body.lines !== undefined) {
+      if (!Array.isArray(body.lines)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'lines must be an array' };
+      }
+      if (body.lines.length > MAX_LINES) {
+        return { ok: false, status: 413, code: 'too_large', message: `lines exceeds ${MAX_LINES} entries` };
+      }
+      for (const ln of body.lines) {
+        const bad = checkKeys(ln, LINE_KEYS, 'line entry');
+        if (bad) return bad;
+        const who = reqStr(ln.who, MAX_NAME, 'line.who');
+        if (!who.ok) return who;
+        const text = reqStr(ln.text, MAX_TEXT, 'line.text');
+        if (!text.ok) return text;
+        const lineAt = optTime(ln.at, 'line.at');
+        if (!lineAt.ok) return lineAt;
+        lines.push({ id: nextLineId++, who: who.value, text: text.value, at: lineAt.value ?? at });
+      }
+    }
+
+    const show = [];
+    if (body.show !== undefined) {
+      if (!Array.isArray(body.show)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'show must be an array' };
+      }
+      if (body.show.length > MAX_SHOW) {
+        return { ok: false, status: 413, code: 'too_large', message: `show exceeds ${MAX_SHOW} entries` };
+      }
+      for (const sh of body.show) {
+        const bad = checkKeys(sh, SHOW_KEYS, 'show entry');
+        if (bad) return bad;
+        const who = reqStr(sh.who, MAX_NAME, 'show.who');
+        if (!who.ok) return who;
+        const text = reqStr(sh.text, MAX_SHOW_TEXT, 'show.text');
+        if (!text.ok) return text;
+        show.push({ who: who.value, text: text.value });
+      }
+    }
+
+    const cards = [];
+    if (body.cards !== undefined) {
+      if (!Array.isArray(body.cards)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'cards must be an array' };
+      }
+      if (body.cards.length > MAX_CARDS) {
+        return { ok: false, status: 413, code: 'too_large', message: `cards exceeds ${MAX_CARDS} entries` };
+      }
+      for (const c of body.cards) {
+        if (typeof c !== 'string' || !CARD_ID_RE.test(c)) {
+          return { ok: false, status: 400, code: 'bad_request', message: 'each card must be an ask or to-do id like A407 or D405' };
+        }
+        cards.push(c);
+      }
+    }
+
+    // All validation passed before mutating state. A new callId wipes all old state and typed queue.
+    if (!state.active || state.callId !== cid.value) {
+      typed = [];
+      ackedTypedId = 0;
+    }
+
+    state = {
+      active: true,
+      callId: cid.value,
+      updatedAt: at,
+      seats,
+      talking: talking.value,
+      speaking: speaking.value,
+      lastMinute: lastMinute.value,
+      endsAt: endsAt.value,
+      pending,
+      lines,
+      show,
+      cards,
+    };
+    notify();
+    return { ok: true, version };
+  }
+
+  function addTyped(body, by) {
+    sweep();
+    const bad = checkKeys(body, SAY_KEYS, 'say body');
+    if (bad) return bad;
+    if (!state.active) {
+      return { ok: false, status: 409, code: 'no_call', message: 'No call is on.' };
+    }
+    const text = reqStr(body.text, MAX_TEXT, 'text');
+    if (!text.ok) return text;
+    if (typed.length >= MAX_TYPED) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'queue_full',
+        message: 'Too many unread messages are waiting for the call desk. Wait a moment and try again.',
+      };
+    }
+    const at = now();
+    const id = Math.max(lastTypedId + 1, Math.floor(at));
+    lastTypedId = id;
+    const item = {
+      id,
+      callId: state.callId,
+      text: text.value,
+      by: cleanDisplay(by || 'human', MAX_NAME),
+      via: 'web-typed',
+      at,
+    };
+    typed.push(item);
+    return { ok: true, item: { ...item } };
+  }
+
+  function readTyped({ sinceRaw = null, callIdParam = null } = {}) {
+    sweep();
+    let since = 0;
+    if (sinceRaw !== null && sinceRaw !== undefined && sinceRaw !== '') {
+      const s = String(sinceRaw);
+      if (!/^\d+$/.test(s) || !Number.isSafeInteger(Number(s))) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'since must be a non-negative integer' };
+      }
+      since = Number(s);
+    }
+    if (callIdParam !== null && callIdParam !== undefined) {
+      if (!state.active || callIdParam !== state.callId) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'call_changed',
+          callId: state.callId,
+          message: 'callId does not match the active call',
+        };
+      }
+    }
+    if (state.active) {
+      const prevAck = ackedTypedId;
+      const ack = Math.min(since, lastTypedId);
+      if (ack > ackedTypedId) ackedTypedId = ack;
+      typed = typed.filter((x) => x.id > ackedTypedId);
+      if (ackedTypedId > prevAck) notify();
+    }
+    return {
+      ok: true,
+      callId: state.callId,
+      items: typed.filter((x) => x.id > since).map((x) => ({ ...x })),
+    };
+  }
+
+  function snapshot() {
+    sweep();
+    return {
+      version,
+      active: state.active,
+      callId: state.callId,
+      updatedAt: state.updatedAt,
+      ackedTypedId,
+      seats: state.seats.map((s) => ({ ...s })),
+      talking: state.talking,
+      speaking: state.speaking,
+      lastMinute: state.lastMinute,
+      endsAt: state.endsAt,
+      pending: state.pending ? { ...state.pending } : null,
+      lines: state.lines.map((l) => ({ ...l })),
+      show: state.show.map((s) => ({ ...s })),
+      cards: [...state.cards],
+    };
+  }
+
+  const onChange = (fn) => {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  };
+
+  return { applyFeed, clear, sweep, addTyped, readTyped, snapshot, onChange };
+}
+
+/* Quarantine untrusted canvas panels into strict plain text:
+ * - Drops talk panels (transcript belongs only behind human sign-in).
+ * - Max 8 panels, title <= 80 chars, body <= 500 chars.
+ * - Zero HTML, zero links, zero buttons, zero form controls. */
+function widgetToPlainLines(w, out) {
+  if (!w || typeof w !== 'object') return;
+  if (w.type === 'row' && Array.isArray(w.widgets)) {
+    for (const c of w.widgets) widgetToPlainLines(c, out);
+    return;
+  }
+  const bits = [];
+  if (typeof w.title === 'string' && w.title.trim()) bits.push(cleanDisplay(w.title, 120));
+  if (typeof w.label === 'string' && w.label.trim()) bits.push(cleanDisplay(w.label, 120));
+  if (typeof w.question === 'string' && w.question.trim()) bits.push(cleanDisplay(w.question, 200));
+  if (typeof w.text === 'string' && w.text.trim()) bits.push(cleanDisplay(w.text, 500));
+  if (typeof w.value === 'string' || typeof w.value === 'number') bits.push(cleanDisplay(String(w.value), 120));
+  if (bits.length) out.push(bits.join(': '));
+  if (Array.isArray(w.items)) {
+    for (const it of w.items.slice(0, 12)) {
+      if (Array.isArray(it) && it.length >= 2) {
+        out.push(`${cleanDisplay(String(it[0]), 60)}: ${cleanDisplay(String(it[1]), 120)}`);
+      } else if (typeof it === 'string') {
+        out.push(cleanDisplay(it, 120));
+      } else if (it && typeof it === 'object') {
+        const k = cleanDisplay(String(it.label || it.k || it.name || ''), 60);
+        const v = cleanDisplay(String(it.value || it.v || it.text || ''), 120);
+        if (k || v) out.push(k && v ? `${k}: ${v}` : k || v);
+      }
+    }
+  }
+}
+
+export function sanitizeCanvasPanels(rawPanels) {
+  if (!Array.isArray(rawPanels)) return [];
+  const out = [];
+  for (const p of rawPanels) {
+    if (!p || typeof p !== 'object') continue;
+    const panelName = cleanDisplay(p.panel, 48);
+    if (!panelName) continue;
+    if (p.place === 'talk' || panelName === 'call' || panelName === 'call-status') continue;
+    const title = cleanDisplay(p.title || panelName, MAX_CANVAS_TITLE);
+    const by = cleanDisplay(p.by || '', 40);
+    const place = typeof p.place === 'string' && ['stage', 'cards'].includes(p.place) ? p.place : 'room';
+    const textLines = [];
+    if (Array.isArray(p.widgets)) {
+      for (const w of p.widgets.slice(0, 40)) widgetToPlainLines(w, textLines);
+    }
+    const joined = textLines.filter(Boolean).join('\n').slice(0, MAX_CANVAS_BODY);
+    out.push({ panel: panelName, title, by, place, body: joined });
+    if (out.length >= MAX_CANVAS_PANELS) break;
+  }
+  return out;
+}
+
+function askCardShape(t, a, pinned) {
+  const ap = a || {};
+  return {
+    id: ap.id || '',
+    ticketId: t.id,
+    ticketName: t.name || t.id,
+    ticketTitle: t.title || '',
+    what: ap.what || '',
+    why: ap.why || '',
+    against: ap.against || '',
+    options: Array.isArray(ap.options) ? ap.options.map(String) : [],
+    recommend: ap.recommend || null,
+    action: Boolean(ap.action),
+    worker: t.worker || t.lead || '',
+    pinned: Boolean(pinned),
+  };
+}
+
+export function buildAsksSnapshot(app, cardIds = []) {
+  const x = app.exceptions();
+  const openHumanById = new Map();
+  if (app.S && app.S.tickets) {
+    for (const t of app.S.tickets.values()) {
+      if (!WAITING.has(t.state)) continue;
+      for (const a of asksOf(t)) {
+        if (a && a.to === 'human' && a.id) {
+          openHumanById.set(a.id, askCardShape(t, a, true));
+        }
+      }
+    }
+  }
+
+  const pinned = [];
+  const pinnedIds = new Set();
+  if (Array.isArray(cardIds)) {
+    for (const id of cardIds) {
+      if (pinnedIds.has(id)) continue;
+      const found = openHumanById.get(id);
+      if (found) {
+        pinnedIds.add(id);
+        pinned.push(found);
+      }
+    }
+  }
+
+  const waiting = (x.waiting || [])
+    .filter((t) => !(t.approval && t.approval.id && pinnedIds.has(t.approval.id)))
+    .map((t) => askCardShape(t, t.approval, false));
+  const waitingBehind = (x.afterThese || [])
+    .filter((t) => !(t.approval && t.approval.id && pinnedIds.has(t.approval.id)))
+    .length;
+
+  const justDecided = (x.justDecided || []).slice(0, 5).map((d) => ({
+    approval: d.approval || '',
+    ticketId: d.ticket ? d.ticket.id : '',
+    what: d.what || '',
+    choice: d.choice || '',
+    note: d.note || '',
+    at: d.at || 0,
+  }));
+  return { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
+}
+
+export function callPageHtml({ hasThemeStyle = false } = {}) {
+  const themeLink = hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Call · muster</title>
+<link rel="stylesheet" href="/call.css">
+${themeLink}
+<script src="/call.js" defer></script>
+</head>
+<body class="call-page">
+<header class="call-top">
+  <div class="call-brand">
+    <a class="call-home" href="/">muster</a>
+    <span class="call-title">Call</span>
+    <span class="call-dot" id="call-dot" aria-hidden="true"></span>
+    <span class="call-live" id="call-live">Connecting...</span>
+  </div>
+  <div class="call-actions">
+    <a class="btn btn-quiet" href="/">Board</a>
+    <button type="button" class="btn btn-quiet" id="btn-signout">Sign out</button>
+    <button type="button" class="btn btn-danger" id="btn-signout-all">Sign out everywhere</button>
+  </div>
+</header>
+<div class="signout-confirm" id="signout-all-bar" hidden>
+  <span>Sign out every signed-in browser (phone and PC)?</span>
+  <div class="confirm-btns">
+    <button type="button" class="btn btn-danger" id="btn-signout-all-yes">Yes, sign out all</button>
+    <button type="button" class="btn btn-quiet" id="btn-signout-all-no">Cancel</button>
+  </div>
+</div>
+<div class="call-banner" id="call-banner" hidden role="status"></div>
+<main class="call-grid">
+  <section class="call-col col-asks" id="asks-section" aria-labelledby="h-asks">
+    <div class="col-head">
+      <h1 id="h-asks">Waiting on you (from board)</h1>
+      <span class="col-meta" id="asks-count"></span>
+    </div>
+    <div class="col-body" id="asks-body">
+      <div class="asks-list" id="asks-list"><p class="empty">Loading open questions...</p></div>
+      <div class="asks-decided" id="asks-decided"></div>
+    </div>
+  </section>
+
+  <section class="call-col col-talk" id="call-section" aria-labelledby="h-talk">
+    <div class="col-head">
+      <h2 id="h-talk">On the call (private)</h2>
+      <span class="col-meta" id="call-seats-count"></span>
+    </div>
+    <div class="talk-status" id="call-status">No active call.</div>
+    <div class="talk-seats" id="call-seats"></div>
+    <div class="talk-pending" id="call-pending" hidden></div>
+    <section class="talk-show" id="call-show" hidden aria-label="Shown by crew"></section>
+    <div class="col-body" id="call-lines">
+      <p class="empty">Spoken words appear here while a call is running.</p>
+    </div>
+    <div class="typed-list" id="call-typed" hidden></div>
+    <form class="say-form" id="say-form">
+      <label class="sr-only" for="say-input">Type a note to the call</label>
+      <textarea id="say-input" rows="2" autocomplete="off" placeholder="Type to the call (decides nothing)..."></textarea>
+      <button type="submit" class="btn" id="say-send">Send</button>
+    </form>
+    <p class="privacy-note">Spoken words and typed chat approve nothing. Kept in memory only, gone when the call ends.</p>
+  </section>
+
+  <section class="call-col col-canvas" id="canvas-section" aria-labelledby="h-canvas">
+    <div class="col-head">
+      <h2 id="h-canvas">Room screen (view-only, from canvas)</h2>
+      <span class="col-meta" id="canvas-count"></span>
+    </div>
+    <div class="col-body" id="canvas-body">
+      <p class="empty">No room panels showing.</p>
+    </div>
+  </section>
+</main>
+</body>
+</html>`;
+}
+
+export const CALL_CSS = `*, *::before, *::after { box-sizing: border-box; }
+:root {
+  --bg: #0f141b;
+  --surface: #161d27;
+  --raised: #1e2736;
+  --line: #2c384b;
+  --ink: #ecf1f8;
+  --ink-soft: #aeb9c9;
+  --ink-faint: #7d899b;
+  --accent: #5cb3ff;
+  --accent-ink: #08131f;
+  --good: #52d18a;
+  --warn: #f0b65b;
+  --bad: #f26d6d;
+}
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.45; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.call-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.call-brand { display: flex; align-items: center; gap: 10px; }
+.call-home { color: var(--accent); text-decoration: none; font-weight: 700; font-size: 16px; }
+.call-title { font-weight: 700; font-size: 15px; }
+.call-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); display: inline-block; }
+.call-dot.on { background: var(--good); }
+.call-dot.off { background: var(--bad); }
+.call-live { font-size: 12px; color: var(--ink-soft); }
+.call-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px;
+  padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent);
+  color: var(--accent-ink); font-size: 14px; font-weight: 600; cursor: pointer; text-decoration: none; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-quiet { background: var(--raised); border-color: var(--line); color: var(--ink); }
+.btn-danger { background: transparent; border-color: var(--bad); color: var(--bad); }
+.btn-rec { border-color: var(--good); }
+.signout-confirm, .call-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 10px 16px; background: #2b1d22; border-bottom: 1px solid var(--bad); font-size: 14px; }
+.call-banner { background: #1d2836; border-bottom-color: var(--accent); }
+.signout-confirm[hidden], .call-banner[hidden], .talk-pending[hidden], .talk-show[hidden], .typed-list[hidden], .confirm-bar[hidden] { display: none; }
+.confirm-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.call-grid { display: grid; grid-template-columns: minmax(300px, 1.15fr) minmax(300px, 1.1fr) minmax(260px, 0.85fr);
+  gap: 14px; padding: 14px; align-items: start; max-width: 1920px; margin: 0 auto; }
+.call-col { display: flex; flex-direction: column; min-width: 0; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.col-canvas { border-style: dashed; background: #131922; }
+.col-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--raised); }
+.col-head h1, .col-head h2 { margin: 0; font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-soft); }
+.col-meta { font-size: 12px; color: var(--ink-faint); }
+.col-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.asks-list, .asks-decided { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.asks-decided:empty { display: none; }
+#call-lines { height: 260px; overflow-y: auto; overscroll-behavior: contain; }
+.empty { color: var(--ink-faint); font-size: 14px; margin: 8px 0; }
+.ask-card { background: var(--raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ask-card.pinned { border-color: var(--accent); }
+.pin-pill { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+  padding: 2px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); }
+.ask-meta { font-size: 12px; color: var(--ink-faint); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ask-meta a { color: var(--accent); text-decoration: none; }
+.ask-what { font-size: 16px; font-weight: 700; margin: 0; overflow-wrap: anywhere; }
+.ask-why, .ask-against { font-size: 14px; color: var(--ink-soft); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.confirm-bar { margin-top: 6px; padding: 10px; border-radius: 8px; background: var(--surface);
+  border: 1px solid var(--accent); display: flex; flex-direction: column; gap: 8px; }
+.confirm-label { font-size: 14px; font-weight: 600; }
+.confirm-note, .note-input, .say-form textarea { width: 100%; min-height: 44px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 14px; font-family: inherit; }
+.note-row { display: flex; gap: 6px; margin-top: 4px; }
+.note-row input { flex: 1 1 auto; min-width: 0; }
+.decided-item { font-size: 13px; color: var(--ink-soft); padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg); overflow-wrap: anywhere; }
+.talk-status { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); background: var(--bg); }
+.talk-status.live { color: var(--good); font-weight: 600; }
+.talk-status.warn { color: var(--warn); font-weight: 600; }
+.talk-seats { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.talk-seats:empty { display: none; }
+.seat-pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--raised); color: var(--ink-soft); }
+.seat-pill.speaking { border-color: var(--good); color: var(--good); }
+.talk-pending { margin: 10px 12px 0; padding: 10px; border-radius: 8px; border: 1px solid var(--warn);
+  background: #272115; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; height: 112px; overflow-y: auto; overscroll-behavior: contain; }
+.talk-pending.idle { border-color: var(--line); background: var(--bg); color: var(--ink-faint); }
+.pending-head { font-size: 12px; font-weight: 700; color: var(--warn); margin-bottom: 4px; }
+.pending-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask-card.closed-draft { border-color: var(--warn); background: #241f18; }
+.closed-draft-note { font-size: 13px; color: var(--warn); margin: 0; }
+.closed-draft-text { margin: 0; padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line);
+  font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.talk-show { margin: 10px 12px 0; padding: 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); display: flex; flex-direction: column; gap: 8px; }
+.show-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-faint); }
+.show-card { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised);
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.show-who { font-size: 12px; font-weight: 700; color: var(--accent); }
+.show-text { margin: 0; font-size: 13px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.line-item { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.line-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-faint); }
+.line-who { font-weight: 700; color: var(--accent); }
+.line-text { font-size: 14px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.line-actions { display: flex; gap: 6px; }
+.line-actions:empty { display: none; }
+.typed-list { padding: 8px 12px 0; display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); }
+.typed-item { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+  display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.typed-item.undelivered { border-color: var(--bad); background: #26181c; }
+.typed-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-faint); }
+.typed-badge { font-weight: 700; }
+.typed-badge.ok { color: var(--good); }
+.typed-badge.warn { color: var(--warn); }
+.typed-badge.bad { color: var(--bad); }
+.typed-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); user-select: text; }
+.say-form { display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--raised); }
+.say-form textarea { flex: 1 1 auto; min-width: 0; resize: vertical; }
+.privacy-note { margin: 0; padding: 8px 12px 12px; font-size: 12px; color: var(--ink-faint); }
+.canvas-card { padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+  display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.canvas-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-faint); }
+.canvas-title { font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+.canvas-body { margin: 0; font-size: 13px; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.status-msg { font-size: 13px; color: var(--ink-soft); }
+.status-msg.err { color: var(--bad); }
+@media (max-width: 1023px) {
+  .call-grid { grid-template-columns: 1fr; padding: 10px; gap: 12px; }
+  .call-top { padding: 8px 12px; }
+  #call-lines { height: 240px; }
+}
+`;
+
+export const CALL_JS = `(function () {
+  'use strict';
+
+  const dot = document.getElementById('call-dot');
+  const liveLabel = document.getElementById('call-live');
+  const banner = document.getElementById('call-banner');
+  const asksList = document.getElementById('asks-list');
+  const asksDecided = document.getElementById('asks-decided');
+  const asksCount = document.getElementById('asks-count');
+  const callStatus = document.getElementById('call-status');
+  const callSeats = document.getElementById('call-seats');
+  const callSeatsCount = document.getElementById('call-seats-count');
+  const callPending = document.getElementById('call-pending');
+  const callShow = document.getElementById('call-show');
+  const callLines = document.getElementById('call-lines');
+  const callTyped = document.getElementById('call-typed');
+  const canvasBody = document.getElementById('canvas-body');
+  const canvasCount = document.getElementById('canvas-count');
+  const sayForm = document.getElementById('say-form');
+  const sayInput = document.getElementById('say-input');
+  const saySend = document.getElementById('say-send');
+  const btnSignout = document.getElementById('btn-signout');
+  const btnSignoutAll = document.getElementById('btn-signout-all');
+  const signoutBar = document.getElementById('signout-all-bar');
+  const btnSignoutAllYes = document.getElementById('btn-signout-all-yes');
+  const btnSignoutAllNo = document.getElementById('btn-signout-all-no');
+
+  const WHY_LABELS = {
+    limit: '10-minute limit',
+    silence: 'silence',
+    mic: 'mic closed',
+    key: 'key',
+  };
+
+  let openConfirm = null; // { askId, choice }
+  let es = null;
+  let signedOut = false;
+  let myTyped = []; // tab-local: [{ id, callId, text, status: 'sending'|'delivered'|'undelivered' }]
+  const askNodes = new Map(); // key -> { node, sig, ask, closed?: boolean }
+  const savedDrafts = new Map(); // key -> { note, confirmNote }
+  const deciding = new Set(); // keys whose answer from this page is on its way
+  let renderedLines = []; // [{ el, who, text }]
+  let lastAsksSig = null;
+  let lastDecidedSig = null;
+  let lastSeatsSig = null;
+  let lastPendingSig = null;
+  let lastShowSig = null;
+  let lastLinesSig = null;
+  let lastCanvasSig = null;
+  let wasCallActive = false;
+
+  function setBanner(msg) {
+    if (!msg) { banner.hidden = true; banner.textContent = ''; return; }
+    banner.textContent = msg;
+    banner.hidden = false;
+  }
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = String(text);
+    return n;
+  }
+
+  async function postJson(path, body) {
+    let res;
+    try {
+      res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+    } catch {
+      return { status: 0, ok: false, data: { message: 'The board did not answer. Your text is still here; try again.' } };
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) handleSignedOut();
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  function renderTyped() {
+    callTyped.textContent = '';
+    if (!myTyped.length) {
+      callTyped.hidden = true;
+      return;
+    }
+    callTyped.hidden = false;
+    for (const m of myTyped) {
+      const item = el('div', 'typed-item' + (m.status === 'undelivered' ? ' undelivered' : ''));
+      const head = el('div', 'typed-head');
+      const badgeCls = m.status === 'delivered' ? 'ok' : m.status === 'undelivered' ? 'bad' : 'warn';
+      const badgeText = m.status === 'delivered' ? 'Delivered' : m.status === 'undelivered' ? 'Not delivered (copy if needed)' : 'Sending...';
+      head.appendChild(el('span', 'typed-badge ' + badgeCls, badgeText));
+      if (m.status === 'undelivered') {
+        const dismiss = el('button', 'btn btn-quiet', 'Dismiss');
+        dismiss.type = 'button';
+        dismiss.addEventListener('click', () => {
+          myTyped = myTyped.filter((x) => x.id !== m.id);
+          renderTyped();
+        });
+        head.appendChild(dismiss);
+      }
+      item.appendChild(head);
+      item.appendChild(el('p', 'typed-text', m.text));
+      callTyped.appendChild(item);
+    }
+  }
+
+  function reconcileTyped(c) {
+    if (!myTyped.length) return;
+    const active = Boolean(c && c.active);
+    const callId = active ? c.callId : null;
+    const acked = (c && typeof c.ackedTypedId === 'number') ? c.ackedTypedId : 0;
+    const next = [];
+    for (const m of myTyped) {
+      if (active && m.callId === callId) {
+        if (m.status === 'sending' && acked >= m.id) m.status = 'delivered';
+        next.push(m);
+      } else {
+        // Call ended, cleared, expired, or switched callId.
+        if (m.status === 'sending') {
+          m.status = 'undelivered';
+          next.push(m);
+        } else if (m.status === 'undelivered') {
+          next.push(m);
+        }
+        // Delivered items from an old call drop cleanly.
+      }
+    }
+    myTyped = next;
+    renderTyped();
+  }
+
+  function handleSignedOut() {
+    if (signedOut) return;
+    signedOut = true;
+    if (es) { try { es.close(); } catch {} es = null; }
+    myTyped = [];
+    renderTyped();
+    askNodes.clear();
+    savedDrafts.clear();
+    deciding.clear();
+    renderedLines = [];
+    lastAsksSig = null;
+    lastDecidedSig = null;
+    lastSeatsSig = null;
+    lastPendingSig = null;
+    lastShowSig = null;
+    lastLinesSig = null;
+    lastCanvasSig = null;
+    wasCallActive = false;
+    openConfirm = null;
+    dot.className = 'call-dot off';
+    liveLabel.textContent = 'Signed out';
+    setBanner('You are signed out. Open a fresh sign-in link to continue.');
+    asksList.textContent = '';
+    asksDecided.textContent = '';
+    asksCount.textContent = '';
+    callStatus.className = 'talk-status';
+    callStatus.textContent = 'Signed out.';
+    callSeats.textContent = '';
+    callSeatsCount.textContent = '';
+    callLines.textContent = '';
+    callShow.hidden = true;
+    callShow.textContent = '';
+    callPending.hidden = true;
+    callPending.textContent = '';
+    sayInput.value = '';
+    sayInput.disabled = true;
+    saySend.disabled = true;
+    canvasBody.textContent = '';
+    canvasCount.textContent = '';
+  }
+
+  function readCardDraft(node, key) {
+    const noteEl = node ? node.querySelector('.note-input') : null;
+    const confEl = node ? node.querySelector('.confirm-note') : null;
+    const prev = savedDrafts.get(key) || { note: '', confirmNote: '' };
+    const note = noteEl ? noteEl.value : prev.note;
+    const confirmNote = confEl ? confEl.value : prev.confirmNote;
+    const confirmOpen = Boolean(openConfirm && openConfirm.askId && openConfirm.askId === key);
+    return { note, confirmNote, confirmOpen, hasDraft: Boolean(note || confirmNote || confirmOpen) };
+  }
+
+  function renderClosedDraftCard(key, ask, draft) {
+    const card = el('article', 'ask-card closed-draft');
+    card.dataset.askId = ask.id || '';
+    card.dataset.cardKey = key;
+    const meta = el('div', 'ask-meta');
+    meta.appendChild(el('span', '', (ask.id ? ask.id + ' · ' : '') + (ask.ticketName || '')));
+    card.appendChild(meta);
+    card.appendChild(el('p', 'ask-what', ask.what || ask.ticketTitle || 'Question closed'));
+    card.appendChild(el('p', 'closed-draft-note', 'This question was answered or withdrawn while you were typing. Copy any text you need, then dismiss.'));
+    if (draft.note) card.appendChild(el('p', 'closed-draft-text', 'Note draft: ' + draft.note));
+    if (draft.confirmNote) card.appendChild(el('p', 'closed-draft-text', 'Confirm note draft: ' + draft.confirmNote));
+    const dismiss = el('button', 'btn btn-quiet', 'Dismiss');
+    dismiss.type = 'button';
+    dismiss.addEventListener('click', () => {
+      savedDrafts.delete(key);
+      if (openConfirm && openConfirm.askId === key) openConfirm = null;
+      const e = askNodes.get(key);
+      if (e && e.node.parentNode === asksList) e.node.remove();
+      askNodes.delete(key);
+      if (!asksList.querySelector('.ask-card')) {
+        asksList.textContent = '';
+        asksList.appendChild(el('p', 'empty', 'No open questions waiting on you.'));
+      }
+    });
+    card.appendChild(dismiss);
+    return card;
+  }
+
+  function renderAskCard(a, key, carry) {
+    const card = el('article', 'ask-card' + (a.pinned ? ' pinned' : ''));
+    card.dataset.askId = a.id;
+    card.dataset.cardKey = key;
+
+    const meta = el('div', 'ask-meta');
+    if (a.pinned) meta.appendChild(el('span', 'pin-pill', 'On this call'));
+    meta.appendChild(el('span', '', (a.id ? a.id + ' · ' : '') + a.ticketName));
+    const tLink = el('a', '', 'Ticket');
+    tLink.href = '/t/' + encodeURIComponent(a.ticketId);
+    meta.appendChild(tLink);
+    if (a.id) {
+      const advLink = el('a', '', 'Advisors');
+      advLink.href = '/advisors/' + encodeURIComponent(a.id);
+      meta.appendChild(advLink);
+    }
+    card.appendChild(meta);
+
+    card.appendChild(el('p', 'ask-what', a.what || a.ticketTitle));
+    if (a.why) card.appendChild(el('p', 'ask-why', a.why));
+    if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
+
+    const opts = el('div', 'ask-opts');
+    const statusMsg = el('div', 'status-msg');
+    const confirmBar = el('div', 'confirm-bar');
+    confirmBar.hidden = !(openConfirm && openConfirm.askId === a.id);
+
+    const confirmLabel = el('div', 'confirm-label');
+    const confirmNote = document.createElement('input');
+    confirmNote.type = 'text';
+    confirmNote.className = 'confirm-note';
+    confirmNote.placeholder = 'Optional short note...';
+    if (carry && typeof carry.confirmNote === 'string') confirmNote.value = carry.confirmNote;
+    confirmNote.addEventListener('input', () => {
+      const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
+      cur.confirmNote = confirmNote.value;
+      savedDrafts.set(key, cur);
+    });
+
+    const confirmBtns = el('div', 'confirm-btns');
+    const btnYes = el('button', 'btn', 'Confirm');
+    btnYes.type = 'button';
+    const btnNo = el('button', 'btn btn-quiet', 'Cancel');
+    btnNo.type = 'button';
+    confirmBtns.appendChild(btnYes);
+    confirmBtns.appendChild(btnNo);
+    confirmBar.appendChild(confirmLabel);
+    confirmBar.appendChild(confirmNote);
+    confirmBar.appendChild(confirmBtns);
+
+    function showConfirm(choice) {
+      openConfirm = { askId: a.id, choice };
+      confirmLabel.textContent = 'Confirm "' + choice + '" on ' + a.id + '?';
+      confirmBar.hidden = false;
+    }
+
+    if (openConfirm && openConfirm.askId === a.id) {
+      confirmLabel.textContent = 'Confirm "' + openConfirm.choice + '" on ' + a.id + '?';
+    }
+
+    for (const opt of a.options) {
+      const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : ''), opt + (a.recommend === opt ? ' (recommended)' : ''));
+      b.type = 'button';
+      b.addEventListener('click', () => showConfirm(opt));
+      opts.appendChild(b);
+    }
+
+    btnNo.addEventListener('click', () => {
+      openConfirm = null;
+      confirmBar.hidden = true;
+    });
+
+    btnYes.addEventListener('click', async () => {
+      if (!openConfirm || openConfirm.askId !== a.id) return;
+      const choice = openConfirm.choice;
+      btnYes.disabled = true;
+      btnNo.disabled = true;
+      statusMsg.className = 'status-msg';
+      statusMsg.textContent = 'Sending...';
+      deciding.add(key);
+      const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
+        approval: a.id,
+        choice,
+        note: confirmNote.value.trim(),
+      });
+      deciding.delete(key);
+      lastAsksSig = null; // the card was left alone while the answer was on its way: draw it again
+      if (r.ok) {
+        if (openConfirm && openConfirm.askId === a.id) openConfirm = null;
+        confirmBar.hidden = true;
+        confirmNote.value = '';
+        const cur = savedDrafts.get(key);
+        if (cur) { cur.confirmNote = ''; if (!cur.note) savedDrafts.delete(key); }
+        statusMsg.textContent = 'Decided: ' + choice;
+        fetchState();
+      } else {
+        btnYes.disabled = false;
+        btnNo.disabled = false;
+        statusMsg.className = 'status-msg err';
+        statusMsg.textContent = (r.data && r.data.message) || ('Failed (' + r.status + ')');
+        if (r.status) fetchState();
+      }
+    });
+
+    const noteRow = el('div', 'note-row');
+    const noteInput = document.createElement('input');
+    noteInput.type = 'text';
+    noteInput.className = 'note-input';
+    noteInput.placeholder = 'Note on ' + a.ticketName + ' (decides nothing)...';
+    if (carry && typeof carry.note === 'string') noteInput.value = carry.note;
+    noteInput.addEventListener('input', () => {
+      const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
+      cur.note = noteInput.value;
+      savedDrafts.set(key, cur);
+    });
+    const noteBtn = el('button', 'btn btn-quiet', 'Note');
+    noteBtn.type = 'button';
+    noteBtn.addEventListener('click', async () => {
+      const text = noteInput.value.trim();
+      if (!text) return;
+      noteBtn.disabled = true;
+      const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/note', { text });
+      noteBtn.disabled = false;
+      if (r.ok) {
+        noteInput.value = '';
+        const cur = savedDrafts.get(key);
+        if (cur) { cur.note = ''; if (!cur.confirmNote) savedDrafts.delete(key); }
+        statusMsg.className = 'status-msg';
+        statusMsg.textContent = 'Note added (decides nothing).';
+      } else {
+        statusMsg.className = 'status-msg err';
+        statusMsg.textContent = (r.data && r.data.message) || ('Failed (' + r.status + ')');
+      }
+    });
+    noteRow.appendChild(noteInput);
+    noteRow.appendChild(noteBtn);
+
+    if (a.options.length) {
+      card.appendChild(opts);
+      card.appendChild(confirmBar);
+    }
+    card.appendChild(noteRow);
+    card.appendChild(statusMsg);
+    return card;
+  }
+
+  function renderAsks(asks) {
+    const sig = JSON.stringify(asks || null);
+    if (sig === lastAsksSig) return;
+    lastAsksSig = sig;
+
+    const pinned = (asks && Array.isArray(asks.pinned)) ? asks.pinned : [];
+    const waiting = (asks && Array.isArray(asks.waiting)) ? asks.waiting : [];
+    const behind = (asks && asks.waitingBehind) || 0;
+    const decided = (asks && Array.isArray(asks.justDecided)) ? asks.justDecided : [];
+    const openIdSet = new Set(Array.isArray(asks && asks.openIds) ? asks.openIds : []);
+    const allCards = pinned.concat(waiting);
+    asksCount.textContent = allCards.length ? String(allCards.length + behind) + ' open' : 'None';
+
+    const nextKeys = new Set();
+    const desiredNodes = [];
+
+    // Remember active input + cursor in case a card is rebuilt or reordered.
+    const activeEl = document.activeElement;
+    let restoreFocus = null;
+    if (activeEl && asksList.contains(activeEl)) {
+      const cardEl = activeEl.closest && activeEl.closest('.ask-card');
+      const activeKey = cardEl && cardEl.dataset.cardKey;
+      const cls = activeEl.classList.contains('note-input') ? '.note-input'
+        : activeEl.classList.contains('confirm-note') ? '.confirm-note' : null;
+      if (activeKey && cls) {
+        restoreFocus = { key: activeKey, cls, start: activeEl.selectionStart, end: activeEl.selectionEnd };
+      }
+    }
+
+    // Remove any empty placeholder before reconciling cards.
+    for (const ch of [...asksList.children]) {
+      if (!ch.classList.contains('ask-card')) ch.remove();
+    }
+
+    for (const a of allCards) {
+      const key = a.id || ('check:' + a.ticketId);
+      nextKeys.add(key);
+      const cardSig = JSON.stringify(a);
+      const existing = askNodes.get(key);
+      if (existing && !existing.closed && existing.sig === cardSig) {
+        desiredNodes.push(existing.node);
+      } else {
+        const carry = existing
+          ? readCardDraft(existing.node, key)
+          : (savedDrafts.get(key) || null);
+        const node = renderAskCard(a, key, carry);
+        if (existing && existing.node.parentNode === asksList) {
+          asksList.replaceChild(node, existing.node);
+        }
+        askNodes.set(key, { node, sig: cardSig, ask: a, closed: false });
+        desiredNodes.push(node);
+      }
+    }
+
+    // Preserve any off-page card that still holds user draft text or an open Confirm bar.
+    for (const [key, entry] of [...askNodes.entries()]) {
+      if (nextKeys.has(key)) continue;
+      // The board tells the page an ask is closed before his own answer has come back: leave that card as it is.
+      if (entry.closed || deciding.has(key)) {
+        desiredNodes.push(entry.node);
+        continue;
+      }
+      const draft = readCardDraft(entry.node, key);
+      if (draft.hasDraft) {
+        savedDrafts.set(key, { note: draft.note, confirmNote: draft.confirmNote });
+        if (openIdSet.has(key)) {
+          // Still open on the board (pushed past top 3 by newer asks): keep the live card intact.
+          desiredNodes.push(entry.node);
+        } else {
+          // Answered, decided, or withdrawn meanwhile: keep text readable/copyable until dismissed.
+          if (openConfirm && openConfirm.askId === key) openConfirm = null;
+          const closedNode = renderClosedDraftCard(key, entry.ask || {}, draft);
+          if (entry.node.parentNode === asksList) asksList.replaceChild(closedNode, entry.node);
+          askNodes.set(key, { node: closedNode, sig: 'closed:' + key, ask: entry.ask, closed: true });
+          desiredNodes.push(closedNode);
+        }
+      } else {
+        if (entry.node.parentNode === asksList) entry.node.remove();
+        askNodes.delete(key);
+      }
+    }
+
+    if (!desiredNodes.length) {
+      asksList.textContent = '';
+      asksList.appendChild(el('p', 'empty', 'No open questions waiting on you.'));
+    } else {
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const want = desiredNodes[i];
+        const cur = asksList.children[i];
+        if (cur !== want) asksList.insertBefore(want, cur || null);
+      }
+      if (restoreFocus && document.activeElement !== activeEl) {
+        const entry = askNodes.get(restoreFocus.key);
+        const target = entry && !entry.closed && entry.node.querySelector(restoreFocus.cls);
+        if (target) {
+          target.focus();
+          try {
+            if (typeof restoreFocus.start === 'number') target.setSelectionRange(restoreFocus.start, restoreFocus.end);
+          } catch {}
+        }
+      }
+    }
+
+    const decSig = JSON.stringify(decided);
+    if (decSig !== lastDecidedSig) {
+      lastDecidedSig = decSig;
+      asksDecided.textContent = '';
+      if (decided.length) {
+        asksDecided.appendChild(el('div', 'col-meta', 'Decided in the last hour'));
+        for (const d of decided) {
+          asksDecided.appendChild(el('div', 'decided-item', 'You chose "' + d.choice + '" on ' + d.what + (d.note ? ' · ' + d.note : '')));
+        }
+      }
+    }
+  }
+
+  function renderCall(c) {
+    reconcileTyped(c);
+
+    if (!c || !c.active) {
+      wasCallActive = false;
+      callStatus.className = 'talk-status';
+      callStatus.textContent = 'No active call.';
+      if (lastSeatsSig !== '[]') {
+        lastSeatsSig = '[]';
+        callSeats.textContent = '';
+        callSeatsCount.textContent = '';
+      }
+      if (lastPendingSig !== 'inactive') {
+        lastPendingSig = 'inactive';
+        callPending.hidden = true;
+        callPending.className = 'talk-pending';
+        callPending.textContent = '';
+      }
+      if (lastShowSig !== '[]') {
+        lastShowSig = '[]';
+        callShow.hidden = true;
+        callShow.textContent = '';
+      }
+      if (lastLinesSig !== 'inactive') {
+        lastLinesSig = 'inactive';
+        renderedLines = [];
+        callLines.textContent = '';
+        callLines.appendChild(el('p', 'empty', 'Spoken words appear here while a call is running.'));
+      }
+      return;
+    }
+
+    if (c.lastMinute) {
+      callStatus.className = 'talk-status warn';
+      callStatus.textContent = 'One minute left on the microphone.';
+    } else if (c.talking) {
+      callStatus.className = 'talk-status live';
+      callStatus.textContent = 'Microphone is on (listening).';
+    } else if (c.speaking) {
+      callStatus.className = 'talk-status live';
+      callStatus.textContent = c.speaking + ' is speaking.';
+    } else {
+      callStatus.className = 'talk-status';
+      callStatus.textContent = 'Call active.';
+    }
+
+    const seats = Array.isArray(c.seats) ? c.seats : [];
+    const seatsSig = JSON.stringify(seats);
+    if (seatsSig !== lastSeatsSig) {
+      lastSeatsSig = seatsSig;
+      callSeats.textContent = '';
+      callSeatsCount.textContent = seats.length ? String(seats.length) + ' on' : '';
+      for (const s of seats) {
+        const pill = el('span', 'seat-pill' + (s.state === 'speaking' ? ' speaking' : ''), s.name + ' · ' + s.state);
+        callSeats.appendChild(pill);
+      }
+    }
+
+    // Pending keeps a fixed-height slot for the whole active call so lines and the typing box never shift.
+    const pendingVal = (c.pending && c.pending.text) ? c.pending : null;
+    const pendingSig = 'active:' + JSON.stringify(pendingVal);
+    if (pendingSig !== lastPendingSig) {
+      lastPendingSig = pendingSig;
+      callPending.hidden = false;
+      callPending.textContent = '';
+      if (pendingVal) {
+        callPending.className = 'talk-pending';
+        let label = 'Waiting to send';
+        if (pendingVal.mode === 'held') {
+          const reason = pendingVal.why && WHY_LABELS[pendingVal.why] ? ' (' + WHY_LABELS[pendingVal.why] + ')' : '';
+          label = 'Held, not sent' + reason;
+        } else if (pendingVal.mode === 'countdown') {
+          label = 'Sending soon';
+        }
+        callPending.appendChild(el('div', 'pending-head', label));
+        callPending.appendChild(el('p', 'pending-text', pendingVal.text));
+      } else {
+        callPending.className = 'talk-pending idle';
+        callPending.appendChild(el('p', 'pending-text', 'Your spoken words appear here before they send.'));
+      }
+    }
+
+    const shows = Array.isArray(c.show) ? c.show : [];
+    const showSig = JSON.stringify(shows);
+    if (showSig !== lastShowSig) {
+      lastShowSig = showSig;
+      callShow.textContent = '';
+      if (shows.length) {
+        callShow.hidden = false;
+        callShow.appendChild(el('div', 'show-label', 'Shown by crew'));
+        for (const sh of shows) {
+          const box = el('div', 'show-card');
+          box.appendChild(el('div', 'show-who', sh.who));
+          box.appendChild(el('p', 'show-text', sh.text));
+          callShow.appendChild(box);
+        }
+      } else {
+        callShow.hidden = true;
+      }
+    }
+
+    const lines = Array.isArray(c.lines) ? c.lines : [];
+    // Compare by visible content (who, text) so unchanged 15s beats never rebuild or jump the scroll box.
+    const linesSig = JSON.stringify(lines.map((l) => [l.who, l.text]));
+    if (linesSig !== lastLinesSig) {
+      const wasAtBottom = !wasCallActive || (callLines.scrollHeight - callLines.clientHeight - callLines.scrollTop) <= 24;
+      const boxTop = callLines.getBoundingClientRect().top;
+      let anchor = null;
+      if (!wasAtBottom && renderedLines.length) {
+        for (let i = 0; i < renderedLines.length; i++) {
+          const r = renderedLines[i].el.getBoundingClientRect();
+          if (r.bottom > boxTop + 1) {
+            anchor = { who: renderedLines[i].who, text: renderedLines[i].text, offset: r.top - boxTop, idx: i };
+            break;
+          }
+        }
+      }
+      lastLinesSig = linesSig;
+      renderedLines = [];
+      callLines.textContent = '';
+      if (!lines.length) {
+        callLines.appendChild(el('p', 'empty', 'Call started. Waiting for words...'));
+      } else {
+        for (const ln of lines) {
+          const item = el('div', 'line-item');
+          item.dataset.lineId = String(ln.id || '');
+          const head = el('div', 'line-head');
+          head.appendChild(el('span', 'line-who', ln.who));
+          head.appendChild(el('div', 'line-actions')); // room for future Keep action
+          item.appendChild(head);
+          item.appendChild(el('p', 'line-text', ln.text));
+          callLines.appendChild(item);
+          renderedLines.push({ el: item, who: ln.who, text: ln.text });
+        }
+        if (wasAtBottom) {
+          callLines.scrollTop = callLines.scrollHeight;
+        } else if (anchor) {
+          // Restore to the exact first visible line (even when old lines rolled off past 80).
+          let match = null;
+          let bestDist = Infinity;
+          for (let i = 0; i < renderedLines.length; i++) {
+            const rl = renderedLines[i];
+            if (rl.who === anchor.who && rl.text === anchor.text) {
+              const dist = Math.abs(i - anchor.idx);
+              if (dist < bestDist) { bestDist = dist; match = rl; }
+            }
+          }
+          if (match) {
+            const curBoxTop = callLines.getBoundingClientRect().top;
+            const curTop = match.el.getBoundingClientRect().top;
+            callLines.scrollTop += (curTop - curBoxTop) - anchor.offset;
+          } else {
+            callLines.scrollTop = 0;
+          }
+        }
+      }
+    }
+    wasCallActive = true;
+  }
+
+  /* Quarantined view-only canvas panels: plain text ONLY (textContent), zero links, zero buttons, zero HTML. */
+  function renderCanvas(panels) {
+    const list = Array.isArray(panels) ? panels : [];
+    const sig = JSON.stringify(list);
+    if (sig === lastCanvasSig) return;
+    lastCanvasSig = sig;
+    canvasBody.textContent = '';
+    canvasCount.textContent = list.length ? String(list.length) : '';
+    if (!list.length) {
+      canvasBody.appendChild(el('p', 'empty', 'No room panels showing.'));
+      return;
+    }
+    for (const p of list) {
+      const card = el('div', 'canvas-card');
+      const head = el('div', 'canvas-head');
+      head.appendChild(el('span', 'canvas-title', p.title));
+      if (p.by) head.appendChild(el('span', '', p.by));
+      card.appendChild(head);
+      if (p.body) card.appendChild(el('p', 'canvas-body', p.body));
+      canvasBody.appendChild(card);
+    }
+  }
+
+  async function fetchState() {
+    if (signedOut) return;
+    try {
+      const r = await fetch('/api/call/state', { cache: 'no-store' });
+      if (r.status === 401) { handleSignedOut(); return; }
+      if (!r.ok) return;
+      const data = await r.json();
+      if (data && data.ok) {
+        renderAsks(data.asks);
+        renderCall(data.call);
+        renderCanvas(data.canvas);
+      }
+    } catch {}
+  }
+
+  function connect() {
+    if (signedOut || !window.EventSource) return;
+    if (es) { try { es.close(); } catch {} es = null; }
+    const s = new EventSource('/call/events');
+    es = s;
+    s.onopen = () => {
+      dot.className = 'call-dot on';
+      liveLabel.textContent = 'Live';
+    };
+    s.addEventListener('snapshot', (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.asks) renderAsks(d.asks);
+        if (d.call) renderCall(d.call);
+        if (d.canvas) renderCanvas(d.canvas);
+      } catch {}
+    });
+    s.addEventListener('call', (ev) => {
+      try { renderCall(JSON.parse(ev.data)); } catch {}
+    });
+    s.addEventListener('asks', (ev) => {
+      try { renderAsks(JSON.parse(ev.data)); } catch {}
+    });
+    s.addEventListener('canvas', (ev) => {
+      try { renderCanvas(JSON.parse(ev.data)); } catch {}
+    });
+    s.onerror = () => {
+      if (signedOut) return;
+      dot.className = 'call-dot';
+      liveLabel.textContent = 'Reconnecting...';
+      fetchState();
+    };
+  }
+
+  sayForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const text = sayInput.value.trim();
+    if (!text) return;
+    saySend.disabled = true;
+    const r = await postJson('/api/call/say', { text });
+    saySend.disabled = false;
+    if (r.ok && r.data && r.data.item) {
+      sayInput.value = '';
+      myTyped.push({ id: r.data.item.id, callId: r.data.item.callId, text: r.data.item.text, status: 'sending' });
+      renderTyped();
+      setBanner('Sent to call (typed chat decides nothing).');
+      setTimeout(() => setBanner(''), 3000);
+    } else {
+      // Keep text in box on failure (e.g. 409 no call is on, 429 queue full, 413 too large).
+      setBanner((r.data && r.data.message) || 'Could not send.');
+    }
+  });
+
+  sayInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      sayForm.requestSubmit();
+    }
+  });
+
+  btnSignout.addEventListener('click', async () => {
+    btnSignout.disabled = true;
+    signedOut = true;
+    if (es) { try { es.close(); } catch {} es = null; }
+    await postJson('/api/signout', {});
+    signedOut = false;
+    handleSignedOut();
+  });
+
+  btnSignoutAll.addEventListener('click', () => {
+    signoutBar.hidden = false;
+  });
+  btnSignoutAllNo.addEventListener('click', () => {
+    signoutBar.hidden = true;
+  });
+  btnSignoutAllYes.addEventListener('click', async () => {
+    btnSignoutAllYes.disabled = true;
+    signedOut = true;
+    if (es) { try { es.close(); } catch {} es = null; }
+    await postJson('/api/signout-all', {});
+    signoutBar.hidden = true;
+    signedOut = false;
+    handleSignedOut();
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (es) { try { es.close(); } catch {} es = null; }
+    if (!signedOut) {
+      dot.className = 'call-dot';
+      liveLabel.textContent = 'Paused';
+    }
+  });
+  window.addEventListener('pageshow', (ev) => {
+    if (signedOut) return;
+    if (ev.persisted || !es || es.readyState === 2) {
+      fetchState();
+      connect();
+    }
+  });
+  fetchState();
+  connect();
+})();
+`;
