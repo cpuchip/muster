@@ -17,7 +17,7 @@
  *                                        rebuild a database from a backup, with its attached files
  *
  * Configuration: a JSON file named by MUSTER_CONFIG (or ./muster.config.json), overridden by MUSTER_DB,
- * MUSTER_BIND, MUSTER_PORT, MUSTER_PUBLIC_URL and MUSTER_CANVAS_URL. See README.md.
+ * MUSTER_BIND, MUSTER_PORT, MUSTER_PUBLIC_URL, MUSTER_CANVAS_URL and MUSTER_THEME_DIR. See README.md.
  */
 import { statSync, readFileSync, existsSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,6 +35,7 @@ function config() {
   if (process.env.MUSTER_PORT) cfg.port = Number(process.env.MUSTER_PORT);
   if (process.env.MUSTER_PUBLIC_URL) cfg.publicUrl = process.env.MUSTER_PUBLIC_URL;
   if (process.env.MUSTER_CANVAS_URL !== undefined) cfg.canvas_url = process.env.MUSTER_CANVAS_URL;
+  if (process.env.MUSTER_THEME_DIR !== undefined) cfg.theme_dir = process.env.MUSTER_THEME_DIR;
   cfg.db = cfg.db || 'muster.db';
   return cfg;
 }

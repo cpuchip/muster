@@ -883,6 +883,78 @@ export function makeApp(cfg = {}, deps = {}) {
       wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
   }
 
+  /* honest attribution for an ask: trace who actually wrote the against text from the ticket's event log,
+   * never lending another seat's words to a promoter who merely passed the ask up unchanged */
+  function askAttribution(ticketId, ask) {
+    const forSeat = ask.by || null;
+    let againstSeat = null;
+    let prevAgainst = '';
+    let seen = false;
+    for (const e of store.eventsOf(ticketId)) {
+      if (e.kind === 'request_approval' && e.approval && e.approval.id === ask.id) {
+        seen = true;
+        prevAgainst = String(e.approval.against || '');
+        againstSeat = prevAgainst.trim() ? (e.by || forSeat) : null;
+      } else if (seen && e.kind === 'promote' && !e.auto && (e.approval === ask.id || !e.approval)) {
+        const nextAgainst = String(e.against || '');
+        if (nextAgainst !== prevAgainst) {
+          prevAgainst = nextAgainst;
+          againstSeat = nextAgainst.trim() ? (e.by || forSeat) : null;
+        }
+      }
+    }
+    if (!String(ask.against || '').trim()) againstSeat = null;
+    else if (!againstSeat) againstSeat = forSeat;
+    return { forSeat, againstSeat };
+  }
+
+  function nextHumanAskId(excludeId = null) {
+    const ex = exceptions();
+    for (const item of [...(ex.waiting || []), ...(ex.afterThese || []), ...(ex.todo || [])]) {
+      if (item.approval && item.approval.id && item.approval.id !== excludeId) return item.approval.id;
+    }
+    return null;
+  }
+
+  function firstAdvisorAsk() {
+    return nextHumanAskId(null);
+  }
+
+  function advisorView(rawId) {
+    const id = String(rawId || '').trim().toUpperCase();
+    if (!/^[AD]\d+$/.test(id)) return null;
+    const at = now();
+    for (const t of S.tickets.values()) {
+      const openAsk = asksOf(t).find((x) => x.id === id);
+      if (openAsk) {
+        const { forSeat, againstSeat } = askAttribution(t.id, openAsk);
+        const allFiles = t.files || [];
+        const images = allFiles.filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
+        return {
+          kind: 'open',
+          id: openAsk.id,
+          stage: openAsk.to,
+          ticket: card(t, openAsk),
+          ask: openAsk,
+          forSeat,
+          againstSeat,
+          images,
+          otherFilesCount: allFiles.length - images.length,
+          nextAskId: nextHumanAskId(openAsk.id),
+        };
+      }
+      const decided = (t.decisions || []).find((d) => d.approval === id);
+      if (decided) {
+        return { kind: 'decided', id, ticket: brief(t, at), decision: decided, nextAskId: nextHumanAskId(id) };
+      }
+      const withdrawn = (t.withdrawn || []).find((w) => w.approval === id);
+      if (withdrawn) {
+        return { kind: 'withdrawn', id, ticket: brief(t, at), withdrawn, nextAskId: nextHumanAskId(id) };
+      }
+    }
+    return null;
+  }
+
   /* a file as it arrives: {name, type, data} with the bytes in base64. Stored by hash; returns what the event needs. */
   function putFile(f) {
     const no = { ok: false, message: 'a file is sent as {name, type, data}, the data in base64, up to 8 MB' };
@@ -1825,5 +1897,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

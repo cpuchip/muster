@@ -11,6 +11,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
+import { advisorsEmpty, advisorsPage } from './advisors.mjs';
+import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
 import { ticketRef } from './state.mjs';
@@ -22,6 +24,7 @@ const COOKIE = 'muster_session';
 const RETRY_PARAM = '_r';
 const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const ADVISORS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 function parseCanvasUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -90,7 +93,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/')) return false;
+  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/')) return false;
   return true;
 }
 
@@ -126,6 +129,22 @@ export function makeServer(cfg = {}, deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
   const fetchFn = fetchImpl;
   const canvasUrlFile = deps.canvasUrlFile !== undefined ? deps.canvasUrlFile : join(homedir(), '.muster', 'canvas-url');
+  const theme = makeTheme(cfg, deps);
+  const sendThemeAsset = (res, asset) => {
+    res.writeHead(200, {
+      'Content-Type': asset.type,
+      'Cache-Control': 'private, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Length': asset.bytes ? asset.bytes.length : asset.size,
+    });
+    if (asset.bytes !== undefined) return res.end(asset.bytes);
+    const s = createReadStream(asset.file);
+    s.on('error', () => res.destroy());
+    res.on('close', () => s.destroy());
+    return s.pipe(res);
+  };
   const clientIpOf = typeof deps.clientIp === 'function' ? deps.clientIp : (req) => req.socket?.remoteAddress || '';
   const isTransportEncrypted = (req) => !!(req.socket && req.socket.encrypted) || isEncryptedOrMeshIp(clientIpOf(req));
   // Ephemeral in-memory map of active Claude sign-in attempts (L1): never persisted, logged, or backed up.
@@ -463,8 +482,41 @@ export function makeServer(cfg = {}, deps = {}) {
       return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry }));
     }
     if (path === '/events') return events(req, res);
+    if (path.startsWith('/theme/')) {
+      if (path === '/theme/style.css') {
+        const css = theme.readStyle();
+        return css ? sendThemeAsset(res, css) : send(res, 404, views.signedOut('Not found.'));
+      }
+      if (path === '/theme/backdrop') {
+        const bg = theme.readBackdrop();
+        return bg ? sendThemeAsset(res, bg) : send(res, 404, views.signedOut('Not found.'));
+      }
+      if (path.startsWith('/theme/seats/')) {
+        let name = '';
+        try { name = decodeURIComponent(path.slice('/theme/seats/'.length)); } catch { name = ''; }
+        const img = theme.readSeatPortrait(name);
+        return img ? sendThemeAsset(res, img) : send(res, 404, views.signedOut('Not found.'));
+      }
+      return send(res, 404, views.signedOut('Not found.'));
+    }
     const clean = stripRetryParam(req.url, url);
     if (clean) return send(res, 303, '', { Location: clean });
+    if (path === '/advisors' || path === '/advisors/') {
+      const first = app.firstAdvisorAsk();
+      if (first) return send(res, 303, '', { Location: `/advisors/${encodeURIComponent(first)}` });
+      return send(res, 200, advisorsEmpty({ hasStyle: theme.hasStyle(), hasBackdrop: theme.hasBackdrop() }), { 'Content-Security-Policy': ADVISORS_CSP });
+    }
+    if (path.startsWith('/advisors/')) {
+      let askId = '';
+      try { askId = decodeURIComponent(path.slice('/advisors/'.length)); } catch { askId = ''; }
+      const view = app.advisorView(askId);
+      if (!view) return send(res, 404, views.signedOut('No such ask.'));
+      return send(res, 200, advisorsPage(view, {
+        hasStyle: theme.hasStyle(),
+        hasBackdrop: theme.hasBackdrop(),
+        hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+      }), { 'Content-Security-Policy': ADVISORS_CSP });
+    }
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     const x = app.exceptions();
