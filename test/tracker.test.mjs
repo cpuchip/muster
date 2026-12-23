@@ -445,9 +445,9 @@ test('T245: his page has a card per ask that reached him, his to-dos apart; the 
   let h = home(app);
   assert.match(h, /2 things wait on you/);
   const cards = [...h.matchAll(/<article class="card yours" id="([AD]\d+)" data-card data-kind="approval" data-approval="([AD]\d+)" data-path="([^"]+)">/g)].map((m) => [m[1], m[2], m[3]]);
-  assert.deepEqual(cards, [['A1', 'A1', '/api/tickets/T1/decide'], ['A2', 'A2', '/api/tickets/T1/decide'], ['D3', 'D3', '/api/tickets/T1/decide']]);
-  assert.match(h, /id="todo"[\s\S]*data-approval="D3"/); // the to-do is with his to-dos, not his short list
-  assert.match(h, /<h3>first for him\?<\/h3>[\s\S]*<h3>second for him\?<\/h3>/);
+  assert.deepEqual(cards, [['D3', 'D3', '/api/tickets/T1/decide'], ['A2', 'A2', '/api/tickets/T1/decide'], ['A1', 'A1', '/api/tickets/T1/decide']]);
+  assert.match(h, /id="new"[\s\S]*data-approval="D3"/); // all three came today: together, the newest first (T497)
+  assert.match(h, /<h3>second for him\?<\/h3>[\s\S]*<h3>first for him\?<\/h3>/);
   // what was said on a card since its own ask came: the first card hears both, the second only what came after it
   const cardText = (id) => h.match(new RegExp(`<article class="card yours" id="${id}"[\\s\\S]*?</article>`))[0];
   assert.match(cardText('A1'), /said about the first[\s\S]*said about the second/);

@@ -205,7 +205,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return pats.some((p) => [...s.matchAll(new RegExp(p, 'gi'))].some((m) => !/\bnothing\b[^.]{0,20}$/i.test(s.slice(Math.max(0, m.index - 25), m.index))));
   };
   // what is his to do, not to decide: kept apart from the short list. Both lists sort by ready_for
-  // (decision | phone | office | quiet | setup | [untagged to-do] | time), then oldest first, then project order.
+  // (decision | phone | office | quiet | setup | [untagged to-do] | time), then newest first (T497), then project order.
   // An untagged ask counts as decision; an untagged to-do sorts after setup and before time (T435).
   // a card keeps its place when something is said on it: it is ordered by when it came to him, not by its last event
   const READY_RANK = { decision: 0, phone: 1, office: 2, quiet: 3, setup: 4, time: 6 };
@@ -215,9 +215,26 @@ export function makeApp(cfg = {}, deps = {}) {
     return x.a.action ? 5 : READY_RANK.decision;
   };
   const cameAt = (x) => (x.a ? x.a.stageAt : x.t.doneNote ? x.t.doneNote.at : x.t.updated);
-  const byPlace = (x, y) => readyRank(x) - readyRank(y) || cameAt(x) - cameAt(y) || rank(x.t) - rank(y.t);
+  const byPlace = (x, y) => readyRank(x) - readyRank(y) || cameAt(y) - cameAt(x) || rank(x.t) - rank(y.t);
   const todos = () => asksWhere((a) => a.to === 'human' && a.action === true).sort(byPlace);
   const waiting = () => asksWhere((a) => a.to === 'human' && a.action !== true, true).sort((x, y) => fyi(x) - fyi(y) || byPlace(x, y));
+  /* his page, top to bottom (T497): what reached him in the last day, questions and to-dos together, newest first;
+   * then the other questions; then the other to-dos; then the to-dos that have waited longer than foldAfter, folded.
+   * Each item is in exactly one group. The groups place things and nothing else: every count and every list of the
+   * API still holds all of them */
+  const foldAfter = num(cfg.foldTodosAfterDays, 14) * DAY;
+  const askNo = (x) => (x.a ? Number(x.a.id.slice(1)) : 0);
+  const hisPage = (at) => {
+    const w = waiting(); const td = todos();
+    const isNew = (x) => at - cameAt(x) < DAY;
+    const isOld = (x) => at - cameAt(x) > foldAfter;
+    return {
+      fresh: [...w, ...td].filter(isNew).sort((x, y) => cameAt(y) - cameAt(x) || askNo(y) - askNo(x) || byPlace(x, y)),
+      asks: w.filter((x) => !isNew(x)),
+      todo: td.filter((x) => !isNew(x) && !isOld(x)),
+      older: td.filter((x) => !isNew(x) && isOld(x)),
+    };
+  };
   const triaging = (stage) => asksWhere((a) => a.to === stage);
   // a lead's or the router's tickets to triage, each once, carrying the first ask at that stage as its approval
   const triageFor = (stage, keep = () => true) => {
@@ -751,7 +768,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const seen = new Map(store.seats.list().map((s) => [s.name, s]));
     const holders = seatNames();
     const woken = store.inbox.countsSince(at - 7 * DAY);
-    const w = waiting();
+    const w = waiting(); const pg = hisPage(at);
     const lastSeat = Number(store.meta.get('last_seat_write') || 0) || null;
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
     /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
@@ -813,6 +830,9 @@ export function makeApp(cfg = {}, deps = {}) {
       waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
       afterThese: w.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
       todo: todos().map((x) => card(x.t, x.a)),
+      his: { fresh: pg.fresh.map((x) => card(x.t, x.a)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
+        after: pg.asks.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
+        todo: pg.todo.map((x) => card(x.t, x.a)), older: pg.older.map((x) => card(x.t, x.a)) },
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d,
         // the wakes this very decision queued (same instant, kind decided): never a later note's or a new worker's
@@ -924,10 +944,9 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   function nextHumanAskId(excludeId = null) {
-    const ex = exceptions();
-    for (const item of [...(ex.waiting || []), ...(ex.afterThese || []), ...(ex.todo || [])]) {
-      if (item.approval && item.approval.id && item.approval.id !== excludeId) return item.approval.id;
-    }
+    // in the order his page shows them
+    const pg = hisPage(now());
+    for (const { a } of [...pg.fresh, ...pg.asks, ...pg.todo, ...pg.older]) if (a && a.id !== excludeId) return a.id;
     return null;
   }
 

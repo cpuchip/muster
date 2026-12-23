@@ -2631,7 +2631,7 @@ test('the house: his page lists what seats hold, what closed, what is queued and
   assert.doesNotMatch(page, /Held, and only you can lift it/);
 });
 
-test('the house: it sits under what he decided and what is stuck, a to-do of his sits under it, and an empty board draws none', async () => {
+test('the house: it sits under what he decided and what is stuck, a to-do of his sits above it, and an empty board draws none', async () => {
   const empty = rig();
   assert.doesNotMatch(views.home(empty.app.exceptions(), H), /Everything else/);
   const { app, as, clock } = houseRig();
@@ -2647,10 +2647,10 @@ test('the house: it sits under what he decided and what is stuck, a to-do of his
   assert.deepEqual(x.blocked.map((t) => [t.id, t.his]), [['T6', true]]);
   const page = views.home(x, H);
   const at = (s) => { const i = page.indexOf(s); assert.ok(i > 0, s + ' is on the page'); return i; };
-  const order = [at('<h2>Decided in the last hour</h2>'), at('<h2>Held, and only you can lift it</h2>'), at('<h2>Everything else</h2>'), at('Yours to do, when you can')];
-  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'decided, then what only he can lift, then the house, then his chores');
-  assert.ok(page.indexOf('<a class="tap" href="#todo">1 to do, when you can</a>') > 0 && page.indexOf('href="#todo"') < order[0], 'his chores are named at the top, with a way down');
-  assert.match(page, /<section class="stack" id="todo" aria-label="Yours to do">/);
+  const order = [at('<h2>New today (1)</h2>'), at('<h2>Decided in the last hour</h2>'), at('<h2>Held, and only you can lift it</h2>'), at('<h2>Everything else</h2>')];
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'what is new, then decided, then what only he can lift, then the house');
+  assert.ok(page.indexOf('<a class="tap" href="#new">1 to do, when you can</a>') > 0 && page.indexOf('href="#new"') < order[0], 'his chores are named at the top, with a way down');
+  assert.match(page, /<section class="stack" id="new" aria-label="New today">/);
   assert.match(page, /<details data-k="why-D1"><summary>the rest<\/summary>/);      // every fold on his page has a name
   assert.match(page, /<details data-k="links-T1"><summary>1 link<\/summary>/);
   assert.deepEqual(x.working.find((t) => t.id === 'T5').last, { by: 'boss', you: true, text: 'decided: Yes', at: clock.t });   // his decision is where T5 stands

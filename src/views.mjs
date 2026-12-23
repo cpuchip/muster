@@ -161,6 +161,7 @@ ol.log li,article.card{scroll-margin-top:12px}
 .file .open{flex:1 1 12rem;min-width:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;min-height:48px;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface);text-decoration:none;overflow-wrap:anywhere}
 .file .open b{color:var(--ink);font-weight:600}
 figure.media .name{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+ul.toc li{padding:0 16px 8px}ul.toc a{min-height:44px;display:flex;align-items:center;overflow-wrap:anywhere}
 body.wide main,body.wide header.top{max-width:1280px}
 .canvas-bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
 .canvas-bar label{margin:0;white-space:nowrap}
@@ -264,6 +265,10 @@ catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 document.addEventListener('change',(ev)=>{const f=ev.target.tagName==='SELECT'&&ev.target.closest('form[data-auto]');if(f)f.submit()});
+/* a link to one card (/#D12) opens the folds the card sits in, then goes to it */
+function toHash(){let e=null;try{e=document.getElementById(decodeURIComponent(location.hash.slice(1)))}catch(x){}if(!e||!location.hash)return;let shut=false;
+for(let p=e.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS'&&!p.open){p.open=true;shut=true}if(shut)e.scrollIntoView()}
+addEventListener('hashchange',toHash);toHash();
 const main=document.querySelector('main');let stale=false,busy=false;
 function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
 if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
@@ -345,7 +350,7 @@ function pillFor(t, now) {
   }
 }
 
-const row = (t, now, sub = '') => `<li><span class="t">${tLink(t.id, esc(nm(t)))} ${esc(t.title)}</span>
+const row = (t, now, sub = '', id = '') => `<li${id ? ` id="${esc(id)}"` : ''}><span class="t">${tLink(t.id, esc(nm(t)))} ${esc(t.title)}</span>
 <span class="small muted">${pLink(t.project)}${t.worker ? ' · ' + sLink(t.worker) : ''} · ${ago(t.updated, now)}${t.fileCount ? ` · ${t.fileCount} file${t.fileCount === 1 ? '' : 's'}` : ''}</span>${pillFor(t, now)}${sub ? `<span class="sub">${sub}</span>` : ''}</li>`;
 const section = (title, inner) => (inner ? `<section><h2>${esc(title)}</h2>${inner}</section>` : '');
 const stampOf = (at) => `<span class="at">${esc(new Date(at).toISOString().replace('T', ' ').slice(0, 16))}Z</span>`;
@@ -378,7 +383,7 @@ const wakeList = (list, now, on) => (list && list.length ? `<ul class="rows">${l
 const toldWords = (d) => (!(d.told || []).length ? (d.ticket.worker ? 'nobody was woken' : 'no seat holds it')
   : d.told.map((w) => (w.gaveUp ? `five tries to reach ${esc(w.seat)} failed, so it waits in its inbox` : w.sent ? `${esc(w.seat)} was sent it ${stampOf(w.sent)}`
     : w.acked ? `${esc(w.seat)} cleared it from its inbox before it went` : !w.room ? `no room is set up, so it waits in ${esc(w.seat)}'s inbox` : `waiting to go to ${esc(w.seat)}`)).join(' · '));
-const rows = (list, now, sub) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now, sub ? sub(t) : '')).join('')}</ul>` : '');
+const rows = (list, now, sub, idOf) => (list.length ? `<ul class="rows">${list.map((t) => row(t, now, sub ? sub(t) : '', idOf ? idOf(t) : '')).join('')}</ul>` : '');
 
 /* what "done" means for a ticket, with a link to the commit when the forge is the judge */
 function checkWords(t) {
@@ -621,7 +626,14 @@ export function home(x, who, opts = {}) {
   const renewedStrips = (ca.recentlyRenewed || []).map((b) => `<div class="strip">Renewed Claude sign-in on <b>${esc(b.box)}</b> · expires ${esc(utcShort(b.expiresAt))}</div>`).join('');
   const n = x.waitingTotal + (ca.due || []).length;
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
-  const cards = renewCards + x.waiting.map((t) => (t.ask ? askCard(t, now) : checkCard(t, now))).join('');
+  const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now) : checkCard(t, now));
+  const cards = renewCards + his.asks.map(cardOf).join('');
+  // the first few cards of a group, and the rest of it behind one tap
+  const few = (list, show, key, more) => list.slice(0, show).map(cardOf).join('')
+    + (list.length > show ? `<details class="more" data-k="${key}"><summary>${list.length - show} ${more}</summary><div class="stack">${list.slice(show).map(cardOf).join('')}</div></details>` : '');
+  const newBlock = his.fresh.length ? `<section class="stack" id="new" aria-label="New today"><h2>New today (${his.fresh.length})</h2>${his.fresh.length > 1 ? `<ul class="rows toc">${his.fresh.map((t) => `<li><a href="${t.ask ? '#' + esc(t.ask.id) : '/t/' + esc(t.id)}">${esc(t.ask ? t.ask.what : t.title)}</a><span class="small muted">${t.ask ? esc(t.ask.id) + (t.ask.action ? ' · to do' : ' · question') : esc(nm(t)) + ' · yours to check'}</span></li>`).join('')}</ul>` : ''}${few(his.fresh, 5, 'new-more', 'more from today')}</section>` : '';
+  const restTodo = his.todo.length + his.older.length;
+  const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
   const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · set ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
@@ -631,11 +643,13 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
   const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
-  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#todo">${x.todo.length} to do, when you can</a></p>` : ''}</div>
-${cards ? `<section class="stack" aria-label="Your short list">${cards}</section>` : (trouble || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#${restTodo ? 'todo' : 'new'}">${x.todo.length} to do, when you can</a></p>` : ''}</div>
+${newBlock}
+${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
-${section('After these', rows(x.afterThese, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check')))}
+${section('After these', rows(his.after, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check'), (t) => (t.approval ? t.approval.id : '')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
+${todoBlock}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
 ${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
@@ -649,7 +663,6 @@ ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))
 ${section('Failed this week', rows(x.failed, now))}
 ${house(x, now)}
 ${wakeQueueBlock(x.wakeQueue, now)}
-${x.todo && x.todo.length ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${x.todo.length})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${x.todo.slice(0, 3).map((t) => askCard(t, now)).join('')}${x.todo.length > 3 ? `<details class="more" data-k="todo-more"><summary>${x.todo.length - 3} more to do</summary><div class="stack">${x.todo.slice(3).map((t) => askCard(t, now)).join('')}</div></details>` : ''}</section>` : ''}
 ${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
 <section class="stack"><h2>The board</h2>
 <p class="small ${x.pulse.quiet ? 'err' : 'muted'}">Last write by a seat: ${when(x.pulse.lastSeatWrite, now)}. Your last decision here: ${when(x.pulse.lastHumanAct, now)}.${x.pulse.quiet ? ' No seat has written in three days: the board is not being used.' : ''}</p>

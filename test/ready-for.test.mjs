@@ -109,10 +109,10 @@ test('T435 validation: ready_for accepts all 6 values on asks/to-dos/promote and
   }
 });
 
-test('T435 sort and labels: home page and Yours to do sort by ready_for order then oldest first (untagged ask as decision, untagged to-do between setup and time) and show exact plain labels', () => {
+test('T435 sort and labels: home page and Yours to do sort by ready_for order then newest first (untagged ask as decision, untagged to-do between setup and time) and show exact plain labels', () => {
   const { app, lead, tick, makeTicket, now } = rig({ projects: ['alpha', 'beta'] });
 
-  // Create asks in deliberately scrambled order + cross-project ages to prove ready_for > oldest > project
+  // Create asks in deliberately scrambled order + cross-project ages to prove ready_for > newest > project
   const askSpec = [
     ['t-time', 'alpha', 'time'],
     ['t-setup', 'alpha', 'setup'],
@@ -152,16 +152,17 @@ test('T435 sort and labels: home page and Yours to do sort by ready_for order th
     tick(60_000);
   }
 
+  tick(25 * 60 * 60_000); // past "New today", so each sits in its own group (T497)
   const ex = app.exceptions();
   assert.deepEqual(
     ex.waiting.map((c) => c.title),
-    ['t-untagged-old', 't-decision-new', 't-phone-old', 't-phone-new', 't-office', 't-quiet', 't-setup', 't-time'],
-    'home page waiting must sort by ready_for order (untagged ask as decision), then oldest first',
+    ['t-decision-new', 't-untagged-old', 't-phone-new', 't-phone-old', 't-office', 't-quiet', 't-setup', 't-time'],
+    'home page waiting must sort by ready_for order (untagged ask as decision), then newest first',
   );
   assert.deepEqual(
     ex.todo.map((c) => c.title),
-    ['d-decision', 'd-phone', 'd-office', 'd-quiet', 'd-setup', 'd-untagged-old', 'd-untagged-new', 'd-time'],
-    'Yours to do must sort by ready_for order with untagged to-dos after setup and before time, then oldest first',
+    ['d-decision', 'd-phone', 'd-office', 'd-quiet', 'd-setup', 'd-untagged-new', 'd-untagged-old', 'd-time'],
+    'Yours to do must sort by ready_for order with untagged to-dos after setup and before time, then newest first',
   );
 
   // Render home page HTML and verify every label and card order
@@ -191,10 +192,10 @@ test('T435 sort and labels: home page and Yours to do sort by ready_for order th
 
   // Verify visual DOM order on home page matches the sorted order
   const posOf = (s) => html.indexOf(`<h3>${s}</h3>`);
-  assert.ok(posOf('Question t-untagged-old?') < posOf('Question t-decision-new?'));
-  assert.ok(posOf('Question t-decision-new?') < posOf('Question t-phone-old?'));
-  assert.ok(posOf('Question t-phone-old?') < posOf('Question t-phone-new?'));
-  assert.ok(posOf('Question t-phone-new?') < posOf('Question t-office?'));
+  assert.ok(posOf('Question t-decision-new?') < posOf('Question t-untagged-old?'));
+  assert.ok(posOf('Question t-untagged-old?') < posOf('Question t-phone-new?'));
+  assert.ok(posOf('Question t-phone-new?') < posOf('Question t-phone-old?'));
+  assert.ok(posOf('Question t-phone-old?') < posOf('Question t-office?'));
   assert.ok(posOf('Question t-office?') < posOf('Question t-quiet?'));
   assert.ok(posOf('Question t-quiet?') < posOf('Question t-setup?'));
   assert.ok(posOf('Question t-setup?') < posOf('Question t-time?'));
@@ -203,9 +204,9 @@ test('T435 sort and labels: home page and Yours to do sort by ready_for order th
   assert.ok(posOf('Chore d-phone') < posOf('Chore d-office'));
   assert.ok(posOf('Chore d-office') < posOf('Chore d-quiet'));
   assert.ok(posOf('Chore d-quiet') < posOf('Chore d-setup'));
-  assert.ok(posOf('Chore d-setup') < posOf('Chore d-untagged-old'));
-  assert.ok(posOf('Chore d-untagged-old') < posOf('Chore d-untagged-new'));
-  assert.ok(posOf('Chore d-untagged-new') < posOf('Chore d-time'));
+  assert.ok(posOf('Chore d-setup') < posOf('Chore d-untagged-new'));
+  assert.ok(posOf('Chore d-untagged-new') < posOf('Chore d-untagged-old'));
+  assert.ok(posOf('Chore d-untagged-old') < posOf('Chore d-time'));
 });
 
 test('T436 tag action: sets ready_for only on any open ask/to-do at any stage (including human), enforces asker/lead/router/human auth, rejects closed/decided/invalid, records event and re-sorts', () => {
@@ -393,4 +394,37 @@ test('T436 rules 14: RULES is 14, ready_for hashes in stateHash, rules-13 backup
     () => replay([{ kind: 'future_event', v: nextRules, at: now() }]),
     new RegExp(`written under other rules \\(rules ${nextRules}\\); this muster reads rules 2 to ${RULES}`),
   );
+});
+
+test('T497: his page puts what came in the last day on top, newest first, and folds the to-dos older than two weeks; each item shows once, and the lists of the API still hold all', () => {
+  const DAY = 24 * 60 * 60_000;
+  const { app, lead, tick, makeTicket } = rig({ asksAtOnce: 1 });
+  const put = (what, more = {}) => {
+    const r = app.api(lead, 'POST', `/api/tickets/${makeTicket('alpha', 'on ' + what)}/ask`, { ...(more.action ? { action: true } : ASK), what, ...more });
+    assert.equal(r.status, 200); return r.body.ticket.approval.id;
+  };
+  const old = put('old chore', { action: true, ready_for: 'phone' }); tick(6 * DAY);
+  const edge = put('edge chore', { action: true, ready_for: 'phone' }); tick(12 * DAY);
+  const q1 = put('first question'); tick(60_000); const q2 = put('second question'); tick(60_000);
+  const mid = put('this week chore', { action: true, ready_for: 'office' }); tick(2 * DAY - 120_000);
+  const n1 = put('new chore', { action: true, ready_for: 'time' }); tick(60_000); const n2 = put('new question', { ready_for: 'setup' });
+  // edge came exactly 14 days (and a minute) ago
+  const at = () => { const ex = app.exceptions(); const ids = (l) => l.map((c) => c.approval.id); return { ex, his: Object.fromEntries(Object.entries(ex.his).map(([k, l]) => [k, ids(l)])) }; };
+  let { ex, his } = at();
+  assert.deepEqual(his, { fresh: [n2, n1], asks: [q2], after: [q1], todo: [mid], older: [edge, old] });
+  assert.deepEqual([...ex.waiting, ...ex.afterThese, ...ex.todo].map((c) => c.approval.id).sort(), [old, edge, q1, q2, mid, n1, n2].sort(), 'the lists keep every item');
+  assert.equal(ex.waitingTotal, 3);
+  const html = views.home(ex, H);
+  for (const id of [old, edge, q1, q2, mid, n1, n2]) assert.equal(html.split(`id="${id}"`).length, 2, `${id} is on the page once, so a link to it lands`);
+  const order = ['<h2>New today (2)</h2>', `id="${n2}"`, `id="${n1}"`, '<h2>Waiting longer</h2>', `id="${q2}"`, `id="${q1}"`, '<h2>Yours to do, when you can (3)</h2>', `id="${mid}"`, '<summary>Older (2)</summary>', `id="${edge}"`, `id="${old}"`].map((s) => html.indexOf(s));
+  assert.ok(order.every((i) => i > 0)); assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  // the titles first, each a link to its card, so what is new is seen without scrolling through the cards
+  assert.deepEqual([...html.match(/<ul class="rows toc">.*?<\/ul>/s)[0].matchAll(/href="([^"]+)">([^<]+)</g)].map((m) => [m[1], m[2]]), [['#' + n2, 'new question'], ['#' + n1, 'new chore']]);
+  assert.match(html, /<h1>3 things wait on you<\/h1>/); assert.match(html, /href="#todo">4 to do, when you can</);
+  // a day later nothing is new: no empty heading is left behind
+  tick(DAY); ({ ex, his } = at());
+  assert.deepEqual(his.fresh, []); assert.doesNotMatch(views.home(ex, H), /New today|Waiting longer/);
+  // the fold's age is the board's to set
+  const b = rig({ foldTodosAfterDays: 3 }); assert.equal(b.app.api(b.lead, 'POST', `/api/tickets/${b.makeTicket()}/ask`, { action: true, what: 'x' }).status, 200);
+  b.tick(3 * DAY); assert.equal(b.app.exceptions().his.older.length, 0); b.tick(1); assert.equal(b.app.exceptions().his.older.length, 1);
 });
