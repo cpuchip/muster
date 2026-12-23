@@ -350,6 +350,38 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!urgent.includes(text)) { urgent.push(text); keepUrgent(); }
   }
 
+  /* Security alert whenever a passkey is added (T502 / T496): tries to page immediately via ntfy,
+   * never carries credential IDs or secrets, and falls back to queueUrgent if sending fails. */
+  async function notifyPasskeyAdded({ name, addedFrom }) {
+    const label = String(name || 'unnamed').slice(0, 60);
+    const from = String(addedFrom || 'browser').slice(0, 80);
+    const msg = `Passkey "${label}" was added (from ${from}). Open Setup to review or remove it.`;
+    if (!ntfy) return false;
+    try {
+      await ntfy({ title: 'New passkey added to muster', message: msg, priority: 4, tags: 'key,warning', click: cfg.publicUrl || '' });
+      return true;
+    } catch (err) {
+      log('passkey alert page failed: ' + err.message);
+      queueUrgent(`New passkey "${label}" added (from ${from})`);
+      return false;
+    }
+  }
+
+  async function notifyPasskeyRemoved({ name, removedFrom }) {
+    const label = String(name || 'unnamed').slice(0, 60);
+    const from = String(removedFrom || 'browser').slice(0, 80);
+    const msg = `Passkey "${label}" was removed (from ${from}). Open Setup if you did not do this.`;
+    if (!ntfy) return false;
+    try {
+      await ntfy({ title: 'Passkey removed from muster', message: msg, priority: 4, tags: 'key,warning', click: cfg.publicUrl || '' });
+      return true;
+    } catch (err) {
+      log('passkey removal alert page failed: ' + err.message);
+      queueUrgent(`Passkey "${label}" removed (from ${from})`);
+      return false;
+    }
+  }
+
   /* a watcher went silent or came back: the seat its entry names, or the human's page when it names none */
   function watcherNews(entry, text) {
     if (entry.tell) store.inbox.push(entry.tell, { ticket: null, kind: 'watcher', text }, now());
@@ -2029,5 +2061,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

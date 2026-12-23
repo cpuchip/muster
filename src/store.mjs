@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS usage (box TEXT PRIMARY KEY, at INTEGER NOT NULL, rec
 CREATE TABLE IF NOT EXISTS box_checks (resource TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS claude_auth (box TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watchers (key TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, human TEXT NOT NULL, name TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0, transports TEXT NOT NULL DEFAULT '[]', backup_eligible INTEGER NOT NULL DEFAULT 0, backup_state INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, added_from TEXT NOT NULL DEFAULT '', last_used_at INTEGER, revoked_at INTEGER);
+CREATE INDEX IF NOT EXISTS passkeys_human ON passkeys(human, revoked_at, added_at);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
@@ -53,6 +55,9 @@ export function openStore(path = ':memory:', opts = {}) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
   if (!db.prepare('PRAGMA table_info(tokens)').all().some((c) => c.name === 'scope')) db.exec('ALTER TABLE tokens ADD COLUMN scope TEXT');
+  const sesCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+  if (!sesCols.has('label')) db.exec("ALTER TABLE sessions ADD COLUMN label TEXT NOT NULL DEFAULT ''");
+  if (!sesCols.has('added_from')) db.exec("ALTER TABLE sessions ADD COLUMN added_from TEXT NOT NULL DEFAULT ''");
   // when the room refused a seat's name five times and the board stopped sending: kept apart from delivered, so a
   // page can say "not sent" instead of "sent"
   if (!db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up')) {
@@ -161,19 +166,46 @@ export function openStore(path = ':memory:', opts = {}) {
       db.prepare('INSERT INTO sessions (hash, name, kind, created, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(code), name, 'code', now, now + ttlMs);
       return code;
     },
-    redeem(code, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000) {
+    redeem(code, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000, info = {}) {
       if (typeof code !== 'string' || !code) return null;
       const row = db.prepare('SELECT name, expires, used FROM sessions WHERE hash = ? AND kind = ?').get(sha256(code), 'code');
       if (!row || row.used || now > row.expires) return null;
       db.prepare('UPDATE sessions SET used = ? WHERE hash = ?').run(now, sha256(code));
       const session = newSecret('ses_');
-      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(session), row.name, 'session', now, now + ttlMs);
+      const label = typeof info.label === 'string' ? info.label.trim().slice(0, 60) : '';
+      const addedFrom = typeof info.addedFrom === 'string' && info.addedFrom.trim() ? info.addedFrom.trim().slice(0, 80) : 'one-time link';
+      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from) VALUES (?, ?, ?, ?, ?, ?, ?)').run(sha256(session), row.name, 'session', now, now + ttlMs, label, addedFrom);
       return { session, name: row.name, expires: now + ttlMs };
+    },
+    createSession(name, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000, info = {}) {
+      if (!validName(name) || !humanNames().includes(name)) return null;
+      const session = newSecret('ses_');
+      const label = typeof info.label === 'string' ? info.label.trim().slice(0, 60) : '';
+      const addedFrom = typeof info.addedFrom === 'string' ? info.addedFrom.trim().slice(0, 80) : '';
+      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from) VALUES (?, ?, ?, ?, ?, ?, ?)').run(sha256(session), name, 'session', now, now + ttlMs, label, addedFrom);
+      return { session, name, expires: now + ttlMs };
     },
     verify(session, now = Date.now()) {
       if (typeof session !== 'string' || !session) return null;
       const row = db.prepare('SELECT name, expires FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
       return row && now <= row.expires ? { name: row.name, role: 'human' } : null;
+    },
+    sessionInfo(session) {
+      if (typeof session !== 'string' || !session) return null;
+      const row = db.prepare('SELECT hash, name, created, expires, label, added_from FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
+      return row ? { sid: row.hash.slice(0, 12), hash: row.hash, name: row.name, created: row.created, expires: row.expires, label: row.label || '', addedFrom: row.added_from || '' } : null;
+    },
+    listSessions(name, now = Date.now()) {
+      return db.prepare('SELECT hash, created, expires, label, added_from FROM sessions WHERE name = ? AND kind = ? AND expires >= ? ORDER BY created DESC')
+        .all(name, 'session', now)
+        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, created: r.created, expires: r.expires, label: r.label || '', addedFrom: r.added_from || '' }));
+    },
+    revokeSessionBySid(sid, name) {
+      if (typeof sid !== 'string' || !/^[0-9a-f]{12}$/.test(sid)) return null;
+      const row = db.prepare('SELECT hash FROM sessions WHERE name = ? AND kind = ? AND substr(hash, 1, 12) = ?').get(name, 'session', sid);
+      if (!row) return null;
+      db.prepare('DELETE FROM sessions WHERE hash = ?').run(row.hash);
+      return row.hash;
     },
     signOutOne(session) {
       if (typeof session !== 'string' || !session) return 0;
@@ -181,6 +213,69 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     signOutAll: (name) => db.prepare('DELETE FROM sessions WHERE name = ?').run(name).changes,
     names: humanNames,
+  };
+
+  /* passkeys: operational WebAuthn public keys for the human, never backed up and never in events (T502). */
+  const cleanPkName = (v) => (typeof v === 'string' && v.isWellFormed() ? v.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60) : '');
+  const pkRow = (r, includeKey = false) => {
+    if (!r) return null;
+    let transports = [];
+    try { transports = JSON.parse(r.transports || '[]'); } catch { transports = []; }
+    const out = {
+      id: r.id,
+      human: r.human,
+      name: r.name,
+      credentialId: r.credential_id,
+      alg: r.alg,
+      signCount: r.sign_count,
+      transports: Array.isArray(transports) ? transports : [],
+      backupEligible: !!r.backup_eligible,
+      backupState: !!r.backup_state,
+      addedAt: r.added_at,
+      addedFrom: r.added_from || '',
+      lastUsedAt: r.last_used_at ?? null,
+    };
+    if (includeKey) out.publicKey = r.public_key;
+    return out;
+  };
+  const passkeys = {
+    list: (humanName) => db.prepare('SELECT * FROM passkeys WHERE human = ? AND revoked_at IS NULL ORDER BY added_at DESC').all(humanName).map((r) => pkRow(r, false)),
+    countActive: (humanName = null) => (humanName
+      ? db.prepare('SELECT COUNT(*) c FROM passkeys WHERE human = ? AND revoked_at IS NULL').get(humanName).c
+      : db.prepare('SELECT COUNT(*) c FROM passkeys WHERE revoked_at IS NULL').get().c),
+    countEver: (humanName) => db.prepare('SELECT COUNT(*) c FROM passkeys WHERE human = ?').get(humanName).c,
+    byCredentialId: (credId) => pkRow(db.prepare('SELECT * FROM passkeys WHERE credential_id = ? AND revoked_at IS NULL').get(String(credId || '')), true),
+    byId: (id) => pkRow(db.prepare('SELECT * FROM passkeys WHERE id = ? AND revoked_at IS NULL').get(String(id || '')), false),
+    add({ human: humanName, name, credentialId, publicKey, alg, signCount = 0, transports = [], backupEligible = false, backupState = false, addedAt = Date.now(), addedFrom = '' }) {
+      const clean = cleanPkName(name);
+      if (!clean) return { ok: false, code: 'bad_request', message: 'give this passkey a name (1 to 60 characters)' };
+      if (!humanNames().includes(humanName)) return { ok: false, code: 'no_human', message: 'unknown human' };
+      if (passkeys.countActive(humanName) >= 32) return { ok: false, code: 'limit', message: 'at most 32 active passkeys; remove an old one first' };
+      const dup = db.prepare('SELECT id FROM passkeys WHERE credential_id = ?').get(credentialId);
+      if (dup) return { ok: false, code: 'duplicate', message: 'that passkey is already registered (or was revoked)' };
+      const id = 'pk_' + randomBytes(8).toString('hex');
+      const from = typeof addedFrom === 'string' && addedFrom.isWellFormed() ? addedFrom.trim().slice(0, 100) : '';
+      db.prepare(`INSERT INTO passkeys (id, human, name, credential_id, public_key, alg, sign_count, transports, backup_eligible, backup_state, added_at, added_from)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, humanName, clean, credentialId, publicKey, alg, signCount, JSON.stringify(transports || []), backupEligible ? 1 : 0, backupState ? 1 : 0, addedAt, from);
+      return { ok: true, passkey: passkeys.byId(id) };
+    },
+    rename(id, humanName, newName) {
+      const clean = cleanPkName(newName);
+      if (!clean) return { ok: false, code: 'bad_request', message: 'name must be 1 to 60 characters' };
+      const ch = db.prepare('UPDATE passkeys SET name = ? WHERE id = ? AND human = ? AND revoked_at IS NULL').run(clean, String(id || ''), humanName).changes;
+      return ch ? { ok: true, passkey: passkeys.byId(id) } : { ok: false, code: 'not_found', message: 'no such passkey' };
+    },
+    recordUse(id, signCount, backupState, at = Date.now()) {
+      db.prepare('UPDATE passkeys SET sign_count = ?, backup_state = ?, last_used_at = ? WHERE id = ? AND revoked_at IS NULL')
+        .run(Number(signCount) || 0, backupState ? 1 : 0, at, String(id || ''));
+    },
+    revoke(id, humanName, at = Date.now()) {
+      const row = db.prepare('SELECT id, name FROM passkeys WHERE id = ? AND human = ? AND revoked_at IS NULL').get(String(id || ''), humanName);
+      if (!row) return null;
+      db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ? AND human = ? AND revoked_at IS NULL').run(at, row.id, humanName);
+      return { id: row.id, name: row.name };
+    },
   };
 
   const seats = {
@@ -400,5 +495,5 @@ export function openStore(path = ':memory:', opts = {}) {
     all: () => db.prepare('SELECT body, received FROM watchers ORDER BY key').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
 }

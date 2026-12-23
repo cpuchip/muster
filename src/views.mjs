@@ -248,9 +248,36 @@ if(!text){say(card,'Write the follow-up first. It is sent as a note and decides 
 const body={text:text};if(b.dataset.about)body.about=b.dataset.about;
 b.disabled=true;try{await post(b.dataset.follow,body,false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
-if(b.classList.contains('go')&&card&&card.dataset.path){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
+if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
 try{await post(card.dataset.path,body,false,card);again()}catch(e){say(card,e.message);b.disabled=false}return}
+if(b.dataset.pkRegister!==undefined){const box=b.closest('[data-pk-add]');if(!box)return;const errEl=box.querySelector('.pk-err'),stEl=box.querySelector('.pk-status'),inp=box.querySelector('#pk-new-name');
+const showErr=(m)=>{if(errEl){errEl.textContent=m;errEl.hidden=!m}};const showSt=(m)=>{if(stEl){stEl.textContent=m;stEl.hidden=!m}};
+showErr('');showSt('');
+if(!window.PublicKeyCredential||!navigator.credentials){showErr('This browser does not support passkeys.');return}
+const name=((inp&&inp.value)||'').trim();if(!name){showErr('Enter a short name for this passkey first.');if(inp)inp.focus();return}
+const b64ToBuf=(s)=>{const p=s.replace(/-/g,'+').replace(/_/g,'/');const bin=atob(p+'==='.slice((p.length+3)%4));const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u};
+const bufToB64=(buf)=>{const u=new Uint8Array(buf);let s='';for(let i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'')};
+b.disabled=true;box.classList.add('pk-busy');
+try{let stepUpToken=null;
+if(b.dataset.pkStepup==='1'){showSt('Verify your fingerprint first...');
+const su1=await post('/api/passkeys/stepup/start',{});
+const opts=su1.options;
+const assertion=await navigator.credentials.get({publicKey:{challenge:b64ToBuf(opts.challenge),rpId:opts.rpId,timeout:opts.timeout||120000,userVerification:'required',allowCredentials:(opts.allowCredentials||[]).map((c)=>({id:b64ToBuf(c.id),type:'public-key',transports:c.transports}))}});
+if(!assertion)throw new Error('Fingerprint check was canceled.');
+const su2=await post('/api/passkeys/stepup/finish',{attemptId:su1.attemptId,credentialId:assertion.id,response:{clientDataJSON:bufToB64(assertion.response.clientDataJSON),authenticatorData:bufToB64(assertion.response.authenticatorData),signature:bufToB64(assertion.response.signature)}});
+stepUpToken=su2.stepUpToken}
+showSt('Now create the new passkey on your device...');
+const reg1=await post('/api/passkeys/register/start',{name:name,...(stepUpToken?{stepUpToken:stepUpToken}:{})});
+const ro=reg1.options;
+const cred=await navigator.credentials.create({publicKey:{challenge:b64ToBuf(ro.challenge),rp:ro.rp,user:{id:b64ToBuf(ro.user.id),name:ro.user.name,displayName:ro.user.displayName},pubKeyCredParams:ro.pubKeyCredParams,timeout:ro.timeout||120000,attestation:ro.attestation||'none',authenticatorSelection:ro.authenticatorSelection,excludeCredentials:(ro.excludeCredentials||[]).map((c)=>({id:b64ToBuf(c.id),type:'public-key',transports:c.transports}))}});
+if(!cred)throw new Error('Passkey creation was canceled.');
+const transports=typeof cred.response.getTransports==='function'?cred.response.getTransports():[];
+showSt('Saving passkey...');
+await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),attestationObject:bufToB64(cred.response.attestationObject),transports:transports}});
+box.classList.remove('pk-busy');again()}
+catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
+if(b.dataset.signout){b.disabled=true;try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
 if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));again()}catch(e){line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
@@ -277,7 +304,7 @@ if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
 if([...document.querySelectorAll('video,audio')].some((m)=>m.currentTime>0&&!m.ended))return false;
-if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.renew-active'))return false;
+if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.renew-active,.pk-busy'))return false;
 return !document.fullscreenElement}
 function bar(on){let b=document.querySelector('.fresh');if(!on){if(b)b.remove();return}if(b)return;
 b=document.createElement('div');b.className='fresh';b.setAttribute('role','status');
@@ -535,12 +562,31 @@ export function signinConfirm(code) {
 <form method="post" action="/signin"><input type="hidden" name="code" value="${esc(code)}"><div class="confirm"><button type="submit" class="go">Sign in</button></div></form>`, null);
 }
 
-export function signedOut(message = '', { retry = '' } = {}) {
+export function signedOut(message = '', { retry = '', passkeyDoor = null, hasPasskeys = false, nextPath = '/' } = {}) {
   const safe = typeof retry === 'string' && retry.startsWith('/') && !retry.startsWith('//') && !retry.includes('\\') ? retry : '';
+  const safeNext = typeof nextPath === 'string' && nextPath.startsWith('/') && !nextPath.startsWith('//') && !nextPath.includes('\\') ? nextPath : '/';
   const head = safe ? `<noscript><meta http-equiv="refresh" content="0;url=${esc(safe.replace(/;/g, '%3B').replace(/'/g, '%27'))}"></noscript>` : '';
   const jsLit = safe ? JSON.stringify(safe).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') : '';
   const bounce = safe ? `<script>(function(){try{var u=new URL(${jsLit}+location.hash,location.origin);if(u.origin===location.origin)location.replace(u.href);}catch(_){}})();</script>` : '';
-  return layout('muster', '', `<h1>Sign in</h1><p>This board is read with a one-time sign-in link.</p>
+  const nextLit = JSON.stringify(safeNext).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  const pkBlock = hasPasskeys && passkeyDoor && passkeyDoor.allowed
+    ? `<section class="card"><div class="opts"><button type="button" class="go" id="pk-login-btn">Sign in with fingerprint / passkey</button></div><p class="small muted">Uses your phone, tablet, or laptop passkey.</p><p class="err" id="pk-login-err" hidden role="alert"></p></section>`
+      + `<script>(function(){var btn=document.getElementById('pk-login-btn'),err=document.getElementById('pk-login-err');if(!btn)return;`
+      + `function b64ToBuf(s){var p=s.replace(/-/g,'+').replace(/_/g,'/');var bin=atob(p+'==='.slice((p.length+3)%4));var u=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u}`
+      + `function bufToB64(b){var u=new Uint8Array(b),s='';for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'')}`
+      + `btn.addEventListener('click',async function(){err.hidden=true;err.textContent='';if(!window.PublicKeyCredential||!navigator.credentials){err.textContent='This browser does not support passkeys.';err.hidden=false;return}`
+      + `btn.disabled=true;var orig=btn.textContent;btn.textContent='Checking passkey...';`
+      + `try{var r1=await fetch('/api/passkeys/login/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});var j1={};try{j1=await r1.json()}catch(_){}if(!r1.ok||!j1.ok)throw new Error(j1.message||('refused ('+r1.status+')'));`
+      + `var o=j1.options;var cred=await navigator.credentials.get({publicKey:{challenge:b64ToBuf(o.challenge),rpId:o.rpId,timeout:o.timeout||120000,userVerification:'required'}});`
+      + `if(!cred)throw new Error('Sign-in was canceled.');`
+      + `var r2=await fetch('/api/passkeys/login/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attemptId:j1.attemptId,credentialId:cred.id,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),authenticatorData:bufToB64(cred.response.authenticatorData),signature:bufToB64(cred.response.signature)}})});`
+      + `var j2={};try{j2=await r2.json()}catch(_){}if(!r2.ok||!j2.ok)throw new Error(j2.message||('refused ('+r2.status+')'));`
+      + `var dest=new URL(${nextLit},location.origin);location.replace(dest.origin===location.origin?dest.href:'/');`
+      + `}catch(e){btn.disabled=false;btn.textContent=orig;err.textContent=(e&&e.message)||'Passkey sign-in failed.';err.hidden=false}});})();</script>`
+    : (hasPasskeys && passkeyDoor && !passkeyDoor.allowed && passkeyDoor.reason
+      ? `<p class="small muted">${esc(passkeyDoor.reason)}</p>`
+      : '');
+  return layout('muster', '', `<h1>Sign in</h1>${pkBlock}<p>${hasPasskeys ? 'Or use a one-time sign-in link (stays available as the way back).' : 'This board is read with a one-time sign-in link.'}</p>
 <p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}${bounce}`, null, { head });
 }
 
@@ -1030,9 +1076,45 @@ ${x.notCounted.length ? `<section><h2>Not counted</h2><ul class="rows">${x.notCo
   return layout('Tokens', '/usage', body, who);
 }
 
+function passkeysBlock({ passkeys = [], sessions = [], door = null, freshLinkRequired = false }, now) {
+  const pkRows = passkeys.map((p) => `<li data-card data-kind="pk-revoke" data-path="/api/passkeys/${esc(p.id)}/revoke">
+<span class="t"><b>${esc(p.name)}</b>${p.backupState ? ' <span class="pill ok">synced</span>' : ''}</span>
+<span class="small muted">added ${ago(p.addedAt, now)}${p.addedFrom ? ' from ' + esc(p.addedFrom) : ''}${p.lastUsedAt ? ' · last used ' + ago(p.lastUsedAt, now) : ' · not used yet'}</span>
+<button type="button" class="quiet" data-reveal="1">Remove</button>
+<div class="confirm" hidden><button type="button" class="go">Confirm remove</button></div><p class="err" hidden role="alert"></p>
+<span class="sub"><details class="more"><summary>Rename</summary><form class="card" data-post="/api/passkeys/${esc(p.id)}/rename"><label for="pkr-${esc(p.id)}">New name</label><input id="pkr-${esc(p.id)}" type="text" name="name" required maxlength="60" value="${esc(p.name)}"><button type="submit" class="go">Save name</button></form></details></span></li>`).join('');
+  const addBox = door && !door.allowed
+    ? `<div class="card"><p class="small muted">${esc(door.reason)}</p></div>`
+    : freshLinkRequired
+      ? `<div class="card"><p class="small muted">All earlier passkeys were removed. Sign in with a fresh one-time link (within 15 minutes) to add a new passkey.</p></div>`
+      : `<div class="card" data-pk-add><label for="pk-new-name">Add a passkey (name this device or password manager)</label>
+<input id="pk-new-name" type="text" maxlength="60" placeholder="e.g. Pixel 9 or Laptop" autocomplete="off">
+${passkeys.length ? '<p class="small muted">Adding another passkey asks for your fingerprint again first. Your phone is alerted whenever a passkey is added or removed.</p>' : '<p class="small muted">Your phone is alerted whenever a passkey is added or removed.</p>'}
+<button type="button" class="go" data-pk-register data-pk-stepup="${passkeys.length ? '1' : '0'}">Add passkey</button>
+<p class="small muted pk-status" hidden role="status"></p><p class="err pk-err" hidden role="alert"></p></div>`;
+  const sesRows = sessions.map((s) => `<li><span class="t"><b>${esc(s.label || 'Browser')}</b>${s.current ? ' <span class="pill ok">this browser</span>' : ''}</span>
+<span class="small muted">signed in ${ago(s.created, now)}${s.addedFrom ? ' via ' + esc(s.addedFrom) : ''} · expires ${utcShort(s.expires)}</span>
+<button type="button" class="quiet" data-post="/api/sessions/${esc(s.sid)}/revoke">Sign out</button></li>`).join('');
+  return `<section class="stack" id="passkeys"><h2>Passkeys (${passkeys.length})</h2>
+<p class="muted small">Sign in with your fingerprint or screen lock on phone, tablet, and laptop. One-time links stay available as the way back. If you lose a phone: remove its passkey here, sign out its browser below, then make a new passkey; signing the phone out in your Google account comes second.</p>
+<ul class="rows">${pkRows || '<li class="muted">No passkeys yet.</li>'}</ul>${addBox}</section>
+<section class="stack" id="sessions"><h2>Signed-in browsers (${sessions.length})</h2>
+<ul class="rows">${sesRows || '<li class="muted">No active browser sessions.</li>'}</ul>
+<div class="opts"><button type="button" class="quiet" data-signout="/api/signout">Sign out this browser</button><button type="button" class="quiet" data-signout="/api/signout-all">Sign out everywhere</button></div>
+<p class="small muted">Sign out everywhere ends every browser session immediately. To shut out a lost phone completely, also remove its passkey above and revoke its app certificate on the portal.</p></section>`;
+}
+
+export function sessions(data, now, who) {
+  const body = `<h1>Devices and passkeys</h1>${passkeysBlock(data, now)}<p class="small muted"><a class="tap" href="/grants">Back to Setup</a></p>`;
+  return layout('Devices and passkeys', '/grants', body, who);
+}
+
 export function grants(list, now, who, projects = [], opts = {}) {
   const ca = opts.claudeAuth && Array.isArray(opts.claudeAuth.boxes) ? opts.claudeAuth : null;
   const transportOk = opts.transportOk !== false;
+  const pkSection = opts.passkeys !== undefined
+    ? passkeysBlock({ passkeys: opts.passkeys, sessions: opts.sessions || [], door: opts.passkeyDoor || null, freshLinkRequired: !!opts.freshLinkRequired }, now)
+    : '';
   const claudeSection = ca && ca.boxes.length
     ? `<section class="stack"><h2>Claude sign-ins</h2><p class="muted small">Dates-only status per box. A renew card appears on your short list ${ca.warnDays} days before expiry.</p>
 <ul class="rows">${ca.boxes.map((b) => {
@@ -1051,7 +1133,7 @@ export function grants(list, now, who, projects = [], opts = {}) {
     : '';
   const d = opts.door;
   const doorSection = d ? `<section><h2>HTTPS address</h2><ul class="rows"><li><span class="t"><a href="${esc(d.origin)}/">${esc(d.origin)}</a></span><span class="small muted">${d.until ? `certificate good until ${utcShort(d.until)}, ${d.days} day${d.days === 1 ? '' : 's'} left` : 'no date for its certificate'}</span>${d.problems.length ? `<span class="pill bad">needs a look</span><span class="sub">${d.problems.map(esc).join('; ')}</span>` : '<span class="pill ok">ok</span>'}</li></ul></section>` : '';
-  const body = `<h1>Setup</h1>${doorSection}${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
+  const body = `<h1>Setup</h1>${doorSection}${pkSection}${claudeSection}<section><h2>Grants</h2><p class="muted small" style="margin-bottom:8px">A grant lets the router decide one kind of ask for you. Every call it makes shows on the short list page for a week, and you can overturn it.</p>
 <ul class="rows">${list.map((g) => `<li><span class="t"><b>${esc(g.kind)}</b> <span class="muted">${esc(g.scope)}</span></span><span class="small muted">${esc(g.id)} · ${ago(g.at, now)}</span>
 ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class="quiet" data-post="/api/grants/${esc(g.id)}/end">End it</button>`}</li>`).join('') || '<li class="muted">No grants. The router decides nothing.</li>'}</ul></section>
 <section><h2>New grant</h2><form data-post="/api/grants" class="card"><label for="g-kind">Kind (a short name seats put on their asks)</label><input id="g-kind" type="text" name="kind" required maxlength="40">

@@ -239,6 +239,19 @@ open, because whoever can open the socket is treated as having come over HTTPS.
 - Links and pages keep using `publicUrl`. To move them to https later, set `publicUrl` to it and put the http address in
   `httpsDoor.httpOrigin`; the board will not start without it, because the plain door would refuse every tap made on it.
 
+**Passkeys (WebAuthn, zero dependencies).** Over the HTTPS door (or `http://localhost` for testing), the human can
+register passkeys (ES256 / RS256, `userVerification: 'required'`, discoverable resident keys) on Setup (`/grants`) or
+`/sessions`, then sign in from the signed-out page with a fingerprint or screen lock on phone, tablet, and laptop.
+One-time sign-in links (`muster signin`) always stay available as the way back. Once at least one passkey is registered,
+adding another requires a fresh fingerprint step-up check on the current browser session; removing a passkey needs no
+fingerprint (so a lost phone can be cut off immediately), alerts his phone via `ntfy` alongside every addition (recording
+`addedFrom`), and once all passkeys have been removed, adding a new one requires a session signed in with a fresh one-time
+link within the last 15 minutes. Signed-out passkey sign-in prompts keep their own challenge pool separate from signed-in
+step-up/registration prompts; behind the Unix-socket HTTPS door, all mesh callers share the 20/min signed-out sign-in
+rate limit (one-time links are unaffected). Passkey public keys and browser session labels live in operational SQLite
+tables beside sessions and never enter backups or change `RULES`. Non-human Bearer tokens are refused (`403`) on all
+`/api/passkeys/*` and `/api/sessions/*` endpoints.
+
 **Call screen (optional, off by default).** Set `callScreen` (`{ "enabled": true }`) to serve `/call` under the
 human's own board sign-in. A dedicated `call_feed` token (`muster token mint <name> --role call_feed --out <file>`)
 may only post full call state (`POST /api/call/feed`, 1 MB body cap), clear it (`POST /api/call/clear`), and read

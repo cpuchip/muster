@@ -15,6 +15,7 @@ import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
+import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
 import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
@@ -168,6 +169,38 @@ export function makeServer(cfg = {}, deps = {}) {
       if (att.expiresAt <= at) renewAttempts.delete(id);
     }
   };
+  // Ephemeral in-memory WebAuthn challenges and step-up tokens (T502): single-use, never persisted or backed up.
+  // Signed-out login challenges sit in their own pool so unauthenticated traffic cannot evict signed-in prompts.
+  const passkeyLoginChallenges = new Map();
+  const passkeyAuthedChallenges = new Map();
+  const passkeyStepUps = new Map();
+  const passkeyLoginHits = new Map();
+  const PK_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+  const PK_STEPUP_TTL_MS = 2 * 60 * 1000;
+  const PK_FRESH_LINK_MS = 15 * 60 * 1000;
+  const PK_LOGIN_WINDOW_MS = 60 * 1000;
+  const PK_LOGIN_MAX = 20;
+  const sweepPasskeys = (at = now()) => {
+    for (const [id, ch] of passkeyLoginChallenges) if (ch.expiresAt <= at) passkeyLoginChallenges.delete(id);
+    for (const [id, ch] of passkeyAuthedChallenges) if (ch.expiresAt <= at) passkeyAuthedChallenges.delete(id);
+    for (const [id, st] of passkeyStepUps) if (st.expiresAt <= at) passkeyStepUps.delete(id);
+    for (const [ip, ts] of passkeyLoginHits) {
+      const kept = ts.filter((t) => at - t < PK_LOGIN_WINDOW_MS);
+      if (kept.length) passkeyLoginHits.set(ip, kept); else passkeyLoginHits.delete(ip);
+    }
+  };
+  const checkLoginRate = (ip, at) => {
+    const key = String(ip || 'unknown');
+    const kept = (passkeyLoginHits.get(key) || []).filter((t) => at - t < PK_LOGIN_WINDOW_MS);
+    if (kept.length >= PK_LOGIN_MAX) { passkeyLoginHits.set(key, kept); return false; }
+    kept.push(at);
+    passkeyLoginHits.set(key, kept);
+    return true;
+  };
+  const pkRpIdOverride = cfg.passkeys && typeof cfg.passkeys.rpId === 'string' ? cfg.passkeys.rpId : '';
+  const doorFor = (req) => passkeyDoor(req, { door, viaDoor: viaDoor(req), publicUrl: cfg.publicUrl || '', rpIdOverride: pkRpIdOverride });
+  const isFreshLinkSession = (sesInfo, at) => !!(sesInfo && sesInfo.addedFrom === 'one-time link' && at - sesInfo.created <= PK_FRESH_LINK_MS);
+  const userHandleFor = (humanName) => toB64u(createHash('sha256').update('muster-human:' + String(humanName), 'utf8').digest());
   const readHelperToken = (tokenFile) => {
     try {
       return readStrictTokenFile(tokenFile);
@@ -487,9 +520,9 @@ export function makeServer(cfg = {}, deps = {}) {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET or POST' });
       let code = '';
       try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
-      const got = app.store.human.redeem(code, now());
+      const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link' });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
-      const maxAge = Math.floor((got.expires - now()) / 1000);
+      const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
       return send(res, 303, '', { Location: '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
     }
 
@@ -549,6 +582,209 @@ export function makeServer(cfg = {}, deps = {}) {
           closeStreamsForHuman(actor.name);
         }
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
+      }
+      if (path.startsWith('/api/sessions/')) {
+        if (via === 'token') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human manages browser sessions' });
+        if (!actor || actor.role !== 'human' || via !== 'cookie') return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+        const sm = /^\/api\/sessions\/([0-9a-f]{12})\/revoke$/.exec(path);
+        if (sm && req.method === 'POST') {
+          const revokedHash = app.store.human.revokeSessionBySid(sm[1], actor.name);
+          if (!revokedHash) return send(res, 404, { ok: false, code: 'not_found', message: 'no such session' });
+          closeStreamsForSession(revokedHash);
+          const clearSelf = revokedHash === sessionHash ? { 'Set-Cookie': setCookie(req, '', 0) } : {};
+          return send(res, 200, { ok: true, self: revokedHash === sessionHash }, clearSelf);
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such session endpoint' });
+      }
+      if (path === '/api/passkeys' || path.startsWith('/api/passkeys/')) {
+        if (via === 'token') return send(res, 403, { ok: false, code: 'role', message: 'only the human uses passkey endpoints' });
+        if (!isHumanTransportAllowed(req)) {
+          return send(res, 403, { ok: false, code: 'transport_not_encrypted', message: 'Open the board over the NetBird mesh or HTTPS to use passkeys.' });
+        }
+        const at = now();
+        sweepPasskeys(at);
+        const pkDoor = doorFor(req);
+
+        // Signed-out discoverable passkey login (same-origin POST over HTTPS door or localhost, zero credential leakage)
+        if (path === '/api/passkeys/login/start') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (!sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'passkey sign-in must come from the board\'s own page' });
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          if (!checkLoginRate(clientIpOf(req), at)) return send(res, 429, { ok: false, code: 'rate_limit', message: 'Too many sign-in attempts. Wait a minute and try again.' });
+          if (app.store.passkeys.countActive() === 0) return send(res, 404, { ok: false, code: 'no_passkey', message: 'No passkeys are set up on this board yet. Sign in with a one-time link first.' });
+          if (passkeyLoginChallenges.size >= 64) { const oldest = passkeyLoginChallenges.keys().next().value; if (oldest) passkeyLoginChallenges.delete(oldest); }
+          const attemptId = randomBytes(16).toString('hex');
+          const challenge = toB64u(randomBytes(32));
+          passkeyLoginChallenges.set(attemptId, { kind: 'login', challenge, rpId: pkDoor.rpId, origin: pkDoor.origin, expiresAt: at + PK_CHALLENGE_TTL_MS });
+          return send(res, 200, { ok: true, attemptId, options: { challenge, rpId: pkDoor.rpId, timeout: 120000, userVerification: 'required' } });
+        }
+        if (path === '/api/passkeys/login/finish') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (!sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'passkey sign-in must come from the board\'s own page' });
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          const attemptId = typeof body.attemptId === 'string' ? body.attemptId : '';
+          const ch = passkeyLoginChallenges.get(attemptId);
+          passkeyLoginChallenges.delete(attemptId); // single-use even on failure
+          if (!ch || ch.kind !== 'login' || ch.expiresAt <= at || ch.origin !== pkDoor.origin || ch.rpId !== pkDoor.rpId) {
+            return send(res, 409, { ok: false, code: 'no_challenge', message: 'That sign-in prompt expired. Tap Sign in with passkey again.' });
+          }
+          const credId = typeof body.credentialId === 'string' ? body.credentialId : '';
+          const cred = app.store.passkeys.byCredentialId(credId);
+          if (!cred) return send(res, 403, { ok: false, code: 'no_passkey', message: 'That passkey is not recognized or was removed from this board.' });
+          const v = verifyAssertion({ response: body.response, credential: cred, expectedChallenge: ch.challenge, expectedOrigin: ch.origin, expectedRpId: ch.rpId });
+          if (!v.ok) return send(res, 403, { ok: false, code: v.code, message: v.message });
+          app.store.passkeys.recordUse(cred.id, v.signCount, v.backupState, at);
+          const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name });
+          if (!ses) return send(res, 403, { ok: false, code: 'no_human', message: 'cannot create session for this passkey' });
+          const maxAge = Math.max(0, Math.floor((ses.expires - at) / 1000));
+          return send(res, 200, { ok: true, human: cred.human, passkey: cred.name }, { 'Set-Cookie': setCookie(req, ses.session, maxAge) });
+        }
+
+        // Everything below requires a signed-in human browser cookie
+        if (!actor || actor.role !== 'human' || via !== 'cookie') {
+          return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to manage passkeys' });
+        }
+        const sesInfo = app.store.human.sessionInfo(session);
+        const actorFrom = () => {
+          const lbl = (sesInfo && sesInfo.label) || browserLabel(req.headers['user-agent']);
+          const viaWhat = sesInfo && sesInfo.addedFrom ? ` (${sesInfo.addedFrom})` : '';
+          return (lbl + viaWhat).slice(0, 100);
+        };
+        if (path === '/api/passkeys' && req.method === 'GET') {
+          const list = app.store.passkeys.list(actor.name);
+          const everCount = app.store.passkeys.countEver(actor.name);
+          const freshLinkRequired = list.length === 0 && everCount > 0 && !isFreshLinkSession(sesInfo, at);
+          const sessions = app.store.human.listSessions(actor.name, at).map(({ hash: h, ...rest }) => ({ ...rest, current: h === sessionHash }));
+          return send(res, 200, { ok: true, door: { allowed: pkDoor.allowed, rpId: pkDoor.rpId, reason: pkDoor.reason }, stepUpRequired: list.length > 0, freshLinkRequired, passkeys: list, sessions });
+        }
+        if (path === '/api/passkeys/stepup/start' && req.method === 'POST') {
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          const list = app.store.passkeys.list(actor.name);
+          if (!list.length) return send(res, 409, { ok: false, code: 'no_passkey', message: 'no existing passkeys to verify against' });
+          if (passkeyAuthedChallenges.size >= 64) { const oldest = passkeyAuthedChallenges.keys().next().value; if (oldest) passkeyAuthedChallenges.delete(oldest); }
+          const attemptId = randomBytes(16).toString('hex');
+          const challenge = toB64u(randomBytes(32));
+          passkeyAuthedChallenges.set(attemptId, { kind: 'stepup', challenge, rpId: pkDoor.rpId, origin: pkDoor.origin, human: actor.name, sessionHash, expiresAt: at + PK_CHALLENGE_TTL_MS });
+          return send(res, 200, {
+            ok: true,
+            attemptId,
+            options: {
+              challenge,
+              rpId: pkDoor.rpId,
+              timeout: 120000,
+              userVerification: 'required',
+              allowCredentials: list.map((p) => ({ id: p.credentialId, type: 'public-key', transports: p.transports })),
+            },
+          });
+        }
+        if (path === '/api/passkeys/stepup/finish' && req.method === 'POST') {
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          const attemptId = typeof body.attemptId === 'string' ? body.attemptId : '';
+          const ch = passkeyAuthedChallenges.get(attemptId);
+          passkeyAuthedChallenges.delete(attemptId);
+          if (!ch || ch.kind !== 'stepup' || ch.expiresAt <= at || ch.human !== actor.name || ch.sessionHash !== sessionHash || ch.origin !== pkDoor.origin || ch.rpId !== pkDoor.rpId) {
+            return send(res, 409, { ok: false, code: 'no_challenge', message: 'That fingerprint check expired. Try again.' });
+          }
+          const credId = typeof body.credentialId === 'string' ? body.credentialId : '';
+          const cred = app.store.passkeys.byCredentialId(credId);
+          if (!cred || cred.human !== actor.name) return send(res, 403, { ok: false, code: 'no_passkey', message: 'Passkey not recognized for this account.' });
+          const v = verifyAssertion({ response: body.response, credential: cred, expectedChallenge: ch.challenge, expectedOrigin: ch.origin, expectedRpId: ch.rpId });
+          if (!v.ok) return send(res, 403, { ok: false, code: v.code, message: v.message });
+          app.store.passkeys.recordUse(cred.id, v.signCount, v.backupState, at);
+          if (passkeyStepUps.size >= 32) { const oldest = passkeyStepUps.keys().next().value; if (oldest) passkeyStepUps.delete(oldest); }
+          const stepUpToken = randomBytes(16).toString('hex');
+          const expiresAt = at + PK_STEPUP_TTL_MS;
+          passkeyStepUps.set(stepUpToken, { human: actor.name, sessionHash, expiresAt });
+          return send(res, 200, { ok: true, stepUpToken, expiresAt });
+        }
+        if (path === '/api/passkeys/register/start' && req.method === 'POST') {
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          const pkName = typeof body.name === 'string' && body.name.isWellFormed() ? body.name.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60) : '';
+          if (!pkName) return send(res, 400, { ok: false, code: 'bad_request', message: 'Give this passkey a short name (for example "Pixel 9" or "Laptop").' });
+          const existing = app.store.passkeys.list(actor.name);
+          if (existing.length >= 32) return send(res, 409, { ok: false, code: 'limit', message: 'At most 32 active passkeys; remove an old one first.' });
+          let stepUpToken = null;
+          if (existing.length > 0) {
+            stepUpToken = typeof body.stepUpToken === 'string' ? body.stepUpToken : '';
+            const st = passkeyStepUps.get(stepUpToken);
+            if (!st || st.human !== actor.name || st.sessionHash !== sessionHash || st.expiresAt <= at) {
+              return send(res, 403, { ok: false, code: 'stepup_required', message: 'Verify your fingerprint again before adding another passkey.' });
+            }
+          } else if (app.store.passkeys.countEver(actor.name) > 0 && !isFreshLinkSession(sesInfo, at)) {
+            return send(res, 403, { ok: false, code: 'fresh_link_required', message: 'All passkeys were removed. Sign in with a fresh one-time link (within 15 minutes) to add a new passkey.' });
+          }
+          if (passkeyAuthedChallenges.size >= 64) { const oldest = passkeyAuthedChallenges.keys().next().value; if (oldest) passkeyAuthedChallenges.delete(oldest); }
+          const attemptId = randomBytes(16).toString('hex');
+          const challenge = toB64u(randomBytes(32));
+          passkeyAuthedChallenges.set(attemptId, { kind: 'register', challenge, rpId: pkDoor.rpId, origin: pkDoor.origin, human: actor.name, sessionHash, name: pkName, stepUpToken, expiresAt: at + PK_CHALLENGE_TTL_MS });
+          return send(res, 200, {
+            ok: true,
+            attemptId,
+            options: {
+              challenge,
+              rp: { name: 'muster', id: pkDoor.rpId },
+              user: { id: userHandleFor(actor.name), name: actor.name, displayName: actor.name },
+              pubKeyCredParams: ALLOWED_ALGS.map((alg) => ({ type: 'public-key', alg })),
+              timeout: 120000,
+              attestation: 'none',
+              authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+              excludeCredentials: existing.map((p) => ({ id: p.credentialId, type: 'public-key', transports: p.transports })),
+            },
+          });
+        }
+        if (path === '/api/passkeys/register/finish' && req.method === 'POST') {
+          if (!pkDoor.allowed) return send(res, 400, { ok: false, code: 'passkey_needs_https', message: pkDoor.reason });
+          const attemptId = typeof body.attemptId === 'string' ? body.attemptId : '';
+          const ch = passkeyAuthedChallenges.get(attemptId);
+          passkeyAuthedChallenges.delete(attemptId);
+          if (!ch || ch.kind !== 'register' || ch.expiresAt <= at || ch.human !== actor.name || ch.sessionHash !== sessionHash || ch.origin !== pkDoor.origin || ch.rpId !== pkDoor.rpId) {
+            return send(res, 409, { ok: false, code: 'no_challenge', message: 'That passkey prompt expired. Tap Add passkey again.' });
+          }
+          const activeNow = app.store.passkeys.countActive(actor.name);
+          if (activeNow > 0) {
+            const st = ch.stepUpToken ? passkeyStepUps.get(ch.stepUpToken) : null;
+            if (ch.stepUpToken) passkeyStepUps.delete(ch.stepUpToken); // single-use!
+            if (!st || st.human !== actor.name || st.sessionHash !== sessionHash || st.expiresAt <= at) {
+              return send(res, 403, { ok: false, code: 'stepup_required', message: 'Your fingerprint check expired. Verify again to add a passkey.' });
+            }
+          } else {
+            if (ch.stepUpToken) passkeyStepUps.delete(ch.stepUpToken);
+            if (app.store.passkeys.countEver(actor.name) > 0 && !isFreshLinkSession(sesInfo, at)) {
+              return send(res, 403, { ok: false, code: 'fresh_link_required', message: 'All passkeys were removed. Sign in with a fresh one-time link (within 15 minutes) to add a new passkey.' });
+            }
+          }
+          const v = verifyRegistration({ response: body.response, expectedChallenge: ch.challenge, expectedOrigin: ch.origin, expectedRpId: ch.rpId });
+          if (!v.ok) return send(res, 400, { ok: false, code: v.code, message: v.message });
+          const addedFrom = actorFrom();
+          const added = app.store.passkeys.add({
+            human: actor.name,
+            name: ch.name,
+            credentialId: v.credentialId,
+            publicKey: v.publicKey,
+            alg: v.alg,
+            signCount: v.signCount,
+            transports: v.transports,
+            backupEligible: v.backupEligible,
+            backupState: v.backupState,
+            addedAt: at,
+            addedFrom,
+          });
+          if (!added.ok) return send(res, added.code === 'duplicate' || added.code === 'limit' ? 409 : 400, added);
+          await app.notifyPasskeyAdded({ name: added.passkey.name, addedFrom });
+          return send(res, 200, { ok: true, passkey: added.passkey });
+        }
+        const pkAct = /^\/api\/passkeys\/(pk_[0-9a-f]{16})\/(rename|revoke)$/.exec(path);
+        if (pkAct && req.method === 'POST') {
+          if (pkAct[2] === 'rename') {
+            const r = app.store.passkeys.rename(pkAct[1], actor.name, body.name);
+            return send(res, r.ok ? 200 : r.code === 'not_found' ? 404 : 400, r);
+          }
+          const removed = app.store.passkeys.revoke(pkAct[1], actor.name, at);
+          if (!removed) return send(res, 404, { ok: false, code: 'not_found', message: 'no such passkey' });
+          await app.notifyPasskeyRemoved({ name: removed.name, removedFrom: actorFrom() });
+          return send(res, 200, { ok: true });
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such passkey endpoint' });
       }
       if (path.startsWith('/api/call/')) {
         if (!callCfg.enabled) return send(res, 404, { ok: false, code: 'not_found', message: 'call screen is not enabled' });
@@ -748,7 +984,10 @@ export function makeServer(cfg = {}, deps = {}) {
     if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
     if (!actor || actor.role !== 'human') {
       const retry = !actor && via === null ? sameBoardRetry(req.url, url) : '';
-      return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry }));
+      const door = doorFor(req);
+      const hasPasskeys = !actor && app.store.passkeys.countActive() > 0;
+      const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/';
+      return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry, passkeyDoor: door, hasPasskeys, nextPath }));
     }
     if (path === '/events') return events(req, res, actor, session, sessionHash);
     if (path === '/call/events') {
@@ -885,7 +1124,26 @@ export function makeServer(cfg = {}, deps = {}) {
       }, actor), headers);
     }
     if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
-    if (path === '/grants') return send(res, 200, views.grants([...app.S.grants.values()], now(), actor, [...app.S.projects.values()], { claudeAuth: app.claudeAuthOf(), transportOk, door: x.door }));
+    if (path === '/grants' || path === '/sessions') {
+      const atNow = now();
+      const pkDoor = doorFor(req);
+      const pkList = app.store.passkeys.list(actor.name);
+      const everCount = app.store.passkeys.countEver(actor.name);
+      const freshLinkRequired = pkList.length === 0 && everCount > 0 && !isFreshLinkSession(app.store.human.sessionInfo(session), atNow);
+      const sesList = app.store.human.listSessions(actor.name, atNow).map(({ hash: h, ...rest }) => ({ ...rest, current: h === sessionHash }));
+      if (path === '/sessions') {
+        return send(res, 200, views.sessions({ passkeys: pkList, sessions: sesList, door: pkDoor, freshLinkRequired }, atNow, actor));
+      }
+      return send(res, 200, views.grants([...app.S.grants.values()], atNow, actor, [...app.S.projects.values()], {
+        claudeAuth: app.claudeAuthOf(),
+        transportOk,
+        door: x.door,
+        passkeys: pkList,
+        sessions: sesList,
+        passkeyDoor: pkDoor,
+        freshLinkRequired,
+      }));
+    }
     if (path === '/tickets') {
       // what he asked to see: words, a status, a project, a seat. An empty value narrows nothing, so the form can always send all four.
       const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
@@ -951,6 +1209,10 @@ export function makeServer(cfg = {}, deps = {}) {
       for (const entry of [...callStreams]) dropStream(callStreams, entry);
       callHub.clear();
       renewAttempts.clear();
+      passkeyLoginChallenges.clear();
+      passkeyAuthedChallenges.clear();
+      passkeyStepUps.clear();
+      passkeyLoginHits.clear();
       // a connection someone left open (a body nobody read) must not hold a shutdown: stop listening, then drop them
       const shut = (s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections(); });
       return Promise.all([server, ...more, ...(doorServer ? [doorServer] : [])].map(shut)).then(() => { app.store.close(); });
