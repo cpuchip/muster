@@ -521,3 +521,119 @@ test('reports edge cases: cross-ticket audio refused, wrong audio type refused, 
     await srv.close();
   }
 });
+
+test('reports short summary: order, 30s read time, escaping, source stripping, fallback without short, and malformed/over-100-word short omitted', async () => {
+  const { srv, app } = setupBoard();
+  const addr = await srv.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const cookie = await signInHuman(baseUrl, srv);
+    const mp3Bytes = Buffer.from('ID3-SHORT-TEST-AUDIO', 'utf8');
+    const longCrewText = 'Crew detail paragraph ' + 'word '.repeat(235); // ~470 words across two seats -> 2m 20s if counted
+    const short92 = Array.from({ length: 90 }, (_, i) => `brief${i}`).join(' ') + ' <script>alert("short")</script> end.';
+
+    // 1 & 2. Valid short (92 words) + audio: In short -> player ("Listen to the whole report") -> crew paragraphs -> More from this day
+    publishReportTicket(app, {
+      title: 'With short',
+      audioBytes: mp3Bytes,
+      jsonObj: {
+        day: '2026-12-23',
+        title: 'Crew report',
+        short: {
+          text: short92,
+          sources: ['SECRET_SHORT_SOURCE_TOKEN', '#99999'],
+          extra: 'drop-me',
+        },
+        report: [
+          { seat: 'alpha', text: longCrewText, sources: ['#1'] },
+          { seat: 'beta', text: longCrewText, sources: ['#2'] },
+        ],
+        work: [{ seat: 'alpha', text: 'Shipped thing.', tickets: ['T99'], sources: ['#3'] }],
+        free: [{ seat: 'beta', text: 'Read journal.', sources: ['#4'] }],
+        audio: { file: 'x.mp3', seconds: 153.28 },
+      },
+    });
+
+    const withShortRes = await fetch(`${baseUrl}/reports/2026-12-23`, { headers: { Cookie: cookie } });
+    assert.equal(withShortRes.status, 200);
+    assertStrictReportsCsp(withShortRes.headers.get('content-security-policy'));
+    const withShortHtml = await withShortRes.text();
+
+    assert.ok(!withShortHtml.includes('SECRET_SHORT_SOURCE_TOKEN'), 'short.sources must never reach HTML');
+    assert.ok(!withShortHtml.includes('<script>alert("short")</script>'), 'short.text markup must be escaped');
+    assert.match(withShortHtml, /&lt;script&gt;alert\(&quot;short&quot;\)&lt;\/script&gt;/);
+    assert.match(withShortHtml, /<span class="report-pill">30s read<\/span>/, 'read time must count short text only (92 words -> 30s)');
+    assert.doesNotMatch(withShortHtml, /class="listen-link"/, 'top #listen jump link is omitted when short places player right below');
+    assert.match(withShortHtml, /<span class="audio-title">Listen to the whole report<\/span>/);
+
+    const idxShort = withShortHtml.indexOf('In short');
+    const idxPlayer = withShortHtml.indexOf('Listen to the whole report');
+    const idxCrew = withShortHtml.indexOf('Crew detail paragraph');
+    const idxExtra = withShortHtml.indexOf('More from this day');
+    assert.ok(idxShort > 0 && idxPlayer > idxShort && idxCrew > idxPlayer && idxExtra > idxCrew,
+      `expected order In short (${idxShort}) < player (${idxPlayer}) < crew (${idxCrew}) < extra (${idxExtra})`);
+
+    // Boundary: exactly 100 words IS accepted
+    const short100 = Array.from({ length: 100 }, (_, i) => `w${i}`).join(' ');
+    const parsed100 = parseReportJson(JSON.stringify({
+      day: '2026-12-22',
+      short: { text: short100, sources: ['#1'] },
+      report: [{ seat: 'alpha', text: 'ok' }],
+      audio: null,
+    }));
+    assert.equal(parsed100.ok, true);
+    assert.equal(parsed100.short, short100);
+    assert.equal('sources' in parsed100, false);
+
+    // 3. Without short: keeps 591bd82 layout (crew before player, #listen link at top, crew read time)
+    publishReportTicket(app, {
+      title: 'Without short',
+      audioBytes: mp3Bytes,
+      jsonObj: {
+        day: '2026-12-21',
+        title: 'Crew report',
+        report: [
+          { seat: 'alpha', text: longCrewText },
+          { seat: 'beta', text: longCrewText },
+        ],
+        audio: { file: 'x.mp3', seconds: 153.28 },
+      },
+    });
+    const noShortHtml = await (await fetch(`${baseUrl}/reports/2026-12-21`, { headers: { Cookie: cookie } })).text();
+    assert.doesNotMatch(noShortHtml, /In short/);
+    assert.match(noShortHtml, /<a class="listen-link" href="#listen">Listen 2m 33s<\/a>/);
+    assert.match(noShortHtml, /<span class="report-pill">2m 25s read<\/span>/);
+    assert.match(noShortHtml, /<span class="audio-title">Listen<\/span>/);
+    assert.ok(noShortHtml.indexOf('Crew detail paragraph') < noShortHtml.indexOf('id="listen"'));
+
+    // 4. Over 100 words (101 words) or malformed short: leave short out, render rest cleanly (NOT broken page)
+    const badShorts = [
+      { day: '2026-12-20', short: { text: Array.from({ length: 101 }, (_, i) => `w${i}`).join(' '), sources: ['#1'] } },
+      { day: '2026-12-19', short: 'plain-string-not-object' },
+      { day: '2026-12-18', short: ['array-not-object'] },
+      { day: '2026-12-17', short: { text: 12345 } },
+      { day: '2026-12-16', short: { text: '   ' } },
+    ];
+    for (const c of badShorts) {
+      publishReportTicket(app, {
+        title: `Bad short ${c.day}`,
+        audioBytes: mp3Bytes,
+        jsonObj: {
+          day: c.day,
+          short: c.short,
+          report: [{ seat: 'alpha', text: `GOOD_CREW_BODY_${c.day}` }],
+          audio: { file: 'x.mp3', seconds: 65 },
+        },
+      });
+      const r = await fetch(`${baseUrl}/reports/${c.day}`, { headers: { Cookie: cookie } });
+      assert.equal(r.status, 200, `${c.day} should stay 200`);
+      const body = await r.text();
+      assert.doesNotMatch(body, /can't be shown/, `${c.day} must not render broken page`);
+      assert.doesNotMatch(body, /In short/, `${c.day} must omit invalid short`);
+      assert.match(body, new RegExp(`GOOD_CREW_BODY_${c.day}`));
+      assert.match(body, /<a class="listen-link" href="#listen">Listen 1m 5s<\/a>/);
+    }
+  } finally {
+    await srv.close();
+  }
+});

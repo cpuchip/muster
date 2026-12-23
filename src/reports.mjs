@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs';
 
 export const REPORT_LABEL = 'crew-report';
 export const MAX_REPORT_JSON_BYTES = 64 * 1024;
+export const MAX_SHORT_WORDS = 100;
 export const OLDER_REPORTS_LIMIT = 5;
 export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -79,6 +80,16 @@ function cleanEntryList(raw, { withTickets = false } = {}) {
   return out;
 }
 
+function parseShort(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.text !== 'string') return null;
+  const text = raw.text.trim();
+  if (!text) return null;
+  const words = text.split(/\s+/).length;
+  if (words > MAX_SHORT_WORDS) return null;
+  return text;
+}
+
 export function parseReportJson(buf) {
   let raw;
   try {
@@ -98,6 +109,7 @@ export function parseReportJson(buf) {
     if (typeof raw.title !== 'string') return { ok: false, day, reason: 'invalid_title' };
     title = raw.title.trim().slice(0, 200);
   }
+  const short = parseShort(raw.short);
   const report = cleanEntryList(raw.report);
   if (!report) return { ok: false, day, reason: 'invalid_report' };
 
@@ -123,7 +135,15 @@ export function parseReportJson(buf) {
       sha256: raw.audio.sha256.trim().toLowerCase(),
     };
   }
-  return { ok: true, day, title, report, free, work, audio };
+  return { ok: true, day, title, short, report, free, work, audio };
+}
+
+function estimateTextReadSeconds(text) {
+  const t = String(text || '').trim();
+  if (!t) return 0;
+  const words = t.split(/\s+/).length;
+  const rawSec = (words / 200) * 60;
+  return Math.max(10, Math.round(rawSec / 5) * 5);
 }
 
 function estimateReadSeconds(report) {
@@ -237,11 +257,12 @@ export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
       broken: false,
       day: parsed.day,
       title: parsed.title,
+      short: parsed.short,
       report: parsed.report,
       free: parsed.free,
       work: parsed.work,
       seatCount: parsed.report.length,
-      readSeconds: estimateReadSeconds(parsed.report),
+      readSeconds: parsed.short ? estimateTextReadSeconds(parsed.short) : estimateReadSeconds(parsed.report),
       hasAudio: Boolean(audioBlob),
       audioSeconds: audioBlob ? parsed.audio.seconds : null,
       checkedBy: lc.by,
@@ -437,6 +458,17 @@ html, body {
   font-size: 13px; color: var(--sb-text-secondary);
   margin-top: -6px;
 }
+.short-block {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.short-label, .section-subhead {
+  font-size: 12px; font-weight: 800; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--sb-gold);
+}
+.short-text {
+  font-size: 15px; line-height: 1.5; color: var(--sb-text-primary);
+  overflow-wrap: anywhere;
+}
 .entry-list {
   list-style: none; display: flex; flex-direction: column;
 }
@@ -574,24 +606,26 @@ function renderReportCard(entry, hasPortrait) {
 </section>`;
   }
 
+  const hasShort = Boolean(entry.short);
   const metaParts = [];
-  if (entry.hasAudio) {
+  if (entry.hasAudio && !hasShort) {
     if (entry.readSeconds > 0) metaParts.push(`<span class="report-pill">${esc(fmtDurationWords(entry.readSeconds))} read</span>`);
     metaParts.push(`<a class="listen-link" href="#listen">Listen ${esc(fmtDurationWords(entry.audioSeconds))}</a>`);
   } else {
     const pillBits = [];
     if (entry.readSeconds > 0) pillBits.push(`${fmtDurationWords(entry.readSeconds)} read`);
-    pillBits.push('text only');
-    metaParts.push(`<span class="report-pill">${esc(pillBits.join(' · '))}</span>`);
+    if (!entry.hasAudio) pillBits.push('text only');
+    if (pillBits.length) metaParts.push(`<span class="report-pill">${esc(pillBits.join(' · '))}</span>`);
   }
 
   const itemsHtml = entry.report.length
     ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${esc(it.text)}</div></li>`).join('')}</ul>`
     : '<p class="checked-meta">No entries in this report.</p>';
 
+  const audioTitle = hasShort ? 'Listen to the whole report' : 'Listen';
   const audioHtml = entry.hasAudio
     ? `<section id="listen" class="sb-panel audio-card">
-<div class="audio-head"><span class="audio-title">Listen</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
+<div class="audio-head"><span class="audio-title">${esc(audioTitle)}</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
 <audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
 </section>`
     : '';
@@ -615,6 +649,19 @@ function renderReportCard(entry, hasPortrait) {
       ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(f.seat)}.</span> ${esc(f.text)}</div></li>`).join('')}</ul>`
       : '';
     extraHtml = `<details class="sb-panel extra-card"><summary>More from this day (${esc(parts.join(' · '))})</summary><div class="extra-body">${workBlock}${freeBlock}</div></details>`;
+  }
+
+  if (hasShort) {
+    const shortCard = `<section class="sb-panel report-card">
+<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+<div class="short-block"><h2 class="short-label">In short</h2><p class="short-text">${esc(entry.short)}</p></div>
+</section>`;
+    const crewCard = `<section class="sb-panel report-card">
+<h2 class="section-subhead">From the crew</h2>
+${itemsHtml}
+</section>`;
+    return `${shortCard}${audioHtml}${crewCard}${extraHtml}`;
   }
 
   return `<section class="sb-panel report-card">
