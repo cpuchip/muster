@@ -7,6 +7,10 @@
 const HOUR = 60 * 60 * 1000;
 const SEAT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ALLOWED_KEYS = new Set(['enabled', 'at', 'tz', 'windowHours', 'cooldownHours', 'exclude', 'brief']);
+const RESERVED_SERVICES = ['muster', 'chillacks', 'board', 'hub', 'human', 'service', 'system'];
+const INFRA_NAME_RE = /(?:^|[-_.])(relay|bridge)s?(?:$|[-_.])/i;
+
+const lowerSet = (arr) => new Set((arr || []).filter((x) => typeof x === 'string' && x).map((x) => x.toLowerCase()));
 
 export const DEFAULT_LIBERTY_BRIEF =
   'Liberty time: this time is yours, with no ticket and no lease attached. '
@@ -132,7 +136,9 @@ export function parseLibertyConfig(cfg = {}) {
 }
 
 /* Select seats that qualify for today's liberty wake:
- * - Must hold an unrevoked seat/foreman token (seats), not be a human, and not be excluded.
+ * - Eligible candidates are unrevoked seat/foreman token holders (seats) PLUS hub speakers without a board token
+ *   (T469), excluding humans, board/hub services, relays/bridges, non-seat or revoked-only tokens (nonSeats),
+ *   channels, and cfg.exclude.
  * - Must not already have received a liberty wake for localDay.
  * - Must have non-heartbeat board ticket activity OR non-ack hub speech (not addressed to a service)
  *   strictly within [windowStart, at], where windowStart = max(at - windowMs, lastLibertyAt + cooldownMs).
@@ -140,6 +146,8 @@ export function parseLibertyConfig(cfg = {}) {
 export function selectLibertySeats({
   seats = [],
   humans = [],
+  nonSeats = [],
+  boardName = null,
   events = [],
   hub = null,
   libertySent = {},
@@ -149,28 +157,36 @@ export function selectLibertySeats({
   localDay,
 }) {
   if (!cfg || !cfg.enabled) return [];
-  const humanSet = new Set(humans);
-  const excludeSet = new Set(cfg.exclude || []);
+  const humanLower = lowerSet(humans);
+  const excludeLower = lowerSet(cfg.exclude);
+  const nonSeatLower = lowerSet(nonSeats);
   const windowMs = cfg.windowHours * HOUR;
   const cooldownMs = cfg.cooldownHours * HOUR;
+  const serviceLower = lowerSet([
+    ...RESERVED_SERVICES,
+    ...(hub && Array.isArray(hub.services) ? hub.services : []),
+    ...(typeof boardName === 'string' && boardName ? [boardName] : []),
+  ]);
 
-  const candidates = [...new Set(seats)]
-    .filter((s) => typeof s === 'string' && s && !humanSet.has(s) && !excludeSet.has(s))
-    .sort((a, b) => a.localeCompare(b));
-  if (!candidates.length) return [];
+  const isEligible = (name, fromBoardToken) => {
+    if (typeof name !== 'string' || !name || name.startsWith('#') || !SEAT_RE.test(name)) return false;
+    const low = name.toLowerCase();
+    if (humanLower.has(low) || excludeLower.has(low) || serviceLower.has(low)) return false;
+    if (!fromBoardToken && (nonSeatLower.has(low) || INFRA_NAME_RE.test(name))) return false;
+    return true;
+  };
 
-  const candidateSet = new Set(candidates);
-  const lastEventAt = new Map();
-  for (const e of events) {
-    if (!e || e.kind === 'heartbeat' || !candidateSet.has(e.by)) continue;
-    if (!Number.isFinite(e.at) || e.at > at) continue;
-    const prev = lastEventAt.get(e.by) ?? -Infinity;
-    if (e.at > prev) lastEventAt.set(e.by, e.at);
+  const boardSeatSet = new Set();
+  const candidateSet = new Set();
+  for (const s of seats) {
+    if (isEligible(s, true)) {
+      boardSeatSet.add(s);
+      candidateSet.add(s);
+    }
   }
 
   const lastHubHour = new Map();
   if (hub && Array.isArray(hub.names) && Array.isArray(hub.hours)) {
-    const services = new Set(Array.isArray(hub.services) ? hub.services : ['muster', 'chillacks']);
     for (const bucket of hub.hours) {
       if (!bucket || !Number.isFinite(bucket.h) || bucket.h >= at || !Array.isArray(bucket.e)) continue;
       for (const edge of bucket.e) {
@@ -179,12 +195,25 @@ export function selectLibertySeats({
         if (kind === 1) continue; // silent ack is not speaking
         const sender = hub.names[fromIdx];
         const target = hub.names[toIdx];
-        if (!candidateSet.has(sender)) continue;
-        if (typeof target === 'string' && services.has(target)) continue;
+        if (typeof target === 'string' && serviceLower.has(target.toLowerCase())) continue;
+        const fromBoard = boardSeatSet.has(sender);
+        if (!fromBoard && !isEligible(sender, false)) continue;
+        candidateSet.add(sender);
         const prev = lastHubHour.get(sender) ?? -Infinity;
         if (bucket.h > prev) lastHubHour.set(sender, bucket.h);
       }
     }
+  }
+
+  const candidates = [...candidateSet].sort((a, b) => a.localeCompare(b));
+  if (!candidates.length) return [];
+
+  const lastEventAt = new Map();
+  for (const e of events) {
+    if (!e || e.kind === 'heartbeat' || !boardSeatSet.has(e.by)) continue;
+    if (!Number.isFinite(e.at) || e.at > at) continue;
+    const prev = lastEventAt.get(e.by) ?? -Infinity;
+    if (e.at > prev) lastEventAt.set(e.by, e.at);
   }
 
   const due = [];

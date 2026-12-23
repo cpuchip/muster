@@ -1680,9 +1680,14 @@ export function makeApp(cfg = {}, deps = {}) {
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sentMap = parsed;
           } catch { sentMap = {}; }
           const deliveredMap = store.inbox.lastLibertyDelivered ? store.inbox.lastLibertyDelivered() : {};
+          const activeSeats = seatNames();
+          const activeSeatSet = new Set(activeSeats);
+          const nonSeats = store.tokens.list().filter((r) => !activeSeatSet.has(r.name)).map((r) => r.name);
           const dueSeats = selectLibertySeats({
-            seats: seatNames(),
+            seats: activeSeats,
             humans: store.human.names(),
+            nonSeats,
+            boardName: cfg.chillacks && typeof cfg.chillacks.from === 'string' ? cfg.chillacks.from : null,
             events: store.allEvents(),
             hub: store.hub.get(),
             libertySent: sentMap,

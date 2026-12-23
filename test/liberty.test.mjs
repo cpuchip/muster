@@ -476,3 +476,168 @@ test('T433 restart persistence and RULES unchanged: one wake per seat per day su
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('T469 hub-only seats without a board token qualify and receive delivery, while board/hub/relays/bridges/humans/non-seat tokens stay excluded', async () => {
+  const { app, clock, sent } = rig({
+    chillacks: { url: 'http://hub.example', from: 'board-bot', token: 'ht' },
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 18, cooldownHours: 2, exclude: ['muted'] },
+  }, { startAt: Date.UTC(2026, 11, 21, 18, 0, 0) }); // Day 1 12:00 CST
+
+  const leadTok = app.store.tokens.verify(app.store.tokens.mint('lead', 'foreman', clock.t));
+  const colTok = app.store.tokens.verify(app.store.tokens.mint('hubcol', 'collector', clock.t));
+  app.store.tokens.mint('rep', 'reporter', clock.t);
+  app.store.tokens.mint('stage', 'viewer', clock.t);
+  app.store.tokens.mint('revoked', 'seat', clock.t);
+  app.store.tokens.revoke('revoked', clock.t);
+  // Rotated seat token (old revoked, new active): must still qualify via hub speech
+  app.store.tokens.mint('rotated', 'seat', clock.t);
+  app.store.tokens.revoke('rotated', clock.t);
+  app.store.tokens.mint('rotated', 'seat', clock.t + 1);
+  // Register human (mixed-case check: board has 'boss', hub speaks as 'Boss')
+  app.store.human.signinCode('boss', clock.t);
+  assert.equal(app.api(leadTok, 'POST', '/api/projects', { name: 'alpha', lead: null }).status, 200);
+
+  // Hub snapshot at 20:30 CST (2026-12-22 02:30Z):
+  // - hubonly, hubchan: seats with NO board token that spoke (DM / channel) within 18h -> MUST qualify & be delivered
+  // - huback: tokenless seat that only sent an ack (kind 1) -> excluded
+  // - hubsvc: tokenless seat that only DM'd a service -> excluded
+  // - hubold: tokenless seat that last spoke 19h ago -> excluded
+  // - muster, chillacks, board-bot, board, hub: board/hub services -> excluded
+  // - ops-relay, chat-bridge, bridge, relay-2: relays & bridges -> excluded
+  // - Boss: human (case-insensitive) -> excluded
+  // - hubcol, rep, stage, revoked, muted: non-seat/revoked tokens & config exclude -> excluded
+  clock.t = Date.UTC(2026, 11, 22, 2, 30, 0);
+  const hRecent = Date.UTC(2026, 11, 21, 22, 0, 0); // 16:00 CST (5h before wake)
+  const hOld = Date.UTC(2026, 11, 21, 8, 0, 0); // 19h before 03:00Z wake
+  const names = [
+    'hubonly', 'hubchan', 'huback', 'hubsvc', 'hubold',
+    'muster', 'chillacks', 'board-bot', 'board', 'hub',
+    'ops-relay', 'chat-bridge', 'bridge', 'relay-2',
+    'Boss', 'hubcol', 'rep', 'stage', 'revoked', 'rotated', 'muted',
+    'lead', '#team',
+  ];
+  const ix = (n) => names.indexOf(n);
+  const hubRes = app.api(colTok, 'POST', '/api/hub', {
+    v: 1,
+    at: clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names,
+    hours: [
+      { h: hOld, e: [[ix('hubold'), ix('lead'), 0, 2]] },
+      {
+        h: hRecent,
+        e: [
+          [ix('hubonly'), ix('lead'), 0, 1],
+          [ix('hubchan'), ix('#team'), 2, 1],
+          [ix('huback'), ix('lead'), 1, 2],
+          [ix('hubsvc'), ix('muster'), 0, 1],
+          [ix('hubsvc'), ix('board-bot'), 0, 1],
+          [ix('muster'), ix('lead'), 0, 1],
+          [ix('chillacks'), ix('lead'), 0, 1],
+          [ix('board-bot'), ix('lead'), 0, 1],
+          [ix('board'), ix('lead'), 0, 1],
+          [ix('hub'), ix('lead'), 0, 1],
+          [ix('ops-relay'), ix('lead'), 0, 1],
+          [ix('chat-bridge'), ix('lead'), 0, 1],
+          [ix('bridge'), ix('lead'), 0, 1],
+          [ix('relay-2'), ix('lead'), 0, 1],
+          [ix('Boss'), ix('lead'), 0, 1],
+          [ix('hubcol'), ix('lead'), 0, 1],
+          [ix('rep'), ix('lead'), 0, 1],
+          [ix('stage'), ix('lead'), 0, 1],
+          [ix('revoked'), ix('lead'), 0, 1],
+          [ix('rotated'), ix('lead'), 0, 1],
+          [ix('muted'), ix('lead'), 0, 1],
+        ],
+      },
+    ],
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 25, lastId: 25, lastAt: clock.t },
+    skipped: {},
+  });
+  assert.equal(hubRes.status, 200);
+
+  // Day 1 21:00 CST (03:00Z): hubonly, hubchan (no board token!), and lead (opened project) all get liberty delivered
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await app.tick();
+  const libDms = sent.dm.filter((m) => /Liberty time:/i.test(m.text));
+  assert.deepEqual(libDms.map((m) => m.to).sort(), ['hubchan', 'hubonly', 'lead', 'rotated']);
+  // Verify delivery state in inbox for tokenless seat
+  const hubOnlyRows = app.store.inbox.ofSeat('hubonly', 10).filter((r) => r.kind === 'liberty');
+  assert.equal(hubOnlyRows.length, 1);
+  assert.equal(hubOnlyRows[0].delivered, clock.t);
+  assert.equal(hubOnlyRows[0].gave_up, null);
+
+  // 45 minutes later: sent-and-nothing-since sweep settles liberty silently, never nudging foreman about tokenless seat
+  sent.dm.length = 0;
+  clock.t += 45 * MIN;
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => m.to === 'lead').length, 0);
+  assert.equal(app.store.inbox.ofSeat('hubonly', 10)[0].nudged, 0);
+
+  // Non-recursivity for tokenless seat: hub speech during Day 1 liberty (21:30 CST = 03:30Z) must NOT qualify Day 2
+  clock.t = Date.UTC(2026, 11, 22, 3, 50, 0);
+  assert.equal(app.api(colTok, 'POST', '/api/hub', {
+    v: 1,
+    at: clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['hubonly', 'lead'],
+    hours: [{ h: Date.UTC(2026, 11, 22, 3, 0, 0), e: [[0, 1, 0, 2]] }],
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 2, lastId: 27, lastAt: clock.t },
+    skipped: {},
+  }).status, 200);
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 23, 3, 0, 0); // Day 2 21:00 CST
+  await app.tick();
+  assert.equal(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, 'tokenless seat free-time speech must not trigger Day 2');
+
+  // Day 3: hubonly speaks during the workday (15:00 CST = 21:00Z) -> qualifies again at Day 3 21:00 CST
+  clock.t = Date.UTC(2026, 11, 23, 22, 0, 0);
+  assert.equal(app.api(colTok, 'POST', '/api/hub', {
+    v: 1,
+    at: clock.t,
+    since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['hubonly', 'lead'],
+    hours: [{ h: Date.UTC(2026, 11, 23, 21, 0, 0), e: [[0, 1, 0, 1]] }],
+    open: [],
+    answerMs: DAY,
+    services: ['muster', 'chillacks'],
+    archive: { lines: 1, lastId: 28, lastAt: clock.t },
+    skipped: {},
+  }).status, 200);
+  sent.dm.length = 0;
+  clock.t = Date.UTC(2026, 11, 24, 3, 0, 0); // Day 3 21:00 CST
+  await app.tick();
+  assert.deepEqual(sent.dm.filter((m) => /Liberty time:/i.test(m.text)).map((m) => m.to), ['hubonly']);
+
+  // Also test windowHours: 24 cooldown guard for a tokenless seat speaking inside the 2h cooldown
+  const r24 = rig({
+    liberty: { enabled: true, at: '21:00', tz: 'America/Chicago', windowHours: 24, cooldownHours: 2 },
+  }, { startAt: Date.UTC(2026, 11, 21, 20, 0, 0) });
+  const c24 = r24.app.store.tokens.verify(r24.app.store.tokens.mint('col', 'collector', r24.clock.t));
+  r24.clock.t = Date.UTC(2026, 11, 22, 2, 30, 0);
+  r24.app.api(c24, 'POST', '/api/hub', {
+    v: 1, at: r24.clock.t, since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['hubonly', 'peer'], hours: [{ h: Date.UTC(2026, 11, 21, 22, 0, 0), e: [[0, 1, 0, 1]] }],
+    open: [], answerMs: DAY, services: ['muster', 'chillacks'], archive: { lines: 1, lastId: 1, lastAt: r24.clock.t }, skipped: {},
+  });
+  r24.clock.t = Date.UTC(2026, 11, 22, 3, 0, 0);
+  await r24.app.tick();
+  assert.deepEqual(r24.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).map((m) => m.to), ['hubonly']);
+  r24.clock.t = Date.UTC(2026, 11, 22, 4, 30, 0); // 1.5h after liberty -> inside 2h cooldown
+  r24.app.api(c24, 'POST', '/api/hub', {
+    v: 1, at: r24.clock.t, since: Date.UTC(2026, 11, 21, 0, 0, 0),
+    names: ['hubonly', 'peer'], hours: [{ h: Date.UTC(2026, 11, 22, 4, 0, 0), e: [[0, 1, 0, 1]] }],
+    open: [], answerMs: DAY, services: ['muster', 'chillacks'], archive: { lines: 1, lastId: 2, lastAt: r24.clock.t }, skipped: {},
+  });
+  r24.sent.dm.length = 0;
+  r24.clock.t = Date.UTC(2026, 11, 23, 3, 0, 0);
+  await r24.app.tick();
+  assert.equal(r24.sent.dm.filter((m) => /Liberty time:/i.test(m.text)).length, 0, '2h cooldown blocks tokenless hub speech even at windowHours 24');
+});
