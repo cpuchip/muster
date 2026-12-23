@@ -6,12 +6,29 @@ import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import {
   MAX_REPORT_JSON_BYTES,
-  REPORTS_CSP,
   collectReports,
   extractReportJsonSha,
   isRealCalendarDate,
   parseReportJson,
 } from '../src/reports.mjs';
+
+function assertStrictReportsCsp(header) {
+  assert.equal(typeof header, 'string', 'expected Content-Security-Policy header');
+  const directives = new Map(
+    header
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((d) => {
+        const i = d.search(/\s/);
+        return i === -1 ? [d.toLowerCase(), ''] : [d.slice(0, i).toLowerCase(), d.slice(i + 1).trim()];
+      }),
+  );
+  assert.equal(directives.get('default-src'), "'none'", `expected literal default-src 'none', got: ${header}`);
+  assert.equal(directives.get('script-src'), "'none'", `expected literal script-src 'none', got: ${header}`);
+  assert.equal(directives.get('base-uri'), "'none'", `expected literal base-uri 'none', got: ${header}`);
+  assert.equal(directives.get('frame-ancestors'), "'none'", `expected literal frame-ancestors 'none', got: ${header}`);
+}
 
 const HUMAN = { name: 'owner', role: 'human' };
 const FOREMAN = { name: 'lead', role: 'foreman' };
@@ -182,7 +199,7 @@ test('reports page: auth walls, T475 cross-site bounce, peer gate, hash pinning,
     // Empty board returns clean 200 for human
     const emptyRes = await fetch(`${baseUrl}/reports`, { headers: { Cookie: cookie } });
     assert.equal(emptyRes.status, 200);
-    assert.equal(emptyRes.headers.get('content-security-policy'), REPORTS_CSP);
+    assertStrictReportsCsp(emptyRes.headers.get('content-security-policy'));
     assert.match(await emptyRes.text(), /No reports yet/);
 
     // Draft (unreviewed), failed review, human-closed (not peer), missing label, missing hash line, double hash line, wrong hash
@@ -306,7 +323,7 @@ test('reports page: auth walls, T475 cross-site bounce, peer gate, hash pinning,
     // Signed-in human sees ONLY the pinned passed report
     const pageRes = await fetch(`${baseUrl}/reports`, { headers: { Cookie: cookie } });
     assert.equal(pageRes.status, 200);
-    assert.equal(pageRes.headers.get('content-security-policy'), REPORTS_CSP);
+    assertStrictReportsCsp(pageRes.headers.get('content-security-policy'));
     const html = await pageRes.text();
 
     // Non-qualifying reports and post-pass attachment never appear
@@ -345,8 +362,11 @@ test('reports page: auth walls, T475 cross-site bounce, peer gate, hash pinning,
     assert.match(html, /&lt;svg onload=alert\(3\)&gt;/);
     assert.match(html, /<link rel="stylesheet" href="\/theme\/style\.css">/);
     assert.match(html, /src="\/theme\/seats\/alpha"/);
+    assert.match(html, /<a class="listen-link" href="#listen">Listen 2m 33s<\/a>/);
+    assert.match(html, /<section id="listen" class="sb-panel audio-card">/);
     assert.match(html, /src="\/reports\/2026-12-23\/audio"/);
-    assert.match(html, /10s read · 2m 33s/);
+    assert.match(html, /<span class="report-pill">10s read<\/span>/);
+    assert.match(html, /<div class="tk-row"><a class="tk-chip" href="\/t\/T1">T1<\/a><\/div>/);
 
     // Audio route: full 200 + Range 206 + strict cache headers
     const audioRes = await fetch(`${baseUrl}/reports/2026-12-23/audio`, { headers: { Cookie: cookie } });
@@ -388,6 +408,8 @@ test('reports page: auth walls, T475 cross-site bounce, peer gate, hash pinning,
     const htmlV2 = await (await fetch(`${baseUrl}/reports/2026-12-23`, { headers: { Cookie: cookie } })).text();
     assert.match(htmlV2, /CORRECTED_V2_TEXT/);
     assert.match(htmlV2, /1m 30s read · text only/, 'read time must reflect ~300-word count');
+    assert.doesNotMatch(htmlV2, /href="#listen"/);
+    assert.doesNotMatch(htmlV2, /id="listen"/);
     assert.doesNotMatch(htmlV2, /<audio/);
     assert.equal((await fetch(`${baseUrl}/reports/2026-12-23/audio`, { headers: { Cookie: cookie } })).status, 404);
 

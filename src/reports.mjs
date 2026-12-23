@@ -412,6 +412,9 @@ html, body {
   font-size: 18px; font-weight: 800; color: var(--sb-gold-bright);
   line-height: 1.25; overflow-wrap: anywhere;
 }
+.report-meta {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
 .report-pill {
   font-size: 13px; font-weight: 700; color: var(--sb-teal-light);
   background: rgba(29, 111, 122, 0.25);
@@ -419,6 +422,17 @@ html, body {
   border-radius: 999px;
   padding: 4px 12px; white-space: nowrap;
 }
+.listen-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; min-width: 44px; padding: 0 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--sb-gold);
+  background: rgba(212, 168, 83, 0.16);
+  color: var(--sb-gold-bright);
+  font-size: 14px; font-weight: 800; text-decoration: none;
+  white-space: nowrap;
+}
+.listen-link:hover { background: rgba(212, 168, 83, 0.28); text-decoration: underline; text-underline-offset: 3px; }
 .checked-meta {
   font-size: 13px; color: var(--sb-text-secondary);
   margin-top: -6px;
@@ -454,6 +468,7 @@ html, body {
 .audio-card {
   padding: 16px;
   display: flex; flex-direction: column; gap: 10px;
+  scroll-margin-top: 12px;
 }
 .audio-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -495,13 +510,24 @@ details.extra-card[open] > summary::after { content: 'Hide'; }
 }
 .extra-item {
   font-size: 14px; color: var(--sb-text-primary); overflow-wrap: anywhere;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.extra-text {
+  line-height: 1.5;
+}
+.tk-row {
+  display: flex; flex-wrap: wrap; gap: 6px;
 }
 .tk-chip {
-  display: inline-flex; align-items: center; min-height: 44px; padding: 0 6px; margin-left: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; min-width: 44px; padding: 0 10px;
+  border: 1px solid rgba(56, 178, 172, 0.45);
+  border-radius: var(--sb-radius-sm);
+  background: rgba(29, 111, 122, 0.16);
   font-size: 13px; font-weight: 700; color: var(--sb-teal-light);
   text-decoration: none;
 }
-.tk-chip:hover { text-decoration: underline; }
+.tk-chip:hover { text-decoration: underline; background: rgba(29, 111, 122, 0.28); }
 .section-label {
   font-size: 13px; font-weight: 800; letter-spacing: 0.08em;
   text-transform: uppercase; color: var(--sb-gold);
@@ -548,17 +574,23 @@ function renderReportCard(entry, hasPortrait) {
 </section>`;
   }
 
-  const pillBits = [];
-  if (entry.readSeconds > 0) pillBits.push(`${fmtDurationWords(entry.readSeconds)} read`);
-  if (entry.hasAudio) pillBits.push(fmtDurationWords(entry.audioSeconds));
-  else pillBits.push('text only');
+  const metaParts = [];
+  if (entry.hasAudio) {
+    if (entry.readSeconds > 0) metaParts.push(`<span class="report-pill">${esc(fmtDurationWords(entry.readSeconds))} read</span>`);
+    metaParts.push(`<a class="listen-link" href="#listen">Listen ${esc(fmtDurationWords(entry.audioSeconds))}</a>`);
+  } else {
+    const pillBits = [];
+    if (entry.readSeconds > 0) pillBits.push(`${fmtDurationWords(entry.readSeconds)} read`);
+    pillBits.push('text only');
+    metaParts.push(`<span class="report-pill">${esc(pillBits.join(' · '))}</span>`);
+  }
 
   const itemsHtml = entry.report.length
     ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${esc(it.text)}</div></li>`).join('')}</ul>`
     : '<p class="checked-meta">No entries in this report.</p>';
 
   const audioHtml = entry.hasAudio
-    ? `<section class="sb-panel audio-card">
+    ? `<section id="listen" class="sb-panel audio-card">
 <div class="audio-head"><span class="audio-title">Listen</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
 <audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
 </section>`
@@ -573,18 +605,20 @@ function renderReportCard(entry, hasPortrait) {
     if (freeCount > 0) parts.push(`${freeCount} free time`);
     const workBlock = workCount > 0
       ? `<h2 class="extra-subhead">Work</h2><ul class="extra-list">${entry.work.map((w) => {
-          const tks = (w.tickets || []).map((tk) => `<a class="tk-chip" href="/t/${enc(tk)}">${esc(tk)}</a>`).join('');
-          return `<li class="extra-item"><span class="seat-name">${esc(w.seat)}.</span> ${esc(w.text)}${tks}</li>`;
+          const tks = (w.tickets || []).length
+            ? `<div class="tk-row">${w.tickets.map((tk) => `<a class="tk-chip" href="/t/${enc(tk)}">${esc(tk)}</a>`).join('')}</div>`
+            : '';
+          return `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(w.seat)}.</span> ${esc(w.text)}</div>${tks}</li>`;
         }).join('')}</ul>`
       : '';
     const freeBlock = freeCount > 0
-      ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><span class="seat-name">${esc(f.seat)}.</span> ${esc(f.text)}</li>`).join('')}</ul>`
+      ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(f.seat)}.</span> ${esc(f.text)}</div></li>`).join('')}</ul>`
       : '';
     extraHtml = `<details class="sb-panel extra-card"><summary>More from this day (${esc(parts.join(' · '))})</summary><div class="extra-body">${workBlock}${freeBlock}</div></details>`;
   }
 
   return `<section class="sb-panel report-card">
-<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><span class="report-pill">${esc(pillBits.join(' · '))}</span></div>
+<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
 <p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
 ${itemsHtml}
 </section>${audioHtml}${extraHtml}`;
