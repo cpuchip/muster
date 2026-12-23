@@ -224,11 +224,30 @@ export function makeApp(cfg = {}, deps = {}) {
    * API still holds all of them */
   const foldAfter = num(cfg.foldTodosAfterDays, 14) * DAY;
   const askNo = (x) => (x.a ? Number(x.a.id.slice(1)) : 0);
+  /* the one card on top of his page (T497): an ask or to-do already with him, put there by the foreman, by him, or by
+   * a seat named in nextSeats (the one that is with him). One at a time, a new choice replaces the old. It is a
+   * pointer and not an event: it decides nothing, pages nobody, and is gone once the ask is answered or taken back */
+  const nextSeats = new Set(Array.isArray(cfg.nextSeats) ? cfg.nextSeats.filter((n) => typeof n === 'string' && n) : []);
+  const mayNext = (actor) => actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && nextSeats.has(actor.name));
+  const nextChoice = () => {
+    let c = null; try { c = JSON.parse(store.meta.get('next_up') || 'null'); } catch { /* none */ }
+    const item = c && [...waiting(), ...todos()].find((x) => x.a && x.a.id === c.approval);
+    return item ? { item, approval: c.approval, by: c.by, at: c.at } : null;
+  };
+  const setNext = (actor, approval) => {
+    store.meta.set('next_up', approval === null ? 'null' : JSON.stringify({ approval, by: actor.name, at: now() }));
+    store.meta.set('next_n', String(Number(store.meta.get('next_n') || 0) + 1));
+    for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
+  };
+  // what an open page compares to know it is behind: every event counts, and every change of the card on top
+  const pageMark = () => store.eventCount() + Number(store.meta.get('next_n') || 0);
   const hisPage = (at) => {
-    const w = waiting(); const td = todos();
+    const next = nextChoice(); const rest = (x) => !next || !x.a || x.a.id !== next.approval;
+    const w = waiting().filter(rest); const td = todos().filter(rest);
     const isNew = (x) => at - cameAt(x) < DAY;
     const isOld = (x) => at - cameAt(x) > foldAfter;
     return {
+      next,
       fresh: [...w, ...td].filter(isNew).sort((x, y) => cameAt(y) - cameAt(x) || askNo(y) - askNo(x) || byPlace(x, y)),
       asks: w.filter((x) => !isNew(x)),
       todo: td.filter((x) => !isNew(x) && !isOld(x)),
@@ -830,7 +849,7 @@ export function makeApp(cfg = {}, deps = {}) {
       waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
       afterThese: w.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
       todo: todos().map((x) => card(x.t, x.a)),
-      his: { fresh: pg.fresh.map((x) => card(x.t, x.a)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
+      his: { next: pg.next ? { ...card(pg.next.item.t, pg.next.item.a), chosenBy: pg.next.by, chosenAt: pg.next.at } : null, fresh: pg.fresh.map((x) => card(x.t, x.a)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
         after: pg.asks.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
         todo: pg.todo.map((x) => card(x.t, x.a)), older: pg.older.map((x) => card(x.t, x.a)) },
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
@@ -946,7 +965,7 @@ export function makeApp(cfg = {}, deps = {}) {
   function nextHumanAskId(excludeId = null) {
     // in the order his page shows them
     const pg = hisPage(now());
-    for (const { a } of [...pg.fresh, ...pg.asks, ...pg.todo, ...pg.older]) if (a && a.id !== excludeId) return a.id;
+    for (const { a } of [...(pg.next ? [pg.next.item] : []), ...pg.fresh, ...pg.asks, ...pg.todo, ...pg.older]) if (a && a.id !== excludeId) return a.id;
     return null;
   }
 
@@ -1239,6 +1258,18 @@ export function makeApp(cfg = {}, deps = {}) {
         return out;
       }
       return bad(404, 'not_found', 'no such ticket action');
+    }
+
+    if (seg[1] === 'next' && seg.length === 2) {
+      if (!mayNext(actor)) return bad(403, 'role', 'the card on top of his page is chosen by the foreman, by the human, or by a seat named in nextSeats');
+      if (method === 'POST') {
+        const id = body.approval;
+        if (id !== null && (typeof id !== 'string' || !/^[AD]\d+$/.test(id))) return bad(400, 'bad_request', 'approval is the id of an ask or to-do that is with him (A12 or D12), or null for none');
+        if (id !== null && ![...waiting(), ...todos()].some((x) => x.a && x.a.id === id)) return bad(409, 'not_with_him', `${id} is not an open ask or to-do on his page`);
+        setNext(actor, id);
+      } else if (method !== 'GET') return bad(405, 'bad_method', 'GET or POST');
+      const n = nextChoice();
+      return { status: 200, body: { ok: true, next: n ? { approval: n.approval, ticket: n.item.t.id, by: n.by, at: n.at } : null } };
     }
 
     if (seg[1] === 'intake') {
@@ -1996,5 +2027,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

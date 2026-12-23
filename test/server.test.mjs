@@ -807,3 +807,28 @@ test('samesite bounce: cross-site GET page retries once on this board without we
     assert.doesNotMatch(await badCookie.text(), /<script|http-equiv="refresh"/i);
   } finally { await s.close(); }
 });
+
+test('T497 http: an open page hears when the card on top changes, and its script opens the folds around a linked card', async () => {
+  const { s, tok, call, signIn } = await boot();
+  try {
+    const { cookie } = await signIn();
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'a job', project: 'alpha', worker: 'lead' } })).json()).ticket;
+    assert.equal((await call(`/api/tickets/${t.id}/claim`, { method: 'POST', token: tok.lead, body: {} })).status, 200);
+    const id = (await (await call(`/api/tickets/${t.id}/ask`, { method: 'POST', token: tok.lead, body: { action: true, what: 'plug it in' } })).json()).ticket.approval.id;
+    const read = async () => { const page = await (await call('/', { cookie })).text(); return { page, n: Number(/<main data-n="(\d+)">/.exec(page)[1]) }; };
+    const before = await read(); assert.doesNotMatch(before.page, /id="next"/);
+    assert.equal((await call('/api/next', { method: 'POST', token: tok.ann, body: { approval: id } })).status, 403);
+    assert.equal((await call('/api/next', { method: 'POST', body: { approval: id } })).status, 401);
+    assert.equal((await read()).n, before.n);
+    assert.equal((await call('/api/next', { method: 'POST', token: tok.lead, body: { approval: id } })).status, 200);
+    const after = await read(); assert.match(after.page, /id="next"/); assert.equal(after.n, before.n + 1, 'the page mark moves, so an open page draws itself again');
+
+    // the opener, run as the page runs it, on a card inside two folds
+    const src = after.page.match(/function toHash\(\)\{[\s\S]*?addEventListener\('hashchange',toHash\);toHash\(\);/)[0];
+    const fold = (parentElement) => ({ tagName: 'DETAILS', open: false, parentElement });
+    const outer = fold(null); const inner = fold({ tagName: 'DIV', parentElement: outer }); let scrolled = 0; const heard = [];
+    const el = { parentElement: inner, scrollIntoView: () => { scrolled += 1; } };
+    new Function('document', 'location', 'addEventListener', src)({ getElementById: (x) => (x === 'D12' ? el : null) }, { hash: '#D12' }, (n, f) => heard.push([n, f]));
+    assert.deepEqual([inner.open, outer.open, scrolled, heard[0][0]], [true, true, 1, 'hashchange']);
+  } finally { await s.close(); }
+});

@@ -175,18 +175,18 @@ export function makeServer(cfg = {}, deps = {}) {
       ...(isText ? { 'Content-Security-Policy': DEFAULT_CSP } : {}),
       ...headers });
     // a page carries how many events the board held when it was drawn, so its live line knows when it is behind
-    res.end(isText ? body.replace('<main>', `<main data-n="${app.store.eventCount()}">`) : JSON.stringify(body));
+    res.end(isText ? body.replace('<main>', `<main data-n="${app.pageMark()}">`) : JSON.stringify(body));
   };
 
   /* live pages: one open line for each page he has open. Each is told the board's event count when it opens
    * and again whenever anything is written; the page compares that with the count it was drawn at and fetches
    * itself again. Server-sent events: one way, plain HTTP, and the browser reconnects by itself. */
   const streams = new Set();
-  if (app.onChange) app.onChange(() => { const n = app.store.eventCount(); for (const r of streams) r.write(`data: ${n}\n\n`); });
+  if (app.onChange) app.onChange(() => { const n = app.pageMark(); for (const r of streams) r.write(`data: ${n}\n\n`); });
   function events(req, res) {
     if (streams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
-    res.write(`retry: 3000\ndata: ${app.store.eventCount()}\n\n`);
+    res.write(`retry: 3000\ndata: ${app.pageMark()}\n\n`);
     streams.add(res);
     const beat = setInterval(() => res.write(': still here\n\n'), 25000);
     beat.unref();

@@ -283,8 +283,8 @@ b.innerHTML='<span>Something changed on the board. It shows when you are done he
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
-else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks();main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
-dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
+else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
+dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
 if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
@@ -631,6 +631,7 @@ export function home(x, who, opts = {}) {
   // the first few cards of a group, and the rest of it behind one tap
   const few = (list, show, key, more) => list.slice(0, show).map(cardOf).join('')
     + (list.length > show ? `<details class="more" data-k="${key}"><summary>${list.length - show} ${more}</summary><div class="stack">${list.slice(show).map(cardOf).join('')}</div></details>` : '');
+  const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now)}</section>` : '';
   const newBlock = his.fresh.length ? `<section class="stack" id="new" aria-label="New today"><h2>New today (${his.fresh.length})</h2>${his.fresh.length > 1 ? `<ul class="rows toc">${his.fresh.map((t) => `<li><a href="${t.ask ? '#' + esc(t.ask.id) : '/t/' + esc(t.id)}">${esc(t.ask ? t.ask.what : t.title)}</a><span class="small muted">${t.ask ? esc(t.ask.id) + (t.ask.action ? ' · to do' : ' · question') : esc(nm(t)) + ' · yours to check'}</span></li>`).join('')}</ul>` : ''}${few(his.fresh, 5, 'new-more', 'more from today')}</section>` : '';
   const restTodo = his.todo.length + his.older.length;
   const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
@@ -643,9 +644,10 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
   const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length;
   const rv = x.reviews;
-  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#${restTodo ? 'todo' : 'new'}">${x.todo.length} to do, when you can</a></p>` : ''}</div>
+  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#${restTodo ? 'todo' : his.fresh.some((t) => t.ask && t.ask.action) ? 'new' : 'next'}">${x.todo.length} to do, when you can</a></p>` : ''}</div>
+${nextBlock}
 ${newBlock}
-${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length || his.next ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || his.next || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
 ${section('After these', rows(his.after, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check'), (t) => (t.approval ? t.approval.id : '')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}

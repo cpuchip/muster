@@ -117,7 +117,9 @@ doing this. When doing it ends in a choice (which of two takes), send the ask ov
 two answers (a to-do has exactly two), `"options": ["Take A", "Take B"]`, so his one tap says which; `muster_todo` itself always offers Done
 and Not doing this. What reached him in the last 24 hours, questions and to-dos together, stands on top of his page under
 "New today", the titles first; in every other group the newest comes first too. A to-do that has waited longer than
-`foldTodosAfterDays` (14 unless set) is folded under "Older", and a link to a folded card (`/#D12`) opens the fold. It says `muster_done` and what it skipped. Its reviewer, the board or
+`foldTodosAfterDays` (14 unless set) is folded under "Older", and a link to a folded card (`/#D12`) opens the fold. One card can
+stand above all of that as "Next", with the name of who chose it: `POST /api/next {"approval": "D12"}` (null for none), from the
+foreman, the human, or a seat named in `nextSeats`. It decides nothing and goes when the ask is answered. It says `muster_done` and what it skipped. Its reviewer, the board or
 the human then passes or fails the check.
 
 A crew without a wake path (below) is pull-only: seats see their inbox only when they look. That shape was tried

@@ -409,7 +409,7 @@ test('T497: his page puts what came in the last day on top, newest first, and fo
   const mid = put('this week chore', { action: true, ready_for: 'office' }); tick(2 * DAY - 120_000);
   const n1 = put('new chore', { action: true, ready_for: 'time' }); tick(60_000); const n2 = put('new question', { ready_for: 'setup' });
   // edge came exactly 14 days (and a minute) ago
-  const at = () => { const ex = app.exceptions(); const ids = (l) => l.map((c) => c.approval.id); return { ex, his: Object.fromEntries(Object.entries(ex.his).map(([k, l]) => [k, ids(l)])) }; };
+  const at = () => { const ex = app.exceptions(); const ids = (l) => l.map((c) => c.approval.id); return { ex, his: Object.fromEntries(Object.entries(ex.his).filter(([k]) => k !== 'next').map(([k, l]) => [k, ids(l)])) }; };
   let { ex, his } = at();
   assert.deepEqual(his, { fresh: [n2, n1], asks: [q2], after: [q1], todo: [mid], older: [edge, old] });
   assert.deepEqual([...ex.waiting, ...ex.afterThese, ...ex.todo].map((c) => c.approval.id).sort(), [old, edge, q1, q2, mid, n1, n2].sort(), 'the lists keep every item');
@@ -427,4 +427,35 @@ test('T497: his page puts what came in the last day on top, newest first, and fo
   // the fold's age is the board's to set
   const b = rig({ foldTodosAfterDays: 3 }); assert.equal(b.app.api(b.lead, 'POST', `/api/tickets/${b.makeTicket()}/ask`, { action: true, what: 'x' }).status, 200);
   b.tick(3 * DAY); assert.equal(b.app.exceptions().his.older.length, 0); b.tick(1); assert.equal(b.app.exceptions().his.older.length, 1);
+});
+
+test('T497: one Next card on top, chosen by the foreman, the human or a named seat; it moves the card, decides nothing, and goes with the answer', () => {
+  const { app, lead, ann, tick, makeTicket, now } = rig({ nextSeats: ['host'] });
+  const seat = (n, role = 'seat') => app.store.tokens.verify(app.store.tokens.mint(n, role, now()));
+  const host = seat('host'); const next = (who, approval, method = 'POST') => app.api(who, method, '/api/next', { approval });
+  const put = (body) => { const id = makeTicket(); const r = app.api(lead, 'POST', `/api/tickets/${id}/ask`, body); assert.equal(r.status, 200); return [id, r.body.ticket.approval.id]; };
+  const [t1, q] = put({ ...ASK, what: 'the question?' }); tick(30 * 24 * 60 * 60_000);
+  const [, d] = put({ action: true, what: 'the chore' }); const events = app.store.eventCount(); const mark = app.pageMark();
+  const pageOf = () => views.home(app.exceptions(), H);
+  assert.doesNotMatch(pageOf(), /id="next"/);
+  for (const who of [ann, seat('v', 'viewer'), seat('c', 'collector'), seat('r', 'reporter')]) for (const m of ['GET', 'POST']) assert.equal(next(who, q, m).status, 403, `${who.name} ${m}`);
+  for (const bad of [undefined, '', 'T1', 'a1', 7, ['A1'], 'A1 ']) assert.equal(next(lead, bad).status, 400, JSON.stringify(bad));
+  assert.equal(next(lead, 'A999').status, 409);
+  assert.doesNotMatch(pageOf(), /id="next"/, 'nothing refused changed the page');
+  assert.equal(app.pageMark(), mark);
+
+  assert.deepEqual(next(host, q).body.next, { approval: q, ticket: t1, by: 'host', at: now() });
+  let html = pageOf();
+  assert.ok(html.indexOf('<h2>Next</h2>') > 0 && html.indexOf('<h2>Next</h2>') < html.indexOf(`id="${q}"`) && html.indexOf(`id="${q}"`) < html.indexOf('<h2>New today (1)</h2>'));
+  assert.equal(html.split(`id="${q}"`).length, 2, 'moved up, not shown twice'); assert.match(html, /<a href="\/s\/host">host<\/a> put this on top, /);
+  assert.equal(app.firstAdvisorAsk(), q); assert.equal(app.store.eventCount(), events, 'no event: nothing was decided'); assert.notEqual(app.pageMark(), mark, 'and an open page still hears of it');
+  assert.equal(app.exceptions().waitingTotal, 1); assert.match(html, /<h1>1 thing waits on you<\/h1>/);
+
+  assert.equal(next(H, d).status, 200); html = pageOf(); // one at a time
+  assert.match(html, /You put this on top/); assert.ok(html.indexOf(`id="${d}"`) < html.indexOf(`id="${q}"`)); assert.equal(html.match(/<h2>Next<\/h2>/g).length, 1);
+  assert.equal(next(lead, null).body.next, null); assert.doesNotMatch(pageOf(), /id="next"/);
+
+  next(lead, q); assert.equal(app.api(H, 'POST', `/api/tickets/${t1}/decide`, { approval: q, choice: 'Yes' }).status, 200);
+  assert.doesNotMatch(pageOf(), /id="next"/); assert.equal(next(lead, null, 'GET').body.next, null);
+  assert.equal(next(lead, q).status, 409, 'an answered ask cannot come back on top');
 });
