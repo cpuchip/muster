@@ -294,14 +294,14 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
  * nothing. Added 2026-11-17 for pages open across that day's deploy; take it out a release later. */
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
-function layout(title, active, body, who, { wide = false } = {}) {
+function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${head}
 <title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}"${wide ? ' class="wide"' : ''}>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
 <main${wide ? ' class="wide"' : ''}>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
@@ -528,9 +528,13 @@ export function signinConfirm(code) {
 <form method="post" action="/signin"><input type="hidden" name="code" value="${esc(code)}"><div class="confirm"><button type="submit" class="go">Sign in</button></div></form>`, null);
 }
 
-export function signedOut(message = '') {
+export function signedOut(message = '', { retry = '' } = {}) {
+  const safe = typeof retry === 'string' && retry.startsWith('/') && !retry.startsWith('//') && !retry.includes('\\') ? retry : '';
+  const head = safe ? `<noscript><meta http-equiv="refresh" content="0;url=${esc(safe.replace(/;/g, '%3B').replace(/'/g, '%27'))}"></noscript>` : '';
+  const jsLit = safe ? JSON.stringify(safe).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') : '';
+  const bounce = safe ? `<script>(function(){try{var u=new URL(${jsLit}+location.hash,location.origin);if(u.origin===location.origin)location.replace(u.href);}catch(_){}})();</script>` : '';
   return layout('muster', '', `<h1>Sign in</h1><p>This board is read with a one-time sign-in link.</p>
-<p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}`, null);
+<p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}${bounce}`, null, { head });
 }
 
 /* a list that shows its first few rows and folds the rest, so a long section never pushes the next one off a phone.

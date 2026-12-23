@@ -19,6 +19,7 @@ import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFil
 const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
+const RETRY_PARAM = '_r';
 const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -78,6 +79,34 @@ function cookies(req) {
     if (i > 0) { try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* not ours */ } }
   }
   return out;
+}
+
+/* SameSite=Strict keeps the session cookie off cross-site taps (e.g. a link on the bridge). When a GET page
+ * arrives with no credential at all, the signed-out page navigates once to the same relative path on this
+ * board with _r=1, which counts as same-site so the browser sends its Strict cookie if it has one. Because
+ * links from other sites now open pages signed in, a page GET must never change anything on the board. */
+function isSafeLocalPage(reqUrl, url) {
+  if (typeof reqUrl !== 'string' || !reqUrl.startsWith('/') || reqUrl.startsWith('//') || reqUrl.includes('\\')) return false;
+  if (url.origin !== 'http://x') return false;
+  const path = url.pathname;
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
+  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/')) return false;
+  return true;
+}
+
+function sameBoardRetry(reqUrl, url) {
+  if (!isSafeLocalPage(reqUrl, url) || url.searchParams.has(RETRY_PARAM)) return '';
+  const qs = new URLSearchParams(url.searchParams);
+  qs.set(RETRY_PARAM, '1');
+  return `${url.pathname}?${qs.toString()}`;
+}
+
+function stripRetryParam(reqUrl, url) {
+  if (!isSafeLocalPage(reqUrl, url) || !url.searchParams.has(RETRY_PARAM)) return '';
+  const qs = new URLSearchParams(url.searchParams);
+  qs.delete(RETRY_PARAM);
+  const s = qs.toString();
+  return s ? `${url.pathname}?${s}` : url.pathname;
 }
 
 function readBody(req, MAX = MAX_BODY) {
@@ -429,8 +458,13 @@ export function makeServer(cfg = {}, deps = {}) {
 
     // pages: the human's
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
-    if (!actor || actor.role !== 'human') return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : ''));
+    if (!actor || actor.role !== 'human') {
+      const retry = !actor && via === null ? sameBoardRetry(req.url, url) : '';
+      return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry }));
+    }
     if (path === '/events') return events(req, res);
+    const clean = stripRetryParam(req.url, url);
+    if (clean) return send(res, 303, '', { Location: clean });
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     const x = app.exceptions();

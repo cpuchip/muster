@@ -706,3 +706,104 @@ test('http: a card shows its ticket and ask numbers, a ticket or ask named in a 
     assert.equal(s.app.refHref(a), `/t/${t.id}#${a}`); assert.equal(s.app.refHref(t.id), `/t/${t.id}`);
   } finally { await s.close(); }
 });
+
+test('samesite bounce: cross-site GET page retries once on this board without weakening Strict cookie (T475)', async () => {
+  const { s, base, tok, call, form, signIn } = await boot();
+  const rawGet = (rawPath, headers = {}) => new Promise((resolve, reject) => {
+    const u = new URL(base);
+    const req = request({ hostname: u.hostname, port: u.port, path: rawPath, method: 'GET', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  try {
+    const t = (await (await call('/api/tickets', { method: 'POST', token: tok.lead, body: { title: 'bridge target', project: 'alpha' } })).json()).ticket;
+    const { cookie, raw } = await signIn();
+    // 1. Cookie stays HttpOnly + SameSite=Strict
+    assert.match(raw, /HttpOnly/);
+    assert.match(raw, /SameSite=Strict/);
+
+    // 2. Unauthenticated GET page bounces once to the same relative path with _r=1 and keeps location.hash
+    const rHome = await call('/');
+    assert.equal(rHome.status, 401);
+    const homeHtml = await rHome.text();
+    assert.match(homeHtml, /location\.replace\(u\.href\)/);
+    assert.ok(homeHtml.includes('new URL("/?_r=1"+location.hash,location.origin)'));
+    assert.ok(homeHtml.includes('<noscript><meta http-equiv="refresh" content="0;url=/?_r=1"></noscript>'));
+
+    const rTicket = await call(`/t/${t.id}?tab=notes`);
+    assert.equal(rTicket.status, 401);
+    const ticketHtml = await rTicket.text();
+    assert.ok(ticketHtml.includes(`"/t/${t.id}?tab=notes&_r=1"`));
+    assert.ok(ticketHtml.includes(`content="0;url=/t/${t.id}?tab=notes&amp;_r=1"`));
+
+    // 3. Once only: _r already present stops the loop when truly signed out
+    for (const p of ['/?_r=1', `/t/${t.id}?tab=notes&_r=1`, '/?_r=0', '/?_r=']) {
+      const r = await call(p);
+      assert.equal(r.status, 401, p);
+      const html = await r.text();
+      assert.doesNotMatch(html, /<script|http-equiv="refresh"/i, p);
+    }
+
+    // 4. Signed-in arrival on bounced URL strips _r cleanly via 303; direct address-bar GET stays 200
+    const bounced = await call(`/t/${t.id}?tab=notes&_r=1`, { cookie });
+    assert.equal(bounced.status, 303);
+    assert.equal(bounced.headers.get('location'), `/t/${t.id}?tab=notes`);
+    const bouncedHome = await call('/?_r=1', { cookie });
+    assert.equal(bouncedHome.status, 303);
+    assert.equal(bouncedHome.headers.get('location'), '/');
+    const direct = await call(`/t/${t.id}`, { cookie });
+    assert.equal(direct.status, 200);
+    assert.match(await direct.text(), /bridge target/);
+
+    // 5. Same path on this board only: protocol-relative, dot-segment, backslash, and script-breakout payloads cannot redirect off-board or inject script
+    for (const bad of ['//evil.com/phish', '///evil.com/phish', '/\\evil.com/phish', '/.//evil.com/x', '/a/..//evil.com/x']) {
+      const r = await rawGet(bad);
+      assert.equal(r.status, 401, bad);
+      assert.doesNotMatch(r.text, /<script|http-equiv="refresh"|evil\.com/i, bad);
+    }
+    for (const badSignedIn of ['/.//evil.com/x?_r=1', '/a/..//evil.com/x?_r=1', '/%2e//evil.com?_r=1']) {
+      const r = await rawGet(badSignedIn, { Cookie: cookie });
+      assert.equal(r.status, 404, badSignedIn);
+      assert.equal(r.headers.location, undefined, badSignedIn);
+    }
+    const xss = await call('/t/T1?x=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E');
+    assert.equal(xss.status, 401);
+    const xssHtml = await xss.text();
+    assert.ok(!xssHtml.includes('</script><script>alert(1)'), 'no script breakout');
+    assert.ok(xssHtml.includes('u.origin===location.origin'), 'client-side same-origin guard');
+
+    // 6. No change for /api, /signin, /events, any POST, seat tokens, or expired/bad session cookies
+    const api = await call('/api/me');
+    assert.equal(api.status, 401);
+    assert.equal(api.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.doesNotMatch(await api.text(), /location\.replace|http-equiv="refresh"/i);
+
+    const signinGet = await call('/signin?code=test');
+    assert.equal(signinGet.status, 200);
+    assert.doesNotMatch(await signinGet.text(), /location\.replace|http-equiv="refresh"/i);
+
+    const signinPost = await form('once_bad');
+    assert.equal(signinPost.status, 403);
+    assert.doesNotMatch(await signinPost.text(), /location\.replace|http-equiv="refresh"/i);
+
+    const ev = await call('/events');
+    assert.equal(ev.status, 401);
+    assert.doesNotMatch(await ev.text(), /<script|http-equiv="refresh"/i);
+
+    const postPage = await call(`/t/${t.id}`, { method: 'POST', body: {} });
+    assert.equal(postPage.status, 405);
+    assert.doesNotMatch(await postPage.text(), /location\.replace|http-equiv="refresh"/i);
+
+    const seatPage = await call('/', { token: tok.ann });
+    assert.equal(seatPage.status, 403);
+    assert.doesNotMatch(await seatPage.text(), /<script|http-equiv="refresh"/i);
+
+    const badCookie = await call('/', { cookie: 'muster_session=expired-token' });
+    assert.equal(badCookie.status, 401);
+    assert.doesNotMatch(await badCookie.text(), /<script|http-equiv="refresh"/i);
+  } finally { await s.close(); }
+});
