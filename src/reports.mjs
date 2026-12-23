@@ -1,0 +1,635 @@
+/* reports.mjs: ticket-backed daily reports page (/reports, /reports/:day, /reports/:day/audio).
+ *
+ * Security & publication rules:
+ * - No new upload route or token. Reports live as immutable attachments on peer-reviewed tickets
+ *   labelled `crew-report` (configurable via cfg.report_label).
+ * - Only tickets with the label, `check.kind === 'review'`, `state === 'checked_done'`,
+ *   `closedHow === 'peer'`, `!closedSelf`, and a non-worker reviewer pass qualify.
+ * - The passing check result must carry exactly one line of its own:
+ *     crew-report-json: <64-hex sha256>
+ *   matching an attached file on the same ticket. No such line, two lines, or a hash not attached
+ *   to that ticket -> not shown.
+ * - JSON size is checked against the recorded size (and blob size) BEFORE reading (max 64 KB).
+ * - Only the winning passed JSON for each real calendar day (latest passing check wins) is shown;
+ *   audio is served only if `audio.sha256` matches an `audio/mpeg` attachment on the same ticket.
+ * - `sources` and all unknown keys are stripped server-side and never sent to the browser.
+ * - Every rendered string is HTML-escaped plain text; zero scripts (`script-src 'none'`),
+ *   zero `/api/` URLs, and zero file hashes in the rendered HTML.
+ * - Public muster stays generic: zero private names, portraits, or house style in code
+ *   (optional theme_dir stylesheet, backdrop, and seat portraits load from /theme/*).
+ */
+import { readFileSync } from 'node:fs';
+
+export const REPORT_LABEL = 'crew-report';
+export const MAX_REPORT_JSON_BYTES = 64 * 1024;
+export const OLDER_REPORTS_LIMIT = 5;
+export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+const SHA_RE = /^[0-9a-f]{64}$/i;
+const PASS_HASH_LINE_RE = /^[ \t]*crew-report-json:[ \t]*([0-9a-f]{64})[ \t]*$/i;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TICKET_REF_RE = /^[TE]\d+$/;
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = (s) => encodeURIComponent(String(s ?? ''));
+
+export function isRealCalendarDate(raw) {
+  if (typeof raw !== 'string') return false;
+  const m = DATE_RE.exec(raw);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+export function extractReportJsonSha(evidence) {
+  if (typeof evidence !== 'string' || !evidence) return null;
+  const found = [];
+  for (const line of evidence.split(/\r?\n/)) {
+    const m = PASS_HASH_LINE_RE.exec(line);
+    if (m) found.push(m[1].toLowerCase());
+  }
+  return found.length === 1 ? found[0] : null;
+}
+
+function cleanEntryList(raw, { withTickets = false } = {}) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (typeof item.seat !== 'string' || !item.seat.trim() || item.seat.length > 100) return null;
+    if (typeof item.text !== 'string' || item.text.length > 16000) return null;
+    const clean = { seat: item.seat.trim(), text: item.text.trim() };
+    if (withTickets && Array.isArray(item.tickets)) {
+      const tks = [];
+      for (const tk of item.tickets) {
+        if (typeof tk === 'string' && TICKET_REF_RE.test(tk.trim()) && tks.length < 24) {
+          tks.push(tk.trim());
+        }
+      }
+      if (tks.length) clean.tickets = tks;
+    }
+    out.push(clean);
+  }
+  return out;
+}
+
+export function parseReportJson(buf) {
+  let raw;
+  try {
+    raw = JSON.parse(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf));
+  } catch {
+    return { ok: false, day: null, reason: 'invalid_json' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, day: null, reason: 'invalid_json' };
+  }
+  if (!isRealCalendarDate(raw.day)) {
+    return { ok: false, day: null, reason: 'invalid_day' };
+  }
+  const day = raw.day;
+  let title = '';
+  if (raw.title !== undefined && raw.title !== null) {
+    if (typeof raw.title !== 'string') return { ok: false, day, reason: 'invalid_title' };
+    title = raw.title.trim().slice(0, 200);
+  }
+  const report = cleanEntryList(raw.report);
+  if (!report) return { ok: false, day, reason: 'invalid_report' };
+
+  const free = raw.free === undefined || raw.free === null ? [] : cleanEntryList(raw.free);
+  if (!free) return { ok: false, day, reason: 'invalid_free' };
+
+  const work = raw.work === undefined || raw.work === null ? [] : cleanEntryList(raw.work, { withTickets: true });
+  if (!work) return { ok: false, day, reason: 'invalid_work' };
+
+  let audio = null;
+  if (raw.audio !== undefined && raw.audio !== null) {
+    if (typeof raw.audio !== 'object' || Array.isArray(raw.audio)) {
+      return { ok: false, day, reason: 'invalid_audio' };
+    }
+    if (typeof raw.audio.seconds !== 'number' || !Number.isFinite(raw.audio.seconds) || raw.audio.seconds < 0) {
+      return { ok: false, day, reason: 'invalid_audio_seconds' };
+    }
+    if (typeof raw.audio.sha256 !== 'string' || !SHA_RE.test(raw.audio.sha256.trim())) {
+      return { ok: false, day, reason: 'invalid_audio_sha' };
+    }
+    audio = {
+      seconds: raw.audio.seconds,
+      sha256: raw.audio.sha256.trim().toLowerCase(),
+    };
+  }
+  return { ok: true, day, title, report, free, work, audio };
+}
+
+function estimateReadSeconds(report) {
+  let words = 0;
+  for (const item of report) {
+    const t = String(item.text || '').trim();
+    if (t) words += t.split(/\s+/).length;
+  }
+  if (words === 0) return 0;
+  const rawSec = (words / 200) * 60;
+  return Math.max(10, Math.round(rawSec / 5) * 5);
+}
+
+function ticketNum(id) {
+  const m = /^T(\d+)$/.exec(String(id || ''));
+  return m ? Number(m[1]) : 0;
+}
+
+export function collectReports(S, blobs, { label = REPORT_LABEL } = {}) {
+  const candidates = [];
+  for (const t of S.tickets.values()) {
+    if (!Array.isArray(t.labels) || !t.labels.includes(label)) continue;
+    if (!t.check || t.check.kind !== 'review') continue;
+    if (t.state !== 'checked_done' || t.closedHow !== 'peer' || t.closedSelf) continue;
+    const lc = t.lastCheck;
+    if (!lc || lc.pass !== true || lc.self) continue;
+    if (typeof lc.by !== 'string' || !lc.by.trim()) continue;
+    if (lc.by === t.worker || (Array.isArray(t.workedBy) && t.workedBy.includes(lc.by))) continue;
+    const jsonSha = extractReportJsonSha(lc.evidence);
+    if (!jsonSha) continue;
+    const fileMeta = (t.files || []).find((f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === jsonSha);
+    if (!fileMeta) continue;
+    candidates.push({ t, lc, jsonSha, fileMeta });
+  }
+
+  candidates.sort((a, b) => {
+    const dt = (Number(b.lc.at) || 0) - (Number(a.lc.at) || 0);
+    if (dt !== 0) return dt;
+    const dn = ticketNum(b.t.id) - ticketNum(a.t.id);
+    if (dn !== 0) return dn;
+    return String(b.t.id).localeCompare(String(a.t.id));
+  });
+
+  const byDay = new Map();
+  const unplacedBroken = [];
+
+  for (const { t, lc, jsonSha, fileMeta } of candidates) {
+    // Check recorded file size BEFORE touching the blob store.
+    if (!Number.isFinite(fileMeta.size) || fileMeta.size <= 0 || fileMeta.size > MAX_REPORT_JSON_BYTES) {
+      unplacedBroken.push({ broken: true, day: null, checkedBy: lc.by, checkedAt: lc.at, reason: 'oversized' });
+      continue;
+    }
+    const loc = blobs.where(jsonSha);
+    if (!loc || !Number.isFinite(loc.size) || loc.size <= 0 || loc.size > MAX_REPORT_JSON_BYTES) {
+      unplacedBroken.push({ broken: true, day: null, checkedBy: lc.by, checkedAt: lc.at, reason: loc ? 'oversized' : 'missing' });
+      continue;
+    }
+    let buf;
+    try {
+      buf = loc.bytes !== undefined ? loc.bytes : readFileSync(loc.path);
+    } catch {
+      unplacedBroken.push({ broken: true, day: null, checkedBy: lc.by, checkedAt: lc.at, reason: 'unreadable' });
+      continue;
+    }
+    if (!Buffer.isBuffer(buf) || buf.length > MAX_REPORT_JSON_BYTES) {
+      unplacedBroken.push({ broken: true, day: null, checkedBy: lc.by, checkedAt: lc.at, reason: 'oversized' });
+      continue;
+    }
+
+    const parsed = parseReportJson(buf);
+    if (!parsed.ok) {
+      if (parsed.day) {
+        if (!byDay.has(parsed.day)) {
+          byDay.set(parsed.day, {
+            broken: true,
+            day: parsed.day,
+            checkedBy: lc.by,
+            checkedAt: lc.at,
+            reason: parsed.reason,
+            hasAudio: false,
+            audioSeconds: null,
+            seatCount: 0,
+            readSeconds: 0,
+            _audioBlob: null,
+          });
+        }
+      } else {
+        unplacedBroken.push({ broken: true, day: null, checkedBy: lc.by, checkedAt: lc.at, reason: parsed.reason });
+      }
+      continue;
+    }
+
+    if (byDay.has(parsed.day)) continue;
+
+    let audioBlob = null;
+    if (parsed.audio) {
+      const af = (t.files || []).find(
+        (f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === parsed.audio.sha256 && f.type === 'audio/mpeg',
+      );
+      const aloc = af ? blobs.where(af.sha256.toLowerCase()) : null;
+      if (af && aloc && Number.isFinite(aloc.size) && aloc.size > 0) {
+        audioBlob = {
+          type: 'audio/mpeg',
+          size: aloc.size,
+          ...(aloc.bytes !== undefined ? { bytes: aloc.bytes } : { file: aloc.path }),
+        };
+      }
+    }
+
+    byDay.set(parsed.day, {
+      broken: false,
+      day: parsed.day,
+      title: parsed.title,
+      report: parsed.report,
+      free: parsed.free,
+      work: parsed.work,
+      seatCount: parsed.report.length,
+      readSeconds: estimateReadSeconds(parsed.report),
+      hasAudio: Boolean(audioBlob),
+      audioSeconds: audioBlob ? parsed.audio.seconds : null,
+      checkedBy: lc.by,
+      checkedAt: lc.at,
+      _audioBlob: audioBlob,
+    });
+  }
+
+  const days = [...byDay.values()].sort((a, b) => b.day.localeCompare(a.day));
+  return { days, byDay, unplacedBroken };
+}
+
+function fmtShortDate(day) {
+  const m = DATE_RE.exec(String(day || ''));
+  if (!m) return String(day || '');
+  return `${MONTHS_SHORT[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
+}
+
+function fmtLongDate(day) {
+  const m = DATE_RE.exec(String(day || ''));
+  if (!m) return String(day || '');
+  return `${MONTHS_LONG[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
+}
+
+function fmtDurationWords(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  const total = Math.round(sec);
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s === 0 ? `${m}m` : `${m}m ${s}s`;
+}
+
+function fmtClock(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  const total = Math.round(sec);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function monogram(name) {
+  const clean = String(name || '?').trim();
+  return (clean.charAt(0) || '?').toUpperCase();
+}
+
+const BASE_CSS = `
+:root {
+  --sb-navy-deep:      #0f172a;
+  --sb-navy-surface:   rgba(15, 23, 42, 0.95);
+  --sb-navy-card:      #1e293b;
+  --sb-navy-hover:     rgba(30, 41, 59, 0.98);
+  --sb-gold:           #d4a853;
+  --sb-gold-bright:    #f0c96b;
+  --sb-gold-fill:      #e5b95c;
+  --sb-gold-border-hi: #f7dc94;
+  --sb-teal:           #38b2ac;
+  --sb-teal-fill:      #1d6f7a;
+  --sb-teal-light:     #5eead4;
+  --sb-text-primary:   #f8fafc;
+  --sb-text-secondary: #cbd5e1;
+  --sb-text-on-gold:   #091322;
+  --sb-radius-lg:      16px;
+  --sb-radius-md:      12px;
+  --sb-radius-sm:      8px;
+  --sb-border:         1.5px solid var(--sb-gold);
+  --sb-border-subtle:  1px solid rgba(212, 168, 83, 0.32);
+  --sb-font-sans:      system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --sb-text-base:      15px;
+  --sb-touch-min:      44px;
+  --sb-shadow:         0 12px 32px rgba(0, 0, 0, 0.5);
+  --sb-shadow-soft:    0 6px 18px rgba(0, 0, 0, 0.35);
+  --sb-focus-ring:     0 0 0 3px #f7dc94, 0 0 0 5px #0f172a;
+}
+.sb-panel {
+  position: relative;
+  background: var(--sb-navy-surface);
+  border: var(--sb-border);
+  border-radius: var(--sb-radius-lg);
+  color: var(--sb-text-primary);
+  font-family: var(--sb-font-sans);
+  font-size: var(--sb-text-base);
+  box-shadow: var(--sb-shadow);
+}
+.sb-btn {
+  background: var(--sb-navy-surface);
+  color: var(--sb-text-primary);
+  border: var(--sb-border);
+  border-radius: var(--sb-radius-md);
+  min-height: var(--sb-touch-min);
+  min-width: var(--sb-touch-min);
+  padding: 0 16px;
+  font-family: var(--sb-font-sans);
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: var(--sb-shadow-soft);
+}
+.sb-btn:hover { background: var(--sb-navy-hover); }
+.sb-btn.sb-pri {
+  background: var(--sb-gold-fill);
+  color: var(--sb-text-on-gold);
+  border-color: var(--sb-gold-border-hi);
+}
+.sb-btn.sb-pri:hover { background: var(--sb-gold-bright); }
+`;
+
+const PAGE_CSS = `
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  min-height: 100%;
+  background: var(--sb-navy-deep);
+  color: var(--sb-text-primary);
+  font-family: var(--sb-font-sans);
+  font-size: var(--sb-text-base);
+  line-height: 1.5;
+  color-scheme: dark;
+}
+:where(a, button, summary, audio):focus-visible {
+  outline: 2.5px solid var(--sb-gold-border-hi);
+  outline-offset: 2px;
+  box-shadow: var(--sb-focus-ring);
+}
+.bg-backdrop {
+  position: fixed; inset: 0; z-index: 0;
+  background: url('/theme/backdrop') center/cover no-repeat;
+  filter: blur(7px) brightness(0.32);
+  transform: scale(1.05);
+}
+.reports-shell {
+  position: relative; z-index: 2;
+  max-width: 720px; min-height: 100vh; margin: 0 auto;
+  padding: 12px max(12px, env(safe-area-inset-right, 0px)) 40px max(12px, env(safe-area-inset-left, 0px));
+  display: flex; flex-direction: column; gap: 14px;
+}
+.top-line {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 14px;
+}
+.top-title {
+  font-size: 14px; font-weight: 800; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--sb-gold-bright);
+  text-align: center; flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.top-link {
+  color: var(--sb-gold-bright); font-size: 14px; font-weight: 700;
+  text-decoration: none; min-height: 44px; padding: 0 6px;
+  display: inline-flex; align-items: center; flex-shrink: 0;
+}
+.top-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.report-card {
+  padding: 18px 16px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.report-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+}
+.report-heading {
+  font-size: 18px; font-weight: 800; color: var(--sb-gold-bright);
+  line-height: 1.25; overflow-wrap: anywhere;
+}
+.report-pill {
+  font-size: 13px; font-weight: 700; color: var(--sb-teal-light);
+  background: rgba(29, 111, 122, 0.25);
+  border: 1.5px solid var(--sb-teal);
+  border-radius: 999px;
+  padding: 4px 12px; white-space: nowrap;
+}
+.checked-meta {
+  font-size: 13px; color: var(--sb-text-secondary);
+  margin-top: -6px;
+}
+.entry-list {
+  list-style: none; display: flex; flex-direction: column;
+}
+.entry-item {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 14px 0;
+  border-top: var(--sb-border-subtle);
+}
+.entry-item:first-child { border-top: 0; padding-top: 4px; }
+.entry-item:last-child { padding-bottom: 2px; }
+.avatar {
+  width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
+  border: 1.5px solid var(--sb-gold);
+  background: var(--sb-navy-card);
+  color: var(--sb-gold-bright);
+  font-weight: 800; font-size: 15px;
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden; margin-top: 2px;
+}
+.avatar img {
+  width: 100%; height: 100%; object-fit: cover; display: block;
+}
+.entry-body {
+  min-width: 0; flex: 1; overflow-wrap: anywhere;
+}
+.seat-name {
+  font-weight: 800; color: var(--sb-gold-bright);
+}
+.audio-card {
+  padding: 16px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.audio-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.audio-title {
+  font-size: 15px; font-weight: 800; color: var(--sb-gold-bright);
+}
+.audio-len {
+  font-size: 14px; font-weight: 700; color: var(--sb-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.audio-player {
+  width: 100%; min-height: 44px;
+}
+details.extra-card {
+  padding: 0; overflow: hidden;
+}
+details.extra-card > summary {
+  list-style: none; cursor: pointer;
+  min-height: 48px; padding: 12px 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 14px; font-weight: 800; color: var(--sb-gold-bright);
+}
+details.extra-card > summary::-webkit-details-marker { display: none; }
+details.extra-card > summary::after { content: 'Show'; color: var(--sb-teal-light); font-size: 13px; }
+details.extra-card[open] > summary::after { content: 'Hide'; }
+.extra-body {
+  padding: 0 16px 16px;
+  border-top: var(--sb-border-subtle);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.extra-subhead {
+  font-size: 12px; font-weight: 800; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--sb-gold);
+  margin-top: 12px;
+}
+.extra-list {
+  list-style: none; display: flex; flex-direction: column; gap: 10px;
+}
+.extra-item {
+  font-size: 14px; color: var(--sb-text-primary); overflow-wrap: anywhere;
+}
+.tk-chip {
+  display: inline-flex; align-items: center; min-height: 44px; padding: 0 6px; margin-left: 4px;
+  font-size: 13px; font-weight: 700; color: var(--sb-teal-light);
+  text-decoration: none;
+}
+.tk-chip:hover { text-decoration: underline; }
+.section-label {
+  font-size: 13px; font-weight: 800; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--sb-gold);
+  padding: 4px 2px 0;
+}
+.older-list {
+  list-style: none; display: flex; flex-direction: column; gap: 10px;
+}
+.older-row {
+  padding: 12px 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.older-info { min-width: 0; flex: 1; }
+.older-day { font-size: 15px; font-weight: 800; color: var(--sb-text-primary); }
+.older-sub { font-size: 13px; color: var(--sb-text-secondary); margin-top: 2px; }
+.notice-card {
+  padding: 16px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.notice-card h2 { font-size: 16px; font-weight: 800; color: var(--sb-gold-bright); }
+.notice-card p { font-size: 14px; color: var(--sb-text-secondary); }
+.show-all-wrap { display: flex; justify-content: center; padding-top: 4px; }
+.foot-note {
+  text-align: center; font-size: 13px; color: var(--sb-text-secondary);
+  padding: 6px 0;
+}
+`;
+
+function avatarHtml(seat, hasPortrait) {
+  if (hasPortrait(seat)) {
+    return `<span class="avatar"><img src="/theme/seats/${enc(seat)}" alt="" loading="lazy"></span>`;
+  }
+  return `<span class="avatar" aria-hidden="true">${esc(monogram(seat))}</span>`;
+}
+
+function renderReportCard(entry, hasPortrait) {
+  const dateLabel = fmtShortDate(entry.day);
+  const heading = entry.title && !entry.broken ? `${entry.title} · ${dateLabel}` : dateLabel;
+  if (entry.broken) {
+    return `<section class="sb-panel report-card">
+<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1></div>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+<p>This report can't be shown.</p>
+</section>`;
+  }
+
+  const pillBits = [];
+  if (entry.readSeconds > 0) pillBits.push(`${fmtDurationWords(entry.readSeconds)} read`);
+  if (entry.hasAudio) pillBits.push(fmtDurationWords(entry.audioSeconds));
+  else pillBits.push('text only');
+
+  const itemsHtml = entry.report.length
+    ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${esc(it.text)}</div></li>`).join('')}</ul>`
+    : '<p class="checked-meta">No entries in this report.</p>';
+
+  const audioHtml = entry.hasAudio
+    ? `<section class="sb-panel audio-card">
+<div class="audio-head"><span class="audio-title">Listen</span><span class="audio-len">${esc(fmtClock(entry.audioSeconds))}</span></div>
+<audio class="audio-player" controls preload="metadata" src="/reports/${enc(entry.day)}/audio"></audio>
+</section>`
+    : '';
+
+  let extraHtml = '';
+  const workCount = (entry.work || []).length;
+  const freeCount = (entry.free || []).length;
+  if (workCount > 0 || freeCount > 0) {
+    const parts = [];
+    if (workCount > 0) parts.push(`${workCount} work`);
+    if (freeCount > 0) parts.push(`${freeCount} free time`);
+    const workBlock = workCount > 0
+      ? `<h2 class="extra-subhead">Work</h2><ul class="extra-list">${entry.work.map((w) => {
+          const tks = (w.tickets || []).map((tk) => `<a class="tk-chip" href="/t/${enc(tk)}">${esc(tk)}</a>`).join('');
+          return `<li class="extra-item"><span class="seat-name">${esc(w.seat)}.</span> ${esc(w.text)}${tks}</li>`;
+        }).join('')}</ul>`
+      : '';
+    const freeBlock = freeCount > 0
+      ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><span class="seat-name">${esc(f.seat)}.</span> ${esc(f.text)}</li>`).join('')}</ul>`
+      : '';
+    extraHtml = `<details class="sb-panel extra-card"><summary>More from this day (${esc(parts.join(' · '))})</summary><div class="extra-body">${workBlock}${freeBlock}</div></details>`;
+  }
+
+  return `<section class="sb-panel report-card">
+<div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><span class="report-pill">${esc(pillBits.join(' · '))}</span></div>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+${itemsHtml}
+</section>${audioHtml}${extraHtml}`;
+}
+
+function renderOlderList(older, { basePath = '/reports', showAll = false, totalCount = 0 } = {}) {
+  if (!older.length) return '';
+  const visible = showAll ? older : older.slice(0, OLDER_REPORTS_LIMIT);
+  const rows = visible.map((d) => {
+    const sub = d.broken
+      ? "Can't be shown"
+      : `${d.seatCount} ${d.seatCount === 1 ? 'seat' : 'seats'} · ${d.hasAudio ? `${fmtDurationWords(d.audioSeconds)} audio` : 'text only'}`;
+    return `<li class="sb-panel older-row"><div class="older-info"><div class="older-day">${esc(fmtLongDate(d.day))}</div><div class="older-sub">${esc(sub)}</div></div><a class="sb-btn" href="/reports/${enc(d.day)}">Read</a></li>`;
+  }).join('');
+  const moreLink = !showAll && older.length > OLDER_REPORTS_LIMIT
+    ? `<div class="show-all-wrap"><a class="sb-btn" href="${esc(basePath)}?all=1">Show all ${esc(totalCount)} reports</a></div>`
+    : '';
+  return `<h2 class="section-label">Older reports</h2><ul class="older-list">${rows}</ul>${moreLink}`;
+}
+
+function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>${esc(title)}</title><style>${BASE_CSS}</style>${hasStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}<style>${PAGE_CSS}</style></head>
+<body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main></body></html>`;
+}
+
+export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
+  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Daily Reports</div><a class="top-link" href="/advisors">Advisors</a></header>`;
+
+  if (!view.current) {
+    const brokenNotice = view.unplacedBrokenCount > 0
+      ? `<section class="sb-panel notice-card"><h1>This report can't be shown.</h1><p>A passed report failed validation or exceeded the size limit.</p><div class="show-all-wrap"><a class="sb-btn sb-pri" href="/">Back to board</a></div></section>`
+      : `<section class="sb-panel notice-card"><h1>No reports yet</h1><p>No reviewed daily reports have been published yet.</p><div class="show-all-wrap"><a class="sb-btn sb-pri" href="/">Back to board</a></div></section>`;
+    return shell('Reports · muster', `${header}${brokenNotice}`, { hasStyle, hasBackdrop });
+  }
+
+  const mainCard = renderReportCard(view.current, hasPortrait);
+  const brokenBanner = view.unplacedBrokenCount > 0
+    ? `<section class="sb-panel notice-card"><h2>Another report can't be shown</h2><p>${esc(view.unplacedBrokenCount === 1 ? 'One passed report could not be read or exceeded the 64 KB limit.' : `${view.unplacedBrokenCount} passed reports could not be read or exceeded the 64 KB limit.`)}</p></section>`
+    : '';
+  const olderHtml = renderOlderList(view.older, {
+    basePath: view.requestedDay ? `/reports/${enc(view.requestedDay)}` : '/reports',
+    showAll: view.showAll,
+    totalCount: view.totalCount,
+  });
+  const title = view.requestedDay ? `Report ${view.requestedDay} · muster` : 'Reports · muster';
+  return shell(title, `${header}${mainCard}${brokenBanner}${olderHtml}<p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
+}

@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
+import { REPORTS_CSP, reportsPage } from './reports.mjs';
 import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
@@ -93,7 +94,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/')) return false;
+  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/[^/]+\/audio$/.test(path)) return false;
   return true;
 }
 
@@ -225,6 +226,33 @@ export function makeServer(cfg = {}, deps = {}) {
     const head = { 'Content-Type': shown ? r.type : 'application/octet-stream', 'Cache-Control': 'private, max-age=3600', 'Accept-Ranges': 'bytes',
       'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox",
       'Content-Disposition': `${shown && !save ? 'inline' : 'attachment'}; filename="${name}"` };
+    let from = 0; let to = size - 1; let status = 200;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+    if (req.headers.range !== undefined) {
+      if (!range || (range[1] === '' && range[2] === '')) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+      if (range[1] === '') { from = Math.max(0, size - Number(range[2])); } else { from = Number(range[1]); if (range[2] !== '') to = Math.min(Number(range[2]), size - 1); }
+      if (from > to || from >= size) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+      status = 206; head['Content-Range'] = `bytes ${from}-${to}/${size}`;
+    }
+    res.writeHead(status, { ...head, 'Content-Length': to - from + 1 });
+    if (r.bytes !== undefined) return res.end(r.bytes.subarray(from, to + 1));
+    const s = createReadStream(r.file, { start: from, end: to });
+    s.on('error', () => res.destroy());
+    res.on('close', () => s.destroy());
+    return s.pipe(res);
+  }
+
+  function sendReportAudio(req, res, r) {
+    const size = r.size;
+    const head = {
+      'Content-Type': 'audio/mpeg',
+      'Cache-Control': 'private, no-store',
+      'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Disposition': `inline; filename="report-${r.day}.mp3"`,
+    };
     let from = 0; let to = size - 1; let status = 200;
     const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
     if (req.headers.range !== undefined) {
@@ -499,8 +527,36 @@ export function makeServer(cfg = {}, deps = {}) {
       }
       return send(res, 404, views.signedOut('Not found.'));
     }
+    const repAudio = /^\/reports\/([^/]+)\/audio$/.exec(path);
+    if (repAudio) {
+      let day = '';
+      try { day = decodeURIComponent(repAudio[1]); } catch { return send(res, 404, views.signedOut('Not found.')); }
+      const audio = app.reportAudio(day);
+      if (!audio) return send(res, 404, views.signedOut('No audio for this report.'));
+      return sendReportAudio(req, res, audio);
+    }
     const clean = stripRetryParam(req.url, url);
     if (clean) return send(res, 303, '', { Location: clean });
+    if (path === '/reports' || path === '/reports/') {
+      const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
+      return send(res, 200, reportsPage(view, {
+        hasStyle: theme.hasStyle(),
+        hasBackdrop: theme.hasBackdrop(),
+        hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+      }), { 'Content-Security-Policy': REPORTS_CSP });
+    }
+    if (path.startsWith('/reports/')) {
+      let day = '';
+      try { day = decodeURIComponent(path.slice('/reports/'.length)); } catch { return send(res, 404, views.signedOut('No such report.')); }
+      if (!day || day.includes('/')) return send(res, 404, views.signedOut('No such report.'));
+      const view = app.reportsView({ day, showAll: url.searchParams.get('all') === '1' });
+      if (!view.found) return send(res, 404, views.signedOut('No such report.'));
+      return send(res, 200, reportsPage(view, {
+        hasStyle: theme.hasStyle(),
+        hasBackdrop: theme.hasBackdrop(),
+        hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+      }), { 'Content-Security-Policy': REPORTS_CSP });
+    }
     if (path === '/advisors' || path === '/advisors/') {
       const first = app.firstAdvisorAsk();
       if (first) return send(res, 303, '', { Location: `/advisors/${encodeURIComponent(first)}` });

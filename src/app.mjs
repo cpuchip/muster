@@ -20,6 +20,7 @@ import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
+import { REPORT_LABEL, collectReports, isRealCalendarDate } from './reports.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -932,6 +933,51 @@ export function makeApp(cfg = {}, deps = {}) {
 
   function firstAdvisorAsk() {
     return nextHumanAskId(null);
+  }
+
+  function reportsView({ day = null, showAll = false } = {}) {
+    const label = typeof cfg.report_label === 'string' && cfg.report_label.trim() ? cfg.report_label.trim() : REPORT_LABEL;
+    const { days, byDay, unplacedBroken } = collectReports(S, store.blobs, { label });
+    const stripPrivate = (entry) => {
+      if (!entry) return null;
+      const { _audioBlob, ...pub } = entry;
+      return pub;
+    };
+    if (day !== null && day !== '') {
+      if (!isRealCalendarDate(day)) return { found: false };
+      const chosen = byDay.get(day);
+      if (!chosen) return { found: false };
+      const older = days.filter((d) => d.day !== day).map(stripPrivate);
+      return {
+        found: true,
+        requestedDay: day,
+        current: stripPrivate(chosen),
+        older,
+        showAll: Boolean(showAll),
+        totalCount: days.length,
+        unplacedBrokenCount: unplacedBroken.length,
+      };
+    }
+    const current = days.length ? stripPrivate(days[0]) : null;
+    const older = days.slice(1).map(stripPrivate);
+    return {
+      found: true,
+      requestedDay: null,
+      current,
+      older,
+      showAll: Boolean(showAll),
+      totalCount: days.length,
+      unplacedBrokenCount: unplacedBroken.length,
+    };
+  }
+
+  function reportAudio(day) {
+    if (!isRealCalendarDate(day)) return null;
+    const label = typeof cfg.report_label === 'string' && cfg.report_label.trim() ? cfg.report_label.trim() : REPORT_LABEL;
+    const { byDay } = collectReports(S, store.blobs, { label });
+    const entry = byDay.get(day);
+    if (!entry || entry.broken || !entry._audioBlob) return null;
+    return { day: entry.day, ...entry._audioBlob };
   }
 
   function advisorView(rawId) {
@@ -1917,5 +1963,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, reportsView, reportAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

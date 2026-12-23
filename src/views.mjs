@@ -295,7 +295,7 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who, { wide = false, head = '' } = {}) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
+  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
     .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
