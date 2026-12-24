@@ -149,7 +149,7 @@ test('shared station allowlist: reads rooms and tickets, writes notes, touches, 
 
 test('shared station decisions: plain option allowed, option carrying a board effect or ticket end refused with 403 station', async () => {
   let clock = 1798174000000;
-  const srv = makeServer({ stationIdleMs: 5000 }, { now: () => clock });
+  const srv = makeServer({ stationIdleMs: 5000, callScreen: { enabled: true } }, { now: () => clock });
   const app = srv.app;
   const H = { name: 'owner1', role: 'human' };
   const F = { name: 'lead1', role: 'foreman' };
@@ -215,13 +215,17 @@ test('shared station decisions: plain option allowed, option carrying a board ef
     });
     assert.equal(ownEffRes.status, 200);
 
-    // Station pages omit own-screen controls and mark effect options clearly.
+    // Station pages omit own-screen controls and render effect options as non-buttons.
     const stShip = await req(port, 'GET', '/ship', { headers: { Cookie: station.cookie } });
     assert.equal(stShip.text.includes('href="/screens"'), false);
+    const stCall = await req(port, 'GET', '/call', { headers: { Cookie: station.cookie } });
+    assert.equal(stCall.text.includes('id="say-form"'), false);
+    assert.equal(stCall.text.includes('id="btn-signout-all"'), false);
     const stHome = await req(port, 'GET', '/', { headers: { Cookie: station.cookie } });
     assert.equal(stHome.text.includes('<a href="/grants"'), false);
     assert.equal(stHome.text.includes('<a href="/usage"'), false);
     assert.equal(stHome.text.includes('<a href="/new"'), false);
+    assert.equal(stHome.text.includes('data-pick="Ship with review"'), false);
   } finally {
     await srv.close();
   }
@@ -229,7 +233,7 @@ test('shared station decisions: plain option allowed, option carrying a board ef
 
 test('shared station sign in again: stays a station and never grants own-screen access', async () => {
   let clock = 1798175000000;
-  const srv = makeServer({ stationIdleMs: 5000 }, { now: () => clock });
+  const srv = makeServer({ stationIdleMs: 5000, callScreen: { enabled: true } }, { now: () => clock });
   const { port } = await srv.listen(0, '127.0.0.1');
   const origin = `http://127.0.0.1:${port}`;
   try {

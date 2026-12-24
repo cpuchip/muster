@@ -360,29 +360,29 @@ try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
 else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
-if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
-es.addEventListener('station',()=>{document.querySelectorAll('header.top nav a[rel]').forEach((a)=>a.remove())});
-setInterval(()=>{if(stale)fresh(false)},4000)}
 const cg=document.querySelector('[data-canvas-guard]');
-if(cg&&window.EventSource){let ces=null;const wipeCanvas=()=>{cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
-document.querySelectorAll('header.top nav a[rel]').forEach((a)=>a.remove());
-cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
+const og=document.querySelector('[data-own-screen-guard]');
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove())};
+let es=null;
+const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
+stripStationNav();cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent="The canvas isn't shown on shared screens.";
-sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(ces){ces.close();ces=null}};
-ces=new EventSource('/events');ces.addEventListener('station',wipeCanvas);
-ces.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
-if(r.status===401){wipeCanvas();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation)wipeCanvas()}}).catch(()=>{})}}
-const og=document.querySelector('[data-own-screen-guard]');
-if(og&&window.EventSource){let oes=null;const wipeOwn=()=>{
-document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());
-og.textContent='';const h=document.createElement('h1');h.textContent='Your own screen';
+sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(es){es.close();es=null}};
+const wipeOwn=()=>{if(!og)return;stripStationNav();og.textContent='';
+const h=document.createElement('h1');h.textContent='Your own screen';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent='Do this on your own screen.';
-sec.appendChild(p);og.appendChild(h);og.appendChild(sec);if(oes){oes.close();oes=null}};
-oes=new EventSource('/events');oes.addEventListener('station',wipeOwn);
-oes.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
-if(r.status===401){wipeOwn();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation)wipeOwn()}}).catch(()=>{})}}
+sec.appendChild(p);og.appendChild(h);og.appendChild(sec);if(es){es.close();es=null}};
+if(window.EventSource&&(cg||og||(main&&main.dataset.n!==undefined)||document.querySelector('header.top nav'))){
+es=new EventSource('/events');
+if(main&&main.dataset.n!==undefined){
+es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
+setInterval(()=>{if(stale)fresh(false)},4000)}
+es.addEventListener('station',()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}stripStationNav();if(document.body.dataset.station!=='1'){document.body.dataset.station='1';location.reload()}});
+if(cg||og){es.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
+if(r.status===401){if(cg)wipeCanvas();else wipeOwn();return}
+if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}}
 if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
 `;
 
@@ -421,7 +421,7 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${head}
-<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}"${wide ? ' class="wide"' : ''}>
+<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}" data-station="${isStation ? '1' : '0'}"${wide ? ' class="wide"' : ''}>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
 <main${wide ? ' class="wide"' : ''}>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
@@ -619,9 +619,10 @@ function askCard(t, now, isStation = false) {
   const opts = order.map((o) => {
     const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
     const recLabel = recChanged ? `RECOMMENDED BY ${esc(recSeat)}` : 'RECOMMENDED';
-    const stationBlocked = Boolean(isStation && eff);
-    const effText = eff ? `${esc(eff)}${stationBlocked ? ' · Do this on your own screen' : ''}` : '';
-    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}${stationBlocked ? ' disabled' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${effText ? `<span class="eff">${effText}</span>` : ''}</button>`;
+    if (isStation && eff) {
+      return `<div class="small muted" aria-disabled="true">${esc(o)} · ${esc(eff)} · Do this on your own screen</div>`;
+    }
+    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">

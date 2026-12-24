@@ -924,7 +924,8 @@ export const SHIP_JS = `(() => {
     crew: 'Crew Quarters',
   };
   let activeRoom = VALID_ROOMS.includes(cfg.room) ? cfg.room : 'bridge';
-  const isStation = cfg.station === '1';
+  let isStation = cfg.station === '1';
+  let stationTouchBound = false;
   let locked = false;
   let es = null;
   let lastTouchSent = 0;
@@ -1621,14 +1622,20 @@ export const SHIP_JS = `(() => {
     for (const opt of a.options || []) {
       const isRec = a.recommend === opt;
       const eff = effectFor(opt);
-      const stationBlocked = Boolean(isStation && eff);
+      const recTag = isRec ? (recChanged ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
+      if (isStation && eff) {
+        const box = el('div', 'btn btn-has-eff station-blocked');
+        box.setAttribute('aria-disabled', 'true');
+        box.appendChild(el('span', 'opt-text', opt + recTag));
+        box.appendChild(el('span', 'opt-eff', eff + ' · Do this on your own screen'));
+        optsBox.appendChild(box);
+        continue;
+      }
       const b = el('button', 'btn' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
-      b.disabled = stationBlocked;
-      const recTag = isRec ? (recChanged ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
       b.appendChild(el('span', 'opt-text', opt + recTag));
-      if (eff) b.appendChild(el('span', 'opt-eff', eff + (stationBlocked ? ' · Do this on your own screen' : '')));
-      if (!stationBlocked) b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
+      if (eff) b.appendChild(el('span', 'opt-eff', eff));
+      b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
       optButtons.push(b);
       optsBox.appendChild(b);
     }
@@ -3072,11 +3079,32 @@ export const SHIP_JS = `(() => {
     box.appendChild(grid);
   }
 
+  function applyStationMode() {
+    document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
+    if (isStation) return;
+    isStation = true;
+    document.body.dataset.station = '1';
+    if (!stationTouchBound) {
+      stationTouchBound = true;
+      ['pointerdown', 'keydown'].forEach((evName) => {
+        window.addEventListener(evName, sendTouch, { passive: true });
+      });
+    }
+    askNodes.clear();
+    projAskNodes.clear();
+    cardInstances.clear();
+    lastAsksSig = null;
+    projCtx.lastSig = null;
+    lastProjSnoozeSig = null;
+    if (latestSnap) {
+      renderBridgeAsks(latestSnap.asks, { forceFlush: true });
+      renderProjectsRoom(latestSnap.projects, latestSnap.at, { forceFlush: true });
+    }
+  }
+
   function applySnapshot(snap) {
     if (!snap || locked) return;
-    if (snap.isStation) {
-      document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
-    }
+    if (snap.isStation) applyStationMode();
     everConnected = true;
     markConnected();
     latestSnap = snap;
@@ -3204,7 +3232,8 @@ export const SHIP_JS = `(() => {
     setRoom(m && VALID_ROOMS.includes(m[1]) ? m[1] : 'bridge', false);
   });
 
-  if (isStation) {
+  if (isStation && !stationTouchBound) {
+    stationTouchBound = true;
     ['pointerdown', 'keydown'].forEach((evName) => {
       window.addEventListener(evName, sendTouch, { passive: true });
     });
@@ -3315,6 +3344,9 @@ export const SHIP_JS = `(() => {
       let msg = 'Station screen locked after 30 minutes idle. Sign in again to unlock.';
       try { const d = JSON.parse(ev.data); if (d && d.message) msg = d.message; } catch {}
       engageLock(msg);
+    });
+    es.addEventListener('station', () => {
+      if (!locked) applyStationMode();
     });
     es.addEventListener('room', (ev) => {
       if (locked) return;

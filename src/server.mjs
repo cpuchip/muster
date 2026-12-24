@@ -692,13 +692,15 @@ export function makeServer(cfg = {}, deps = {}) {
   function pushSessionStation(sessionHash) {
     if (!sessionHash) return;
     const chunk = `event: station\ndata: ${JSON.stringify({ isStation: true })}\n\n`;
-    for (const entry of [...streams]) {
-      if (entry.sessionHash !== sessionHash) continue;
-      try {
-        if (!entry.res.writableEnded) entry.res.write(chunk);
-        else dropStream(streams, entry);
-      } catch {
-        dropStream(streams, entry);
+    for (const pool of [streams, callStreams, shipStreams]) {
+      for (const entry of [...pool]) {
+        if (entry.sessionHash !== sessionHash) continue;
+        try {
+          if (!entry.res.writableEnded) entry.res.write(chunk);
+          else dropStream(pool, entry);
+        } catch {
+          dropStream(pool, entry);
+        }
       }
     }
   }

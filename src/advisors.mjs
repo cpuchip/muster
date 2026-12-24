@@ -443,10 +443,10 @@ function bubbleHtml(title, body, isAgainst, { id = '', scrollable = true } = {})
   return `<div class="${boxCls}"${id ? ` id="${esc(id)}"` : ''}><div class="speech-bubble"${scrollAttr}><div class="bubble-hdr"><span class="${dot}" aria-hidden="true"></span><span>${esc(title)}</span></div><p>${esc(body)}</p></div>${mark}</div>`;
 }
 
-function shell(title, body, { hasStyle = false, hasBackdrop = false, script = '' } = {}) {
+function shell(title, body, { hasStyle = false, hasBackdrop = false, script = '', isStation = false } = {}) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${BASE_CSS}</style>${hasStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}<style>${PAGE_CSS}</style></head>
-<body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="council-shell">${body}</main>${script ? `<script>${script}</script>` : ''}</body></html>`;
+<body data-station="${isStation ? '1' : '0'}">${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="council-shell">${body}</main>${script ? `<script>${script}</script>` : ''}</body></html>`;
 }
 
 export function advisorsEmpty({ hasStyle = false, hasBackdrop = false } = {}) {
@@ -537,9 +537,10 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     const isRec = Boolean(a.recommend === opt && !a.action);
     const isFeatured = opt === featuredOpt;
     const eff = a.effects && Object.hasOwn(a.effects, opt) ? effectText(a.effects[opt]) : '';
-    const stationBlocked = Boolean(isStation && eff);
-    const effLine = eff ? `${esc(eff)}${stationBlocked ? ' · Do this on your own screen' : ''}` : '';
-    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"${stationBlocked ? ' disabled' : ''}><span>${esc(opt)}</span>${effLine ? `<span class="ans-eff">${effLine}</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
+    if (isStation && eff) {
+      return `<div class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" aria-disabled="true"><span>${esc(opt)}</span><span class="ans-eff">${esc(eff)} · Do this on your own screen</span></div>`;
+    }
+    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">${esc(eff)}</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
   }).join('');
 
   const stageNote = view.stage && view.stage !== 'human'
@@ -700,7 +701,8 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
+if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events');aes.addEventListener('station',function(){document.body.dataset.station='1';location.reload()})}
 })();`;
 
-  return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script });
+  return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script, isStation });
 }
