@@ -30,9 +30,8 @@ logged more than once (once per block, or copied into a resumed session) is coun
 request id, taking the largest of each count among its copies, under the session it was first seen in (logs are
 read oldest first). A line that cannot be read is counted as unreadable and skipped; nothing from it is printed.
 
-Codex and agy seats are read too, from ~/.codex/sessions and ~/.gemini/antigravity-cli/brain (see others()): token
-counts, the model, and turns, nothing else. Their prices are not on the board's list, so the page shows their tokens and
-turns without a cost.
+Codex and agy seats are read too, from ~/.codex/sessions and every ~/.gemini/antigravity-cli*/brain (see others()): token
+counts, the model, and turns, nothing else. They run on flat plans, so the page keeps them apart from the Claude dollars.
 It prints one JSON object of names, model names, dates and numbers, and on any failure exits 1 and prints nothing.
 """
 import argparse, base64, json, os, re, sys, time
@@ -137,6 +136,7 @@ UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 THREAD = re.compile(r'\bthread ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b')
 STATE_FILE = re.compile(r'^(?:agy|codex)-([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\.json$')
 SEAT_LOG = re.compile(r'^(codex-[A-Za-z0-9_-]{1,58})-bridge\.log$')
+AGY_STORE = re.compile(r'^antigravity-cli(?:-([A-Za-z0-9][A-Za-z0-9_.-]{0,63}))?$')  # agy's own folder, or a seat's, named for it
 BRIDGE_LOG = re.compile(r'^bridge-([A-Za-z0-9][A-Za-z0-9_-]{0,58})\.log(?:\.[a-z]{1,8})?$')  # codex-bridge's, named for its seat
 
 
@@ -188,12 +188,26 @@ def bridge_names(stewards):
     return found
 
 
+def agy_stores(home):
+    """[(brain folder, seat or None)] under agy's home: the shared antigravity-cli, and one antigravity-cli-<seat> for
+    each seat that keeps a chat store of its own"""
+    found = []
+    if os.path.isdir(home):
+        for f in sorted(os.listdir(home)):
+            m = AGY_STORE.match(f)
+            brain = os.path.join(home, f, 'brain')
+            if m and os.path.isdir(brain):
+                found.append((brain, m.group(1)))
+    return found
+
+
 def others(roots, since, now, names, skip, skipped, fam):
     """Codex and agy sessions on this box, as rows shaped like the Claude messages and turn marks. Of a Codex session it
     reads its id, the model each turn ran, the running token totals and each finished turn; of an agy conversation, each
     response's token counts and model and each input it was given. A session is named by the lanes' ids, then by the
-    bridges (bridge_names), else it is codex-unnamed or agy-unnamed. Nothing else in either log is kept."""
-    codex_root, agy_root, stewards = roots
+    bridges (bridge_names), else it is codex-unnamed or agy-unnamed; an agy conversation in a seat's own store is named by
+    that store first. A skipped seat wins over any other name. Nothing else in either log is kept."""
+    codex_root, stores, stewards = roots
     by_bridge = bridge_names(stewards)
     rows, marks = [], {}
 
@@ -267,37 +281,57 @@ def others(roots, since, now, names, skip, skipped, fam):
                             fam['codexUnreadable'] += 1
             except OSError:
                 fam['codexUnreadable'] += 1
-    if agy_root and os.path.isdir(agy_root):
-        for conv in sorted(os.listdir(agy_root)):
-            p = os.path.join(agy_root, conv, '.system_generated', 'logs', 'transcript.jsonl')
+    # a conversation can be in two stores: a seat's store may start as a copy of the shared one. Its copies are read as one
+    # conversation, and an entry counts once however many copies hold it. The same step with another time or other counts
+    # is a second call (agy numbers its steps again after a rewind), so it counts too
+    convs = {}  # conversation id -> [its transcripts], and the seats whose own stores hold it
+    owners = {}
+    for brain, seat in stores or []:
+        for conv in sorted(os.listdir(brain)) if os.path.isdir(brain) else []:
+            p = os.path.join(brain, conv, '.system_generated', 'logs', 'transcript.jsonl')
             if not UUID.match(conv) or not os.path.isfile(p):
                 continue
             try:
-                if os.path.getmtime(p) < since:
-                    continue
-                lab = label('agy', conv)
-                if lab in skip:
-                    skipped[lab] = skipped.get(lab, 0) + 1
-                    continue
-                seen = set()
+                mt = os.path.getmtime(p)
+            except OSError:
+                fam['agyUnreadable'] += 1
+                continue
+            convs.setdefault(conv, []).append((mt, p))
+            if seat:
+                owners.setdefault(conv, []).append((mt, seat))
+    for conv in sorted(convs):
+        files = [p for mt, p in sorted(convs[conv]) if mt >= since]
+        if not files:
+            continue
+        seats = [s for _mt, s in sorted(owners.get(conv, []))]
+        by_id = label('agy', conv)
+        lab = next((s for s in seats + [by_id] if s in skip), seats[-1] if seats else by_id)  # the store written last
+        if lab in skip:
+            skipped[lab] = skipped.get(lab, 0) + 1
+            continue
+        fam['agy'] += 1
+        seen = set()
+        for p in files:
+            try:
                 with open(p, encoding='utf-8', errors='replace') as fh:
-                    fam['agy'] += 1
                     for line in fh:
                         if not ('"PLANNER_RESPONSE"' in line or '"USER_INPUT"' in line):
                             continue
                         try:
                             o = json.loads(line)
-                            t, idx = o.get('type'), o.get('step_index')
-                            if t not in ('PLANNER_RESPONSE', 'USER_INPUT') or not isinstance(idx, int) or (t, idx) in seen:
+                            t, idx, ts = o.get('type'), o.get('step_index'), o.get('created_at')
+                            if t not in ('PLANNER_RESPONSE', 'USER_INPUT') or not isinstance(idx, int):
                                 continue
-                            seen.add((t, idx))
-                            d = day(o.get('created_at'))
+                            vals = [int(o.get(k) or 0) for k in ('input_tokens', 'output_tokens', 'cache_read_tokens')] + [0]
+                            if (t, idx, ts, *vals) in seen:
+                                continue
+                            seen.add((t, idx, ts, *vals))
+                            d = day(ts)
                             if not d:
                                 continue
                             if t == 'USER_INPUT':
-                                marks['agy:%s:%d' % (conv, idx)] = ('turn', lab, d, 0)
+                                marks['agy:%s:%d:%s' % (conv, idx, ts)] = ('turn', lab, d, 0)
                                 continue
-                            vals = [int(o.get(k) or 0) for k in ('input_tokens', 'output_tokens', 'cache_read_tokens')] + [0]
                             if any(v < 0 or v > 10 ** 12 for v in vals):
                                 raise ValueError
                             # agy's input count leaves out its cache reads, as Claude's does
@@ -523,7 +557,8 @@ def main():
     # Codex and agy are read from their own homes only when --root is left at its default, so a test that points --root
     # at a folder of its own never reads the machine's real logs; each takes "none" to leave that family out
     ap.add_argument('--codex-root', default=None, help='Codex session logs; default ~/.codex/sessions')
-    ap.add_argument('--agy-root', default=None, help='agy conversations; default ~/.gemini/antigravity-cli/brain')
+    ap.add_argument('--agy-home', default=None, help='where agy keeps its stores, antigravity-cli and antigravity-cli-<seat>; default ~/.gemini')
+    ap.add_argument('--agy-root', default=None, help='one folder of agy conversations, read in place of every store')
     ap.add_argument('--stewards', default=None, help='where the chillacks bridges keep their state; default ~/.stewards')
     ap.add_argument('--days', type=int, default=15, help='today and the whole days before it')
     ap.add_argument('--skip', default='church', help='seats whose logs are not read, comma separated; none for nobody')
@@ -549,8 +584,10 @@ def main():
             return None
         return given if given is not None else (default if real else None)
 
+    agy_home = pick(a.agy_home, os.path.join(home, '.gemini'))
+    stores = [] if 'none' in (a.agy_root, a.agy_home) else [(a.agy_root, None)] if a.agy_root else agy_stores(agy_home) if agy_home else []
     other = (pick(a.codex_root, os.path.join(home, '.codex', 'sessions')),
-             pick(a.agy_root, os.path.join(home, '.gemini', 'antigravity-cli', 'brain')),
+             stores,
              pick(a.stewards, os.path.join(home, '.stewards')))
     other = other if (other[0] or other[1]) else None
     if not os.path.isdir(root) and not other:

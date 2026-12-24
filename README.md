@@ -389,6 +389,10 @@ seat per day, the house per day with its weeks compared, cost per turn, and per 
   count and the page names it as not priced. Compactions have no usage in the log, so each is estimated at its recorded
   size and its key's input price, shown apart from the messages. Cost per turn counts only the names whose logs mark
   their turns.
+- Codex and agy seats are counted from their own logs (`~/.codex/sessions`; every `~/.gemini/antigravity-cli*/brain`,
+  where `antigravity-cli-<seat>` is that seat's own chat store and names its conversations). A conversation copied from
+  one store to another counts once. They run on flat plans, so their tokens never enter the dollars above; agy's get an
+  estimate of their own at the makers' list prices, in its own section of the page.
 - A seat's project is its team's (`USAGE_TEAMS` names a teams file of lines `- <team> (lead <seat>): <seat>, ...`; the
   collector sends the teams with its own box, skipped seats left out), when the board has a project of the team's
   name; else the project the seat is worker or owner on the most tickets of, a tie going to one it leads; else none.

@@ -422,6 +422,44 @@ test('a lane whose session_id sits low in its frontmatter still gives every id i
   assert.deepEqual(b.named, { lanes: 1, entry: 0, sends: 0, unnamed: 0 });
 });
 
+test('agy stores: each seat\'s own store is read and names it, a copied conversation counts once, a step answered again after a rewind counts, a skip wins', () => {
+  BASE = NOW;
+  const root = mkdtempSync(join(tmpdir(), 'usage-agy-'));
+  const claude = join(root, 'claude'), home = join(root, 'gemini');
+  mkdirSync(claude);
+  const U = (n) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+  const say = (i, ts, n = 100) => ({ step_index: i, type: 'PLANNER_RESPONSE', created_at: ts, model: 'gem-y', input_tokens: n, cache_read_tokens: 1000, output_tokens: 10 });
+  const ask = (i, ts) => ({ step_index: i, type: 'USER_INPUT', created_at: ts, content: 'SECRET-WORDS' });
+  const conv = (store, id, rows, age = 3600000) => { const d = join(home, store, 'brain', id, '.system_generated', 'logs'); mkdirSync(d, { recursive: true }); writeFileSync(join(d, 'transcript.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); touch(join(d, 'transcript.jsonl'), NOW - age); };
+  const old = [ask(0, at(1, 8)), say(1, at(1, 8)), say(2, at(1, 9))];
+  conv('antigravity-cli', U(1), old, 7200000); // the shared store's copy, left behind by the move
+  conv('antigravity-cli-agy-a', U(1), [...old, say(2, at(1, 10), 300), ask(3, at(0, 8)), say(4, at(0, 8))]); // step 2 answered again after a rewind
+  conv('antigravity-cli-agy-a', U(2), [say(0, at(0, 9))]); // a helper's conversation in the seat's store
+  conv('antigravity-cli-agy-b', U(3), [say(0, at(0, 9))]); // the lanes give this id another name: the store wins
+  conv('antigravity-cli', U(4), [say(0, at(0, 9))]); // in the shared store only: still named by the lanes
+  conv('antigravity-cli', U(5), [say(0, at(0, 9))]); // and with no name at all
+  conv('antigravity-cli-church', U(6), [say(0, at(0, 9))]);
+  conv('antigravity-cli', U(6), [say(0, at(0, 9))]);
+  conv('antigravity-cli-agy-b', U(7), [say(0, at(0, 9))]); // a skipped seat's id in another seat's store
+  conv('antigravity-ide', U(8), [say(0, at(0, 9))]); // not a store of the command line's
+  const run = (...more) => JSON.parse(execFileSync(PY, ['-I', REDUCER, '--box', 'test', '--root', claude, '--now', String(NOW / 1000),
+    '--names', b64({ [U(3)]: 'someone', [U(4)]: 'agy-c', [U(7)]: 'church' }), ...more], { encoding: 'utf8' }));
+  const r = run('--agy-home', home);
+  assert.ok(!JSON.stringify(r).includes('SECRET'));
+  assert.deepEqual(r.labels, {
+    'agy-a': { [D(1)]: [500, 30, 3000, 0, 3], [D(0)]: [200, 20, 2000, 0, 2] },
+    'agy-b': { [D(0)]: [100, 10, 1000, 0, 1] },
+    'agy-c': { [D(0)]: [100, 10, 1000, 0, 1] },
+    'agy-unnamed': { [D(0)]: [100, 10, 1000, 0, 1] },
+  });
+  assert.deepEqual(r.turns, { 'agy-a': { [D(1)]: 1, [D(0)]: 1 } });
+  assert.equal(r.sessions['agy-a'], 2);
+  assert.deepEqual(r.skipped, { church: 2 });
+  assert.equal(r.families.agy, 5, 'conversations, not copies');
+  assert.deepEqual(run('--agy-home', 'none').labels, {});
+  assert.deepEqual(run('--agy-home', join(root, 'nowhere')).labels, {});
+});
+
 test('codex and agy seats: tokens from running totals counted once, cached input apart, turns, named by lanes or the bridges, and no text out', () => {
   BASE = NOW;
   const root = mkdtempSync(join(tmpdir(), 'usage-cx-'));
