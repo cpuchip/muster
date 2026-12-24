@@ -20,7 +20,7 @@ import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
-import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, collectReports, isRealCalendarDate } from './reports.mjs';
+import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, collectEpisodes, collectReports, isRealCalendarDate } from './reports.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -1228,6 +1228,26 @@ export function makeApp(cfg = {}, deps = {}) {
     return { label, freeAudioLabel };
   }
 
+  function episodes() {
+    const label = typeof cfg.episode_label === 'string' && cfg.episode_label.trim() ? cfg.episode_label.trim() : EPISODE_LABEL;
+    return collectEpisodes(S, store.blobs, { label });
+  }
+
+  /** The list for a page: no sound, no path. `lines` stay out too, except where one episode is read. */
+  const episodeList = () => episodes().map(({ _audioBlob, lines, ...ep }) => ep);
+
+  function episodeView(id) {
+    const ep = episodes().find((e) => e.id === String(id || '').toUpperCase());
+    if (!ep) return null;
+    const { _audioBlob, ...pub } = ep;
+    return pub;
+  }
+
+  function episodeAudio(id) {
+    const ep = episodes().find((e) => e.id === String(id || '').toUpperCase());
+    return ep ? { day: ep.day, ...ep._audioBlob } : null;
+  }
+
   function reportsView({ day = null, showAll = false } = {}) {
     const { days, byDay, unplacedBroken } = collectReports(S, store.blobs, reportLabels());
     const stripPrivate = (entry) => {
@@ -1244,6 +1264,7 @@ export function makeApp(cfg = {}, deps = {}) {
         found: true,
         requestedDay: day,
         current: stripPrivate(chosen),
+        episodes: episodeList(),
         older,
         showAll: Boolean(showAll),
         totalCount: days.length,
@@ -1256,6 +1277,7 @@ export function makeApp(cfg = {}, deps = {}) {
       found: true,
       requestedDay: null,
       current,
+      episodes: episodeList(),
       older,
       showAll: Boolean(showAll),
       totalCount: days.length,
@@ -2401,5 +2423,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

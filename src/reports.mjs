@@ -17,18 +17,28 @@
  *   zero `/api/` URLs, and zero file hashes in the rendered HTML.
  * - Public muster stays generic: zero private names, portraits, or house style in code
  *   (optional theme_dir stylesheet, backdrop, and seat portraits load from /theme/*).
+ *
+ * Episodes (/reports/log/:ticket, /reports/log/:ticket/audio): single stories beside the daily reports.
+ * - The same gate, on tickets labelled `crew-log` (cfg.episode_label); the pass carries one line of its own:
+ *     crew-log-json: <64-hex sha256>
+ * - The JSON is { kind: "episode", day, title, lines: [{ seat, text }], audio: { seconds, sha256 } }. An episode
+ *   is something to hear: one whose sound isn't attached to its own ticket isn't listed.
+ * - A corrected episode is a new ticket with the same day and title; the latest pass wins.
  */
 import { readFileSync } from 'node:fs';
 
 export const REPORT_LABEL = 'crew-report';
 export const FREE_TIME_AUDIO_LABEL = 'free-time-audio';
+export const EPISODE_LABEL = 'crew-log';
 export const MAX_REPORT_JSON_BYTES = 64 * 1024;
 export const MAX_SHORT_WORDS = 100;
 export const OLDER_REPORTS_LIMIT = 5;
+export const EPISODES_LIMIT = 3;
 export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const PASS_HASH_LINE_RE = /^[ \t]*crew-report-json:[ \t]*([0-9a-f]{64})[ \t]*$/i;
+const PASS_EPISODE_LINE_RE = /^[ \t]*crew-log-json:[ \t]*([0-9a-f]{64})[ \t]*$/i;
 const PASS_FREE_DAY_LINE_RE = /^[ \t]*free-time-day:[ \t]*(\d{4}-\d{2}-\d{2})[ \t]*$/i;
 const PASS_FREE_AUDIO_LINE_RE = /^[ \t]*free-time-audio:[ \t]*([0-9a-f]{64})[ \t]*$/i;
 const PASS_FREE_SECONDS_LINE_RE = /^[ \t]*free-time-seconds:[ \t]*(\d+(?:\.\d+)?)[ \t]*$/i;
@@ -52,15 +62,18 @@ export function isRealCalendarDate(raw) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
-export function extractReportJsonSha(evidence) {
+function onlySha(evidence, re) {
   if (typeof evidence !== 'string' || !evidence) return null;
   const found = [];
   for (const line of evidence.split(/\r?\n/)) {
-    const m = PASS_HASH_LINE_RE.exec(line);
+    const m = re.exec(line);
     if (m) found.push(m[1].toLowerCase());
   }
   return found.length === 1 ? found[0] : null;
 }
+
+export const extractReportJsonSha = (evidence) => onlySha(evidence, PASS_HASH_LINE_RE);
+export const extractEpisodeJsonSha = (evidence) => onlySha(evidence, PASS_EPISODE_LINE_RE);
 
 export function extractFreeTimeAudioRef(evidence) {
   if (typeof evidence !== 'string' || !evidence) return null;
@@ -374,6 +387,54 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
   return { days, byDay, unplacedBroken };
 }
 
+/** What an episode's JSON says, or null when any part of it isn't what it must be. */
+export function parseEpisodeJson(buf) {
+  let raw;
+  try { raw = JSON.parse(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf)); } catch { return null; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.kind !== 'episode') return null;
+  if (!isRealCalendarDate(raw.day) || typeof raw.title !== 'string' || !raw.title.trim()) return null;
+  const lines = cleanEntryList(raw.lines);
+  if (!lines || !lines.length || lines.some((l) => !l.text)) return null;
+  const a = raw.audio;
+  if (!a || typeof a !== 'object' || typeof a.seconds !== 'number' || !Number.isFinite(a.seconds) || a.seconds <= 0 || a.seconds > 86400) return null;
+  if (typeof a.sha256 !== 'string' || !SHA_RE.test(a.sha256.trim())) return null;
+  return { day: raw.day, title: raw.title.trim().slice(0, 200), lines, seconds: a.seconds, audioSha: a.sha256.trim().toLowerCase() };
+}
+
+/** Every episode that passed another seat's review, newest first: [{ id, day, title, seconds, seats, lines, checkedBy,
+ * checkedAt, _audioBlob }]. Whoever shows a list needs no more than id, day, title, seconds and seats. */
+export function collectEpisodes(S, blobs, { label = EPISODE_LABEL } = {}) {
+  const passed = [];
+  for (const t of S.tickets.values()) {
+    if (!isPeerReviewedPass(t, label)) continue;
+    const lc = t.lastCheck;
+    const file = (sha) => (t.files || []).find((f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === sha);
+    const sha = extractEpisodeJsonSha(lc.evidence);
+    const meta = sha ? file(sha) : null;
+    if (!meta || !(meta.size > 0 && meta.size <= MAX_REPORT_JSON_BYTES)) continue;
+    const loc = blobs.where(sha);
+    if (!loc || !(loc.size > 0 && loc.size <= MAX_REPORT_JSON_BYTES)) continue;
+    let ep;
+    try { ep = parseEpisodeJson(loc.bytes !== undefined ? loc.bytes : readFileSync(loc.path)); } catch { continue; }
+    const sound = ep ? file(ep.audioSha) : null;
+    const at = sound && sound.type === 'audio/mpeg' ? blobs.where(ep.audioSha) : null;
+    if (!at || !(at.size > 0)) continue;
+    const { audioSha, ...rest } = ep;
+    passed.push({
+      t, lc,
+      ep: {
+        id: t.id, ...rest, seats: [...new Set(ep.lines.map((l) => l.seat))], checkedBy: lc.by, checkedAt: lc.at,
+        _audioBlob: { type: 'audio/mpeg', size: at.size, ...(at.bytes !== undefined ? { bytes: at.bytes } : { file: at.path }) },
+      },
+    });
+  }
+  const seen = new Set();
+  return passed.sort(comparePassesDesc)
+    .filter(({ ep }) => { const k = `${ep.day} ${ep.title.toLowerCase()}`; return !seen.has(k) && seen.add(k); })
+    .sort((a, b) => b.ep.day.localeCompare(a.ep.day) || comparePassesDesc(a, b))
+    .map(({ ep }) => ep);
+}
+
 function fmtShortDate(day) {
   const m = DATE_RE.exec(String(day || ''));
   if (!m) return String(day || '');
@@ -685,6 +746,9 @@ details.extra-card[open] > summary::after { content: 'Hide'; }
 .older-info { min-width: 0; flex: 1; }
 .older-day { font-size: 15px; font-weight: 800; color: var(--sb-text-primary); }
 .older-sub { font-size: 13px; color: var(--sb-text-secondary); margin-top: 2px; }
+.episode-row { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.episode-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.episode-title { font-size: 16px; font-weight: 800; color: var(--sb-text-primary); overflow-wrap: anywhere; }
 .notice-card {
   padding: 16px;
   display: flex; flex-direction: column; gap: 8px;
@@ -845,6 +909,42 @@ function renderOlderList(older, { basePath = '/reports', showAll = false, totalC
   return `<h2 class="section-label">Older reports</h2><ul class="older-list">${rows}</ul>${moreLink}`;
 }
 
+function episodeSub(ep) {
+  return `${fmtLongDate(ep.day)} · ${fmtDurationWords(ep.seconds)} · ${ep.seats.join(', ')}`;
+}
+
+/** It plays right in the list: from any page it is one tap to here and one more to hear it. */
+function episodeRow(ep) {
+  return `<li class="sb-panel episode-row">
+<div class="episode-head"><div class="older-info"><div class="episode-title">${esc(ep.title)}</div><div class="older-sub">${esc(episodeSub(ep))}</div></div><a class="sb-btn" href="/reports/log/${enc(ep.id)}">Read</a></div>
+<audio class="audio-player" controls preload="none" aria-label="Play ${esc(ep.title)}" src="/reports/log/${enc(ep.id)}/audio"></audio></li>`;
+}
+
+function renderEpisodes(episodes, { showAll = false, basePath = '/reports', onTop = false, title = 'Crew logs' } = {}) {
+  if (!episodes.length) return '';
+  if (onTop) return `<h2 class="section-label" id="newest-log">Newest crew log</h2><ul class="older-list">${episodeRow(episodes[0])}</ul>`;
+  const rows = (showAll ? episodes : episodes.slice(0, EPISODES_LIMIT)).map(episodeRow).join('');
+  const more = !showAll && episodes.length > EPISODES_LIMIT
+    ? `<div class="show-all-wrap"><a class="sb-btn" href="${esc(basePath)}?all=1#logs">Show all crew logs</a></div>`
+    : '';
+  return `<h2 class="section-label" id="logs">${esc(title)}</h2><ul class="older-list">${rows}</ul>${more}`;
+}
+
+export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
+  const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${esc(l.text)}</div></li>`).join('');
+  return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div><a class="top-link" href="/">Board</a></header>
+<section class="sb-panel report-card">
+<div class="report-head"><h1 class="report-heading">${esc(ep.title)}</h1></div>
+<p class="checked-meta">${esc(episodeSub(ep))}. Checked by ${esc(ep.checkedBy)}</p>
+</section>
+<section id="listen" class="sb-panel audio-card">
+<div class="audio-head"><span class="audio-title">Listen</span><span class="audio-len">${esc(fmtClock(ep.seconds))}</span></div>
+<audio class="audio-player" controls preload="metadata" src="/reports/log/${enc(ep.id)}/audio"></audio>
+</section>
+<section class="sb-panel report-card"><h2 class="section-subhead">What they say</h2><ul class="entry-list">${lines}</ul></section>
+<p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
+}
+
 function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${BASE_CSS}</style>${hasStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}<style>${PAGE_CSS}</style></head>
@@ -852,13 +952,23 @@ function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
 }
 
 export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
-  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Daily Reports</div><a class="top-link" href="/advisors">Advisors</a></header>`;
+  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div><a class="top-link" href="/advisors">Advisors</a></header>`;
+
+  // The newest log comes before a report that is no newer: a long report would push it out of sight.
+  const all = view.episodes || [];
+  const first = !view.requestedDay && all.length && (!view.current || all[0].day >= view.current.day);
+  const newestHtml = first ? renderEpisodes(all, { onTop: true }) : '';
+  const episodesHtml = renderEpisodes(first ? all.slice(1) : all, {
+    showAll: view.showAll,
+    basePath: view.requestedDay ? `/reports/${enc(view.requestedDay)}` : '/reports',
+    title: first ? 'Older crew logs' : 'Crew logs',
+  });
 
   if (!view.current) {
     const brokenNotice = view.unplacedBrokenCount > 0
       ? `<section class="sb-panel notice-card"><h1>This report can't be shown.</h1><p>A passed report failed validation or exceeded the size limit.</p><div class="show-all-wrap"><a class="sb-btn sb-pri" href="/">Back to board</a></div></section>`
       : `<section class="sb-panel notice-card"><h1>No reports yet</h1><p>No reviewed daily reports have been published yet.</p><div class="show-all-wrap"><a class="sb-btn sb-pri" href="/">Back to board</a></div></section>`;
-    return shell('Reports · muster', `${header}${brokenNotice}`, { hasStyle, hasBackdrop });
+    return shell('Reports · muster', `${header}${newestHtml}${brokenNotice}${episodesHtml}`, { hasStyle, hasBackdrop });
   }
 
   const mainCard = renderReportCard(view.current, hasPortrait);
@@ -871,5 +981,5 @@ export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPo
     totalCount: view.totalCount,
   });
   const title = view.requestedDay ? `Report ${view.requestedDay} · muster` : 'Reports · muster';
-  return shell(title, `${header}${mainCard}${brokenBanner}${olderHtml}<p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
+  return shell(title, `${header}${newestHtml}${mainCard}${brokenBanner}${episodesHtml}${olderHtml}<p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
 }

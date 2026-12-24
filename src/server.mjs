@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { makeApp } from './app.mjs';
 import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
-import { REPORTS_CSP, reportsPage } from './reports.mjs';
+import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
@@ -98,7 +98,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -1037,6 +1037,12 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!audio) return send(res, 404, views.signedOut('No free-time audio for this report.'));
       return sendReportAudio(req, res, audio);
     }
+    const logAudio = /^\/reports\/log\/(T\d+)\/audio$/i.exec(path);
+    if (logAudio) {
+      const audio = app.episodeAudio(logAudio[1]);
+      if (!audio) return send(res, 404, views.signedOut('No such crew log.'));
+      return sendReportAudio(req, res, audio);
+    }
     const clean = stripRetryParam(req.url, url);
     if (clean) return send(res, 303, '', { Location: clean });
     if (path === '/call' || path === '/call/') {
@@ -1049,6 +1055,16 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       return send(res, 200, reportsPage(view, {
+        hasStyle: theme.hasStyle(),
+        hasBackdrop: theme.hasBackdrop(),
+        hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+      }), { 'Content-Security-Policy': REPORTS_CSP });
+    }
+    const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
+    if (logPage) {
+      const ep = app.episodeView(logPage[1]);
+      if (!ep) return send(res, 404, views.signedOut('No such crew log.'));
+      return send(res, 200, episodePage(ep, {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
