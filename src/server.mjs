@@ -15,6 +15,10 @@ import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { SHIP_CSP, SHIP_CSS, SHIP_JS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
+import {
+  MAX_ITEMS_PER_ROOM, isEffectiveHouse, isValidItemId, isValidMediaSha, isValidSeatRoomName,
+  newItemId, serializeRoomItem, validateRoomItemInput,
+} from './crew-rooms.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
 import { makeTheme } from './theme.mjs';
@@ -399,6 +403,17 @@ export function makeServer(cfg = {}, deps = {}) {
     canvasPollTimer.unref();
   }
 
+  function pushShipUpdate() {
+    if (shipStreams.size === 0) return;
+    const baseSnap = buildShipSnapshot(app, callHub, { callEnabled: callCfg.enabled });
+    for (const entry of [...shipStreams]) {
+      const st = stationLockFor(entry.session, now());
+      if (st.locked) { lockSessionStreams(entry.sessionHash); continue; }
+      const snap = { ...baseSnap, human: entry.humanName, isStation: st.isStation, idleMs: stationIdleMs, idleRemainingMs: st.remainingMs };
+      verifyAndWrite(shipStreams, entry, `event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+    }
+  }
+
   if (app.onChange) app.onChange(() => {
     const n = app.pageMark();
     for (const entry of [...streams]) verifyAndWrite(streams, entry, `data: ${n}\n\n`);
@@ -406,15 +421,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const chunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, callHub.snapshot().cards))}\n\n`;
       for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
     }
-    if (shipStreams.size > 0) {
-      const baseSnap = buildShipSnapshot(app, callHub, { callEnabled: callCfg.enabled });
-      for (const entry of [...shipStreams]) {
-        const st = stationLockFor(entry.session, now());
-        if (st.locked) { lockSessionStreams(entry.sessionHash); continue; }
-        const snap = { ...baseSnap, human: entry.humanName, isStation: st.isStation, idleMs: stationIdleMs, idleRemainingMs: st.remainingMs };
-        verifyAndWrite(shipStreams, entry, `event: update\ndata: ${JSON.stringify(snap)}\n\n`);
-      }
-    }
+    pushShipUpdate();
   });
   callHub.onChange(() => {
     if (!callCfg.enabled) return;
@@ -961,6 +968,142 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 200, { ok: true, isStation: !!(info && info.isStation) });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such ship endpoint' });
+      }
+      if (path.startsWith('/api/crew-rooms/')) {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in or send a seat token' });
+        const isHumanCookie = actor.role === 'human' && via === 'cookie';
+        const isCrewToken = via === 'token' && (actor.role === 'seat' || actor.role === 'foreman');
+        if (!isHumanCookie && !isCrewToken) {
+          return send(res, 403, { ok: false, code: 'role', message: `a ${actor.role} token cannot access crew rooms` });
+        }
+        const parts = path.slice('/api/crew-rooms/'.length).split('/');
+        let roomSeat = '';
+        try { roomSeat = decodeURIComponent(parts[0] || ''); } catch { roomSeat = ''; }
+        if (!isValidSeatRoomName(roomSeat)) {
+          return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid seat name' });
+        }
+        const isOwner = isCrewToken && actor.name === roomSeat;
+        const canSeeItem = (item) => isHumanCookie || isOwner || item.visibility === 'house_pending' || isEffectiveHouse(item);
+
+        // GET /api/crew-rooms/:seat/media/:sha256
+        if (parts.length === 3 && parts[1] === 'media') {
+          if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+          const sha = String(parts[2] || '').toLowerCase();
+          if (!isValidMediaSha(sha)) return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+          const matching = app.store.crewRooms.listBySeat(roomSeat).find((it) => it.mediaSha === sha && canSeeItem(it));
+          if (!matching) return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+          const loc = app.store.blobs.where(sha);
+          if (!loc) return send(res, 404, { ok: false, code: 'not_found', message: 'media missing' });
+          const bytes = loc.bytes !== undefined ? loc.bytes : readFileSync(loc.path);
+          res.writeHead(200, {
+            'Content-Type': matching.mediaType || 'application/octet-stream',
+            'Content-Length': bytes.length,
+            'Content-Security-Policy': "default-src 'none'",
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+          });
+          return res.end(bytes);
+        }
+
+        // GET /api/crew-rooms/:seat
+        if (parts.length === 1) {
+          if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+          const allItems = app.store.crewRooms.listBySeat(roomSeat);
+          if (!isHumanCookie && !isOwner) {
+            const visible = allItems.filter((it) => it.visibility === 'house_pending' || isEffectiveHouse(it));
+            if (!visible.length) {
+              return send(res, 403, { ok: false, code: 'forbidden', message: 'another seat cannot read private items in this room' });
+            }
+            return send(res, 200, { ok: true, seat: roomSeat, items: visible.map(serializeRoomItem) }, { 'Cache-Control': 'private, no-store' });
+          }
+          return send(res, 200, { ok: true, seat: roomSeat, items: allItems.map(serializeRoomItem) }, { 'Cache-Control': 'private, no-store' });
+        }
+
+        // POST /api/crew-rooms/:seat/items
+        if (parts.length === 2 && parts[1] === 'items') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (!isOwner) {
+            return send(res, 403, { ok: false, code: 'forbidden', message: 'only a seat may add items to its own room' });
+          }
+          if (app.store.crewRooms.countBySeat(roomSeat) >= MAX_ITEMS_PER_ROOM) {
+            return send(res, 400, { ok: false, code: 'limit', message: `a room may hold at most ${MAX_ITEMS_PER_ROOM} items` });
+          }
+          const v = validateRoomItemInput(body, { blobs: app.store.blobs });
+          if (!v.ok) return send(res, v.code === 'forbidden' ? 403 : v.code === 'too_large' ? 413 : 400, { ok: false, code: v.code, message: v.message });
+          const at = now();
+          const saved = app.store.crewRooms.put({
+            id: newItemId(),
+            seat: roomSeat,
+            ...v.item,
+            createdAt: at,
+            updatedAt: at,
+          });
+          pushShipUpdate();
+          return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+        }
+
+        // PUT / DELETE /api/crew-rooms/:seat/items/:id
+        if (parts.length === 3 && parts[1] === 'items') {
+          const itemId = parts[2];
+          if (!isValidItemId(itemId)) return send(res, 404, { ok: false, code: 'not_found', message: 'no such item' });
+          const existing = app.store.crewRooms.get(itemId);
+          if (!existing || existing.seat !== roomSeat) return send(res, 404, { ok: false, code: 'not_found', message: 'no such item' });
+          if (req.method === 'DELETE') {
+            if (!isOwner && !isHumanCookie) {
+              return send(res, 403, { ok: false, code: 'forbidden', message: 'only the owning seat or the signed-in human may remove this item' });
+            }
+            app.store.crewRooms.remove(roomSeat, itemId);
+            pushShipUpdate();
+            return send(res, 200, { ok: true, removed: itemId });
+          }
+          if (req.method === 'PUT') {
+            if (!isOwner) {
+              return send(res, 403, { ok: false, code: 'forbidden', message: 'only a seat may edit items in its own room' });
+            }
+            const v = validateRoomItemInput(body, { blobs: app.store.blobs, existing });
+            if (!v.ok) return send(res, v.code === 'forbidden' ? 403 : v.code === 'too_large' ? 413 : 400, { ok: false, code: v.code, message: v.message });
+            const saved = app.store.crewRooms.put({
+              ...existing,
+              ...v.item,
+              updatedAt: now(),
+            });
+            pushShipUpdate();
+            return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+          }
+          return send(res, 405, { ok: false, code: 'bad_method', message: 'PUT or DELETE required' }, { Allow: 'PUT, DELETE' });
+        }
+
+        // POST /api/crew-rooms/:seat/items/:id/review-house
+        if (parts.length === 4 && parts[1] === 'items' && parts[3] === 'review-house') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (!isCrewToken) return send(res, 403, { ok: false, code: 'role', message: 'a seat or foreman token must perform a second-seat house read' });
+          if (actor.name === roomSeat) {
+            return send(res, 403, { ok: false, code: 'own_room', message: 'a seat cannot approve its own item for house screens; another seat must read it first' });
+          }
+          const itemId = parts[2];
+          if (!isValidItemId(itemId)) return send(res, 404, { ok: false, code: 'not_found', message: 'no such item' });
+          const existing = app.store.crewRooms.get(itemId);
+          if (!existing || existing.seat !== roomSeat) return send(res, 404, { ok: false, code: 'not_found', message: 'no such item' });
+          if (existing.visibility !== 'house_pending') {
+            return send(res, 409, { ok: false, code: 'not_pending', message: 'this item is not awaiting a house read' });
+          }
+          if (typeof body.pass !== 'boolean') {
+            return send(res, 400, { ok: false, code: 'bad_request', message: 'pass (boolean) is required' });
+          }
+          const at = now();
+          const saved = app.store.crewRooms.put({
+            ...existing,
+            visibility: body.pass ? 'house' : 'his',
+            reviewedBy: body.pass ? actor.name : null,
+            reviewedAt: body.pass ? at : null,
+            reviewedHash: body.pass ? existing.contentHash : null,
+            updatedAt: at,
+          });
+          pushShipUpdate();
+          return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+        }
+
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such crew-rooms endpoint' });
       }
       if (path.startsWith('/api/call/')) {
         if (!callCfg.enabled) return send(res, 404, { ok: false, code: 'not_found', message: 'call screen is not enabled' });
