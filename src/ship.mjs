@@ -3203,7 +3203,6 @@ export const SHIP_JS = `(() => {
           if (vt) top.appendChild(vt);
           row.appendChild(top);
           if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
-          if (it.updatedAt) row.appendChild(el('div', 'note-item-meta', fmtAge(it.updatedAt, nowMs)));
           stack.appendChild(row);
         }
         sec.appendChild(stack);
