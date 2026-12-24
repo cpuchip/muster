@@ -5,7 +5,6 @@
  */
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
-import { effectText } from './state.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -75,7 +74,6 @@ function cleanLine(s, max = 180) {
 
 function buildShipAsks(app, callSnap) {
   const base = buildAsksSnapshot(app, callSnap.cards || []);
-  const ex = app.exceptions();
   const seen = new Set();
   const items = [];
   const pushCard = (c) => {
@@ -87,40 +85,10 @@ function buildShipAsks(app, callSnap) {
   };
   for (const c of base.pinned || []) pushCard(c);
   for (const c of base.waiting || []) pushCard(c);
-  for (const t of ex.afterThese || []) {
-    const a = t && t.approval;
-    if (!a || !a.id) continue;
-    const options = Array.isArray(a.options) ? a.options.map(String) : [];
-    let effects = null;
-    if (a.effects && typeof a.effects === 'object') {
-      const map = {};
-      for (const opt of options) {
-        if (Object.hasOwn(a.effects, opt)) {
-          const txt = effectText(a.effects[opt]);
-          if (txt) Object.defineProperty(map, opt, { value: txt, enumerable: true, writable: true, configurable: true });
-        }
-      }
-      if (Object.keys(map).length) effects = map;
-    }
-    pushCard({
-      id: a.id,
-      ticketId: t.id,
-      ticketName: t.name || t.id,
-      ticketTitle: t.title || '',
-      what: a.what || '',
-      why: a.why || '',
-      against: a.against || '',
-      options,
-      effects,
-      recommend: a.recommend || null,
-      action: Boolean(a.action),
-      worker: t.worker || t.lead || '',
-      pinned: false,
-    });
-  }
   return {
     items,
     total: items.length,
+    waitingBehind: Number(base.waitingBehind || 0),
     justDecided: base.justDecided || [],
     openIds: base.openIds || [],
   };
@@ -279,7 +247,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     rateLimitedUntil: (ex.forge && ex.forge.rateLimitedUntil) || null,
     staleCount: (ex.stale || []).length,
     uncheckedCount: (ex.unchecked || []).length,
-    wakeCount: (ex.wakeQueue || []).length,
+    wakeCount: (ex.wakeQueue && Array.isArray(ex.wakeQueue.queued)) ? ex.wakeQueue.queued.length : 0,
     boxes: (ex.claudeAuth && Array.isArray(ex.claudeAuth.boxes))
       ? ex.claudeAuth.boxes.map((b) => ({ name: b.box, status: b.status, loggedIn: b.loggedIn !== false }))
       : [],
@@ -428,6 +396,28 @@ button{font:inherit;color:inherit;cursor:pointer}
 .decided-item-sub{font-size:12.5px;color:var(--muted)}
 .more-btn{margin-top:10px;background:none;border:none;color:var(--teal);font-weight:650;font-size:14px;padding:6px 4px;min-height:40px;text-align:left}
 .more-btn:hover{text-decoration:underline}
+.conn-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:80;max-width:min(680px,calc(100vw - 24px));width:max-content;padding:11px 16px;border-radius:12px;border:1px solid rgba(248,113,113,.85);background:#2a1218;color:#fecaca;font-size:14px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+.conn-banner[hidden]{display:none}
+.room-pill.warn{border-color:rgba(248,113,113,.65);color:#fecaca;background:rgba(248,113,113,.14)}
+.call-strip.offline{border-color:rgba(248,113,113,.45);color:#fecaca}
+.asks-banner{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:75;max-width:min(420px,calc(100vw - 24px));width:max-content}
+.asks-banner[hidden]{display:none}
+.asks-pending-btn{min-height:44px;padding:10px 20px;border-radius:999px;border:1.5px solid var(--amber);background:#1d1a10;color:var(--amber);font-weight:750;font-size:14px;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+.asks-pending-btn:hover{background:#2d2614}
+.ask-card.closed-placeholder{border-style:dashed;border-color:var(--line);background:var(--panel2);justify-content:center;gap:8px;opacity:.92}
+.closed-msg{margin:0;font-size:14px;font-weight:650;color:var(--amber)}
+.closed-sub{margin:0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.asks-alert{margin-bottom:10px;padding:10px 12px;border-radius:10px;border:1px solid rgba(248,113,113,.6);background:rgba(248,113,113,.12);color:#fecaca;font-size:13.5px;overflow-wrap:anywhere}
+.asks-alert[hidden]{display:none}
+.asks-orphans{display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
+.asks-orphans:empty{display:none}
+.orphan-draft{padding:11px 12px;border-radius:10px;border:1px solid var(--amber);background:rgba(232,189,99,.1);display:flex;flex-direction:column;gap:8px}
+.orphan-head{font-size:13.5px;font-weight:700;color:var(--amber);overflow-wrap:anywhere}
+.orphan-what{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.orphan-text{width:100%;min-height:54px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:13.5px;resize:vertical}
+.orphan-actions{display:flex;justify-content:flex-end}
+.asks-behind{margin-top:8px;font-size:13px;color:var(--muted)}
+.asks-behind[hidden]{display:none}
 .status-list{display:flex;flex-direction:column;gap:8px}
 .status-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);min-width:0}
 .status-main{min-width:0;flex:1;overflow-wrap:anywhere;font-size:14px}
@@ -468,6 +458,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 }
 @media (max-width: 760px){
   .ship-wrap{padding:10px 10px 84px}
+  .asks-banner{bottom:72px}
   .ship-nav-desk{display:none}
   .ship-mobile-title{display:block}
   .ship-pill{font-size:12px;padding:6px 10px;min-height:34px}
@@ -504,20 +495,28 @@ export const SHIP_JS = `(() => {
   let lastTouchSent = 0;
 
   let latestSnap = null;
+  let everConnected = false;
+  let disconnectedSince = null;
+  let reconnectTimer = null;
   let showAllAsks = false;
   let showOlderStatuses = false;
-  let openConfirm = null; // { askId, choice }
+  let pendingAsksSnap = null;
+  let flushTimer = null;
+  const knownAskKeys = new Set();
   const askNodes = new Map();
-  const savedDrafts = new Map();
-  const savedNoteMsg = new Map();
+  const cardInstances = new Map(); // key -> Set<cardRec>
+  const askOps = new Map(); // key -> { decideSending, decideChoice, decideError, noteSending, noteError, noteSaved }
+  const savedDrafts = new Map(); // key -> { note, confirmNote }
+  const orphanDrafts = new Map(); // key -> { key, what, note, confirmNote }
+  const closedNotices = new Map(); // key -> { key, what, node }
   const localDecided = new Map();
-  const deciding = new Set();
   let latestJustDecided = [];
   let lastAsksSig = null;
   let lastDecidedSig = null;
 
   const $ = (id) => document.getElementById(id);
   const mobileTitle = $('ship-mobile-title');
+  const connBanner = $('ship-conn-banner');
   const callStrip = $('call-strip');
   const callText = $('call-strip-text');
   const roomsBox = $('ship-rooms');
@@ -533,6 +532,19 @@ export const SHIP_JS = `(() => {
     return n;
   }
 
+  function askKey(a) {
+    return (a && a.id) || ('t:' + ((a && a.ticketId) || ''));
+  }
+
+  function getOp(key) {
+    let op = askOps.get(key);
+    if (!op) {
+      op = { decideSending: false, decideChoice: null, decideError: '', noteSending: false, noteError: '', noteSaved: '' };
+      askOps.set(key, op);
+    }
+    return op;
+  }
+
   function fmtAge(ms, nowMs) {
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const sec = Math.max(0, Math.round(((nowMs || Date.now()) - ms) / 1000));
@@ -544,10 +556,68 @@ export const SHIP_JS = `(() => {
     return Math.floor(hr / 24) + 'd ago';
   }
 
-  function fmtClock(ms) {
+  function fmtHHMM(ms) {
     if (!Number.isFinite(ms)) return '';
     const dt = new Date(ms);
-    return ' at ' + String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+    return String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+  }
+
+  function fmtClock(ms) {
+    const hm = fmtHHMM(ms);
+    return hm ? ' at ' + hm : '';
+  }
+
+  function scheduleReconnect() {
+    if (locked || reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (locked || disconnectedSince === null) return;
+      fetchState(true).then((j) => { if (!j && !locked) scheduleReconnect(); });
+    }, 5000);
+  }
+
+  function markDisconnected() {
+    if (locked) return;
+    if (disconnectedSince === null) disconnectedSince = Date.now();
+    if (connBanner) {
+      connBanner.textContent = 'No connection since ' + fmtHHMM(disconnectedSince) + ', this may be out of date.';
+      connBanner.hidden = false;
+    }
+    const pill = $('bridge-asks-pill');
+    if (pill) {
+      pill.textContent = 'No connection';
+      pill.className = 'room-pill warn';
+    }
+    document.querySelectorAll('[data-room-badge]').forEach((node) => { node.textContent = ''; });
+    if (callStrip && callText && !callStrip.hidden) {
+      callStrip.classList.remove('live');
+      callStrip.classList.add('offline');
+      callText.textContent = 'Call status unknown (no connection)';
+    }
+    if (!everConnected) {
+      const list = $('bridge-asks-list');
+      if (list && !list.querySelector('.ask-card')) {
+        list.textContent = '';
+        list.appendChild(el('div', 'room-empty', 'No connection to the board.'));
+      }
+    }
+    scheduleReconnect();
+  }
+
+  function markConnected() {
+    if (disconnectedSince !== null) {
+      disconnectedSince = null;
+      lastAsksSig = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (connBanner) {
+      connBanner.hidden = true;
+      connBanner.textContent = '';
+    }
+    if (callStrip) callStrip.classList.remove('offline');
   }
 
   function deliverySentence(d) {
@@ -581,6 +651,7 @@ export const SHIP_JS = `(() => {
         credentials: 'same-origin',
       });
     } catch {
+      markDisconnected();
       return { status: 0, ok: false, data: { message: 'The board did not answer.' } };
     }
     const data = await res.json().catch(() => ({}));
@@ -597,10 +668,15 @@ export const SHIP_JS = `(() => {
         engageLock(j.message);
         return null;
       }
-      if (!r.ok || !j || !j.ok) return null;
+      if (!r.ok || !j || !j.ok) {
+        if (apply) markDisconnected();
+        return null;
+      }
+      markConnected();
       if (apply) applySnapshot(j);
       return j;
     } catch {
+      if (apply) markDisconnected();
       return null;
     }
   }
@@ -627,7 +703,7 @@ export const SHIP_JS = `(() => {
   }
 
   function applyCounts(counts) {
-    if (!counts || typeof counts !== 'object') return;
+    if (!counts || typeof counts !== 'object' || disconnectedSince !== null) return;
     for (const r of VALID_ROOMS) {
       const n = Number(counts[r] || 0);
       const txt = n > 0 ? String(n) : '';
@@ -637,6 +713,12 @@ export const SHIP_JS = `(() => {
 
   function applyCall(call) {
     if (!callStrip || !callText) return;
+    if (latestSnap && latestSnap.callEnabled === false) {
+      callStrip.hidden = true;
+      return;
+    }
+    callStrip.hidden = false;
+    if (disconnectedSince !== null) return;
     if (!call || !call.active) {
       callStrip.classList.remove('live');
       callText.textContent = 'No call is on';
@@ -748,11 +830,117 @@ export const SHIP_JS = `(() => {
     return card;
   }
 
+  function showPageAlert(msg) {
+    const box = $('bridge-asks-alert');
+    if (!box) return;
+    if (!msg) {
+      box.hidden = true;
+      box.textContent = '';
+      return;
+    }
+    box.textContent = msg;
+    box.hidden = false;
+  }
+
+  function renderOrphanDrafts() {
+    const box = $('bridge-asks-orphans');
+    if (!box) return;
+    box.textContent = '';
+    for (const [key, item] of orphanDrafts) {
+      const card = el('div', 'orphan-draft');
+      card.dataset.orphanKey = key;
+      card.appendChild(el('div', 'orphan-head', 'This question left the list (answered, withdrawn or put off).'));
+      if (item.what) card.appendChild(el('div', 'orphan-what', item.what));
+      const parts = [];
+      if (item.confirmNote && item.confirmNote.trim()) parts.push(item.confirmNote);
+      if (item.note && item.note.trim()) parts.push(item.note);
+      const ta = document.createElement('textarea');
+      ta.className = 'orphan-text';
+      ta.readOnly = true;
+      ta.value = parts.join('\\n');
+      ta.setAttribute('aria-label', 'Saved typed text from closed question');
+      card.appendChild(ta);
+      const actions = el('div', 'orphan-actions');
+      const dismiss = el('button', 'btn', 'Dismiss');
+      dismiss.type = 'button';
+      dismiss.addEventListener('click', () => {
+        orphanDrafts.delete(key);
+        renderOrphanDrafts();
+      });
+      actions.appendChild(dismiss);
+      card.appendChild(actions);
+      box.appendChild(card);
+    }
+  }
+
+  function liveCardInstances(key) {
+    const set = cardInstances.get(key);
+    if (!set) return [];
+    const alive = [];
+    for (const rec of [...set]) {
+      if (rec.node && rec.node.isConnected) alive.push(rec);
+      else set.delete(rec);
+    }
+    if (!set.size) cardInstances.delete(key);
+    return alive;
+  }
+
+  function syncCardRec(rec, op, opts = {}) {
+    const decideBusy = op.decideSending;
+    const noteBusy = op.noteSending;
+    rec.btnYes.disabled = decideBusy;
+    rec.btnNo.disabled = decideBusy;
+    rec.confirmNote.disabled = decideBusy;
+    for (const b of rec.optButtons) b.disabled = decideBusy;
+    if (decideBusy) {
+      rec.btnYes.textContent = 'Sending';
+    } else if (op.decideError) {
+      rec.btnYes.textContent = 'Try again';
+    } else {
+      rec.btnYes.textContent = 'Confirm';
+    }
+
+    rec.noteBtn.disabled = noteBusy;
+    rec.noteInput.disabled = noteBusy;
+    if (noteBusy) {
+      rec.noteBtn.textContent = 'Sending';
+    } else if (op.noteError) {
+      rec.noteBtn.textContent = 'Try again';
+    } else {
+      rec.noteBtn.textContent = 'Note';
+    }
+    if (opts.clearNoteInput) rec.noteInput.value = '';
+    if (opts.clearConfirmNote) rec.confirmNote.value = '';
+
+    rec.noteSaved.textContent = op.noteSaved || '';
+    rec.noteSaved.hidden = !op.noteSaved;
+
+    const errText = op.decideError || op.noteError || '';
+    if (errText) {
+      rec.statusMsg.className = 'status-msg err';
+      rec.statusMsg.setAttribute('role', 'alert');
+      rec.statusMsg.textContent = errText;
+    } else {
+      rec.statusMsg.className = 'status-msg';
+      rec.statusMsg.removeAttribute('role');
+      rec.statusMsg.textContent = '';
+    }
+  }
+
+  function syncAskCards(key, opts = {}) {
+    const op = getOp(key);
+    const alive = liveCardInstances(key);
+    for (const rec of alive) syncCardRec(rec, op, opts);
+    return alive.length > 0;
+  }
+
   function showDecidedInPlace(a, key, card, { choice, note, srv }) {
     const list = $('bridge-asks-list');
-    if (openConfirm && openConfirm.askId === a.id) openConfirm = null;
     savedDrafts.delete(key);
-    savedNoteMsg.delete(key);
+    orphanDrafts.delete(key);
+    askOps.delete(key);
+    renderOrphanDrafts();
+    showPageAlert('');
     const rec = {
       key,
       ask: a,
@@ -772,18 +960,28 @@ export const SHIP_JS = `(() => {
     const decidedNode = renderDecidedInlineCard(rec);
     const entry = askNodes.get(key);
     const oldNode = (entry && entry.node) || card;
-    if (list && oldNode.parentNode === list) {
+    if (list && oldNode && oldNode.parentNode === list) {
       list.replaceChild(decidedNode, oldNode);
     }
     askNodes.set(key, {
       node: decidedNode,
-      sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note,
+      sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + rec.applied,
       ask: a,
       decided: true,
+      cardRec: null,
     });
+    // Also replace any secondary card instances rendered for this ask in other rooms.
+    for (const inst of liveCardInstances(key)) {
+      if (inst.node !== oldNode && inst.node.parentNode) {
+        inst.node.parentNode.replaceChild(renderDecidedInlineCard(rec), inst.node);
+      }
+    }
+    cardInstances.delete(key);
   }
 
-  function renderAskCard(a, key, carry) {
+  function createAskCard(a, opts = {}) {
+    const key = opts.key || askKey(a);
+    const carry = opts.carry !== undefined ? opts.carry : (savedDrafts.get(key) || null);
     const card = el('article', 'ask-card' + (a.pinned ? ' pinned' : ''));
     card.dataset.askId = a.id;
     card.dataset.cardKey = key;
@@ -813,17 +1011,14 @@ export const SHIP_JS = `(() => {
     if (a.why) card.appendChild(el('p', 'ask-why', a.why));
     if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
 
-    const opts = el('div', 'ask-opts');
+    const optsBox = el('div', 'ask-opts');
     const optButtons = [];
     const statusMsg = el('div', 'status-msg');
     const noteSaved = el('div', 'note-saved');
     noteSaved.setAttribute('role', 'status');
-    const existingNote = savedNoteMsg.get(key) || '';
-    noteSaved.textContent = existingNote;
-    noteSaved.hidden = !existingNote;
 
     const confirmBar = el('div', 'confirm-bar');
-    confirmBar.hidden = !(openConfirm && openConfirm.askId === a.id);
+    confirmBar.hidden = true;
     const confirmLabel = el('div', 'confirm-label');
     const confirmNote = document.createElement('input');
     confirmNote.type = 'text';
@@ -833,7 +1028,8 @@ export const SHIP_JS = `(() => {
     confirmNote.addEventListener('input', () => {
       const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
       cur.confirmNote = confirmNote.value;
-      savedDrafts.set(key, cur);
+      if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
+      else savedDrafts.delete(key);
     });
     const confirmBtns = el('div', 'confirm-btns');
     const btnYes = el('button', 'btn btn-primary', 'Confirm');
@@ -845,6 +1041,42 @@ export const SHIP_JS = `(() => {
     confirmBar.appendChild(confirmLabel);
     confirmBar.appendChild(confirmNote);
     confirmBar.appendChild(confirmBtns);
+
+    const noteRow = el('div', 'note-row');
+    const noteInput = document.createElement('input');
+    noteInput.type = 'text';
+    noteInput.className = 'note-input';
+    noteInput.placeholder = "Add a note (this doesn't answer the question)";
+    if (carry && typeof carry.note === 'string') noteInput.value = carry.note;
+    noteInput.addEventListener('input', () => {
+      const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
+      cur.note = noteInput.value;
+      if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
+      else savedDrafts.delete(key);
+    });
+    const noteBtn = el('button', 'btn', 'Note');
+    noteBtn.type = 'button';
+    noteRow.appendChild(noteInput);
+    noteRow.appendChild(noteBtn);
+
+    // Per-card confirm record: this card sends ONLY the question and choice shown on this card.
+    const cardRec = {
+      key,
+      ask: a,
+      node: card,
+      meta,
+      selectedChoice: null,
+      optButtons,
+      confirmBar,
+      confirmLabel,
+      confirmNote,
+      btnYes,
+      btnNo,
+      noteInput,
+      noteBtn,
+      noteSaved,
+      statusMsg,
+    };
 
     function effectFor(choice) {
       return a.effects && Object.hasOwn(a.effects, choice) ? a.effects[choice] : '';
@@ -858,17 +1090,20 @@ export const SHIP_JS = `(() => {
     }
 
     function showConfirm(choice) {
-      if (deciding.has(key)) return;
-      openConfirm = { askId: a.id, choice };
+      const op = getOp(key);
+      if (op.decideSending) return;
+      cardRec.selectedChoice = choice;
       setConfirmLabel(choice);
-      btnYes.textContent = 'Confirm';
-      statusMsg.className = 'status-msg';
-      statusMsg.removeAttribute('role');
-      statusMsg.textContent = '';
+      op.decideError = '';
       confirmBar.hidden = false;
+      syncAskCards(key);
     }
-    if (openConfirm && openConfirm.askId === a.id) {
-      setConfirmLabel(openConfirm.choice);
+
+    const existingOp = askOps.get(key);
+    if (existingOp && existingOp.decideChoice && (existingOp.decideSending || existingOp.decideError)) {
+      cardRec.selectedChoice = existingOp.decideChoice;
+      setConfirmLabel(existingOp.decideChoice);
+      confirmBar.hidden = false;
     }
 
     for (const opt of a.options || []) {
@@ -880,144 +1115,262 @@ export const SHIP_JS = `(() => {
       if (eff) b.appendChild(el('span', 'opt-eff', eff));
       b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
       optButtons.push(b);
-      opts.appendChild(b);
+      optsBox.appendChild(b);
     }
 
     btnNo.addEventListener('click', () => {
-      if (deciding.has(key)) return;
-      openConfirm = null;
-      btnYes.textContent = 'Confirm';
-      statusMsg.className = 'status-msg';
-      statusMsg.removeAttribute('role');
-      statusMsg.textContent = '';
+      const op = getOp(key);
+      if (op.decideSending) return;
+      cardRec.selectedChoice = null;
+      op.decideChoice = null;
+      op.decideError = '';
       confirmBar.hidden = true;
+      syncAskCards(key);
+      schedulePendingFlush(20);
     });
 
     btnYes.addEventListener('click', async () => {
-      if (deciding.has(key) || !openConfirm || openConfirm.askId !== a.id) return;
-      const choice = openConfirm.choice;
+      const op = getOp(key);
+      const choice = cardRec.selectedChoice;
+      if (op.decideSending || !choice) return;
       const sentNote = confirmNote.value.trim();
-      btnYes.disabled = true;
-      btnNo.disabled = true;
-      confirmNote.disabled = true;
-      for (const b of optButtons) b.disabled = true;
-      btnYes.textContent = 'Sending';
-      statusMsg.className = 'status-msg';
-      statusMsg.removeAttribute('role');
-      statusMsg.textContent = '';
-      deciding.add(key);
+      op.decideSending = true;
+      op.decideChoice = choice;
+      op.decideError = '';
+      showPageAlert('');
+      syncAskCards(key);
+
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
         approval: a.id,
         choice,
         note: sentNote,
       });
       if (r.ok) {
-        deciding.delete(key);
-        const srv = latestJustDecided.find((d) => d.approval === a.id) || null;
+        const fresh = await fetchState(false);
+        const freshDecided = fresh && fresh.asks && Array.isArray(fresh.asks.justDecided) ? fresh.asks.justDecided : [];
+        const srv = freshDecided.find((d) => d.approval === a.id) || latestJustDecided.find((d) => d.approval === a.id) || null;
         showDecidedInPlace(a, key, card, { choice, note: sentNote, srv });
-        lastAsksSig = null;
-        fetchState(true);
-      } else if (r.status === 0 || r.status === 409) {
+        if (typeof opts.onDecided === 'function') opts.onDecided({ ask: a, choice, note: sentNote, srv });
+        if (fresh) {
+          lastAsksSig = null;
+          applySnapshot(fresh);
+        } else {
+          lastAsksSig = null;
+          fetchState(true);
+        }
+        return;
+      }
+      if (r.status === 0 || r.status === 409) {
         const chk = await fetchState(false);
         const chkDecided = chk && chk.asks && Array.isArray(chk.asks.justDecided) ? chk.asks.justDecided : [];
         const srv = chkDecided.find((d) => d.approval === a.id) || latestJustDecided.find((d) => d.approval === a.id) || null;
-        deciding.delete(key);
         if (srv) {
           showDecidedInPlace(a, key, card, { choice: srv.choice || choice, note: srv.note || '', srv });
+          if (typeof opts.onDecided === 'function') opts.onDecided({ ask: a, choice: srv.choice || choice, note: srv.note || '', srv });
           if (chk) { lastAsksSig = null; applySnapshot(chk); }
           return;
         }
-        btnYes.disabled = false;
-        btnNo.disabled = false;
-        confirmNote.disabled = false;
-        for (const b of optButtons) b.disabled = false;
-        btnYes.textContent = 'Try again';
-        statusMsg.className = 'status-msg err';
-        statusMsg.setAttribute('role', 'alert');
-        statusMsg.textContent = 'Could not send your answer: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
-      } else {
-        deciding.delete(key);
-        btnYes.disabled = false;
-        btnNo.disabled = false;
-        confirmNote.disabled = false;
-        for (const b of optButtons) b.disabled = false;
-        btnYes.textContent = 'Try again';
-        statusMsg.className = 'status-msg err';
-        statusMsg.setAttribute('role', 'alert');
-        statusMsg.textContent = 'Could not send your answer: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
       }
+      op.decideSending = false;
+      op.decideError = 'Could not send your answer: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
+      const shownOnCard = syncAskCards(key);
+      if (!shownOnCard) showPageAlert(op.decideError);
     });
 
-    const noteRow = el('div', 'note-row');
-    const noteInput = document.createElement('input');
-    noteInput.type = 'text';
-    noteInput.className = 'note-input';
-    noteInput.placeholder = "Add a note (this doesn't answer the question)";
-    if (carry && typeof carry.note === 'string') noteInput.value = carry.note;
-    noteInput.addEventListener('input', () => {
-      const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
-      cur.note = noteInput.value;
-      savedDrafts.set(key, cur);
-    });
-    const noteBtn = el('button', 'btn', 'Note');
-    noteBtn.type = 'button';
     noteBtn.addEventListener('click', async () => {
-      if (noteBtn.disabled) return;
+      const op = getOp(key);
+      if (op.noteSending) return;
       const text = noteInput.value.trim();
       if (!text) return;
-      noteBtn.disabled = true;
-      noteInput.disabled = true;
-      noteBtn.textContent = 'Sending';
-      savedNoteMsg.delete(key);
-      noteSaved.textContent = '';
-      noteSaved.hidden = true;
-      statusMsg.className = 'status-msg';
-      statusMsg.removeAttribute('role');
-      statusMsg.textContent = '';
+      op.noteSending = true;
+      op.noteError = '';
+      op.noteSaved = '';
+      showPageAlert('');
+      syncAskCards(key);
+
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/note', { text });
-      noteBtn.disabled = false;
-      noteInput.disabled = false;
+      op.noteSending = false;
       if (r.ok) {
-        noteBtn.textContent = 'Note';
-        noteInput.value = '';
         const cur = savedDrafts.get(key);
         if (cur) { cur.note = ''; if (!cur.confirmNote) savedDrafts.delete(key); }
-        const msg = 'Note saved.';
-        savedNoteMsg.set(key, msg);
-        noteSaved.textContent = msg;
-        noteSaved.hidden = false;
+        op.noteSaved = 'Note saved.';
+        op.noteError = '';
+        syncAskCards(key, { clearNoteInput: true });
       } else {
-        noteBtn.textContent = 'Try again';
-        statusMsg.className = 'status-msg err';
-        statusMsg.setAttribute('role', 'alert');
-        statusMsg.textContent = 'Could not save your note: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
+        op.noteError = 'Could not save your note: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
+        const shownOnCard = syncAskCards(key);
+        if (!shownOnCard) showPageAlert(op.noteError);
       }
     });
-    noteRow.appendChild(noteInput);
-    noteRow.appendChild(noteBtn);
 
-    card.appendChild(opts);
+    card.appendChild(optsBox);
     card.appendChild(confirmBar);
     card.appendChild(noteRow);
     card.appendChild(noteSaved);
     card.appendChild(statusMsg);
-    return card;
+
+    if (!cardInstances.has(key)) cardInstances.set(key, new Set());
+    cardInstances.get(key).add(cardRec);
+    syncCardRec(cardRec, getOp(key));
+    return cardRec;
   }
 
-  function renderBridgeAsks(asks) {
+  function updateCardPinInPlace(entry, nextAsk) {
+    if (!entry || !entry.cardRec) return;
+    const pinned = Boolean(nextAsk && nextAsk.pinned);
+    entry.node.classList.toggle('pinned', pinned);
+    const meta = entry.cardRec.meta;
+    if (meta) {
+      const curPin = meta.querySelector('.ask-pin');
+      if (pinned && !curPin) {
+        meta.insertBefore(el('span', 'ask-pin', 'On this call'), meta.firstChild);
+      } else if (!pinned && curPin) {
+        curPin.remove();
+      }
+    }
+    // Update only the pinned flag in entry.ask/entry.sig so any real content change
+    // (recommend, against, why, options, effects) still redraws once the card is free.
+    entry.ask = { ...entry.ask, pinned };
+    entry.cardRec.ask = entry.ask;
+    entry.sig = JSON.stringify(entry.ask);
+  }
+
+  function markCardClosedInPlace(key, entry, { keepHeight = false, dismissible = false } = {}) {
+    if (!entry || !entry.node) return;
+    const prevH = keepHeight ? entry.node.getBoundingClientRect().height : 0;
+    const node = entry.node;
+    if (entry.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(entry.cardRec);
+    node.className = 'ask-card closed-placeholder';
+    node.setAttribute('role', 'status');
+    if (prevH > 0) node.style.minHeight = prevH.toFixed(2) + 'px';
+    node.textContent = '';
+    node.appendChild(el('p', 'closed-msg', 'This question left the list (answered, withdrawn or put off).'));
+    const what = (entry.ask && (entry.ask.what || entry.ask.ticketTitle)) || '';
+    if (what) node.appendChild(el('p', 'closed-sub', what));
+    if (dismissible) {
+      const actions = el('div', 'orphan-actions');
+      const dismiss = el('button', 'btn', 'Dismiss');
+      dismiss.type = 'button';
+      dismiss.addEventListener('click', () => {
+        closedNotices.delete(key);
+        askNodes.delete(key);
+        if (node.parentNode) node.remove();
+        schedulePendingFlush(20);
+      });
+      actions.appendChild(dismiss);
+      node.appendChild(actions);
+      closedNotices.set(key, { key, what, node });
+    }
+    entry.closed = true;
+    entry.closedDismissible = dismissible;
+    entry.cardRec = null;
+  }
+
+  function isCardInUse(key, entry) {
+    if (!entry || entry.decided || entry.closed || !entry.node || !entry.node.isConnected) return false;
+    const active = document.activeElement;
+    if (active && entry.node.contains(active)) return true;
+    if (entry.cardRec && entry.cardRec.selectedChoice) return true;
+    const draft = savedDrafts.get(key);
+    if (draft && ((draft.note && draft.note.trim()) || (draft.confirmNote && draft.confirmNote.trim()))) return true;
+    const op = askOps.get(key);
+    if (op && (op.decideSending || op.noteSending || op.decideError || op.noteError)) return true;
+    return false;
+  }
+
+  function schedulePendingFlush(delayMs = 150) {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (locked || !pendingAsksSnap) return;
+      const list = $('bridge-asks-list');
+      if (!list) return;
+      const displayedEntries = [...list.children]
+        .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, askNodes.get(n.dataset.cardKey)] : null))
+        .filter((x) => x && x[1]);
+      if (displayedEntries.some(([k, e]) => isCardInUse(k, e))) return;
+      const snap = pendingAsksSnap;
+      pendingAsksSnap = null;
+      lastAsksSig = null;
+      renderBridgeAsks(snap, { forceFlush: false });
+    }, delayMs);
+  }
+
+  function updatePendingBanner(count) {
+    const box = $('bridge-asks-pending');
+    if (!box) return;
+    box.textContent = '';
+    if (!count || count <= 0) {
+      box.hidden = true;
+      return;
+    }
+    const btn = el('button', 'asks-pending-btn', count === 1 ? '1 new question' : count + ' new questions');
+    btn.type = 'button';
+    btn.addEventListener('click', () => {
+      const snap = pendingAsksSnap || (latestSnap && latestSnap.asks);
+      pendingAsksSnap = null;
+      box.hidden = true;
+      if (snap) {
+        lastAsksSig = null;
+        renderBridgeAsks(snap, { forceFlush: true });
+      }
+    });
+    box.appendChild(btn);
+    box.hidden = false;
+  }
+
+  function renderBridgeAsks(asks, opts = {}) {
     const list = $('bridge-asks-list');
     const pill = $('bridge-asks-pill');
     const moreBtn = $('bridge-asks-more');
+    const behindBox = $('bridge-asks-behind');
     const decidedBox = $('bridge-asks-decided');
     if (!list || !pill) return;
 
     const all = Array.isArray(asks && asks.items) ? asks.items : [];
+    const waitingBehind = Number((asks && asks.waitingBehind) || 0);
     const justDecided = Array.isArray(asks && asks.justDecided) ? asks.justDecided : [];
+    const openIdSet = new Set(Array.isArray(asks && asks.openIds) ? asks.openIds : []);
     latestJustDecided = justDecided;
 
-    // Refresh any in-place decided cards with live delivery status.
+    const allByKey = new Map();
+    for (const a of all) allByKey.set(askKey(a), a);
+    const isStillOpen = (k) => allByKey.has(k) || openIdSet.has(k);
+
     const byApproval = new Map();
     for (const d of justDecided) if (d.approval) byApproval.set(d.approval, d);
+
+    // Clear stale send errors for any question we now know was answered elsewhere.
+    for (const [k, op] of [...askOps.entries()]) {
+      if (byApproval.has(k) && !op.decideSending && !op.noteSending) {
+        op.decideError = '';
+        op.noteError = '';
+      }
+    }
+
+    // Preserve any typed text whose question truly left the open list (not merely pushed behind asksAtOnce).
+    let orphansChanged = false;
+    for (const [key, draft] of [...savedDrafts.entries()]) {
+      const hasText = Boolean((draft.note && draft.note.trim()) || (draft.confirmNote && draft.confirmNote.trim()));
+      if (!hasText) { savedDrafts.delete(key); continue; }
+      if (!isStillOpen(key) && !localDecided.has(key)) {
+        const op = askOps.get(key);
+        if (op && (op.decideSending || op.noteSending)) continue;
+        const entry = askNodes.get(key);
+        const oldAsk = entry && entry.ask;
+        orphanDrafts.set(key, {
+          key,
+          what: (oldAsk && (oldAsk.what || oldAsk.ticketTitle)) || '',
+          note: draft.note || '',
+          confirmNote: draft.confirmNote || '',
+        });
+        savedDrafts.delete(key);
+        orphansChanged = true;
+      }
+    }
+    if (orphansChanged) renderOrphanDrafts();
+
+    // Refresh any in-place decided cards with live delivery status.
     for (const [key, rec] of localDecided) {
       const srv = byApproval.get(key);
       if (srv) {
@@ -1036,71 +1389,187 @@ export const SHIP_JS = `(() => {
       }
     }
 
-    pill.textContent = all.length > 0 ? all.length + ' waiting' : 'All clear';
-    pill.className = 'room-pill' + (all.length === 0 ? ' ok' : '');
-
-    const visible = showAllAsks ? all : all.slice(0, 3);
-    const hiddenCount = Math.max(0, all.length - visible.length);
-    if (moreBtn) {
-      if (hiddenCount > 0) {
-        moreBtn.hidden = false;
-        moreBtn.textContent = 'Show ' + hiddenCount + ' more waiting';
-      } else if (showAllAsks && all.length > 3) {
-        moreBtn.hidden = false;
-        moreBtn.textContent = 'Show fewer';
+    if (disconnectedSince === null) {
+      if (all.length > 0) {
+        pill.textContent = all.length + ' waiting';
+        pill.className = 'room-pill';
+      } else if (waitingBehind > 0) {
+        pill.textContent = 'Nothing right now';
+        pill.className = 'room-pill';
       } else {
-        moreBtn.hidden = true;
+        pill.textContent = 'All clear';
+        pill.className = 'room-pill ok';
       }
     }
 
-    const sig = JSON.stringify({ visible, showAllAsks, local: [...localDecided.keys()] });
-    if (sig !== lastAsksSig) {
-      lastAsksSig = sig;
-      const keepKeys = new Set();
-      const ordered = [];
-      for (const a of visible) {
-        const key = a.id || ('t:' + a.ticketId);
-        keepKeys.add(key);
-        if (localDecided.has(key)) {
-          const entry = askNodes.get(key);
-          if (entry) ordered.push(entry.node);
+    if (behindBox) {
+      if (waitingBehind > 0) {
+        behindBox.textContent = all.length > 0
+          ? (waitingBehind === 1 ? '1 more comes after these' : waitingBehind + ' more come after these')
+          : (waitingBehind + ' more to come');
+        behindBox.hidden = false;
+      } else {
+        behindBox.textContent = '';
+        behindBox.hidden = true;
+      }
+    }
+
+    const displayedEntries = [...list.children]
+      .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, askNodes.get(n.dataset.cardKey)] : null))
+      .filter((x) => x && x[1]);
+    const inUseEntries = displayedEntries.filter(([k, e]) => isCardInUse(k, e));
+    const anyInUse = inUseEntries.length > 0;
+
+    if (anyInUse && !opts.forceFlush) {
+      pendingAsksSnap = asks;
+      const displayedKeys = new Set();
+      const otherInUse = (k) => inUseEntries.some(([ik]) => ik !== k);
+      for (const [k, entry] of displayedEntries) {
+        if (entry.decided || entry.closed) {
+          displayedKeys.add(k);
           continue;
         }
-        const aSig = JSON.stringify(a);
-        const existing = askNodes.get(key);
-        if (existing && !existing.decided && existing.sig === aSig) {
-          ordered.push(existing.node);
+        const nextAsk = allByKey.get(k);
+        if (nextAsk) {
+          displayedKeys.add(k);
+          updateCardPinInPlace(entry, nextAsk);
+          syncAskCards(k);
+        } else if (openIdSet.has(k)) {
+          // Still open on the server (pushed behind asksAtOnce while user is working on it): keep live in place.
+          displayedKeys.add(k);
+          syncAskCards(k);
         } else {
-          const carry = savedDrafts.get(key) || null;
-          const node = renderAskCard(a, key, carry);
-          askNodes.set(key, { node, sig: aSig, ask: a, decided: false });
-          ordered.push(node);
-        }
-      }
-      for (const [key, rec] of localDecided) {
-        if (!keepKeys.has(key)) {
-          keepKeys.add(key);
-          let entry = askNodes.get(key);
-          if (!entry) {
-            const node = renderDecidedInlineCard(rec);
-            entry = { node, sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note, ask: rec.ask, decided: true };
-            askNodes.set(key, entry);
+          const op = askOps.get(k);
+          if (op && (op.decideSending || op.noteSending)) {
+            displayedKeys.add(k);
+          } else {
+            if (op && (op.decideError || op.noteError) && !byApproval.has(k)) {
+              showPageAlert(op.decideError || op.noteError);
+            }
+            const hadConfirm = Boolean(entry.cardRec && entry.cardRec.selectedChoice);
+            const hasOtherInUse = otherInUse(k);
+            if (hasOtherInUse || hadConfirm) {
+              // Preserve exact vertical height so cards in use below move 0 px, and tell user if their open confirm left.
+              markCardClosedInPlace(k, entry, { keepHeight: hasOtherInUse, dismissible: hadConfirm && !hasOtherInUse });
+              displayedKeys.add(k);
+            } else {
+              if (entry.node.parentNode === list) entry.node.remove();
+              askNodes.delete(k);
+              if (entry.cardRec && cardInstances.has(k)) cardInstances.get(k).delete(entry.cardRec);
+            }
           }
-          ordered.unshift(entry.node);
         }
       }
-      for (const key of [...askNodes.keys()]) {
-        if (!keepKeys.has(key) && !deciding.has(key)) askNodes.delete(key);
+      // Count only truly new questions not already known before the card entered use.
+      const newCount = all.filter((a) => {
+        const k = askKey(a);
+        return !displayedKeys.has(k) && !knownAskKeys.has(k) && !localDecided.has(k);
+      }).length;
+      updatePendingBanner(newCount);
+    } else {
+      pendingAsksSnap = null;
+      updatePendingBanner(0);
+
+      // Update knownAskKeys now that the list is flushing.
+      knownAskKeys.clear();
+      for (const a of all) knownAskKeys.add(askKey(a));
+
+      // Under forceFlush (banner tap), keep in-use cards visible on top and put new/remaining cards right under them.
+      const pinnedInUse = [];
+      const pinnedInUseKeys = new Set();
+      if (opts.forceFlush) {
+        for (const [k, entry] of inUseEntries) {
+          if (isStillOpen(k) && !localDecided.has(k)) {
+            const a = allByKey.get(k) || entry.ask;
+            if (a) {
+              pinnedInUse.push(a);
+              pinnedInUseKeys.add(k);
+            }
+          }
+        }
       }
-      if (!ordered.length) {
-        list.textContent = '';
-        list.appendChild(el('div', 'room-empty', 'Nothing waiting on you right now.'));
-      } else {
-        const curNodes = [...list.children];
-        const sameOrder = curNodes.length === ordered.length && curNodes.every((n, i) => n === ordered[i]);
-        if (!sameOrder) {
+
+      const rest = all.filter((a) => !pinnedInUseKeys.has(askKey(a)));
+      const restSlice = showAllAsks ? rest : rest.slice(0, Math.max(3 - pinnedInUse.length, opts.forceFlush ? 3 : 3 - pinnedInUse.length));
+      const visible = pinnedInUse.concat(restSlice);
+      const hiddenCount = Math.max(0, all.length - visible.length);
+      if (moreBtn) {
+        if (hiddenCount > 0) {
+          moreBtn.hidden = false;
+          moreBtn.textContent = 'Show ' + hiddenCount + ' more waiting';
+        } else if (showAllAsks && all.length > 3) {
+          moreBtn.hidden = false;
+          moreBtn.textContent = 'Show fewer';
+        } else {
+          moreBtn.hidden = true;
+        }
+      }
+
+      const sig = JSON.stringify({ visible, showAllAsks, local: [...localDecided.keys()], closed: [...closedNotices.keys()] });
+      if (sig !== lastAsksSig) {
+        lastAsksSig = sig;
+        const keepKeys = new Set();
+        const ordered = [];
+        for (const a of visible) {
+          const key = askKey(a);
+          keepKeys.add(key);
+          if (localDecided.has(key)) {
+            const entry = askNodes.get(key);
+            if (entry) ordered.push(entry.node);
+            continue;
+          }
+          const aSig = JSON.stringify(a);
+          const existing = askNodes.get(key);
+          if (existing && !existing.decided && !existing.closed && existing.sig === aSig) {
+            ordered.push(existing.node);
+          } else if (existing && !existing.decided && !existing.closed && existing.cardRec && JSON.stringify({ ...existing.ask, pinned: a.pinned }) === aSig) {
+            updateCardPinInPlace(existing, a);
+            ordered.push(existing.node);
+          } else {
+            if (existing && existing.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(existing.cardRec);
+            const cardRec = createAskCard(a, { key });
+            askNodes.set(key, { node: cardRec.node, sig: aSig, ask: a, decided: false, closed: false, cardRec });
+            ordered.push(cardRec.node);
+          }
+        }
+        for (const [key, rec] of localDecided) {
+          if (!keepKeys.has(key)) {
+            keepKeys.add(key);
+            let entry = askNodes.get(key);
+            if (!entry) {
+              const node = renderDecidedInlineCard(rec);
+              entry = { node, sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + (rec.applied || ''), ask: rec.ask, decided: true, closed: false, cardRec: null };
+              askNodes.set(key, entry);
+            }
+            ordered.unshift(entry.node);
+          }
+        }
+        for (const [key, notice] of closedNotices) {
+          if (!keepKeys.has(key)) {
+            keepKeys.add(key);
+            ordered.unshift(notice.node);
+          }
+        }
+        for (const [key, entry] of [...askNodes.entries()]) {
+          const op = askOps.get(key);
+          if (!keepKeys.has(key) && !(op && (op.decideSending || op.noteSending))) {
+            if (op && (op.decideError || op.noteError) && !byApproval.has(key)) {
+              showPageAlert(op.decideError || op.noteError);
+            }
+            if (entry.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(entry.cardRec);
+            askNodes.delete(key);
+          }
+        }
+        if (!ordered.length) {
           list.textContent = '';
-          for (const n of ordered) list.appendChild(n);
+          list.appendChild(el('div', 'room-empty', 'Nothing waiting on you right now.'));
+        } else {
+          const curNodes = [...list.children];
+          const sameOrder = curNodes.length === ordered.length && curNodes.every((n, i) => n === ordered[i]);
+          if (!sameOrder) {
+            list.textContent = '';
+            for (const n of ordered) list.appendChild(n);
+          }
         }
       }
     }
@@ -1428,7 +1897,7 @@ export const SHIP_JS = `(() => {
     };
     addMetric('Stale work', eng.staleCount ? eng.staleCount + ' stale' : 'None');
     addMetric('Unchecked > 1d', eng.uncheckedCount ? eng.uncheckedCount + ' waiting' : 'None');
-    addMetric('Wake queue', eng.wakeCount ? eng.wakeCount + ' queued' : 'Clear');
+    addMetric('Wake queue', eng.wakeCount ? (eng.wakeCount === 1 ? '1 seat waiting' : eng.wakeCount + ' seats waiting') : 'Clear');
     if (eng.boxes && eng.boxes.length) {
       for (const b of eng.boxes) addMetric(b.name, b.status || (b.loggedIn ? 'ok' : 'signed out'));
     }
@@ -1480,6 +1949,8 @@ export const SHIP_JS = `(() => {
 
   function applySnapshot(snap) {
     if (!snap || locked) return;
+    everConnected = true;
+    markConnected();
     latestSnap = snap;
     applyCounts(snap.counts);
     applyCall(snap.call);
@@ -1496,17 +1967,34 @@ export const SHIP_JS = `(() => {
   function engageLock(message) {
     if (locked) return;
     locked = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
     if (es) { try { es.close(); } catch {} es = null; }
     document.querySelectorAll('audio').forEach((a) => { try { a.pause(); a.removeAttribute('src'); } catch {} });
     if (roomsBox) {
       roomsBox.querySelectorAll('[data-room-body]').forEach((node) => { node.textContent = ''; });
     }
     askNodes.clear();
+    cardInstances.clear();
+    askOps.clear();
     localDecided.clear();
     savedDrafts.clear();
-    savedNoteMsg.clear();
+    orphanDrafts.clear();
+    closedNotices.clear();
+    knownAskKeys.clear();
+    pendingAsksSnap = null;
+    renderOrphanDrafts();
+    showPageAlert('');
+    updatePendingBanner(0);
+    const behindBox = $('bridge-asks-behind');
+    if (behindBox) { behindBox.textContent = ''; behindBox.hidden = true; }
+    const moreBtn = $('bridge-asks-more');
+    if (moreBtn) { moreBtn.textContent = ''; moreBtn.hidden = true; }
+    const pill = $('bridge-asks-pill');
+    if (pill) { pill.textContent = 'Locked'; pill.className = 'room-pill'; }
+    if (connBanner) { connBanner.textContent = ''; connBanner.hidden = true; }
     if (callText) callText.textContent = 'Locked';
-    if (callStrip) callStrip.classList.remove('live');
+    if (callStrip) { callStrip.classList.remove('live'); callStrip.classList.remove('offline'); }
     if (lockMsg && message) lockMsg.textContent = message;
     if (lockCover) lockCover.hidden = false;
   }
@@ -1546,13 +2034,21 @@ export const SHIP_JS = `(() => {
     });
   });
 
+  const asksListEl = $('bridge-asks-list');
+  if (asksListEl) {
+    asksListEl.addEventListener('focusout', () => {
+      schedulePendingFlush(150);
+    });
+  }
+
   const moreBtn = $('bridge-asks-more');
   if (moreBtn) {
     moreBtn.addEventListener('click', () => {
       showAllAsks = !showAllAsks;
       lastAsksSig = null;
       sendTouch();
-      if (latestSnap) renderBridgeAsks(latestSnap.asks);
+      const snap = pendingAsksSnap || (latestSnap && latestSnap.asks);
+      if (snap) renderBridgeAsks(snap, { forceFlush: true });
     });
   }
 
@@ -1651,7 +2147,14 @@ export const SHIP_JS = `(() => {
     if (locked) return;
     try {
       es = new EventSource('/ship/events');
-    } catch { return; }
+    } catch {
+      markDisconnected();
+      return;
+    }
+    es.onopen = () => {
+      if (locked) return;
+      if (disconnectedSince !== null) fetchState(true);
+    };
     es.addEventListener('snapshot', (ev) => {
       try { applySnapshot(JSON.parse(ev.data)); } catch {}
     });
@@ -1659,10 +2162,16 @@ export const SHIP_JS = `(() => {
       try { applySnapshot(JSON.parse(ev.data)); } catch {}
     });
     es.addEventListener('call', (ev) => {
-      try { applyCall(JSON.parse(ev.data)); } catch {}
+      try {
+        markConnected();
+        applyCall(JSON.parse(ev.data));
+      } catch {}
     });
     es.addEventListener('counts', (ev) => {
-      try { applyCounts(JSON.parse(ev.data)); } catch {}
+      try {
+        markConnected();
+        applyCounts(JSON.parse(ev.data));
+      } catch {}
     });
     es.addEventListener('locked', (ev) => {
       let msg = 'Station screen locked after 30 minutes idle. Sign in again to unlock.';
@@ -1671,9 +2180,12 @@ export const SHIP_JS = `(() => {
     });
     es.onerror = () => {
       if (locked) return;
-      fetchState(false);
+      fetchState(true).then((j) => { if (!j && !locked) markDisconnected(); });
     };
   }
+
+  // Shared card builder for follow-on rooms so every room uses per-card confirm and ask-level send state.
+  window.ShipUI = { createAskCard, syncAskCards };
 
   setRoom(activeRoom, false);
   connect();
@@ -1701,8 +2213,12 @@ export function shipPageHtml({ room = 'bridge', humanName = '', isStation = fals
             <h2 class="room-title">Needs you</h2>
             <span class="room-pill" id="bridge-asks-pill">Loading...</span>
           </div>
+          <div class="asks-banner" id="bridge-asks-pending" hidden></div>
+          <div class="asks-alert" id="bridge-asks-alert" data-room-body="bridge-alert" role="alert" hidden></div>
+          <div class="asks-orphans" id="bridge-asks-orphans" data-room-body="bridge-orphans" role="status"></div>
           <div class="asks-stack" id="bridge-asks-list" data-room-body="bridge-asks"><div class="room-empty">Loading open questions...</div></div>
           <button type="button" class="more-btn" id="bridge-asks-more" hidden></button>
+          <div class="asks-behind" id="bridge-asks-behind" hidden></div>
           <div class="decided-list" id="bridge-asks-decided" data-room-body="bridge-decided"></div>
         </div>
         <div class="room-frame">
@@ -1760,7 +2276,15 @@ export function shipPageHtml({ room = 'bridge', humanName = '', isStation = fals
   const pillLabel = isStation
     ? `Signed in: ${humanName} · Station`
     : `Signed in: ${humanName}`;
-  const callLink = callEnabled ? '<a class="call-strip-link" href="/call">Open call</a>' : '';
+  const callStripHtml = callEnabled
+    ? `<div class="call-strip" id="call-strip" role="status" aria-live="polite">
+    <div class="call-strip-main">
+      <span class="call-dot" aria-hidden="true"></span>
+      <span class="call-strip-text" id="call-strip-text">Connecting...</span>
+    </div>
+    <a class="call-strip-link" href="/call">Open call</a>
+  </div>`
+    : '';
 
   return `<!doctype html>
 <html lang="en">
@@ -1782,13 +2306,8 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
       <button type="button" class="ship-signout" id="ship-signout">Sign out</button>
     </div>
   </header>
-  <div class="call-strip" id="call-strip" role="status" aria-live="polite">
-    <div class="call-strip-main">
-      <span class="call-dot" aria-hidden="true"></span>
-      <span class="call-strip-text" id="call-strip-text">No call is on</span>
-    </div>
-    ${callLink}
-  </div>
+  <div class="conn-banner" id="ship-conn-banner" role="alert" hidden></div>
+  ${callStripHtml}
   <div class="ship-rooms" id="ship-rooms">
     ${bridgeHtml}
     ${logsHtml}

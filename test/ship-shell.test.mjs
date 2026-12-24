@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import { sanitizeSeatHtml, seatFrameSrcdoc, SHIP_ROOMS } from '../src/ship.mjs';
 
@@ -424,13 +427,15 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
     assert.match(js.text, /Add a note \(this doesn't answer the question\)/);
     assert.doesNotMatch(js.text, /Note on '|Note saved on '|'Open ' \+/);
 
-    // Check /api/ship/state contents (including option effects on both waiting and afterThese cards).
+    // Check /api/ship/state contents: Bridge uses the board's own asks list (asksAtOnce=3 here, 1 waitingBehind).
     const st = await req(port, 'GET', '/api/ship/state', { headers: { Cookie: cookie } });
     assert.equal(st.status, 200);
-    assert.equal(st.json.asks.total, 4);
+    assert.equal(st.json.asks.total, 3);
+    assert.equal(st.json.asks.items.length, 3);
+    assert.equal(st.json.asks.waitingBehind, 1);
     assert.equal(st.json.asks.items[0].why, 'Because step 1 saves time');
     assert.equal(st.json.asks.items[0].against, 'Could break edge case 1');
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       assert.equal(st.json.asks.items[i].effects['Yes, go'], 'Nobody will check this work', `ask ${i + 1} Yes effect`);
       assert.match(st.json.asks.items[i].effects['Not yet'], /seat9/, `ask ${i + 1} Not yet effect`);
     }
@@ -465,7 +470,7 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
       if (e.event !== 'update') return false;
       try {
         const d = JSON.parse(e.data);
-        return d.asks && d.asks.total === 3 && d.asks.justDecided.some((x) => x.approval === askTickets[0].aid && x.choice === 'Yes, go');
+        return d.asks && d.asks.total === 3 && d.asks.waitingBehind === 0 && d.asks.justDecided.some((x) => x.approval === askTickets[0].aid && x.choice === 'Yes, go');
       } catch { return false; }
     })), 'SSE should push live update with decided ask and remaining count');
     sse.close();
@@ -527,3 +532,100 @@ test('T512 lock: idle station cannot be revived by a new call (quiet browser or 
     await srv.close();
   }
 });
+
+test('T512 round 3 bridge checks: call strip omitted when off, real wake queue, pacing, decide guard', async () => {
+  let clock = 1798080000000;
+  const srv = makeServer({
+    callScreen: { enabled: false },
+    asksAtOnce: 2,
+    wakeSettleSeconds: 300,
+    chillacks: { url: 'http://127.0.0.1:9', token: 'fake-room-tok' },
+  }, {
+    now: () => clock,
+    dm: async () => ({ ok: true, delivered_to: 1 }),
+  });
+  srv._now = () => clock;
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const { cookie } = await signIn(port, srv, 'owner1');
+    const origin = `http://127.0.0.1:${port}`;
+    const leadTok = srv.app.store.tokens.mint('lead1', 'foreman', clock);
+    const workerTok = srv.app.store.tokens.mint('worker1', 'seat', clock);
+
+    // 1. Call screen off in config: no call-strip line at all in /ship HTML.
+    const page = await req(port, 'GET', '/ship/bridge', { headers: { Cookie: cookie } });
+    assert.equal(page.status, 200);
+    assert.doesNotMatch(page.text, /id="call-strip"/);
+    assert.doesNotMatch(page.text, /No call is on/);
+    assert.match(page.text, /id="ship-conn-banner"/);
+    assert.match(page.text, /id="bridge-asks-pending"/);
+    assert.match(page.text, /id="bridge-asks-orphans"/);
+    assert.match(page.text, /id="bridge-asks-behind"/);
+
+    // 2. Real wake queue count: assign a ticket to worker1 so a wake sits in wakeQueue.queued.
+    await req(port, 'POST', '/api/projects', { headers: { Cookie: cookie, Origin: origin }, body: { name: 'Alpha', lead: 'lead1' } });
+    const tIds = [];
+    for (let i = 1; i <= 3; i++) {
+      const o = await req(port, 'POST', '/api/tickets', {
+        headers: { Authorization: `Bearer ${leadTok}` },
+        body: { title: `Work ${i}`, project: 'Alpha', why: 'test', worker: 'worker1' },
+      });
+      assert.equal(o.status, 200);
+      const tid = o.json.ticket.id;
+      await req(port, 'POST', `/api/tickets/${tid}/claim`, { headers: { Authorization: `Bearer ${workerTok}` }, body: {} });
+      const ask = await req(port, 'POST', `/api/tickets/${tid}/ask`, {
+        headers: { Authorization: `Bearer ${leadTok}` },
+        body: { what: `Question ${i}?`, why: 'reason', against: 'risk', options: ['Yes', 'No'], recommend: 'Yes' },
+      });
+      assert.equal(ask.status, 200);
+      tIds.push({ tid, aid: ask.json.ticket.approval.id });
+    }
+
+    // 3. Pacing matches board's own asksAtOnce (2 shown, 1 waitingBehind), openIds keeps all 3 open ids, and wakeCount reads real wakeQueue.queued.
+    const st = await req(port, 'GET', '/api/ship/state', { headers: { Cookie: cookie } });
+    assert.equal(st.status, 200);
+    assert.equal(st.json.callEnabled, false);
+    assert.equal(st.json.asks.items.length, 2);
+    assert.equal(st.json.asks.total, 2);
+    assert.equal(st.json.asks.waitingBehind, 1);
+    assert.deepEqual([...st.json.asks.openIds].sort(), tIds.map((x) => x.aid).sort());
+    assert.equal(st.json.counts.bridge, 2);
+    const realWakeCount = srv.app.wakeQueue().queued.length;
+    assert.ok(realWakeCount >= 1, `expected real wake queued, got ${realWakeCount}`);
+    assert.equal(st.json.engineering.wakeCount, realWakeCount);
+
+    // 4. Server refuses decide with mismatched choice or mismatched approval id.
+    const badChoice = await req(port, 'POST', `/api/tickets/${tIds[0].tid}/decide`, {
+      headers: { Cookie: cookie, Origin: origin },
+      body: { approval: tIds[0].aid, choice: 'Delete it', note: '' },
+    });
+    assert.equal(badChoice.status, 409);
+    assert.equal(badChoice.json.code, 'bad_choice');
+    const badAsk = await req(port, 'POST', `/api/tickets/${tIds[0].tid}/decide`, {
+      headers: { Cookie: cookie, Origin: origin },
+      body: { approval: tIds[1].aid, choice: 'Yes', note: '' },
+    });
+    assert.equal(badAsk.status, 409);
+    assert.equal(badAsk.json.code, 'no_approval');
+
+    // 5. Client JS parses cleanly and carries per-card confirm (no global openConfirm), lock wipe, offline wording, orphan wording, and afterThese wording.
+    const js = await req(port, 'GET', '/ship.js', { headers: { Cookie: cookie } });
+    assert.equal(js.status, 200);
+    new Function(js.text);
+    assert.doesNotMatch(js.text, /\bopenConfirm\b/);
+    assert.match(js.text, /function engageLock[\s\S]*orphanDrafts\.clear\(\);[\s\S]*renderOrphanDrafts\(\);[\s\S]*showPageAlert\(''\);[\s\S]*updatePendingBanner\(0\);/);
+    assert.match(js.text, /No connection since /);
+    assert.match(js.text, /This question left the list \(answered, withdrawn or put off\)\./);
+    assert.match(js.text, /1 more comes after these/);
+    assert.match(js.text, / more come after these/);
+    assert.match(js.text, / more to come/);
+    assert.match(js.text, /Nothing right now/);
+    assert.match(js.text, /1 seat waiting/);
+    assert.match(js.text, /seats waiting/);
+    assert.match(js.text, /1 new question/);
+    assert.match(js.text, /window\.ShipUI/);
+  } finally {
+    await srv.close();
+  }
+});
+
