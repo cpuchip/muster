@@ -521,6 +521,9 @@ function askCardShape(t, a, pinned) {
     preview,
     previewChanged,
     recommend: ap.recommend || null,
+    forSeat: ap.forSeat || ap.by || t.worker || t.lead || '',
+    recommendSeat: ap.recommendSeat || null,
+    askedRecommend: ap.askedRecommend || null,
     action: Boolean(ap.action),
     worker: t.worker || t.lead || '',
     pinned: Boolean(pinned),
@@ -537,7 +540,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
       for (const a of asksOf(t)) {
         if (a && a.to === 'human' && a.id && !isDeferred(a, at)) {
           const fullCard = typeof app.card === 'function' ? app.card(t, a) : t;
-          openHumanById.set(a.id, askCardShape(fullCard, a, true));
+          openHumanById.set(a.id, askCardShape(fullCard, fullCard.approval || a, true));
         }
       }
     }
@@ -1274,11 +1277,16 @@ export const CALL_JS = `(function () {
       setConfirmLabel(openConfirm.choice);
     }
 
+    const askerSeat = a.forSeat || a.worker || '';
+    const recSeat = a.recommend && !a.action ? (a.recommendSeat || askerSeat) : '';
+    const recByOther = Boolean(recSeat && askerSeat && recSeat !== askerSeat);
     for (const opt of a.options) {
       const eff = effectFor(opt);
-      const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
+      const isRec = Boolean(a.recommend === opt && !a.action);
+      const recTag = isRec ? (recByOther ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
+      const b = el('button', 'btn btn-quiet' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
-      b.appendChild(el('span', 'opt-text', opt + (a.recommend === opt ? ' (recommended)' : '')));
+      b.appendChild(el('span', 'opt-text', opt + recTag));
       if (eff) b.appendChild(el('span', 'opt-eff', eff));
       b.addEventListener('click', () => showConfirm(opt));
       optButtons.push(b);

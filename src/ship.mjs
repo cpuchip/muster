@@ -301,6 +301,9 @@ function buildShipProjects(app, ex, callSnap) {
           }
           if (Object.keys(map).length) effects = map;
         }
+        const attr = typeof app.askAttribution === 'function' ? app.askAttribution(t.id, a) : null;
+        const askerSeat = (attr && attr.forSeat) || a.by || t.worker || t.lead || '';
+        const recSeat = (attr && attr.recommendSeat) || (a.recommend ? askerSeat : '');
         allAsks.push({
           project: t.project,
           at: a.at || t.updated || 0,
@@ -315,8 +318,11 @@ function buildShipProjects(app, ex, callSnap) {
             options,
             effects,
             recommend: a.recommend || null,
+            forSeat: askerSeat,
+            recommendSeat: recSeat,
+            askedRecommend: (attr && attr.askedRecommend) || null,
             action: Boolean(a.action),
-            worker: t.worker || t.lead || '',
+            worker: a.by || t.worker || t.lead || '',
             pinned: pinnedIds.has(a.id),
           },
         });
@@ -1415,9 +1421,21 @@ export const SHIP_JS = `(() => {
 
     const meta = el('div', 'ask-meta');
     if (a.pinned) meta.appendChild(el('span', 'ask-pin', 'On this call'));
+    const asker = a.forSeat || a.worker || '';
+    const recSeat = a.recommendSeat || asker;
+    const recChanged = Boolean(a.recommend && recSeat && asker && recSeat !== asker);
     const whoParts = [];
-    if (a.worker) whoParts.push(a.worker);
-    if (a.recommend) whoParts.push('recommends ' + a.recommend);
+    if (asker) whoParts.push(asker);
+    if (a.recommend) {
+      if (recChanged) {
+        const orig = a.askedRecommend && a.askedRecommend !== a.recommend ? ' (originally ' + a.askedRecommend + ')' : '';
+        whoParts.push(recSeat + ' recommends ' + a.recommend + orig);
+      } else if (recSeat && !asker) {
+        whoParts.push(recSeat + ' recommends ' + a.recommend);
+      } else {
+        whoParts.push('recommends ' + a.recommend);
+      }
+    }
     if (whoParts.length) meta.appendChild(el('span', '', whoParts.join(' · ')));
     if (a.id) {
       const advLink = el('a', '', 'Advisors');
@@ -1548,7 +1566,8 @@ export const SHIP_JS = `(() => {
       const eff = effectFor(opt);
       const b = el('button', 'btn' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
-      b.appendChild(el('span', 'opt-text', opt + (isRec ? ' (recommended)' : '')));
+      const recTag = isRec ? (recChanged ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
+      b.appendChild(el('span', 'opt-text', opt + recTag));
       if (eff) b.appendChild(el('span', 'opt-eff', eff));
       b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
       optButtons.push(b);

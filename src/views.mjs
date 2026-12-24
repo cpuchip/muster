@@ -585,14 +585,21 @@ function askCard(t, now) {
       + `<div class="defer-row"><input type="date" class="defer-date" aria-label="After date" min="${esc(todayIso)}"><button type="button" data-defer-date>After date</button></div>`
       + `<div class="defer-row"><input type="text" class="defer-when" aria-label="Or in your own words" maxlength="${LIMITS.deferWhen}" placeholder="Or your own words (e.g. a quiet hour)"><button type="button" data-defer-when>Put off</button></div>`
       + `<button type="button" class="quiet" data-defer-close>Cancel</button></div>`;
+  const asker = a.forSeat || a.by || t.worker || '';
+  const recSeat = a.recommendSeat || asker;
+  const recChanged = Boolean(a.recommend && recSeat && asker && recSeat !== asker);
+  const recNote = recChanged
+    ? `<p class="small muted">${esc(recSeat)} recommends "${esc(a.recommend)}"${a.askedRecommend && a.askedRecommend !== a.recommend ? ` (${esc(asker)} originally recommended "${esc(a.askedRecommend)}")` : ''}.</p>`
+    : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => {
     const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
-    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
+    const recLabel = recChanged ? `RECOMMENDED BY ${esc(recSeat)}` : 'RECOMMENDED';
+    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
-${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${deferBar}
+${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${recNote}${deferBar}
 <h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}

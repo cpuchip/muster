@@ -768,7 +768,9 @@ export function makeApp(cfg = {}, deps = {}) {
   const card = (t, a = null) => {
     const L = linksFrom(); const ev = store.eventsOf(t.id);
     const previewChanged = a ? previewChangedSinceAsk(ev, a) : null;
-    return { ...full(t), ...(a ? { approval: a, ask: a } : {}), ...(previewChanged ? { previewChanged } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) };
+    const attr = a ? askAttribution(t.id, a) : null;
+    const enriched = a && attr ? { ...a, forSeat: attr.forSeat, recommendSeat: attr.recommendSeat, askedRecommend: attr.askedRecommend } : a;
+    return { ...full(t), ...(enriched ? { approval: enriched, ask: enriched } : {}), ...(previewChanged ? { previewChanged } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) };
   };
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
@@ -2592,5 +2594,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }
