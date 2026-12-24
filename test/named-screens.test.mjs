@@ -268,3 +268,246 @@ test('T516 named screens, tap & voice move ("Show Logs", "Put Engineering on Spa
     await srv.close();
   }
 });
+
+test('T516 voice contract 1: both house and his screen moves return delivered (0 when closed, 1 when open)', async () => {
+  let clock = 1798151000000;
+  const srv = makeServer({ stationIdleMs: 5000, houseHeartbeatMs: 250, callScreen: { enabled: true } }, {
+    now: () => clock,
+    fetchHousePanels: async () => [],
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const phone = await signIn(port, srv, 'owner1', clock, { station: false });
+    const feedTok = srv.app.store.tokens.mint('spin-desk', 'call_feed', clock);
+    await req(port, 'POST', `/api/screens/${phone.sid}/name`, {
+      headers: { Cookie: phone.cookie, Origin: origin },
+      body: { name: 'Phone' },
+    });
+
+    const st = await req(port, 'POST', '/house/pair/start', { headers: { Origin: origin }, body: { name: 'Spare' } });
+    const ap = await req(port, 'POST', `/api/house-screens/pair/${st.json.requestId}/approve`, {
+      headers: { Cookie: phone.cookie, Origin: origin },
+      body: { code: st.json.code, name: 'Spare', room: 'bridge' },
+    });
+    const cl = await req(port, 'POST', '/house/pair/claim', {
+      headers: { Origin: origin },
+      body: { requestId: st.json.requestId, pollSecret: st.json.pollSecret },
+    });
+    const spareCookie = (Array.isArray(cl.headers['set-cookie']) ? cl.headers['set-cookie'][0] : cl.headers['set-cookie']).split(';')[0];
+
+    // House screen dark (nobody has it open): room saves, delivered is 0.
+    const moveDark = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Spare', room: 'Log Room' },
+    });
+    assert.equal(moveDark.status, 200);
+    assert.equal(moveDark.json.kind, 'house');
+    assert.equal(moveDark.json.screen.room, 'logs');
+    assert.equal(moveDark.json.screen.delivered, 0);
+
+    // Also on /api/house-screens/:id/room directly.
+    const directDark = await req(port, 'POST', `/api/house-screens/${ap.json.screen.id}/room`, {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'projects' },
+    });
+    assert.equal(directDark.status, 200);
+    assert.equal(directDark.json.screen.delivered, 0);
+
+    // Open Spare's SSE stream: delivered becomes 1.
+    const spareSse = await openSse(port, '/house/events', spareCookie);
+    assert.ok(await waitFor(() => spareSse.events.some((e) => e.event === 'snapshot')));
+    const moveLive = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Spare', room: 'Engineering' },
+    });
+    assert.equal(moveLive.status, 200);
+    assert.equal(moveLive.json.screen.delivered, 1);
+
+    // Close Spare's SSE stream: delivered returns to 0.
+    spareSse.close();
+    await new Promise((r) => setTimeout(r, 80));
+    const moveClosed = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Spare', room: 'Bridge' },
+    });
+    assert.equal(moveClosed.status, 200);
+    assert.equal(moveClosed.json.screen.delivered, 0);
+
+    // His screen offline vs open.
+    const hisDark = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Phone', room: 'logs' },
+    });
+    assert.equal(hisDark.status, 200);
+    assert.equal(hisDark.json.kind, 'his');
+    assert.equal(hisDark.json.screen.delivered, 0);
+
+    const phoneSse = await openSse(port, '/ship/events?room=bridge', phone.cookie);
+    assert.ok(await waitFor(() => phoneSse.events.some((e) => e.event === 'snapshot')));
+    const hisLive = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Phone', room: 'logs' },
+    });
+    assert.equal(hisLive.status, 200);
+    assert.equal(hisLive.json.screen.delivered, 1);
+    phoneSse.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T516 voice contract 2: unnamed voice move refuses none open, moves single open, and answers 409 which_screen when two are open', async () => {
+  let clock = 1798152000000;
+  const srv = makeServer({ stationIdleMs: 5000, callScreen: { enabled: true } }, { now: () => clock });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const desk = await signIn(port, srv, 'owner1', clock, { station: true });
+    const phone = await signIn(port, srv, 'owner1', clock, { station: false });
+    const feedTok = srv.app.store.tokens.mint('spin-desk', 'call_feed', clock);
+    await req(port, 'POST', `/api/screens/${desk.sid}/name`, { headers: { Cookie: phone.cookie, Origin: origin }, body: { name: 'Desk' } });
+    await req(port, 'POST', `/api/screens/${phone.sid}/name`, { headers: { Cookie: phone.cookie, Origin: origin }, body: { name: 'Phone' } });
+
+    // None open -> clear refusal (404 no_active_screen), nothing moves.
+    const noneOpen = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'Log Room' },
+    });
+    assert.equal(noneOpen.status, 404);
+    assert.equal(noneOpen.json.code, 'no_active_screen');
+
+    // Exactly one open (Desk) -> moves Desk.
+    const deskSse = await openSse(port, '/ship/events?room=bridge', desk.cookie);
+    assert.ok(await waitFor(() => deskSse.events.some((e) => e.event === 'snapshot')));
+    const oneOpen = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'Log Room' },
+    });
+    assert.equal(oneOpen.status, 200);
+    assert.equal(oneOpen.json.screen.name, 'Desk');
+    assert.equal(oneOpen.json.screen.delivered, 1);
+    assert.ok(await waitFor(() => deskSse.events.some((e) => e.event === 'room' && e.data.includes('"logs"'))));
+
+    // Second screen opens (Phone) -> two open -> 409 which_screen with both names, NEITHER moves.
+    const phoneSse = await openSse(port, '/ship/events?room=bridge', phone.cookie);
+    assert.ok(await waitFor(() => phoneSse.events.some((e) => e.event === 'snapshot')));
+    const deskRoomCountBefore = deskSse.events.filter((e) => e.event === 'room').length;
+    const phoneRoomCountBefore = phoneSse.events.filter((e) => e.event === 'room').length;
+
+    const twoOpen = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'Projects' },
+    });
+    assert.equal(twoOpen.status, 409);
+    assert.equal(twoOpen.json.code, 'which_screen');
+    assert.deepEqual([...twoOpen.json.available].sort(), ['Desk', 'Phone']);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(deskSse.events.filter((e) => e.event === 'room').length, deskRoomCountBefore);
+    assert.equal(phoneSse.events.filter((e) => e.event === 'room').length, phoneRoomCountBefore);
+
+    // Desk goes idle/locked -> only Phone remains open and unlocked -> unnamed move moves Phone.
+    clock += 6000;
+    const onlyPhone = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'Projects' },
+    });
+    assert.equal(onlyPhone.status, 200);
+    assert.equal(onlyPhone.json.screen.name, 'Phone');
+    assert.equal(onlyPhone.json.screen.room, 'projects');
+    assert.equal(onlyPhone.json.screen.delivered, 1);
+    assert.ok(await waitFor(() => phoneSse.events.some((e) => e.event === 'room' && e.data.includes('"projects"'))));
+
+    deskSse.close();
+    phoneSse.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T516 voice contract 3: GET /api/screens exposes online (exact 5 keys) and spoken name matches open screens first', async () => {
+  let clock = 1798153000000;
+  const srv = makeServer({ stationIdleMs: 5000, houseHeartbeatMs: 250, callScreen: { enabled: true } }, {
+    now: () => clock,
+    fetchHousePanels: async () => [],
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    // Two browser sessions share the same default label (e.g. "Chrome on Windows").
+    const s1 = await signIn(port, srv, 'owner1', clock, { station: false });
+    const s2 = await signIn(port, srv, 'owner1', clock, { station: false });
+    const feedTok = srv.app.store.tokens.mint('spin-desk', 'call_feed', clock);
+    await req(port, 'POST', `/api/screens/${s1.sid}/name`, { headers: { Cookie: s1.cookie, Origin: origin }, body: { name: 'Chrome on Windows' } });
+    await req(port, 'POST', `/api/screens/${s2.sid}/name`, { headers: { Cookie: s1.cookie, Origin: origin }, body: { name: 'Chrome on Windows' } });
+
+    const st = await req(port, 'POST', '/house/pair/start', { headers: { Origin: origin }, body: { name: 'Spare' } });
+    await req(port, 'POST', `/api/house-screens/pair/${st.json.requestId}/approve`, {
+      headers: { Cookie: s1.cookie, Origin: origin },
+      body: { code: st.json.code, name: 'Spare', room: 'bridge' },
+    });
+    const cl = await req(port, 'POST', '/house/pair/claim', {
+      headers: { Origin: origin },
+      body: { requestId: st.json.requestId, pollSecret: st.json.pollSecret },
+    });
+    const spareCookie = (Array.isArray(cl.headers['set-cookie']) ? cl.headers['set-cookie'][0] : cl.headers['set-cookie']).split(';')[0];
+
+    // Before any stream opens: all online flags are false, and voice rows have ONLY id, kind, name, room, online.
+    const list0 = await req(port, 'GET', '/api/screens', { headers: { Authorization: `Bearer ${feedTok}` } });
+    assert.equal(list0.status, 200);
+    assert.equal(list0.json.screens.length, 3);
+    for (const row of list0.json.screens) {
+      assert.deepEqual(Object.keys(row).sort(), ['id', 'kind', 'name', 'online', 'room']);
+      assert.equal(row.online, false);
+    }
+
+    // Both offline with same name -> ambiguous (409).
+    const bothOff = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Chrome on Windows', room: 'logs' },
+    });
+    assert.equal(bothOff.status, 409);
+    assert.equal(bothOff.json.code, 'screen_ambiguous');
+
+    // Open s2 and Spare -> online flips to true for s2 and Spare, false for s1.
+    const s2Sse = await openSse(port, '/ship/events?room=bridge', s2.cookie);
+    const spareSse = await openSse(port, '/house/events', spareCookie);
+    assert.ok(await waitFor(() => s2Sse.events.some((e) => e.event === 'snapshot')));
+    assert.ok(await waitFor(() => spareSse.events.some((e) => e.event === 'snapshot')));
+
+    const list1 = await req(port, 'GET', '/api/screens', { headers: { Authorization: `Bearer ${feedTok}` } });
+    assert.equal(list1.status, 200);
+    const byId = new Map(list1.json.screens.map((r) => [r.id, r]));
+    assert.equal(byId.get(s1.sid).online, false);
+    assert.equal(byId.get(s2.sid).online, true);
+    const spareRow = list1.json.screens.find((r) => r.kind === 'house' && r.name === 'Spare');
+    assert.equal(spareRow.online, true);
+
+    // Naming "Chrome on Windows" now resolves to the ONE open screen (s2), not 409 screen_ambiguous.
+    const moveOpen = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Chrome on Windows', room: 'Crew Quarters' },
+    });
+    assert.equal(moveOpen.status, 200);
+    assert.equal(moveOpen.json.screen.id, s2.sid);
+    assert.equal(moveOpen.json.screen.room, 'crew');
+    assert.equal(moveOpen.json.screen.delivered, 1);
+    assert.ok(await waitFor(() => s2Sse.events.some((e) => e.event === 'room' && e.data.includes('"crew"'))));
+
+    // When s1 also opens, both matching screens are online -> 409 screen_ambiguous again.
+    const s1Sse = await openSse(port, '/ship/events?room=bridge', s1.cookie);
+    assert.ok(await waitFor(() => s1Sse.events.some((e) => e.event === 'snapshot')));
+    const bothOn = await req(port, 'POST', '/api/screens/move', {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { screen: 'Chrome on Windows', room: 'Bridge' },
+    });
+    assert.equal(bothOn.status, 409);
+    assert.equal(bothOn.json.code, 'screen_ambiguous');
+
+    s1Sse.close();
+    s2Sse.close();
+    spareSse.close();
+  } finally {
+    await srv.close();
+  }
+});
