@@ -89,10 +89,10 @@ test('T447 T225 shape: human decision with effects sets check and reviewer atomi
     'Ack it myself (nothing to judge)': { check: { kind: 'human', mode: 'ack' } },
   });
 
-  // Card HTML surfaces what each option sets so nothing is hidden behind a button label
+  // Card HTML surfaces what each option sets in plain words so nothing is hidden behind a button label
   const homeHtml = views.home(app.exceptions(), H);
-  assert.match(homeHtml, /sets check: review, reviewer: rev/);
-  assert.match(homeHtml, /sets check: human \(ack\)/);
+  assert.match(homeHtml, /rev will review this work/);
+  assert.match(homeHtml, /Nobody will check this work/);
 
   // Human decides 'Review by rev' -> check and reviewer apply immediately in the same event
   const dec = app.api(H, 'POST', `/api/tickets/${t1}/decide`, { approval: a1, choice: 'Review by rev' });
@@ -107,11 +107,11 @@ test('T447 T225 shape: human decision with effects sets check and reviewer atomi
 
   // Home justDecided strip, ticket history, and worker wake all report what was applied
   const afterHomeHtml = views.home(app.exceptions(), H);
-  assert.match(afterHomeHtml, /set check: review, reviewer: rev/);
+  assert.match(afterHomeHtml, /rev will review this work/);
   const pageHtml = views.ticket({ ...app.card(app.S.tickets.get(t1)), told: [] }, app.store.eventsOf(t1), clock.t, H);
-  assert.match(pageHtml, /set check: review, reviewer: rev/);
+  assert.match(pageHtml, /rev will review this work/);
   await app.deliver();
-  assert.ok(sent.dm.some((m) => m.to === 'ann' && /Applied: check: review, reviewer: rev/.test(m.text)));
+  assert.ok(sent.dm.some((m) => m.to === 'ann' && /Applied: rev will review this work/.test(m.text)));
 
   // Worker can immediately file done and rev can review and close the ticket
   assert.equal(app.api(as('ann'), 'POST', `/api/tickets/${t1}/done`, { evidence: 'verified clean' }).status, 200);
@@ -304,6 +304,6 @@ test('T447 validation & security: strict effects shape, human-only decide (never
   });
   assert.equal(commitAsk.status, 200);
   const commitHome = views.home(app.exceptions(), H);
-  assert.match(commitHome, /sets check: commit deadbeef1 on main \(org\/repo\)/);
-  assert.match(commitHome, /sets check: ci &quot;build&quot; on deadbeef1 \(org\/repo\)/);
+  assert.match(commitHome, /Checked by commit deadbeef1 on main \(org\/repo\)/);
+  assert.match(commitHome, /Checked by CI &quot;build&quot; on deadbeef1 \(org\/repo\)/);
 });

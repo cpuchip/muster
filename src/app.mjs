@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, isDeferred, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, isDeferred, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource, hasControl } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -20,7 +20,7 @@ import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
-import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
+import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, parseReportsConfig, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -81,6 +81,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const claudeAuthCfg = parseClaudeAuthConfig(cfg);
   const libertyCfg = parseLibertyConfig(cfg);
   const watchersCfg = parseWatchersConfig(cfg);
+  const reportsCfg = parseReportsConfig(cfg);
   const checkInOnly = new Set([...watchersCfg.entries.values()].filter((e) => e.only).map((e) => e.token));
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
@@ -510,6 +511,10 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role === 'seat' || actor.role === 'foreman') store.meta.set('last_seat_write', t);
       if (actor.role === 'human') store.meta.set('last_human_act', t);
       for (const e of r.events) {
+        if (e.kind === 'heartbeat' && r.ticket) {
+          const hit = lastLines.get(r.ticket.id);
+          if (hit && hit.seq === r.ticket.seq - 1) hit.seq = r.ticket.seq;
+        }
         // an ask taken back or put off from his page: if nothing that pages is left waiting, the page that was owed is not sent
         if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
         if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting(t).some((x) => !fyi(x))) wantPage(false);
@@ -725,8 +730,27 @@ export function makeApp(cfg = {}, deps = {}) {
       duplicatedBy: back.duplicatedBy.filter(other).map(linkOf),
       parentTicket: named(t.parent), duplicatesTicket: named(t.duplicates), blockedByTickets: (t.blockedBy || []).map(named).filter(Boolean) };
   };
+  // whether preview links changed after this ask was sent (by event order, so same-ms updates still count)
+  const previewChangedSinceAsk = (ev, a) => {
+    if (!a || !a.id) return null;
+    let askIdx = -1;
+    for (let i = ev.length - 1; i >= 0; i--) {
+      if (ev[i].kind === 'request_approval' && ev[i].approval && ev[i].approval.id === a.id) { askIdx = i; break; }
+    }
+    if (askIdx < 0) return null;
+    let lastSet = null;
+    for (let i = askIdx + 1; i < ev.length; i++) {
+      const e = ev[i];
+      if (e.kind === 'set' && e.fields && Object.hasOwn(e.fields, 'preview')) lastSet = e;
+    }
+    return lastSet ? { at: lastSet.at, by: lastSet.by } : null;
+  };
   // a card for one ask of several carries that ask as its approval (T245)
-  const card = (t, a = null) => { const L = linksFrom(); const ev = store.eventsOf(t.id); return { ...full(t), ...(a ? { approval: a, ask: a } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) }; };
+  const card = (t, a = null) => {
+    const L = linksFrom(); const ev = store.eventsOf(t.id);
+    const previewChanged = a ? previewChangedSinceAsk(ev, a) : null;
+    return { ...full(t), ...(a ? { approval: a, ask: a } : {}), ...(previewChanged ? { previewChanged } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) };
+  };
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
    * message (null while it waits its turn or the room is away); gaveUp is when the room refused the name five
@@ -804,11 +828,13 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, message: 'body must be an object' };
     const resource = typeof body.resource === 'string' && body.resource.isWellFormed() ? body.resource.trim() : '';
     if (!resource || resource.length > 80) return { ok: false, message: 'resource is 1 to 80 characters' };
+    if (hasControl(body.resource)) return { ok: false, message: 'resource must be a single line with no control characters' };
     const gpuCheck = checkGpuResource(resource, gpus);
     if (!gpuCheck.ok) return { ok: false, message: gpuCheck.message };
     if (typeof body.pass !== 'boolean') return { ok: false, message: 'pass must be true or false' };
     const summary = typeof body.summary === 'string' && body.summary.isWellFormed() ? body.summary.trim() : '';
     if (!summary || summary.length > 400) return { ok: false, message: 'summary is 1 to 400 characters' };
+    if (hasControl(body.summary)) return { ok: false, message: 'summary must be a single line with no control characters' };
     const checkAt = body.at === undefined || body.at === null ? at : body.at;
     if (!Number.isFinite(checkAt) || checkAt > at + 2 * MIN || checkAt < at - DAY) {
       return { ok: false, message: 'at must be a timestamp within the last 24 hours (and not in the future)' };
@@ -1034,13 +1060,20 @@ export function makeApp(cfg = {}, deps = {}) {
       if (hit && hit.seq === t.seq) return hit;
       const ev = store.eventsOf(t.id);
       const ok = shown(t, ev);
-      let last = null; let touched = null;
+      let last = null; let touched = null; let emptyNotes = 0;
+      const MAX_EMPTY_NOTES = 5;
       for (let i = ev.length - 1; i >= 0 && !last; i--) {
         const e = ev[i];
         if (e.kind === 'heartbeat') continue;
         if (touched === null) touched = e.at;
         if (PASSED_OVER.has(e.kind)) continue;
-        if (e.kind === 'note') { const l = e.role === 'human' || !ok(e) ? '' : firstLine(e.text); if (l) last = { by: e.by, you: false, text: l, at: e.at }; continue; }
+        if (e.kind === 'note') {
+          if (e.role === 'human' || !ok(e) || emptyNotes >= MAX_EMPTY_NOTES) continue;
+          const l = firstLine(e.text);
+          if (l) last = { by: e.by, you: false, text: l, at: e.at };
+          else emptyNotes += 1;
+          continue;
+        }
         const [lead, bare, field] = e.kind === 'check_result' ? (e.pass ? ['passed its check: ', 'passed its check', 'evidence'] : ['sent back: ', 'sent it back', 'evidence'])
           : e.kind === 'defer_approval' ? (e.clear ? [null, 'brought an ask back'] : [null, e.defer && e.defer.when ? 'put an ask off: ' + e.defer.when : 'put an ask off'])
           : SAID[e.kind] || [null, e.kind.replace(/_/g, ' ')];
@@ -1226,12 +1259,12 @@ export function makeApp(cfg = {}, deps = {}) {
     const freeAudioLabel = typeof cfg.free_time_audio_label === 'string' && cfg.free_time_audio_label.trim()
       ? cfg.free_time_audio_label.trim()
       : FREE_TIME_AUDIO_LABEL;
-    return { label, freeAudioLabel };
+    return { label, freeAudioLabel, project: reportsCfg.project, reviewers: reportsCfg.reviewers };
   }
 
   function episodes() {
     const label = typeof cfg.episode_label === 'string' && cfg.episode_label.trim() ? cfg.episode_label.trim() : EPISODE_LABEL;
-    return collectEpisodes(S, store.blobs, { label });
+    return collectEpisodes(S, store.blobs, { label, project: reportsCfg.project, reviewers: reportsCfg.reviewers });
   }
 
   /** The list for a page: no sound, no path. `lines` stay out too, except where one episode is read. */
@@ -1472,7 +1505,7 @@ export function makeApp(cfg = {}, deps = {}) {
    * caller may put a file of this size on this ticket (the same rule an attach is decided by, the board's size
    * limits, and what an own-scope token may see). attachUpload records it once the server has it on disk. */
   const cleanType = (type) => (typeof type === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(type.split(';')[0].trim()) ? type.split(';')[0].trim().toLowerCase() : 'application/octet-stream');
-  const cleanName = (name) => (typeof name === 'string' && name.isWellFormed() ? name.replace(/[\u0000-\u001f\\/]/g, '_').trim().slice(0, 120) : '') || 'file';
+  const cleanName = (name) => (typeof name === 'string' && name.isWellFormed() ? name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\/]/g, '_').trim().slice(0, 120) : '') || 'file';
   function mayUpload(actor, id, size) {
     const no = (status, code, message) => ({ ok: false, status, body: { ok: false, code, message } });
     if (!actor) return no(401, 'no_auth', 'send a seat token as a Bearer token, or sign in');
@@ -1704,8 +1737,8 @@ export function makeApp(cfg = {}, deps = {}) {
       const led = [...S.projects.values()].find((p) => p.lead === to);
       const project = wanted || (led ? led.name : (typeof cfg.intakeProject === 'string' && cfg.intakeProject ? cfg.intakeProject : 'Intake'));
       if (!S.projects.has(project)) { const p = act(actor, { kind: 'project_set', name: project, lead: null }); if (!p.ok) return { status: status(p), body: p }; }
-      const first = said.split('\n')[0].trim();
-      const title = (first || 'From you: ' + put[0].file.name).slice(0, 200);
+      const first = said.split(/[\r\n\u2028\u2029]/)[0].replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim();
+      const title = (first || 'From you: ' + cleanName(put[0].file.name)).slice(0, 200);
       const r = act(actor, { kind: 'open', title, why: said.slice(0, 2000), project, worker: to, labels: ['intake'], check: { kind: 'human', mode: 'ack' } });
       if (!r.ok) return { status: status(r), body: r };
       for (const p of put) act(actor, { kind: 'attach', ticket: r.ticket.id, file: p.file });

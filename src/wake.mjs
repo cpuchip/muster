@@ -7,6 +7,10 @@
  */
 import { openBlockers, leadOf, OPEN, WAITING, asksOf, isWaitingTime, effectText } from './state.mjs';
 
+const CTRL_OR_BREAK = /[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g;
+const CTRL_KEEP_NL = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]+/g;
+export const sanitizeLine = (s) => String(s ?? '').replace(CTRL_OR_BREAK, ' ').trim();
+
 const label = (t) => `${t.id}${t.project ? ' (' + t.project + ')' : ''} "${t.title}"`;
 const readyAtTime = (t, at) => !Number.isFinite(t.notBefore) || at >= t.notBefore;
 /* a ticket queued behind an open gate (directly or through chained gates) stays quiet until the gate opens */
@@ -37,7 +41,7 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
   // because its blocker closed): it is filed there, so its seat is asked about the ticket it can act on
   const tell = (seat, kind, text, about) => {
     const ticket = about || e.ticket || null;
-    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind && w.ticket === ticket)) out.push({ seat, ticket, kind, text });
+    if (seat && seat !== e.by && !out.some((w) => w.seat === seat && w.kind === kind && w.ticket === ticket)) out.push({ seat, ticket, kind, text: sanitizeLine(text) });
   };
   if (e.kind === 'project_set') {
     if (e.project.lead) tell(e.project.lead, 'lead', `You lead the project "${e.project.name}": its seats' asks come to you first, and you assign and review its work.`);
@@ -229,7 +233,7 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
             // nobody else's act will tell it
             const say = (seat) => {
               if (seat !== e.by) tell(seat, 'unblocked', text, o.id);
-              else if (e.how === 'none' && !out.some((w) => w.seat === seat && w.kind === 'unblocked' && w.ticket === o.id)) out.push({ seat, ticket: o.id, kind: 'unblocked', text });
+              else if (e.how === 'none' && !out.some((w) => w.seat === seat && w.kind === 'unblocked' && w.ticket === o.id)) out.push({ seat, ticket: o.id, kind: 'unblocked', text: sanitizeLine(text) });
             };
             if (o.worker) say(o.worker);
             else if (leadOf(S, o.project)) say(leadOf(S, o.project));
@@ -475,9 +479,11 @@ export function planPacedWakes(items, {
 }
 
 export function wakeText(items, boardUrl) {
-  const lines = items.map((i) => '- ' + i.text);
-  const head = items.length === 1 ? '[muster] ' + items[0].text : `[muster] ${items.length} things for you:\n` + lines.join('\n');
-  if (items.length === 1 && items[0].kind === 'liberty') return head + '\nNo reply needed.';
+  const oneLiberty = items.length === 1 && items[0].kind === 'liberty';
+  const clean = (i) => (oneLiberty ? String(i.text ?? '').replace(CTRL_KEEP_NL, ' ').trim() : sanitizeLine(i.text));
+  const lines = items.map((i) => '- ' + clean(i));
+  const head = items.length === 1 ? '[muster] ' + clean(items[0]) : `[muster] ${items.length} things for you:\n` + lines.join('\n');
+  if (oneLiberty) return head + '\nNo reply needed.';
   if (items.every((i) => i.kind === 'watcher')) return head + '\nNo reply needed.'; // no ticket to point at
   const first = items.find((i) => i.ticket); // watcher news has no ticket and may sort first
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'

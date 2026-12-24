@@ -94,9 +94,13 @@ a{color:var(--accent);display:inline-flex;align-items:center;min-height:44px}
 .meta a,.chips a,.chips summary,a.tap{display:inline-flex;align-items:center;min-height:44px}
 .against,.skipped{background:var(--wait-bg);border-radius:8px;padding:12px;overflow-wrap:anywhere}
 .previews{display:flex;flex-wrap:wrap;gap:8px}
-a.preview-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:10px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:600;text-decoration:none;overflow-wrap:anywhere;flex:1 1 11rem}
+.preview-warn{flex-basis:100%;margin:0;padding:8px 10px;border-radius:8px;background:var(--wait-bg);color:var(--wait);font-size:13px;font-weight:600;overflow-wrap:anywhere}
+a.preview-btn{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:48px;padding:10px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:600;text-decoration:none;overflow-wrap:anywhere;flex:1 1 11rem;min-width:0}
+a.preview-btn.preview-changed{border-color:var(--wait);background:var(--wait-bg)}
 a.preview-btn:hover{background:var(--accent);color:var(--accent-ink)}
-a.preview-btn:hover .preview-go{color:var(--accent-ink)}
+a.preview-btn:hover .preview-go,a.preview-btn:hover .preview-url{color:var(--accent-ink)}
+.preview-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+.preview-url{font-family:var(--mono);font-size:12px;font-weight:400;color:var(--muted);overflow-wrap:anywhere;word-break:break-word}
 .preview-go{color:var(--accent);font-weight:700;flex-shrink:0}
 ol.limits{margin:0;padding-left:1.4em}ol.limits li{margin:6px 0;overflow-wrap:anywhere}.answer{background:var(--ok-bg);border-radius:8px;padding:8px 10px;margin-top:4px}.answer .lab{color:var(--ok)}
 .lab{display:block;font-size:13px;font-weight:600;color:var(--wait);letter-spacing:.02em}
@@ -105,7 +109,7 @@ button{font:inherit;border-radius:8px;border:1px solid var(--line);background:va
 .opts button{width:100%;overflow-wrap:anywhere}
 button.rec{border-color:var(--accent);background:var(--accent-soft)}
 button .tag{display:block;font-size:13px;font-weight:600;color:var(--accent);letter-spacing:.06em}
-button .eff{display:block;font-size:13px;color:var(--muted);margin-top:2px}
+button .eff{display:block;font-size:13px;color:var(--wait);font-weight:600;margin-top:2px}
 button.go{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600;text-align:center}
 button.quiet{color:var(--muted);min-height:44px}
 button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -223,7 +227,8 @@ function pick(card,b){const kind=card.dataset.kind,note=(card.querySelector('tex
 if(kind==='check'&&b.dataset.pick==='fail'&&!note.trim()){say(card,'Say what is not right, so the seat knows what to change.');return}
 const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pick,note:note}:{pass:b.dataset.pick==='pass',evidence:note};
 const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
-opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'" in '+n+' s.'};tick();
+const eff=b.dataset.effect?' ('+b.dataset.effect+')':'';
+opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'"'+eff+' in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
 try{await post(card.dataset.path,body,keep,card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
@@ -529,14 +534,18 @@ const followBtn = (t, about = null) => `<button type="button" class="quiet follo
   + `<label class="hush"><input type="checkbox" class="hushbox"> No wake-up: do not wake ${esc(t.worker || 'the seat')} for this</label>`;
 const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
 
-/* front-and-center preview buttons under a card or ticket title (T309): one tap to open, escaped, >= 44 px tall */
+/* front-and-center preview buttons under a card or ticket title (T309, T528): one tap to open, shows full address and post-ask change notice */
 function previewsBlock(t) {
   const list = Array.isArray(t.preview)
     ? t.preview.filter((p) => p && typeof p.url === 'string' && /^https?:\/\//i.test(p.url) && typeof p.label === 'string' && p.label)
     : [];
   if (!list.length) return '';
-  const btns = list.map((p) => `<a class="preview-btn" href="${esc(p.url)}" target="_blank" rel="noreferrer noopener"><span class="preview-lab">${esc(p.label)}</span><span class="preview-go" aria-hidden="true">&#8599;</span></a>`).join('');
-  return `<div class="previews" aria-label="Preview links">${btns}</div>`;
+  const changed = t.previewChanged && typeof t.previewChanged === 'object' ? t.previewChanged : null;
+  const warn = changed
+    ? `<p class="preview-warn">Preview link changed after this ask was sent${changed.by ? ` (by ${esc(changed.by)})` : ''}.</p>`
+    : '';
+  const btns = list.map((p) => `<a class="preview-btn${changed ? ' preview-changed' : ''}" href="${esc(p.url)}" target="_blank" rel="noreferrer noopener"><span class="preview-main"><span class="preview-lab">${esc(p.label)}</span><span class="preview-url">${esc(p.url)}</span></span><span class="preview-go" aria-hidden="true">&#8599;</span></a>`).join('');
+  return `<div class="previews" aria-label="Preview links">${warn}${btns}</div>`;
 }
 
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
@@ -567,7 +576,7 @@ function askCard(t, now) {
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => {
     const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
-    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}${eff ? `<span class="eff">sets ${esc(eff)}</span>` : ''}</button>`;
+    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
@@ -762,7 +771,7 @@ export function home(x, who, opts = {}) {
     ? `<section class="stack" aria-label="Put off for later"><details class="more" id="put-off" data-k="put-off"><summary>Put off for later (${deferredList.length})</summary><p class="small muted">Not answered. Timed cards come back by themselves; cards with your own words wait for the asking seat or your tap on Bring back.</p><div class="stack">${deferredList.map(cardOf).join('')}</div></details></section>`
     : '';
   const tabs = `<div class="view-tabs" role="navigation" aria-label="List view"><a href="/" class="tab${by === 'now' ? ' on' : ''}"${by === 'now' ? ' aria-current="page"' : ''}>Now</a><a href="/?by=project" class="tab${by === 'project' ? ' on' : ''}"${by === 'project' ? ' aria-current="page"' : ''}>By project</a><a href="/?by=seat" class="tab${by === 'seat' ? ' on' : ''}"${by === 'seat' ? ' aria-current="page"' : ''}>By seat</a></div>`;
-  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · set ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const restTodo = his.todo.length + his.older.length;
   const subLinks = [
@@ -1401,7 +1410,7 @@ export function ticket(t, events, now, who) {
           ? `put${n ? ' ask ' + n : ' the ask'} off until ${e.defer.label ? e.defer.label + ' (' + utcShort(e.defer.until) + ')' : utcShort(e.defer.until)}`
           : `put${n ? ' ask ' + n : ' the ask'} off: "${e.defer?.when || ''}"`,
       answer: `answered ${n ? 'ask ' + n : 'the ask'} as the seat's own to do · ${e.note}`,
-      decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.applied ? ' · set ' + effectText(e.applied) : ''}${e.note ? ' · ' + e.note : ''}`,
+      decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.applied ? ' · ' + effectText(e.applied) : ''}${e.note ? ' · ' + e.note : ''}`,
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,
       approval_expire: `${n ? 'ask ' + n : 'the ask'} expired with no decision; the ticket is held`, block: `${e.hold && e.hold.kind !== 'worker' ? 'put it on hold' : 'blocked'}: ${e.reason}`, unblock: 'lifted the hold',
       done: `marked done${e.evidence ? ' · ' + e.evidence : ''}${e.skipped ? ' · skipped: ' + e.skipped : ''}${e.answers ? ` · answered ${e.answers.length} limit${e.answers.length === 1 ? '' : 's'}, spent ${hrs(e.spent.hours)}` : ''}`,

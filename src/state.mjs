@@ -153,6 +153,8 @@ export const validName = (v) => typeof v === 'string' && NAME.test(v) && !RESERV
 const short = (v) => (typeof v === 'string' ? v.slice(0, 20) : '?');
 
 /* text(v, max): a well-formed string no longer than max. need=true also refuses an empty one. */
+export const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+export const hasControl = (v) => typeof v === 'string' && CTRL_RE.test(v);
 function text(v, max, need = false) {
   return typeof v === 'string' && v.length <= max && v.isWellFormed() && (!need || v.trim().length > 0);
 }
@@ -307,28 +309,38 @@ function cleanCheck(c, repos) {
   return { kind: c.kind };
 }
 
-/* Format a check/reviewer decision effect for UI cards, ticket history, and worker wakes (T447). */
+/* Format a check/reviewer decision effect in plain words for UI cards, /call, advisors, history, and wakes (T447, T528). */
 export function effectText(eff) {
   if (!eff || typeof eff !== 'object') return '';
+  const hasCheck = Object.hasOwn(eff, 'check') && !!eff.check;
+  const hasRev = Object.hasOwn(eff, 'reviewer');
   const parts = [];
-  if (Object.hasOwn(eff, 'check') && eff.check) {
+  let reviewerHandled = false;
+  if (hasCheck) {
     const ck = eff.check;
     if (ck.kind === 'commit') {
-      parts.push(`check: commit ${String(ck.commit).slice(0, 9)} on ${ck.branch} (${ck.repo})`);
+      parts.push(`Checked by commit ${String(ck.commit).slice(0, 9)} on ${ck.branch} (${ck.repo})`);
     } else if (ck.kind === 'ci') {
-      parts.push(`check: ci "${ck.workflow}" on ${String(ck.commit).slice(0, 9)} (${ck.repo})`);
+      parts.push(`Checked by CI "${ck.workflow}" on ${String(ck.commit).slice(0, 9)} (${ck.repo})`);
     } else if (ck.kind === 'human') {
       const ack = ck.mode === 'ack';
       const labels = ck.yes || ck.no ? ` [${ck.yes || (ack ? 'Got it' : 'Looks right')} / ${ck.no || (ack ? 'Not what I asked' : 'Send it back')}]` : '';
-      parts.push(`check: human${ack ? ' (ack)' : ''}${labels}`);
+      parts.push((ack ? 'Nobody will check this work' : 'You will check this work') + labels);
+    } else if (ck.kind === 'review') {
+      if (hasRev && eff.reviewer) {
+        parts.push(`${eff.reviewer} will review this work`);
+        reviewerHandled = true;
+      } else {
+        parts.push('Peer review will check this work');
+      }
     } else {
-      parts.push('check: ' + ck.kind);
+      parts.push(`Checked by ${ck.kind}`);
     }
   }
-  if (Object.hasOwn(eff, 'reviewer')) {
-    parts.push('reviewer: ' + (eff.reviewer === null ? 'none' : eff.reviewer));
+  if (hasRev && !reviewerHandled) {
+    parts.push(eff.reviewer === null ? 'Clears the reviewer' : `Reviewer becomes ${eff.reviewer}`);
   }
-  return parts.join(', ');
+  return parts.join('; ');
 }
 
 /* Validate per-option check/reviewer effects on request_approval (T447). */
@@ -458,6 +470,9 @@ function cleanPreview(v) {
     if (!label || label.length > LIMITS.previewLabel) {
       return { error: `preview[${i}].label must be 1 to ${LIMITS.previewLabel} characters` };
     }
+    if (hasControl(item.label)) {
+      return { error: `preview[${i}].label must be a single line with no control characters` };
+    }
     if (typeof item.url !== 'string' || !item.url.isWellFormed()) {
       return { error: `preview[${i}].url must be an http or https address` };
     }
@@ -465,7 +480,7 @@ function cleanPreview(v) {
     if (!url || url.length > LIMITS.url) {
       return { error: `preview[${i}].url must be 1 to ${LIMITS.url} characters` };
     }
-    if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/.test(url)) {
+    if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/.test(url) || hasControl(url)) {
       return { error: `preview[${i}].url must be an http or https address with no spaces` };
     }
     let parsed;
@@ -485,7 +500,11 @@ function cleanFields(S, raw, selfId, repos) {
   for (const k of Object.keys(raw)) {
     const v = raw[k];
     if (!SETTABLE.has(k)) return { error: `${k} cannot be set` };
-    if (k === 'title') { if (!text(v, LIMITS.title, true)) return { error: `title is 1 to ${LIMITS.title} characters` }; out.title = v; }
+    if (k === 'title') {
+      if (!text(v, LIMITS.title, true)) return { error: `title is 1 to ${LIMITS.title} characters` };
+      if (hasControl(v)) return { error: 'title must be a single line with no control characters' };
+      out.title = v;
+    }
     if (k === 'why') { if (!text(v, LIMITS.why)) return { error: `why is at most ${LIMITS.why} characters` }; out.why = v; }
     if (k === 'project') {
       if (typeof v !== 'string' || !S.projects.has(v)) return { error: `a ticket belongs to a project that exists: ${[...S.projects.keys()].join(', ') || 'none yet; the router or the human creates one'}` };
@@ -493,6 +512,7 @@ function cleanFields(S, raw, selfId, repos) {
     }
     if (k === 'labels') {
       if (!Array.isArray(v) || v.length > LIMITS.labels || !v.every((x) => text(x, LIMITS.label, true))) return { error: 'labels is a short list of short strings' };
+      if (v.some(hasControl)) return { error: 'labels must be single-line strings with no control characters' };
       out.labels = [...v];
     }
     if (k === 'owner' || k === 'worker' || k === 'reviewer') {
@@ -973,6 +993,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (isWorker && !leaseOk()) return fenced();
       if (waiting && asksOf(t).length >= LIMITS.openAsks) return refuse('bad_request', `${t.id} already holds ${LIMITS.openAsks} open asks (${asksOf(t).map((x) => x.id).join(', ')}); one is settled before another is made`);
       if (!text(req.what, LIMITS.what, true)) return refuse('bad_request', `what is asked must fit a phone: 1 to ${LIMITS.what} characters`);
+      if (hasControl(req.what)) return refuse('bad_request', 'what is asked must be a single line with no control characters');
       if (!optText(req.why, LIMITS.askWhy) || !optText(req.against, LIMITS.against)) return refuse('bad_request', `why and against are at most ${LIMITS.askWhy} characters each`);
       // "yours to do, not to decide": something only the human can do. Two plain answers unless the asker names them.
       const action = req.action === true;
@@ -982,6 +1003,7 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (!Array.isArray(o) || o.length < 2 || o.length > LIMITS.options || !o.every((x) => text(x, LIMITS.option, true)) || new Set(o).size !== o.length) {
         return refuse('bad_request', `an ask has 2 to ${LIMITS.options} different short options`);
       }
+      if (o.some(hasControl)) return refuse('bad_request', 'each option must be a single line with no control characters');
       const recommend = req.recommend ?? null;
       if (recommend !== null && !o.includes(recommend)) return refuse('bad_request', 'the recommendation must be one of the options');
       const grantKind = req.grantKind ?? null;
@@ -999,6 +1021,9 @@ export function decide(S, actor, req, now, ctx = {}) {
         const ce = cleanEffects(req.effects, o, t, ctx.repos);
         if (ce.error) return refuse(ce.code || 'bad_request', ce.error);
         effects = ce.effects;
+        if (isWorker && Object.values(effects).some((eff) => eff.check && eff.check.kind === 'human' && eff.check.mode === 'ack')) {
+          return refuse('own_work', 'the ticket\'s worker cannot ask to set a human ack check ("Nobody will check this work"); a lead, the router or the human asks for that');
+        }
       }
       // the nearest one who can answer hears it first: the project's lead, then the foreman, then the human
       const to = actor.role === 'human' || actor.role === 'foreman' ? 'human'
@@ -1339,6 +1364,7 @@ function cleanBoxCheckSnap(raw) {
   if (!Number.isFinite(raw.at)) return { error: 'box check snapshot requires numeric at' };
   if (!text(raw.by, 64, true)) return { error: 'box check snapshot requires by (1 to 64 characters)' };
   if (!text(raw.summary, 400, true)) return { error: 'box check snapshot requires summary (1 to 400 characters)' };
+  if (hasControl(raw.summary)) return { error: 'box check snapshot summary must be a single line with no control characters' };
   const metrics = {};
   if (raw.metrics !== undefined && raw.metrics !== null) {
     if (typeof raw.metrics !== 'object' || Array.isArray(raw.metrics)) return { error: 'box check metrics must be a flat object of numbers or booleans' };

@@ -7,16 +7,35 @@
  * is passed over when words follow it, and so is a quoted line, which is somebody else's words. "~~5 min",
  * "2**10" and "src/**" are left alone. The cut is by whole characters as a reader sees them, and by length. */
 let seg = null; // made on first use: loading this file asks nothing of the machine
-const plain = (s) => s.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[^\S\n]*\1[^\S\n]*$/gm, '')
+const MAX_SCAN = 2000;
+const FENCE_OPEN = /^[^\S\n]*(`{3,}|~{3,})/;
+function stripFences(s) {
+  const rows = s.split('\n');
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const m = FENCE_OPEN.exec(rows[i]);
+    if (m) {
+      const mark = m[1];
+      let close = -1;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (rows[j].trim() === mark) { close = j; break; }
+      }
+      if (close !== -1) { i = close; continue; }
+    }
+    out.push(rows[i]);
+  }
+  return out.join('\n');
+}
+const plain = (s) => stripFences(s)
   .replace(/^~~(?=\S)(?:(?!~~)[\s\S])*?(?<=\S)~~[^\S\n]*$/gm, '').replace(/~~(?=\S)[^\n]*?(?<=\S)~~/g, ' ')
   .replace(/(?<![\w*])\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*(?![\w*])/g, '$1').replace(/`([^`\n]+)`/g, '$1').replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1');
 export const firstLine = (s) => {
   // a rule line ("---", "* * *") is dropped before list marks are, or its own stars would read as a list
   const pick = (text) => text.split('\n').map((x) => x.replace(/\s+/g, ' ').trim())
-    .filter((x) => x && !/^(`{3,}|~{3,}|(-\s?){3,}$|(\*\s?){3,}$)/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, '')).filter((x) => !/^[-*]$/.test(x)); // a list mark with nothing after it is not words
-  const raw = String(s || '');
+    .filter((x) => x && !/^(?:`{3,}|~{3,}|-(?: ?-){2,}|\*(?: ?\*){2,})$/.test(x)).map((x) => x.replace(/^(?:[-*]\s+)+(?=\S)/, '')).filter((x) => !/^[-*]$/.test(x)); // a list mark with nothing after it is not words
+  const raw = String(s || '').slice(0, MAX_SCAN);
   let lines = pick(plain(raw));
-  if (!lines.length) lines = pick(raw.replace(/^[^\S\n]*(`{3,}|~{3,})[^\n]*$/gm, '').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
+  if (!lines.length) lines = pick(raw.split('\n').filter((r) => !FENCE_OPEN.test(r)).join('\n').replace(/~~[\s\S]*?~~/g, ''));   // only a fenced block was written: its first line is the line
   const label = (x) => /^#{1,6}\s/.test(x);
   const words = lines.find((x) => !label(x) && !x.startsWith('>')) || lines.find((x) => !label(x)) || (lines[0] || '').replace(/^#{1,6}\s+/, '');
   seg ||= new Intl.Segmenter(undefined, { granularity: 'grapheme' });

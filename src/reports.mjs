@@ -44,8 +44,45 @@ const PASS_FREE_AUDIO_LINE_RE = /^[ \t]*free-time-audio:[ \t]*([0-9a-f]{64})[ \t
 const PASS_FREE_SECONDS_LINE_RE = /^[ \t]*free-time-seconds:[ \t]*(\d+(?:\.\d+)?)[ \t]*$/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TICKET_REF_RE = /^[TE]\d+$/;
+const SEAT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const REPORTS_CFG_KEYS = new Set(['project', 'reviewers']);
+const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+export function parseReportsConfig(cfg = {}) {
+  if (cfg && typeof cfg === 'object') {
+    const keep = new Set(['reports', 'report_label', 'free_time_audio_label', 'episode_label']);
+    const near = Object.keys(cfg).find((k) => !keep.has(k) && /^(?:crew[_-]?)?reports?(?:[_-]?(?:project|reviewers?))?$/i.test(k));
+    if (near) {
+      throw new Error(`reports: config has "${near}", which the board would ignore; use "reports": { "project": "...", "reviewers": ["..."] }`);
+    }
+  }
+  const raw = cfg && typeof cfg === 'object' ? cfg.reports : undefined;
+  if (raw === undefined || raw === null) return { project: null, reviewers: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('reports: must be an object { project?, reviewers? }');
+  }
+  for (const k of Object.keys(raw)) {
+    if (!REPORTS_CFG_KEYS.has(k)) throw new Error(`reports: unknown setting "${k}" (allowed: project, reviewers)`);
+  }
+  let project = null;
+  if (raw.project !== undefined && raw.project !== null) {
+    if (typeof raw.project !== 'string' || !raw.project.trim() || raw.project.trim().length > 60 || CTRL_RE.test(raw.project)) {
+      throw new Error('reports.project: must be a single-line project name (1 to 60 characters)');
+    }
+    project = raw.project.trim();
+  }
+  let reviewers = null;
+  if (raw.reviewers !== undefined && raw.reviewers !== null) {
+    if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0 || raw.reviewers.length > 50
+      || !raw.reviewers.every((x) => typeof x === 'string' && SEAT_NAME_RE.test(x))) {
+      throw new Error('reports.reviewers: must be a non-empty list of valid seat names');
+    }
+    reviewers = [...new Set(raw.reviewers)];
+  }
+  return { project, reviewers };
+}
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -201,13 +238,15 @@ function ticketNum(id) {
   return m ? Number(m[1]) : 0;
 }
 
-function isPeerReviewedPass(t, label) {
+function isPeerReviewedPass(t, label, { project = null, reviewers = null } = {}) {
   if (!Array.isArray(t.labels) || !t.labels.includes(label)) return false;
+  if (project && t.project !== project) return false;
   if (!t.check || t.check.kind !== 'review') return false;
   if (t.state !== 'checked_done' || t.closedHow !== 'peer' || t.closedSelf) return false;
   const lc = t.lastCheck;
   if (!lc || lc.pass !== true || lc.self) return false;
   if (typeof lc.by !== 'string' || !lc.by.trim()) return false;
+  if (Array.isArray(reviewers) && !reviewers.includes(lc.by)) return false;
   if (lc.by === t.worker || (Array.isArray(t.workedBy) && t.workedBy.includes(lc.by))) return false;
   return true;
 }
@@ -220,11 +259,12 @@ function comparePassesDesc(a, b) {
   return String(b.t.id).localeCompare(String(a.t.id));
 }
 
-export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel = FREE_TIME_AUDIO_LABEL } = {}) {
+export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel = FREE_TIME_AUDIO_LABEL, project = null, reviewers = null } = {}) {
+  const scope = { project, reviewers };
   const candidates = [];
   const freeCandidates = [];
   for (const t of S.tickets.values()) {
-    if (isPeerReviewedPass(t, label)) {
+    if (isPeerReviewedPass(t, label, scope)) {
       const lc = t.lastCheck;
       const jsonSha = extractReportJsonSha(lc.evidence);
       if (jsonSha) {
@@ -232,7 +272,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
         if (fileMeta) candidates.push({ t, lc, jsonSha, fileMeta });
       }
     }
-    if (freeAudioLabel && isPeerReviewedPass(t, freeAudioLabel)) {
+    if (freeAudioLabel && isPeerReviewedPass(t, freeAudioLabel, scope)) {
       const lc = t.lastCheck;
       const ref = extractFreeTimeAudioRef(lc.evidence);
       if (ref) {
@@ -291,6 +331,9 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
             freeAudioCheckedBy: null,
             seatCount: 0,
             readSeconds: 0,
+            replacedCount: 0,
+            previousCheckedBy: null,
+            previousCheckedAt: null,
             _audioBlob: null,
             _freeAudioBlob: null,
           });
@@ -301,7 +344,15 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
       continue;
     }
 
-    if (byDay.has(parsed.day)) continue;
+    if (byDay.has(parsed.day)) {
+      const winner = byDay.get(parsed.day);
+      winner.replacedCount = (winner.replacedCount || 0) + 1;
+      if (!winner.previousCheckedBy) {
+        winner.previousCheckedBy = lc.by;
+        winner.previousCheckedAt = lc.at;
+      }
+      continue;
+    }
 
     let audioBlob = null;
     if (parsed.audio) {
@@ -336,6 +387,9 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
       freeAudioCheckedBy: null,
       checkedBy: lc.by,
       checkedAt: lc.at,
+      replacedCount: 0,
+      previousCheckedBy: null,
+      previousCheckedAt: null,
       _audioBlob: audioBlob,
       _freeAudioBlob: null,
     });
@@ -377,6 +431,9 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
         freeAudioCheckedBy: lc.by,
         checkedBy: lc.by,
         checkedAt: lc.at,
+        replacedCount: 0,
+        previousCheckedBy: null,
+        previousCheckedAt: null,
         _audioBlob: null,
         _freeAudioBlob: freeAudioBlob,
       });
@@ -403,10 +460,11 @@ export function parseEpisodeJson(buf) {
 
 /** Every episode that passed another seat's review, newest first: [{ id, day, title, seconds, seats, lines, checkedBy,
  * checkedAt, _audioBlob }]. Whoever shows a list needs no more than id, day, title, seconds and seats. */
-export function collectEpisodes(S, blobs, { label = EPISODE_LABEL } = {}) {
+export function collectEpisodes(S, blobs, { label = EPISODE_LABEL, project = null, reviewers = null } = {}) {
+  const scope = { project, reviewers };
   const passed = [];
   for (const t of S.tickets.values()) {
-    if (!isPeerReviewedPass(t, label)) continue;
+    if (!isPeerReviewedPass(t, label, scope)) continue;
     const lc = t.lastCheck;
     const file = (sha) => (t.files || []).find((f) => f && typeof f.sha256 === 'string' && f.sha256.toLowerCase() === sha);
     const sha = extractEpisodeJsonSha(lc.evidence);
@@ -618,6 +676,13 @@ html, body {
   font-size: 13px; color: var(--sb-text-secondary);
   margin-top: -6px;
 }
+.replaced-note {
+  font-size: 13px; font-weight: 700; color: var(--sb-gold-bright);
+  background: rgba(212, 168, 83, 0.14);
+  border: 1px solid rgba(212, 168, 83, 0.45);
+  border-radius: var(--sb-radius-sm);
+  padding: 8px 10px; overflow-wrap: anywhere;
+}
 .short-block {
   display: flex; flex-direction: column; gap: 6px;
 }
@@ -801,6 +866,15 @@ ${mainTrack}${freeTrack}
 </section>`;
 }
 
+function replacedHtml(entry) {
+  if (!entry || !(entry.replacedCount > 0)) return '';
+  const howMany = entry.replacedCount === 1
+    ? 'Replaced an earlier report for this day'
+    : `Replaced ${entry.replacedCount} earlier reports for this day`;
+  const prev = entry.previousCheckedBy ? ` (previous checked by ${entry.previousCheckedBy})` : '';
+  return `<p class="replaced-note">${esc(howMany + prev)}.</p>`;
+}
+
 function renderReportCard(entry, hasPortrait) {
   const dateLabel = fmtShortDate(entry.day);
   if (entry.freeOnly) {
@@ -819,7 +893,7 @@ function renderReportCard(entry, hasPortrait) {
     const freeAudioHtml = entry.hasFreeAudio ? renderAudioSection({ ...entry, hasAudio: false }) : '';
     return `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1></div>
-<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>${replacedHtml(entry)}
 <p>This report can't be shown.</p>
 </section>${freeAudioHtml}`;
   }
@@ -869,7 +943,7 @@ function renderReportCard(entry, hasPortrait) {
   if (hasShort) {
     const shortCard = `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
-<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>${replacedHtml(entry)}
 <div class="short-block"><h2 class="short-label">In short</h2><p class="short-text">${esc(entry.short)}</p></div>
 </section>`;
     const crewCard = `<section class="sb-panel report-card">
@@ -881,7 +955,7 @@ ${itemsHtml}
 
   return `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
-<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>
+<p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>${replacedHtml(entry)}
 ${itemsHtml}
 </section>${audioHtml}${extraHtml}`;
 }
@@ -901,6 +975,7 @@ function renderOlderList(older, { basePath = '/reports', showAll = false, totalC
       sub = `${d.seatCount} ${d.seatCount === 1 ? 'seat' : 'seats'} · ${d.hasAudio ? `${fmtDurationWords(d.audioSeconds)} audio` : 'text only'}`;
       if (d.hasFreeAudio) sub += ' · free time audio';
     }
+    if (d.replacedCount > 0) sub += ' · replaced';
     return `<li class="sb-panel older-row"><div class="older-info"><div class="older-day">${esc(fmtLongDate(d.day))}</div><div class="older-sub">${esc(sub)}</div></div><a class="sb-btn" href="/reports/${enc(d.day)}">Read</a></li>`;
   }).join('');
   const moreLink = !showAll && older.length > OLDER_REPORTS_LIMIT

@@ -10,6 +10,7 @@
   "maxFileMb": 512,
   "maxFilesGb": 20,
   "councilProject": "second",
+  "reports": { "project": "first-ranked-project", "reviewers": ["checker"] },
   "leadTriageHours": 1,
   "triageHours": 4,
   "asksAtOnce": 3,

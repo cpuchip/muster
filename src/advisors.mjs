@@ -12,20 +12,11 @@
  *   signed-in human session posts to /api/tickets/<id>/decide (same endpoint and checks as the short list).
  */
 
+import { effectText } from './state.mjs';
+
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
 const jsJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
-
-function effectSummary(eff) {
-  if (!eff || typeof eff !== 'object') return '';
-  const bits = [];
-  if (Object.hasOwn(eff, 'check')) {
-    const c = eff.check;
-    bits.push(!c ? 'no check' : c.kind === 'review' ? 'peer review' : c.kind === 'human' ? (c.mode === 'ack' ? 'human ack' : 'human check') : `${c.kind} check`);
-  }
-  if (Object.hasOwn(eff, 'reviewer')) bits.push(eff.reviewer ? `reviewer ${eff.reviewer}` : 'no reviewer');
-  return bits.join(', ');
-}
 
 const BASE_CSS = `
 :root {
@@ -475,7 +466,7 @@ export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasP
     const d = view.decision;
     const body = `${header}<section class="sb-panel status-card"><h2>${d.answered ? 'Already answered' : 'Already decided'}</h2>
 <p>${esc(d.what || view.ticket.title)}</p>
-<p>${d.choice ? `Choice: ${esc(d.choice)}` : 'Answered without a choice'} · by ${esc(d.by || 'unknown')}</p>
+<p>${d.choice ? `Choice: ${esc(d.choice)}` : 'Answered without a choice'}${d.applied ? ` · ${esc(effectText(d.applied))}` : ''} · by ${esc(d.by || 'unknown')}</p>
 ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
 <div class="status-actions">${view.nextAskId ? `<a class="sb-btn sb-pri" href="/advisors/${enc(view.nextAskId)}">Next open ask (${esc(view.nextAskId)})</a>` : ''}
 <a class="sb-btn" href="/t/${enc(tid)}">Open ticket ${esc(tName)}</a><a class="sb-btn" href="/">Short list</a></div></section>`;
@@ -545,8 +536,8 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
   const optionBtns = order.map((opt, idx) => {
     const isRec = Boolean(a.recommend === opt && !a.action);
     const isFeatured = opt === featuredOpt;
-    const eff = a.effects && Object.hasOwn(a.effects, opt) ? effectSummary(a.effects[opt]) : '';
-    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">(sets ${esc(eff)})</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
+    const eff = a.effects && Object.hasOwn(a.effects, opt) ? effectText(a.effects[opt]) : '';
+    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">${esc(eff)}</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
   }).join('');
 
   const stageNote = view.stage && view.stage !== 'human'
@@ -560,7 +551,7 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
 
   const contextLinks = [];
   if (view.otherFilesCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}#files">${view.otherFilesCount} other file${view.otherFilesCount === 1 ? '' : 's'} on ticket</a>`);
-  if (view.previewCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}">${view.previewCount} preview link${view.previewCount === 1 ? '' : 's'}</a>`);
+  if (view.previewCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}">${view.previewCount} preview link${view.previewCount === 1 ? '' : 's'}${view.ticket && view.ticket.previewChanged ? ' (changed after ask)' : ''}</a>`);
   if (view.notesSinceAskCount > 0) contextLinks.push(`<a class="back-link" style="min-height:0;padding:0" href="/t/${enc(tid)}">${view.notesSinceAskCount} note${view.notesSinceAskCount === 1 ? '' : 's'} since ask</a>`);
   const extraMeta = contextLinks.length ? ` · ${contextLinks.join(' · ')}` : '';
 
@@ -600,7 +591,7 @@ ${phoneTabs}
     initialPic,
     options: order.map((opt) => ({
       text: opt,
-      effect: a.effects && Object.hasOwn(a.effects, opt) ? effectSummary(a.effects[opt]) : '',
+      effect: a.effects && Object.hasOwn(a.effects, opt) ? effectText(a.effects[opt]) : '',
     })),
     pics: images.map((img) => ({
       name: img.name,
@@ -683,7 +674,7 @@ if(row){row.addEventListener('click',function(ev){
   armed=false;
   if(btnGo){btnGo.disabled=true;btnGo.textContent='Send answer'}
   row.querySelectorAll('.ans-opt').forEach(function(x){x.classList.toggle('selected',x===b)});
-  if(lbl)lbl.textContent='Confirm: "'+picked.text+'"'+(picked.effect?' (sets '+picked.effect+')':'')+'?';
+  if(lbl)lbl.textContent='Confirm: "'+picked.text+'"?'+(picked.effect?' Also: '+picked.effect+'.':'');
   if(bar)bar.classList.add('show');
   if(dock)dock.classList.add('confirming');
   armTimer=setTimeout(function(){armTimer=null;if(picked&&!sending){armed=true;if(btnGo)btnGo.disabled=false}},450);

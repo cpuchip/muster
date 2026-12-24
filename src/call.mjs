@@ -13,7 +13,7 @@
  *   zero links, zero buttons, zero HTML).
  * - /call serves CALL_CSP with script-src 'self' and style-src 'self' (zero inline scripts or inline styles).
  */
-import { asksOf, isDeferred, WAITING } from './state.mjs';
+import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 
 export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -488,6 +488,26 @@ export function sanitizeCanvasPanels(rawPanels) {
 
 function askCardShape(t, a, pinned) {
   const ap = a || {};
+  const options = Array.isArray(ap.options) ? ap.options.map(String) : [];
+  let effects = null;
+  if (ap.effects && typeof ap.effects === 'object') {
+    const map = {};
+    for (const opt of options) {
+      if (Object.hasOwn(ap.effects, opt)) {
+        const txt = effectText(ap.effects[opt]);
+        if (txt) Object.defineProperty(map, opt, { value: txt, enumerable: true, writable: true, configurable: true });
+      }
+    }
+    if (Object.keys(map).length) effects = map;
+  }
+  const preview = Array.isArray(t.preview)
+    ? t.preview
+      .filter((p) => p && typeof p.url === 'string' && /^https?:\/\//i.test(p.url) && typeof p.label === 'string' && p.label)
+      .map((p) => ({ label: p.label, url: p.url }))
+    : [];
+  const previewChanged = t.previewChanged && typeof t.previewChanged === 'object'
+    ? { at: t.previewChanged.at || 0, by: t.previewChanged.by || '' }
+    : null;
   return {
     id: ap.id || '',
     ticketId: t.id,
@@ -496,7 +516,10 @@ function askCardShape(t, a, pinned) {
     what: ap.what || '',
     why: ap.why || '',
     against: ap.against || '',
-    options: Array.isArray(ap.options) ? ap.options.map(String) : [],
+    options,
+    effects,
+    preview,
+    previewChanged,
     recommend: ap.recommend || null,
     action: Boolean(ap.action),
     worker: t.worker || t.lead || '',
@@ -513,7 +536,8 @@ export function buildAsksSnapshot(app, cardIds = []) {
       if (!WAITING.has(t.state)) continue;
       for (const a of asksOf(t)) {
         if (a && a.to === 'human' && a.id && !isDeferred(a, at)) {
-          openHumanById.set(a.id, askCardShape(t, a, true));
+          const fullCard = typeof app.card === 'function' ? app.card(t, a) : t;
+          openHumanById.set(a.id, askCardShape(fullCard, a, true));
         }
       }
     }
@@ -546,6 +570,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
     worker: d.ticket ? (d.ticket.worker || '') : '',
     what: d.what || '',
     choice: d.choice || '',
+    applied: d.applied ? effectText(d.applied) : '',
     note: d.note || '',
     at: d.at || 0,
     told: (d.told || []).map((w) => ({
@@ -702,11 +727,26 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .ask-meta { font-size: 12px; color: var(--ink-faint); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .ask-meta a { color: var(--accent); text-decoration: none; }
 .ask-what { font-size: 16px; font-weight: 700; margin: 0; overflow-wrap: anywhere; }
+.ask-previews { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.preview-warn { margin: 0; padding: 6px 9px; border-radius: 7px; border: 1px solid rgba(240, 182, 91, 0.55);
+  background: #272115; color: var(--warn); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.preview-btn { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px;
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--accent); background: #142436;
+  color: var(--ink); text-decoration: none; min-width: 0; }
+.preview-btn.preview-changed { border-color: var(--warn); background: #272115; }
+.preview-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.preview-lab { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.preview-url { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  color: var(--ink-soft); overflow-wrap: anywhere; word-break: break-word; }
+.preview-go { color: var(--accent); font-weight: 700; flex-shrink: 0; }
 .ask-why, .ask-against { font-size: 14px; color: var(--ink-soft); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ask-opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.btn-has-eff { flex-direction: column; align-items: flex-start; text-align: left; gap: 2px; max-width: 100%; overflow-wrap: anywhere; }
+.opt-eff { font-size: 12px; font-weight: 600; color: var(--warn); overflow-wrap: anywhere; }
 .confirm-bar { margin-top: 6px; padding: 10px; border-radius: 8px; background: var(--surface);
   border: 1px solid var(--accent); display: flex; flex-direction: column; gap: 8px; }
-.confirm-label { font-size: 14px; font-weight: 600; }
+.confirm-label { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.confirm-eff { color: var(--warn); display: block; margin-top: 2px; }
 .confirm-note, .note-input, .say-form textarea { width: 100%; min-height: 44px; padding: 8px 10px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 14px; font-family: inherit; }
 .note-row { display: flex; gap: 6px; margin-top: 4px; }
@@ -1039,6 +1079,7 @@ export const CALL_JS = `(function () {
     const draftNote = noteInput ? noteInput.value.trim() : '';
     savedDrafts.delete(key);
     savedNoteMsg.delete(key);
+    const eff = (a && a.effects && Object.hasOwn(a.effects, choice)) ? a.effects[choice] : '';
     const rec = {
       key,
       ask: a,
@@ -1047,6 +1088,7 @@ export const CALL_JS = `(function () {
       worker: a.worker,
       what: (srv && srv.what) || a.what || a.ticketTitle,
       choice: (srv && srv.choice) || choice,
+      applied: (srv && typeof srv.applied === 'string' && srv.applied) ? srv.applied : (eff || ''),
       note: (srv && typeof srv.note === 'string' && srv.note) ? srv.note : (note || ''),
       at: (srv && srv.at) || Date.now(),
       told: (srv && Array.isArray(srv.told))
@@ -1065,7 +1107,7 @@ export const CALL_JS = `(function () {
     }
     askNodes.set(key, {
       node: decidedNode,
-      sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note,
+      sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + rec.applied,
       ask: a,
       closed: false,
       decided: true,
@@ -1082,7 +1124,7 @@ export const CALL_JS = `(function () {
     main.appendChild(document.createTextNode('You chose: '));
     main.appendChild(el('strong', '', rec.choice));
     const end = /[.!?]$/.test(rec.choice) ? ' ' : '. ';
-    main.appendChild(document.createTextNode(end + deliverySentence(rec)));
+    main.appendChild(document.createTextNode(end + (rec.applied ? rec.applied + '. ' : '') + deliverySentence(rec)));
     card.appendChild(main);
 
     const sub = el('div', 'decided-sub');
@@ -1143,6 +1185,31 @@ export const CALL_JS = `(function () {
     card.appendChild(meta);
 
     card.appendChild(el('p', 'ask-what', a.what || a.ticketTitle));
+    const previews = Array.isArray(a.preview)
+      ? a.preview.filter((p) => p && typeof p.url === 'string' && /^https?:\\/\\//i.test(p.url) && typeof p.label === 'string' && p.label)
+      : [];
+    if (previews.length) {
+      const pWrap = el('div', 'ask-previews');
+      if (a.previewChanged) {
+        const who = a.previewChanged.by ? ' (by ' + a.previewChanged.by + ')' : '';
+        pWrap.appendChild(el('p', 'preview-warn', 'Preview link changed after this ask was sent' + who + '.'));
+      }
+      for (const p of previews) {
+        const link = el('a', 'preview-btn' + (a.previewChanged ? ' preview-changed' : ''));
+        link.href = p.url;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener';
+        const main = el('span', 'preview-main');
+        main.appendChild(el('span', 'preview-lab', p.label));
+        main.appendChild(el('span', 'preview-url', p.url));
+        link.appendChild(main);
+        const go = el('span', 'preview-go', '\u2197');
+        go.setAttribute('aria-hidden', 'true');
+        link.appendChild(go);
+        pWrap.appendChild(link);
+      }
+      card.appendChild(pWrap);
+    }
     if (a.why) card.appendChild(el('p', 'ask-why', a.why));
     if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
 
@@ -1181,10 +1248,21 @@ export const CALL_JS = `(function () {
     confirmBar.appendChild(confirmNote);
     confirmBar.appendChild(confirmBtns);
 
+    function effectFor(choice) {
+      return a.effects && Object.hasOwn(a.effects, choice) ? a.effects[choice] : '';
+    }
+
+    function setConfirmLabel(choice) {
+      confirmLabel.textContent = '';
+      confirmLabel.appendChild(document.createTextNode('Confirm "' + choice + '" on ' + a.id + '?'));
+      const eff = effectFor(choice);
+      if (eff) confirmLabel.appendChild(el('span', 'confirm-eff', ' Also: ' + eff + '.'));
+    }
+
     function showConfirm(choice) {
       if (deciding.has(key)) return;
       openConfirm = { askId: a.id, choice };
-      confirmLabel.textContent = 'Confirm "' + choice + '" on ' + a.id + '?';
+      setConfirmLabel(choice);
       btnYes.textContent = 'Confirm';
       statusMsg.className = 'status-msg';
       statusMsg.removeAttribute('role');
@@ -1193,12 +1271,15 @@ export const CALL_JS = `(function () {
     }
 
     if (openConfirm && openConfirm.askId === a.id) {
-      confirmLabel.textContent = 'Confirm "' + openConfirm.choice + '" on ' + a.id + '?';
+      setConfirmLabel(openConfirm.choice);
     }
 
     for (const opt of a.options) {
-      const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : ''), opt + (a.recommend === opt ? ' (recommended)' : ''));
+      const eff = effectFor(opt);
+      const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
+      b.appendChild(el('span', 'opt-text', opt + (a.recommend === opt ? ' (recommended)' : '')));
+      if (eff) b.appendChild(el('span', 'opt-eff', eff));
       b.addEventListener('click', () => showConfirm(opt));
       optButtons.push(b);
       opts.appendChild(b);
@@ -1412,9 +1493,10 @@ export const CALL_JS = `(function () {
           rec.told = Array.isArray(srv.told) ? srv.told : [];
           if (srv.what) rec.what = srv.what;
           if (srv.note) rec.note = srv.note;
+          if (srv.applied) rec.applied = srv.applied;
         }
         const curIdx = Math.max(0, curChildren.indexOf(entry.node));
-        const newSig = 'decided:' + JSON.stringify(rec.told) + '|' + rec.note;
+        const newSig = 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + (rec.applied || '');
         let node = entry.node;
         if (entry.sig !== newSig) {
           node = renderDecidedInlineCard(rec);
@@ -1491,6 +1573,7 @@ export const CALL_JS = `(function () {
           main.appendChild(document.createTextNode('You chose: '));
           main.appendChild(el('strong', '', d.choice));
           if (d.what) main.appendChild(document.createTextNode(' on "' + d.what + '"'));
+          if (d.applied) main.appendChild(document.createTextNode(' · ' + d.applied));
           if (d.note) main.appendChild(document.createTextNode(' · note "' + d.note + '"'));
           item.appendChild(main);
 
