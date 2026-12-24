@@ -258,6 +258,16 @@ export function makeServer(cfg = {}, deps = {}) {
   const streams = new Set();
   const callStreams = new Set();
   const shipStreams = new Set();
+  // for /call alone: what waits to be kept from a call goes to his own screens, never to a shared station
+  const callScreenView = (isStation) => ({ ...callHub.snapshot(), drafts: isStation ? [] : callHub.waitingDrafts() });
+  const sendCallView = (entries) => {
+    const chunks = {};
+    for (const entry of entries) {
+      const isStation = stationLockFor(entry.session).isStation;
+      chunks[isStation] ??= `event: call\ndata: ${JSON.stringify(callScreenView(isStation))}\n\n`;
+      verifyAndWrite(callStreams, entry, chunks[isStation]);
+    }
+  };
   let canvasPollTimer = null;
   let callSweepTimer = null;
   let stationSweepTimer = null;
@@ -416,6 +426,9 @@ export function makeServer(cfg = {}, deps = {}) {
       }
     }
   });
+  // a draft of a call is gone after a day whether or not anybody looks
+  const draftTimer = callCfg.enabled ? setInterval(callHub.expireDrafts, 60 * 1000) : null;
+  if (draftTimer) draftTimer.unref();
   callHub.onChange(() => {
     if (!callCfg.enabled) return;
     const snap = callHub.snapshot();
@@ -443,7 +456,7 @@ export function makeServer(cfg = {}, deps = {}) {
       }
     }
     if (callStreams.size === 0) return;
-    for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
+    sendCallView([...callStreams]);
     if (cardsChanged) {
       const asksChunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, snap.cards))}\n\n`;
       for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, asksChunk);
@@ -472,7 +485,7 @@ export function makeServer(cfg = {}, deps = {}) {
     const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
     callStreams.add(entry);
     lastCanvasJson = JSON.stringify(canvas);
-    const callSnap = callHub.snapshot();
+    const callSnap = callScreenView(stationLockFor(session).isStation);
     const snap = { call: callSnap, asks: buildAsksSnapshot(app, callSnap.cards), canvas };
     res.write(`retry: 3000\nevent: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
     entry.beat = setInterval(() => { verifyAndWrite(callStreams, entry, ': still here\n\n'); }, 25000);
@@ -685,7 +698,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/mcp') {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON-RPC here' }, { Allow: 'POST' });
       if (!actor || via !== 'token') return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'send a seat token as a Bearer token' } });
-      if (actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+      if (actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary' });
       const many = Array.isArray(body);
       if (many && (body.length === 0 || body.length > 50)) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'a batch holds 1 to 50 requests' } });
       const answers = (many ? body : [body]).map((m) => mcpHandle(app, actor, m)).filter(Boolean);
@@ -695,7 +708,7 @@ export function makeServer(cfg = {}, deps = {}) {
 
     if (path.startsWith('/api/')) {
       if (path === '/api/signout' && req.method === 'POST') {
-        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary' });
         if (actor && actor.role === 'human') {
           if (via === 'cookie' && session) {
             app.store.human.signOutOne(session);
@@ -708,7 +721,7 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
       }
       if (path === '/api/signout-all' && req.method === 'POST') {
-        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+        if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary' });
         if (actor && actor.role === 'human') {
           app.store.human.signOutAll(actor.name);
           closeStreamsForHuman(actor.name);
@@ -958,6 +971,7 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 403, { ok: false, code: 'station_immutable', message: 'a station screen cannot unmark itself' });
           }
           const info = app.store.human.markStation(session, now());
+          sendCallView([...callStreams].filter((entry) => entry.sessionHash === sessionHash)); // an open /call lets go of its drafts
           return send(res, 200, { ok: true, isStation: !!(info && info.isStation) });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such ship endpoint' });
@@ -1000,6 +1014,46 @@ export function makeServer(cfg = {}, deps = {}) {
           }
           return send(res, 200, { ok: true, callId: r.callId, items: r.items });
         }
+        // the desk says it is there and asks whether he tapped "Talk about this"; and hands in the summary after a call
+        if (path === '/api/call/ready' || path === '/api/call/summary') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'send a call_feed token as a Bearer token' });
+          if (via !== 'token' || actor.role !== 'call_feed') {
+            return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token speaks for the call desk' });
+          }
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          const r = path === '/api/call/ready' ? callHub.ready(body) : callHub.addSummary(body);
+          return r.ok ? send(res, 200, r) : send(res, r.status, { ok: false, code: r.code, message: r.message });
+        }
+        if (path === '/api/call/desk' || path === '/api/call/talk' || path === '/api/call/keep' || path === '/api/call/drop') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+          if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human calls seats about an ask, or keeps a piece of a call' });
+          const verb = path === '/api/call/desk' ? 'GET' : 'POST';
+          if (req.method !== verb) return send(res, 405, { ok: false, code: 'bad_method', message: `${verb} required` }, { Allow: verb });
+          if (verb === 'GET') return send(res, 200, { ok: true, ...callHub.deskView() }, { 'Cache-Control': 'private, no-store' });
+          const no = (r) => send(res, r.status, { ok: false, code: r.code, message: r.message });
+          if (stationState.isStation && path !== '/api/call/talk') return send(res, 403, { ok: false, code: 'station', message: 'A shared station neither keeps nor drops what was said on a call. Use one of your own screens.' });
+          if (path === '/api/call/drop') {
+            const r = callHub.drop(body);
+            return r.ok ? send(res, 200, r) : no(r);
+          }
+          if (path === '/api/call/talk') {
+            const view = typeof body.about === 'string' ? app.advisorView(body.about) : null;
+            if (!view || view.kind !== 'open') return send(res, 409, { ok: false, code: 'not_open', message: 'That question is not open any more.' });
+            const r = callHub.talk(body);
+            return r.ok ? send(res, 200, r) : no(r);
+          }
+          const r = callHub.compose(body);
+          if (!r.ok) return no(r);
+          const view = app.advisorView(r.about);
+          if (!view) return send(res, 404, { ok: false, code: 'not_found', message: 'no such ask' });
+          // said on the note itself, so whoever reads the ticket by any road sees what it is
+          const day = new Date(r.at).toISOString().slice(0, 16).replace('T', ' ');
+          const text = `From a call that ended ${day}Z, kept as a record${r.edited ? ' and changed by hand' : ''}. Not an answer and not an approval.\n\n${r.text}`;
+          const put = app.act(actor, { kind: 'note', ticket: view.ticket.id, text, about: r.about, call: true });
+          if (!put || !put.ok) return send(res, 409, { ok: false, code: (put && put.code) || 'refused', message: (put && put.message) || 'The ticket did not take it. The draft is still here.' });
+          callHub.drop({ draft: r.draft });
+          return send(res, 200, { ok: true, ticket: view.ticket.id });
+        }
         if (path === '/api/call/say') {
           if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to send a typed note' });
           if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may send typed call notes' });
@@ -1012,11 +1066,11 @@ export function makeServer(cfg = {}, deps = {}) {
           if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may read the call screen' });
           if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
           const canvas = await fetchSanitizedCanvas();
-          const callSnap = callHub.snapshot();
+          const callSnap = callScreenView(stationState.isStation);
           return send(res, 200, { ok: true, call: callSnap, asks: buildAsksSnapshot(app, callSnap.cards), canvas }, { 'Cache-Control': 'private, no-store' });
         }
         if (actor && actor.role === 'call_feed') {
-          return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only feeds, clears and reads typed call messages' });
+          return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary' });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such call endpoint' });
       }
@@ -1331,6 +1385,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+        canTalk: callCfg.enabled,
       }), { 'Content-Security-Policy': ADVISORS_CSP });
     }
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
