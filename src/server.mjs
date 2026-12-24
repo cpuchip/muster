@@ -14,7 +14,13 @@ import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
-import { SHIP_CSP, SHIP_CSS, SHIP_JS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
+import { SHIP_CSP, SHIP_CSS, SHIP_JS, SHIP_ROOMS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
+import {
+  HOUSE_ADMIN_CSP, HOUSE_ADMIN_CSS, HOUSE_ADMIN_JS, HOUSE_CSP, HOUSE_CSS, HOUSE_HEARTBEAT_MS,
+  HOUSE_INACTIVITY_MS, HOUSE_JS, HOUSE_OFFLINE_BLANK_MS, HOUSE_OFFLINE_NOTICE_MS, HOUSE_ROOM_SURFACES,
+  buildHouseSnapshot, buildSharedDrawing, cleanHouseRoom, hasForbiddenVoiceContent, houseAdminPageHtml, housePageHtml,
+  makeHousePairing, makeHouseShares, parseSpokenRoom,
+} from './house.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
 import { makeTheme } from './theme.mjs';
@@ -27,6 +33,8 @@ const MAX_BODY = 256 * 1024;
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
 const DOOR_COOKIE = '__Host-muster_session'; // the HTTPS door's own: a browser shares cookies between the ports of one name
+const HOUSE_COOKIE = 'muster_house';
+const HOUSE_DOOR_COOKIE = '__Host-muster_house';
 const RETRY_PARAM = '_r';
 const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -74,11 +82,11 @@ function resolveCanvasUrl(cfg, canvasUrlFile) {
   return parseCanvasUrl(readCanvasUrlFile(canvasUrlFile));
 }
 
-async function fetchCanvasSurfaces(canvas, fetchImpl) {
+async function fetchCanvasSurfaces(canvas, fetchImpl, authHeaders = {}) {
   try {
     const r = await fetchImpl(`${canvas.url}/api/surfaces`, {
       redirect: 'manual',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...authHeaders },
       signal: AbortSignal.timeout(3000),
     });
     if (!r.ok) return { ok: false, surfaces: [], error: `status ${r.status}` };
@@ -119,7 +127,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -155,6 +163,17 @@ export function makeServer(cfg = {}, deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
   const fetchFn = fetchImpl;
   const canvasUrlFile = deps.canvasUrlFile !== undefined ? deps.canvasUrlFile : join(homedir(), '.muster', 'canvas-url');
+  const canvasTokenFile = deps.canvasTokenFile !== undefined ? deps.canvasTokenFile : (cfg.canvasTokenFile || cfg.canvas_token_file || '');
+  const resolveCanvasToken = () => {
+    if (typeof cfg.canvasToken === 'string' && cfg.canvasToken.trim()) return cfg.canvasToken.trim();
+    if (typeof deps.canvasToken === 'string' && deps.canvasToken.trim()) return deps.canvasToken.trim();
+    if (!canvasTokenFile) return '';
+    try { return readFileSync(canvasTokenFile, 'utf8').trim(); } catch { return ''; }
+  };
+  const canvasAuthHeaders = () => {
+    const tok = resolveCanvasToken();
+    return tok ? { Authorization: `Bearer ${tok}` } : {};
+  };
   const theme = makeTheme(cfg, deps);
   const sendThemeAsset = (res, asset) => {
     res.writeHead(200, {
@@ -184,6 +203,23 @@ export function makeServer(cfg = {}, deps = {}) {
   const navLinks = parseNavLinks(cfg.nav_links !== undefined ? cfg.nav_links : cfg.navLinks);
   const callHub = makeCallHub({ now, staleTtlMs: callCfg.staleTtlMs });
   const stationIdleMs = Number.isFinite(Number(cfg.stationIdleMs)) && Number(cfg.stationIdleMs) >= 100 ? Math.floor(Number(cfg.stationIdleMs)) : STATION_IDLE_MS;
+  const houseInactivityMs = Number.isFinite(Number(cfg.houseScreenInactivityMs)) && Number(cfg.houseScreenInactivityMs) >= 100 ? Math.floor(Number(cfg.houseScreenInactivityMs)) : HOUSE_INACTIVITY_MS;
+  const houseHeartbeatMs = Number.isFinite(Number(cfg.houseHeartbeatMs)) && Number(cfg.houseHeartbeatMs) >= 50 ? Math.floor(Number(cfg.houseHeartbeatMs)) : HOUSE_HEARTBEAT_MS;
+  const houseOfflineNoticeMs = Number.isFinite(Number(cfg.houseOfflineNoticeMs)) && Number(cfg.houseOfflineNoticeMs) >= 100 ? Math.floor(Number(cfg.houseOfflineNoticeMs)) : HOUSE_OFFLINE_NOTICE_MS;
+  const houseOfflineBlankMs = Number.isFinite(Number(cfg.houseOfflineBlankMs)) && Number(cfg.houseOfflineBlankMs) >= 200 ? Math.floor(Number(cfg.houseOfflineBlankMs)) : HOUSE_OFFLINE_BLANK_MS;
+  const houseCanvasPollMs = Number.isFinite(Number(cfg.houseCanvasPollMs)) && Number(cfg.houseCanvasPollMs) >= 100 ? Math.floor(Number(cfg.houseCanvasPollMs)) : 5000;
+  const housePairing = makeHousePairing({
+    now,
+    ttlMs: cfg.housePairTtlMs,
+    claimGraceMs: cfg.housePairClaimGraceMs,
+    maxOpen: cfg.housePairMaxOpen,
+    maxPerIp: cfg.housePairMaxPerIp,
+    maxAttempts: cfg.housePairMaxAttempts,
+    rateWindowMs: cfg.housePairRateWindowMs,
+    rateMax: cfg.housePairRateMax,
+    onExpireApproved: (screenId, at) => { app.store.houseScreens.revoke(screenId, at); },
+  });
+  const houseShares = makeHouseShares();
   const isCallActive = () => callCfg.enabled && callHub.snapshot().active;
   const stationLockFor = (session, at = now()) => app.store.human.checkStationLock(session, at, stationIdleMs, isCallActive());
   const sha256Hex = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
@@ -238,6 +274,14 @@ export function makeServer(cfg = {}, deps = {}) {
   let publicOrigin = null;
   try { publicOrigin = door ? door.httpOrigin : cfg.publicUrl ? new URL(cfg.publicUrl).origin : null; } catch { publicOrigin = null; }
   const setCookie = (req, value, maxAge) => `${viaDoor(req) ? DOOR_COOKIE : COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${viaDoor(req) || (secure && value) ? '; Secure' : ''}`;
+  const setHouseCookie = (req, value, maxAge) => (viaDoor(req)
+    ? `${HOUSE_DOOR_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${maxAge}`
+    : `${HOUSE_COOKIE}=${value}; Path=/house; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure && value ? '; Secure' : ''}`);
+  const whoIsHouse = (req, at = now()) => {
+    const tok = cookies(req)[viaDoor(req) ? HOUSE_DOOR_COOKIE : HOUSE_COOKIE];
+    if (!tok) return { ok: false, code: 'no_screen', token: null, screen: null };
+    return { ...app.store.houseScreens.verify(tok, at, houseInactivityMs), token: tok };
+  };
   let meshUrlObj = null;
   try { meshUrlObj = app.claudeAuthCfg && app.claudeAuthCfg.meshUrl ? new URL(app.claudeAuthCfg.meshUrl) : null; } catch { meshUrlObj = null; }
 
@@ -258,7 +302,9 @@ export function makeServer(cfg = {}, deps = {}) {
   const streams = new Set();
   const callStreams = new Set();
   const shipStreams = new Set();
+  const houseStreams = new Set();
   let canvasPollTimer = null;
+  let houseCanvasTimer = null;
   let callSweepTimer = null;
   let stationSweepTimer = null;
   let lastCanvasJson = '';
@@ -372,7 +418,7 @@ export function makeServer(cfg = {}, deps = {}) {
     try {
       const r = await fetchImpl(`${canvas.url}/api/state?surface=call`, {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...canvasAuthHeaders() },
         redirect: 'error',
         signal: AbortSignal.timeout(3000),
       });
@@ -382,6 +428,130 @@ export function makeServer(cfg = {}, deps = {}) {
     } catch {
       return [];
     }
+  }
+
+  async function fetchHousePanelsForRoom(room) {
+    if (typeof deps.fetchHousePanels === 'function') {
+      try {
+        const res = await deps.fetchHousePanels(room);
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    }
+    const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
+    if (!canvas) return [];
+    const surfaces = HOUSE_ROOM_SURFACES[room] || [];
+    const all = [];
+    for (const sf of surfaces) {
+      try {
+        const r = await fetchImpl(`${canvas.url}/api/state?surface=${encodeURIComponent(sf)}&audience=house`, {
+          method: 'GET',
+          headers: { Accept: 'application/json', ...canvasAuthHeaders() },
+          redirect: 'error',
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!r || !r.ok) continue;
+        const data = await r.json().catch(() => null);
+        if (data && Array.isArray(data.panels)) {
+          for (const p of data.panels) all.push(p);
+        }
+      } catch {}
+    }
+    return all;
+  }
+
+  const dropHouseStream = (entry) => {
+    if (!houseStreams.has(entry)) return;
+    houseStreams.delete(entry);
+    if (entry.beat) clearInterval(entry.beat);
+    try { if (!entry.res.writableEnded) entry.res.end(); } catch {}
+    if (houseStreams.size === 0 && houseCanvasTimer) {
+      clearInterval(houseCanvasTimer);
+      houseCanvasTimer = null;
+    }
+  };
+
+  const revokeHouseStreams = (screenId) => {
+    for (const entry of [...houseStreams]) {
+      if (entry.screenId !== screenId) continue;
+      try {
+        if (!entry.res.writableEnded) entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true })}\n\n`);
+      } catch {}
+      dropHouseStream(entry);
+    }
+  };
+
+  async function buildHouseSnapForScreen(screen, at = now()) {
+    const panels = await fetchHousePanelsForRoom(screen.room);
+    return buildHouseSnapshot({
+      screen,
+      canvasPanels: panels,
+      sharedDrawing: houseShares.get(screen.id),
+      at,
+      offlineNoticeMs: houseOfflineNoticeMs,
+      offlineBlankMs: houseOfflineBlankMs,
+    });
+  }
+
+  async function pushHouseUpdate(screenId) {
+    const entries = [...houseStreams].filter((e) => e.screenId === screenId);
+    if (!entries.length) return 0;
+    const at = now();
+    let delivered = 0;
+    for (const entry of entries) {
+      const check = app.store.houseScreens.verify(entry.token, at, houseInactivityMs);
+      if (!check.ok) {
+        try {
+          if (!entry.res.writableEnded) entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true, code: check.code })}\n\n`);
+        } catch {}
+        dropHouseStream(entry);
+        continue;
+      }
+      const snap = await buildHouseSnapForScreen(check.screen, at);
+      const sig = JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing });
+      entry.lastSig = sig;
+      try {
+        if (!entry.res.writableEnded) {
+          entry.res.write(`event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+          delivered += 1;
+        } else {
+          dropHouseStream(entry);
+        }
+      } catch {
+        dropHouseStream(entry);
+      }
+    }
+    return delivered;
+  }
+
+  function ensureHouseCanvasPoll() {
+    if (houseCanvasTimer || houseStreams.size === 0) return;
+    houseCanvasTimer = setInterval(async () => {
+      if (houseStreams.size === 0) return;
+      const at = now();
+      for (const entry of [...houseStreams]) {
+        const check = app.store.houseScreens.verify(entry.token, at, houseInactivityMs);
+        if (!check.ok) {
+          try {
+            if (!entry.res.writableEnded) entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true, code: check.code })}\n\n`);
+          } catch {}
+          dropHouseStream(entry);
+          continue;
+        }
+        const snap = await buildHouseSnapForScreen(check.screen, at);
+        const sig = JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing });
+        if (sig !== entry.lastSig) {
+          entry.lastSig = sig;
+          try {
+            if (!entry.res.writableEnded) entry.res.write(`event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+          } catch {
+            dropHouseStream(entry);
+          }
+        }
+      }
+    }, houseCanvasPollMs);
+    houseCanvasTimer.unref();
   }
 
   function ensureCanvasPoll() {
@@ -456,6 +626,9 @@ export function makeServer(cfg = {}, deps = {}) {
     const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
     streams.add(entry);
     res.write(`retry: 3000\ndata: ${app.pageMark()}\n\n`);
+    if (stationLockFor(session, now()).isStation) {
+      res.write(`event: station\ndata: ${JSON.stringify({ isStation: true })}\n\n`);
+    }
     entry.beat = setInterval(() => { verifyAndWrite(streams, entry, ': still here\n\n'); }, 25000);
     entry.beat.unref();
     res.on('close', () => dropStream(streams, entry));
@@ -482,10 +655,11 @@ export function makeServer(cfg = {}, deps = {}) {
     return undefined;
   }
 
-  function shipEvents(req, res, actor, session, sessionHash, lockState) {
+  function shipEvents(req, res, actor, session, sessionHash, lockState, initialRoom = 'bridge') {
     if (shipStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
-    const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
+    const startRoom = cleanHouseRoom(initialRoom) || 'bridge';
+    const entry = { res, session, sessionHash, humanName: actor.name, room: startRoom, connectedAt: now(), beat: null };
     shipStreams.add(entry);
     const snap = buildShipSnapshot(app, callHub, {
       humanName: actor.name,
@@ -500,6 +674,33 @@ export function makeServer(cfg = {}, deps = {}) {
     res.on('close', () => dropStream(shipStreams, entry));
     ensureStationSweep();
     return undefined;
+  }
+
+  function pushShipRoom(sessionHash, room, by) {
+    const meta = SHIP_ROOMS.find((r) => r.id === room) || SHIP_ROOMS[0];
+    let delivered = 0;
+    for (const entry of [...shipStreams]) {
+      if (entry.sessionHash !== sessionHash) continue;
+      if (verifyAndWrite(shipStreams, entry, `event: room\ndata: ${JSON.stringify({ room, roomLabel: meta.label, by })}\n\n`)) {
+        entry.room = room;
+        delivered += 1;
+      }
+    }
+    return delivered;
+  }
+
+  function pushSessionStation(sessionHash) {
+    if (!sessionHash) return;
+    const chunk = `event: station\ndata: ${JSON.stringify({ isStation: true })}\n\n`;
+    for (const entry of [...streams]) {
+      if (entry.sessionHash !== sessionHash) continue;
+      try {
+        if (!entry.res.writableEnded) entry.res.write(chunk);
+        else dropStream(streams, entry);
+      } catch {
+        dropStream(streams, entry);
+      }
+    }
   }
 
   function whoIs(req) {
@@ -638,8 +839,110 @@ export function makeServer(cfg = {}, deps = {}) {
       try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
       const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link' });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
+      if (got.isStation) {
+        const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
+        if (existingCookie) pushSessionStation(sha256Hex(existingCookie));
+      }
       const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
       return send(res, 303, '', { Location: got.isStation ? '/ship' : '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
+    }
+
+    // House screens (view-only, scoped display cookie; NEVER uses or accepts human session or seat tokens).
+    if (path === '/house' || path === '/house/' || path.startsWith('/house/')) {
+      if (!isHumanTransportAllowed(req)) {
+        return send(res, 403, { ok: false, code: 'transport_not_encrypted', message: 'Open House screens over the NetBird mesh or HTTPS.' });
+      }
+      if (path === '/house' || path === '/house/') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'GET only' }, { Allow: 'GET' });
+        return send(res, 200, housePageHtml(), { 'Content-Security-Policy': HOUSE_CSP, 'Cache-Control': 'no-store' });
+      }
+      if (path === '/house/house.css') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'GET only' }, { Allow: 'GET' });
+        res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+        return res.end(HOUSE_CSS);
+      }
+      if (path === '/house/house.js') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'GET only' }, { Allow: 'GET' });
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+        return res.end(HOUSE_JS);
+      }
+      if (path === '/house/pair/start' || path === '/house/pair/claim') {
+        if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST required' }, { Allow: 'POST' });
+        if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) return send(res, 415, { ok: false, code: 'json_only', message: 'send JSON' });
+        if (!sameOrigin(req)) return send(res, 403, { ok: false, code: 'cross_origin', message: 'pairing requests must come from the board page' });
+        let pBody = {};
+        try { const raw = await readBody(req, MAX_BODY); pBody = raw ? JSON.parse(raw) : {}; } catch (err) {
+          return send(res, err.status || 400, { ok: false, code: 'bad_json', message: 'the body is not JSON' });
+        }
+        if (pBody === null || typeof pBody !== 'object' || Array.isArray(pBody)) return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
+        if (path === '/house/pair/start') {
+          const started = housePairing.start({
+            suggestedName: pBody.name,
+            clientIp: clientIpOf(req),
+            replaceRequestId: pBody.replaceRequestId,
+            replacePollSecret: pBody.replacePollSecret,
+            at: now(),
+          });
+          if (!started.ok) return send(res, started.status || 429, { ok: false, code: started.code, message: started.message });
+          return send(res, 200, started);
+        }
+        const claimed = housePairing.claim({ requestId: pBody.requestId, pollSecret: pBody.pollSecret, at: now() });
+        if (!claimed.ok) return send(res, claimed.status || 403, { ok: false, code: claimed.code, message: claimed.message });
+        if (claimed.status === 'approved') {
+          const maxAge = Math.max(60, Math.floor(houseInactivityMs / 1000));
+          return send(res, 200, { ok: true, status: 'approved', screen: claimed.screen }, { 'Set-Cookie': setHouseCookie(req, claimed.token, maxAge) });
+        }
+        return send(res, 200, claimed);
+      }
+      if (path === '/house/state' || path === '/house/events') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'GET only' }, { Allow: 'GET' });
+        const at = now();
+        const hs = whoIsHouse(req, at);
+        if (!hs.ok) {
+          const clearHdr = (hs.code === 'screen_revoked' || hs.code === 'screen_expired') ? { 'Set-Cookie': setHouseCookie(req, '', 0) } : {};
+          return send(res, 401, { ok: false, code: hs.code, message: 'Pair this House screen first.' }, clearHdr);
+        }
+        app.store.houseScreens.touch(hs.screen.id, at);
+        const snap = await buildHouseSnapForScreen(hs.screen, at);
+        if (path === '/house/state') return send(res, 200, snap);
+        if (houseStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+        const entry = {
+          res,
+          screenId: hs.screen.id,
+          token: hs.token,
+          lastTouch: at,
+          lastSig: JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing }),
+          beat: null,
+        };
+        houseStreams.add(entry);
+        res.write(`retry: 3000\nevent: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+        entry.beat = setInterval(() => {
+          const tickAt = now();
+          const check = app.store.houseScreens.verify(entry.token, tickAt, houseInactivityMs);
+          if (!check.ok) {
+            try {
+              if (!entry.res.writableEnded) entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true, code: check.code })}\n\n`);
+            } catch {}
+            dropHouseStream(entry);
+            return;
+          }
+          if (tickAt - entry.lastTouch >= 15000) {
+            entry.lastTouch = tickAt;
+            app.store.houseScreens.touch(entry.screenId, tickAt);
+          }
+          try {
+            if (!entry.res.writableEnded) entry.res.write(`event: heartbeat\ndata: ${JSON.stringify({ at: tickAt })}\n\n`);
+          } catch {
+            dropHouseStream(entry);
+          }
+        }, houseHeartbeatMs);
+        entry.beat.unref();
+        res.on('close', () => dropHouseStream(entry));
+        ensureHouseCanvasPoll();
+        return undefined;
+      }
+      return send(res, 404, { ok: false, code: 'not_found', message: 'no such house route' });
     }
 
     const { actor, via, session, sessionHash } = whoIs(req);
@@ -649,7 +952,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -771,6 +1074,9 @@ export function makeServer(cfg = {}, deps = {}) {
           const keepStation = !!(body.station === true || (existingInfo && existingInfo.isStation));
           const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name, station: keepStation });
           if (!ses) return send(res, 403, { ok: false, code: 'no_human', message: 'cannot create session for this passkey' });
+          if (ses.isStation && existingInfo) {
+            pushSessionStation(existingInfo.hash);
+          }
           if (existingCookie && existingInfo && existingInfo.isStation) {
             app.store.human.signOutOne(existingCookie);
             closeStreamsForSession(existingInfo.hash);
@@ -958,6 +1264,7 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 403, { ok: false, code: 'station_immutable', message: 'a station screen cannot unmark itself' });
           }
           const info = app.store.human.markStation(session, now());
+          if (info && info.isStation) pushSessionStation(sessionHash);
           return send(res, 200, { ok: true, isStation: !!(info && info.isStation) });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such ship endpoint' });
@@ -1151,6 +1458,265 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 200, { ok: true });
         }
       }
+      if (path === '/api/screens' || path.startsWith('/api/screens/')) {
+        const at = now();
+        const isHumanCookie = !!(actor && actor.role === 'human' && via === 'cookie');
+        const isVoiceFeed = !!(actor && actor.role === 'call_feed' && via === 'token');
+        const activeHouseIds = new Set();
+        for (const entry of [...houseStreams]) {
+          if (entry.res.writableEnded) { dropHouseStream(entry); continue; }
+          activeHouseIds.add(entry.screenId);
+        }
+        const activeStreamByHash = new Map();
+        for (const entry of [...shipStreams]) {
+          if (entry.res.writableEnded || !entry.session || !app.store.human.verify(entry.session, at)) {
+            dropStream(shipStreams, entry);
+            continue;
+          }
+          const prev = activeStreamByHash.get(entry.sessionHash);
+          if (!prev || entry.connectedAt >= prev.connectedAt) activeStreamByHash.set(entry.sessionHash, entry);
+        }
+        const sessionIsLocked = (s) => Boolean(s.lockedAt != null || (s.isStation && !isCallActive() && at - (s.lastActive ?? s.created) >= stationIdleMs));
+        const hisDisplayName = (s) => s.screenName || s.label || ('Browser ' + s.sid.slice(0, 6));
+
+        if (path === '/api/screens' && req.method === 'GET') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in first' });
+          if (!isHumanCookie && !isVoiceFeed) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may list screens' });
+          const houseList = app.store.houseScreens.list(at, houseInactivityMs).map((s) => ({
+            ...s,
+            online: activeHouseIds.has(s.id),
+            hasSharedDrawing: Boolean(houseShares.get(s.id)),
+          }));
+          const rawHis = isHumanCookie ? app.store.human.listSessions(actor.name, at) : app.store.human.listAllSessions(at);
+          const hisList = rawHis.map((s) => {
+            const live = activeStreamByHash.get(s.hash);
+            const locked = sessionIsLocked(s);
+            return {
+              sid: s.sid,
+              name: hisDisplayName(s),
+              screenName: s.screenName || '',
+              label: s.label || '',
+              isStation: !!s.isStation,
+              locked,
+              online: Boolean(live && !locked),
+              room: live && !locked ? live.room : '',
+              current: isHumanCookie && s.hash === sessionHash,
+            };
+          });
+          if (isVoiceFeed) {
+            // Least-privilege list for voice: short names, rooms, and online state only (no IPs, no pending codes, no human name).
+            const screens = [
+              ...houseList.map((s) => ({ id: s.id, kind: 'house', name: s.name, room: s.room, online: s.online })),
+              ...hisList.filter((s) => !s.locked).map((s) => ({ id: s.sid, kind: 'his', name: s.name, room: s.room, online: s.online })),
+            ];
+            return send(res, 200, { ok: true, screens });
+          }
+          return send(res, 200, { ok: true, pending: housePairing.listPending(at), houseScreens: houseList, hisScreens: hisList });
+        }
+
+        if (path === '/api/screens/move' && req.method === 'POST') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in first' });
+          if (!isHumanCookie && !isVoiceFeed) {
+            return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may move rooms on screens' });
+          }
+          // Server-enforced rule (T516): private drawings or content NEVER go to a wall screen by voice.
+          if (isVoiceFeed && hasForbiddenVoiceContent(body)) {
+            return send(res, 403, {
+              ok: false,
+              code: 'human_tap_required',
+              message: 'Putting a private drawing or content on a wall screen takes a tap on your own signed-in screen, never a voice command.',
+            });
+          }
+          const targetRoom = parseSpokenRoom(body.room);
+          if (!targetRoom) {
+            return send(res, 400, { ok: false, code: 'bad_room', message: 'room must be Bridge, Log Room, Projects, Engineering, or Crew Quarters' });
+          }
+          const roomMeta = SHIP_ROOMS.find((r) => r.id === targetRoom) || SHIP_ROOMS[0];
+          const rawScreen = typeof body.screen === 'string' ? body.screen.trim() : '';
+          const houseList = app.store.houseScreens.list(at, houseInactivityMs);
+          const rawHis = isHumanCookie ? app.store.human.listSessions(actor.name, at) : app.store.human.listAllSessions(at);
+
+          if (!rawScreen) {
+            // "Show Logs" (no screen named): collect distinct open, unlocked His screens.
+            const liveByHash = new Map();
+            for (const e of [...activeStreamByHash.values()]) {
+              if (isHumanCookie && e.humanName !== actor.name) continue;
+              if (stationLockFor(e.session, at).locked) continue;
+              liveByHash.set(e.sessionHash, e);
+            }
+            const unlockedLive = [...liveByHash.values()].sort((a, b) => b.connectedAt - a.connectedAt);
+            if (unlockedLive.length === 0) {
+              return send(res, 404, { ok: false, code: 'no_active_screen', message: 'No unlocked Ship screen is open right now. Name a screen (for example "Spare").' });
+            }
+            if (isVoiceFeed && unlockedLive.length > 1) {
+              const names = unlockedLive.map((e) => {
+                const sesObj = rawHis.find((s) => s.hash === e.sessionHash);
+                return sesObj ? hisDisplayName(sesObj) : 'Ship';
+              });
+              return send(res, 409, {
+                ok: false,
+                code: 'which_screen',
+                message: `More than one screen is open (${names.join(', ')}). Say which screen to move.`,
+                available: names,
+              });
+            }
+            const chosen = unlockedLive[0];
+            const sesObj = rawHis.find((s) => s.hash === chosen.sessionHash);
+            const delivered = pushShipRoom(chosen.sessionHash, targetRoom, isVoiceFeed ? 'voice' : 'tap');
+            return send(res, 200, {
+              ok: true,
+              kind: 'his',
+              screen: { id: chosen.sessionHash.slice(0, 12), name: sesObj ? hisDisplayName(sesObj) : 'Ship', room: targetRoom, roomLabel: roomMeta.label, delivered },
+            });
+          }
+
+          const needle = rawScreen.toLowerCase();
+          const rawHouseMatches = houseList.filter((s) => s.id.toLowerCase() === needle || s.name.trim().toLowerCase() === needle);
+          const rawHisMatches = rawHis.filter((s) => s.sid.toLowerCase() === needle || hisDisplayName(s).trim().toLowerCase() === needle);
+          const onlineHouseMatches = rawHouseMatches.filter((s) => activeHouseIds.has(s.id));
+          const onlineHisMatches = rawHisMatches.filter((s) => activeStreamByHash.has(s.hash) && !sessionIsLocked(s));
+          const useOnline = (onlineHouseMatches.length + onlineHisMatches.length) > 0;
+          const houseMatches = useOnline ? onlineHouseMatches : rawHouseMatches;
+          const hisMatches = useOnline ? onlineHisMatches : rawHisMatches;
+          const totalMatches = houseMatches.length + hisMatches.length;
+          if (totalMatches === 0) {
+            const avail = [...houseList.map((s) => s.name), ...rawHis.filter((s) => !sessionIsLocked(s)).map(hisDisplayName)];
+            return send(res, 404, { ok: false, code: 'screen_not_found', message: `No screen named "${rawScreen}".`, available: avail });
+          }
+          if (totalMatches > 1) {
+            return send(res, 409, { ok: false, code: 'screen_ambiguous', message: `More than one screen is named "${rawScreen}". Rename one on /screens first.` });
+          }
+          if (houseMatches.length === 1) {
+            const target = houseMatches[0];
+            const updated = app.store.houseScreens.setRoom(target.id, targetRoom);
+            if (!updated) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
+            const delivered = await pushHouseUpdate(target.id);
+            return send(res, 200, { ok: true, kind: 'house', screen: { id: updated.id, name: updated.name, room: updated.room, roomLabel: roomMeta.label, delivered } });
+          }
+          const targetHis = hisMatches[0];
+          if (sessionIsLocked(targetHis)) {
+            return send(res, 409, { ok: false, code: 'station_locked', message: 'That station screen is locked. Unlock it directly on that screen first.' });
+          }
+          const delivered = pushShipRoom(targetHis.hash, targetRoom, isVoiceFeed ? 'voice' : 'tap');
+          return send(res, 200, {
+            ok: true,
+            kind: 'his',
+            screen: { id: targetHis.sid, name: hisDisplayName(targetHis), room: targetRoom, roomLabel: roomMeta.label, delivered },
+          });
+        }
+
+        const renameHisMatch = /^\/api\/screens\/([0-9a-f]{12})\/name$/.exec(path);
+        if (renameHisMatch && req.method === 'POST') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+          if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may name screens' });
+          const resRen = app.store.human.renameSessionBySid(renameHisMatch[1], actor.name, body.name);
+          if (!resRen) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid screen id' });
+          return send(res, resRen.ok ? 200 : (resRen.code === 'not_found' ? 404 : 400), resRen);
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such screens endpoint' });
+      }
+      if (path === '/api/house-screens' || path.startsWith('/api/house-screens/')) {
+        const at = now();
+        const isHumanCookie = !!(actor && actor.role === 'human' && via === 'cookie');
+        const isVoiceFeed = !!(actor && actor.role === 'call_feed' && via === 'token');
+
+        if (path === '/api/house-screens' && req.method === 'GET') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+          if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human manages House screens' });
+          const screens = app.store.houseScreens.list(at, houseInactivityMs).map((s) => ({
+            ...s,
+            hasSharedDrawing: Boolean(houseShares.get(s.id)),
+          }));
+          return send(res, 200, { ok: true, pending: housePairing.listPending(at), screens });
+        }
+
+        const pairMatch = /^\/api\/house-screens\/pair\/([^/]+)\/(approve|deny)$/.exec(path);
+        if (pairMatch && req.method === 'POST') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+          if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may approve or deny House screens' });
+          const reqId = decodeURIComponent(pairMatch[1]);
+          if (pairMatch[2] === 'deny') {
+            const d = housePairing.deny(reqId, at);
+            return send(res, d.ok ? 200 : (d.status || 404), d);
+          }
+          const approved = housePairing.approve({
+            requestId: reqId,
+            code: body.code,
+            name: body.name,
+            room: body.room,
+            approvedBy: actor.name,
+            at,
+            createScreen: (args) => app.store.houseScreens.create(args),
+          });
+          return send(res, approved.ok ? 200 : (approved.status || 400), approved);
+        }
+
+        const scrMatch = /^\/api\/house-screens\/([^/]+)\/(revoke|room|name|share|unshare)$/.exec(path);
+        if (scrMatch && req.method === 'POST') {
+          const screenId = decodeURIComponent(scrMatch[1]);
+          const action = scrMatch[2];
+          if (action === 'name') {
+            if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+            if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may rename a House screen' });
+            const renamed = app.store.houseScreens.rename(screenId, body.name);
+            if (!renamed.ok) return send(res, renamed.code === 'not_found' ? 404 : 400, renamed);
+            await pushHouseUpdate(screenId);
+            return send(res, 200, renamed);
+          }
+          if (action === 'share' || action === 'unshare') {
+            if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+            if (!isHumanCookie) {
+              return send(res, 403, {
+                ok: false,
+                code: 'human_tap_required',
+                message: 'Putting a private drawing on a wall screen takes a tap on your own signed-in screen, never a voice command or token.',
+              });
+            }
+            const sc = app.store.houseScreens.byId(screenId, houseInactivityMs);
+            if (!sc || sc.revokedAt != null) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
+            if (action === 'unshare') {
+              houseShares.clear(screenId);
+              await pushHouseUpdate(screenId);
+              return send(res, 200, { ok: true });
+            }
+            const drawing = buildSharedDrawing(body, actor.name, at);
+            if (!drawing) return send(res, 400, { ok: false, code: 'bad_drawing', message: 'provide a title with widgets, html, or body text to share' });
+            houseShares.set(screenId, drawing);
+            await pushHouseUpdate(screenId);
+            return send(res, 200, { ok: true, sharedDrawing: drawing });
+          }
+          if (action === 'room') {
+            if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in first' });
+            if (!isHumanCookie && !isVoiceFeed) {
+              return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may move a House screen between rooms' });
+            }
+            if (isVoiceFeed && hasForbiddenVoiceContent(body)) {
+              return send(res, 403, {
+                ok: false,
+                code: 'human_tap_required',
+                message: 'Putting a private drawing or content on a wall screen takes a tap on your own signed-in screen, never a voice command.',
+              });
+            }
+            const nextRoom = parseSpokenRoom(body.room);
+            if (!nextRoom) return send(res, 400, { ok: false, code: 'bad_room', message: 'room must be bridge, logs, projects, engineering, or crew' });
+            const updated = app.store.houseScreens.setRoom(screenId, nextRoom);
+            if (!updated) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
+            const delivered = await pushHouseUpdate(screenId);
+            return send(res, 200, { ok: true, screen: { ...updated, delivered } });
+          }
+          if (action === 'revoke') {
+            if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+            if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may cut off a House screen' });
+            const rev = app.store.houseScreens.revoke(screenId, at);
+            housePairing.dropApprovedForScreen(screenId);
+            houseShares.clear(screenId);
+            revokeHouseStreams(screenId);
+            if (!rev) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
+            return send(res, 200, { ok: true, revoked: rev });
+          }
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such house-screens endpoint' });
+      }
       if (path === '/api/reports/opened' && req.method === 'POST') {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
         if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may mark reports opened' });
@@ -1192,7 +1758,24 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     if (path === '/ship/events') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship events require a signed-in browser session' });
-      return shipEvents(req, res, actor, session, sessionHash, stationState);
+      return shipEvents(req, res, actor, session, sessionHash, stationState, url.searchParams.get('room') || 'bridge');
+    }
+    if (path === '/house-screens.js') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'House screen management requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(HOUSE_ADMIN_JS);
+    }
+    if (path === '/house-screens.css') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'House screen management requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(HOUSE_ADMIN_CSS);
+    }
+    if (path === '/house-screens' || path === '/house-screens/' || path === '/screens' || path === '/screens/') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'Screen management requires a signed-in browser session' });
+      return send(res, 200, houseAdminPageHtml({ humanName: actor.name }), {
+        'Content-Security-Policy': HOUSE_ADMIN_CSP,
+        'Cache-Control': 'private, no-store',
+      });
     }
     if (path === '/ship.js') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship pages require a signed-in browser session' });
@@ -1281,6 +1864,7 @@ export function makeServer(cfg = {}, deps = {}) {
         'Cache-Control': 'private, no-store',
       });
     }
+    const ownScreen = Boolean(via === 'cookie' && actor && actor.role === 'human' && !stationState.isStation && !stationState.locked);
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
@@ -1289,6 +1873,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
@@ -1301,6 +1886,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path.startsWith('/reports/')) {
@@ -1315,6 +1901,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path === '/advisors' || path === '/advisors/') {
@@ -1337,28 +1924,32 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
+    const viewActor = ownScreen ? { ...actor, ownScreen: true } : actor;
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') {
       const rawBy = url.searchParams.get('by') || '';
       const by = rawBy === 'project' || rawBy === 'seat' ? rawBy : 'now';
-      return send(res, 200, views.home(x, actor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
+      return send(res, 200, views.home(x, viewActor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
     }
-    if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
-    if (path === '/crew') return send(res, 200, views.crew(x, actor, { seatMedia: app.seatLatestMedia() }));
-    if (path === '/p') return send(res, 200, views.projects(x, actor));
+    if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), viewActor));
+    if (path === '/crew') return send(res, 200, views.crew(x, viewActor, { seatMedia: app.seatLatestMedia() }));
+    if (path === '/p') return send(res, 200, views.projects(x, viewActor));
     if (path.startsWith('/p/') || path.startsWith('/s/')) {
       let name = '';
       try { name = decodeURIComponent(path.slice(3)); } catch { name = ''; }
       const v = path.startsWith('/p/') ? app.projectView(name) : app.seatView(name);
       if (!v) return send(res, 404, views.signedOut(path.startsWith('/p/') ? 'No such project.' : 'No such seat.'));
-      return send(res, 200, path.startsWith('/p/') ? views.project(v, actor) : views.seat(v, actor));
+      return send(res, 200, path.startsWith('/p/') ? views.project(v, viewActor) : views.seat(v, viewActor));
     }
-    if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), actor));
-    if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), actor));
-    if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), actor));
+    if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), viewActor));
+    if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), viewActor));
+    if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), viewActor));
     if (path === '/canvas') {
+      if (stationState.isStation) {
+        return send(res, 200, views.canvas({ stationBlocked: true }, viewActor));
+      }
       const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
       const rawSurface = (url.searchParams.get('surface') || '').trim();
       const invalidSurface = rawSurface !== '' && !CANVAS_SURFACE_RE.test(rawSurface);
@@ -1366,7 +1957,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
       const boardHttps = door ? viaDoor(req) : secure || fwdProto === 'https';
       const mixedContent = Boolean(canvas && boardHttps && canvas.protocol === 'http:');
-      const listed = canvas ? await fetchCanvasSurfaces(canvas, fetchImpl) : { ok: false, surfaces: [], error: null };
+      const listed = canvas ? await fetchCanvasSurfaces(canvas, fetchImpl, canvasAuthHeaders()) : { ok: false, surfaces: [], error: null };
       const headers = canvas && !invalidSurface && !mixedContent
         ? { 'Content-Security-Policy': `${DEFAULT_CSP}; frame-src ${canvas.origin}` }
         : {};
@@ -1377,9 +1968,9 @@ export function makeServer(cfg = {}, deps = {}) {
         mixedContent,
         surfaces: listed.surfaces,
         fetchError: canvas && !listed.ok ? listed.error : null,
-      }, actor), headers);
+      }, viewActor), headers);
     }
-    if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
+    if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), viewActor));
     if (path === '/grants' || path === '/sessions') {
       const atNow = now();
       const pkDoor = doorFor(req);
@@ -1388,9 +1979,9 @@ export function makeServer(cfg = {}, deps = {}) {
       const freshLinkRequired = pkList.length === 0 && everCount > 0 && !isFreshLinkSession(app.store.human.sessionInfo(session), atNow);
       const sesList = app.store.human.listSessions(actor.name, atNow).map(({ hash: h, ...rest }) => ({ ...rest, current: h === sessionHash }));
       if (path === '/sessions') {
-        return send(res, 200, views.sessions({ passkeys: pkList, sessions: sesList, door: pkDoor, freshLinkRequired }, atNow, actor));
+        return send(res, 200, views.sessions({ passkeys: pkList, sessions: sesList, door: pkDoor, freshLinkRequired }, atNow, viewActor));
       }
-      return send(res, 200, views.grants([...app.S.grants.values()], atNow, actor, [...app.S.projects.values()], {
+      return send(res, 200, views.grants([...app.S.grants.values()], atNow, viewActor, [...app.S.projects.values()], {
         claudeAuth: app.claudeAuthOf(),
         transportOk,
         door: x.door,
@@ -1405,7 +1996,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
       const pick = { q: get('q', 80), s: get('s', 20), project: get('project', 64), seat: get('seat', 64) };
       const list = [...app.S.tickets.values()].map((t) => app.brief(t));
-      return send(res, 200, views.tickets(list, now(), pick, actor, [...app.S.projects.values()].map((p) => p.name)));
+      return send(res, 200, views.tickets(list, now(), pick, viewActor, [...app.S.projects.values()].map((p) => p.name)));
     }
     if (path.startsWith('/t/')) {
       let id = '';
@@ -1415,7 +2006,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (found.code === 'not_epic') return send(res, 404, views.signedOut(found.error.charAt(0).toUpperCase() + found.error.slice(1) + '.'));
       const t = found.t;
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
-      return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), actor));
+      return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), viewActor));
     }
     return send(res, 404, views.signedOut('No such page.'));
   }
@@ -1460,11 +2051,14 @@ export function makeServer(cfg = {}, deps = {}) {
     close() {
       if (timer) clearInterval(timer);
       if (canvasPollTimer) { clearInterval(canvasPollTimer); canvasPollTimer = null; }
+      if (houseCanvasTimer) { clearInterval(houseCanvasTimer); houseCanvasTimer = null; }
       if (callSweepTimer) { clearInterval(callSweepTimer); callSweepTimer = null; }
       if (stationSweepTimer) { clearInterval(stationSweepTimer); stationSweepTimer = null; }
       for (const entry of [...streams]) dropStream(streams, entry);
       for (const entry of [...callStreams]) dropStream(callStreams, entry);
       for (const entry of [...shipStreams]) dropStream(shipStreams, entry);
+      for (const entry of [...houseStreams]) dropHouseStream(entry);
+      houseShares.clearAll();
       callHub.clear();
       renewAttempts.clear();
       passkeyLoginChallenges.clear();
