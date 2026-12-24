@@ -20,7 +20,7 @@ import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
-import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, collectEpisodes, collectReports, isRealCalendarDate } from './reports.mjs';
+import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -1167,6 +1167,7 @@ export function makeApp(cfg = {}, deps = {}) {
       reads: all.filter((t) => (t.readers || []).includes(name) && OPEN.has(t.state)).map((t) => brief(t, at)),
       closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)),
       days: [...S.days.values()].filter((d) => d.seat === name).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7),
+      latestMedia: seatLatestMedia().get(name) || null,
       wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
   }
 
@@ -1245,7 +1246,123 @@ export function makeApp(cfg = {}, deps = {}) {
 
   function episodeAudio(id) {
     const ep = episodes().find((e) => e.id === String(id || '').toUpperCase());
-    return ep ? { day: ep.day, ...ep._audioBlob } : null;
+    return ep ? { id: ep.id, day: ep.day, ...ep._audioBlob } : null;
+  }
+
+  const MEDIA_KEY_RE = /^(?:report:\d{4}-\d{2}-\d{2}|log:T\d+)$/;
+  function openedMediaOf(humanName) {
+    if (!humanName) return {};
+    try {
+      const raw = store.meta.get('reports_opened:' + humanName);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function markMediaOpened(humanName, key) {
+    if (!humanName || !MEDIA_KEY_RE.test(String(key || ''))) return false;
+    const map = openedMediaOf(humanName);
+    map[key] = now();
+    const entries = Object.entries(map).filter(([k, v]) => MEDIA_KEY_RE.test(k) && Number.isFinite(v));
+    if (entries.length > 200) {
+      entries.sort((a, b) => b[1] - a[1]);
+      entries.length = 200;
+    }
+    store.meta.set('reports_opened:' + humanName, JSON.stringify(Object.fromEntries(entries)));
+    return true;
+  }
+
+  function unopenedMedia(humanName) {
+    const opened = openedMediaOf(humanName);
+    const { days } = collectReports(S, store.blobs, reportLabels());
+    const eps = episodeList();
+    const items = [];
+    for (const ep of eps) {
+      const key = 'log:' + ep.id;
+      const checkedAt = Number(ep.checkedAt) || 0;
+      if (Number(opened[key]) >= checkedAt) continue;
+      items.push({
+        key,
+        kind: 'episode',
+        day: ep.day,
+        checkedAt,
+        title: ep.title,
+        length: fmtDurationWords(ep.seconds),
+        href: `/reports/log/${encodeURIComponent(ep.id)}#listen`,
+        audioSrc: `/reports/log/${encodeURIComponent(ep.id)}/audio`,
+      });
+    }
+    for (const d of days) {
+      if (d.broken) continue;
+      const key = 'report:' + d.day;
+      const checkedAt = Number(d.checkedAt) || 0;
+      if (Number(opened[key]) >= checkedAt) continue;
+      const hasAudio = Boolean(d.hasAudio || d.hasFreeAudio);
+      const length = d.hasAudio && d.audioSeconds !== null && d.audioSeconds !== undefined
+        ? fmtDurationWords(d.audioSeconds)
+        : d.hasFreeAudio && d.freeAudioSeconds !== null && d.freeAudioSeconds !== undefined
+          ? fmtDurationWords(d.freeAudioSeconds)
+          : (d.readSeconds ? `${fmtDurationWords(d.readSeconds)} read` : '');
+      const title = d.freeOnly
+        ? `Free time · ${fmtShortDate(d.day)}`
+        : (d.title || `Daily report · ${fmtShortDate(d.day)}`);
+      items.push({
+        key,
+        kind: 'report',
+        day: d.day,
+        checkedAt,
+        title,
+        length,
+        href: `/reports/${encodeURIComponent(d.day)}${hasAudio ? '#listen' : ''}`,
+        audioSrc: d.hasAudio ? `/reports/${encodeURIComponent(d.day)}/audio` : d.hasFreeAudio ? `/reports/${encodeURIComponent(d.day)}/free-audio` : null,
+      });
+    }
+    items.sort((a, b) => b.day.localeCompare(a.day) || b.checkedAt - a.checkedAt || (a.kind === 'episode' ? -1 : 1));
+    return items.length ? { ...items[0], moreCount: items.length - 1 } : null;
+  }
+
+  function seatLatestMedia() {
+    const { days } = collectReports(S, store.blobs, reportLabels());
+    const eps = episodeList();
+    const out = new Map();
+    for (const ep of eps) {
+      const info = {
+        kind: 'episode',
+        title: ep.title,
+        day: ep.day,
+        length: fmtDurationWords(ep.seconds),
+        href: `/reports/log/${encodeURIComponent(ep.id)}#listen`,
+        hasAudio: true,
+      };
+      for (const s of ep.seats || []) {
+        if (!out.has(s)) out.set(s, info);
+      }
+    }
+    for (const d of days) {
+      if (d.broken) continue;
+      const hasAudio = Boolean(d.hasAudio || d.hasFreeAudio);
+      const len = d.hasAudio && d.audioSeconds !== null && d.audioSeconds !== undefined
+        ? fmtDurationWords(d.audioSeconds)
+        : d.hasFreeAudio && d.freeAudioSeconds !== null && d.freeAudioSeconds !== undefined
+          ? fmtDurationWords(d.freeAudioSeconds)
+          : (d.readSeconds ? `${fmtDurationWords(d.readSeconds)} read` : '');
+      const info = {
+        kind: 'report',
+        title: d.title || fmtShortDate(d.day),
+        day: d.day,
+        length: len,
+        href: `/reports/${encodeURIComponent(d.day)}${hasAudio ? '#listen' : ''}`,
+        hasAudio,
+      };
+      for (const list of [d.report || [], d.work || [], d.free || []]) {
+        for (const item of list) {
+          if (item && item.seat && !out.has(item.seat)) out.set(item.seat, info);
+        }
+      }
+    }
+    return out;
   }
 
   function reportsView({ day = null, showAll = false } = {}) {
@@ -2423,5 +2540,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

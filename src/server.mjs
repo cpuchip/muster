@@ -31,6 +31,26 @@ const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const ADVISORS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+function parseNavLinks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= 8) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const label = typeof item.label === 'string' && item.label.isWellFormed()
+      ? item.label.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 32)
+      : '';
+    const rawUrl = typeof item.url === 'string' && item.url.isWellFormed() ? item.url.trim() : '';
+    if (!label || !rawUrl || rawUrl.length > 512 || /[\u0000-\u001f]/.test(rawUrl)) continue;
+    let u;
+    try { u = new URL(rawUrl); } catch { continue; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+    if (!u.hostname || u.username || u.password) continue;
+    out.push({ label, url: u.href });
+  }
+  return out;
+}
+
 function parseCanvasUrl(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -160,6 +180,7 @@ export function makeServer(cfg = {}, deps = {}) {
   const humanRequireMeshOrHttps = cfg.humanRequireMeshOrHttps !== false;
   const isHumanTransportAllowed = (req) => !humanRequireMeshOrHttps || isTransportEncrypted(req);
   const callCfg = parseCallScreenConfig(cfg);
+  const navLinks = parseNavLinks(cfg.nav_links !== undefined ? cfg.nav_links : cfg.navLinks);
   const callHub = makeCallHub({ now, staleTtlMs: callCfg.staleTtlMs });
   const sha256Hex = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
   // Ephemeral in-memory map of active Claude sign-in attempts (L1): never persisted, logged, or backed up.
@@ -972,6 +993,13 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 200, { ok: true });
         }
       }
+      if (path === '/api/reports/opened' && req.method === 'POST') {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+        if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may mark reports opened' });
+        const key = typeof body?.key === 'string' ? body.key.trim() : '';
+        if (!app.markMediaOpened(actor.name, key)) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid report or episode key' });
+        return send(res, 200, { ok: true });
+      }
       const r = app.api(actor, req.method, path + url.search, body);
       // ?download=1 on a file he can already see: the same bytes, offered to keep instead of shown in place
       if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r, url.searchParams.get('download') === '1');
@@ -1027,6 +1055,7 @@ export function makeServer(cfg = {}, deps = {}) {
       try { day = decodeURIComponent(repAudio[1]); } catch { return send(res, 404, views.signedOut('Not found.')); }
       const audio = app.reportAudio(day);
       if (!audio) return send(res, 404, views.signedOut('No audio for this report.'));
+      app.markMediaOpened(actor.name, 'report:' + audio.day);
       return sendReportAudio(req, res, audio);
     }
     const repFreeAudio = /^\/reports\/([^/]+)\/free-audio$/.exec(path);
@@ -1035,12 +1064,14 @@ export function makeServer(cfg = {}, deps = {}) {
       try { day = decodeURIComponent(repFreeAudio[1]); } catch { return send(res, 404, views.signedOut('Not found.')); }
       const audio = app.reportFreeAudio(day);
       if (!audio) return send(res, 404, views.signedOut('No free-time audio for this report.'));
+      app.markMediaOpened(actor.name, 'report:' + audio.day);
       return sendReportAudio(req, res, audio);
     }
     const logAudio = /^\/reports\/log\/(T\d+)\/audio$/i.exec(path);
     if (logAudio) {
       const audio = app.episodeAudio(logAudio[1]);
       if (!audio) return send(res, 404, views.signedOut('No such crew log.'));
+      app.markMediaOpened(actor.name, 'log:' + audio.id);
       return sendReportAudio(req, res, audio);
     }
     const clean = stripRetryParam(req.url, url);
@@ -1054,20 +1085,24 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
+      if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       return send(res, 200, reportsPage(view, {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+        navLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
     if (logPage) {
       const ep = app.episodeView(logPage[1]);
       if (!ep) return send(res, 404, views.signedOut('No such crew log.'));
+      app.markMediaOpened(actor.name, 'log:' + ep.id);
       return send(res, 200, episodePage(ep, {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+        navLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path.startsWith('/reports/')) {
@@ -1076,10 +1111,12 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!day || day.includes('/')) return send(res, 404, views.signedOut('No such report.'));
       const view = app.reportsView({ day, showAll: url.searchParams.get('all') === '1' });
       if (!view.found) return send(res, 404, views.signedOut('No such report.'));
+      if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       return send(res, 200, reportsPage(view, {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+        navLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path === '/advisors' || path === '/advisors/') {
@@ -1101,16 +1138,17 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
+    views.setNavLinks(navLinks);
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') {
       const rawBy = url.searchParams.get('by') || '';
       const by = rawBy === 'project' || rawBy === 'seat' ? rawBy : 'now';
-      return send(res, 200, views.home(x, actor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards() }));
+      return send(res, 200, views.home(x, actor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
     }
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
-    if (path === '/crew') return send(res, 200, views.crew(x, actor));
+    if (path === '/crew') return send(res, 200, views.crew(x, actor, { seatMedia: app.seatLatestMedia() }));
     if (path === '/p') return send(res, 200, views.projects(x, actor));
     if (path.startsWith('/p/') || path.startsWith('/s/')) {
       let name = '';

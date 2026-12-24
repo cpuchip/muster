@@ -30,6 +30,12 @@ let forgeWeb = null;
 export const setForge = (base) => { forgeWeb = typeof base === 'string' && base ? base : null; };
 let callNavEnabled = false;
 export const setCallEnabled = (on) => { callNavEnabled = Boolean(on); };
+let extraNavLinks = [];
+export const setNavLinks = (links) => {
+  extraNavLinks = Array.isArray(links)
+    ? links.filter((l) => l && typeof l.label === 'string' && l.label && typeof l.url === 'string' && /^https?:\/\//i.test(l.url))
+    : [];
+};
 // a word that names a ticket or an ask the board knows (D123456 is also hex) is that, not a commit: the two passes
 // never both link one word, so no link sits inside another
 const REF_WORD = /^[TADE][1-9]\d{0,5}$/;
@@ -182,6 +188,12 @@ body.wide main,body.wide header.top{max-width:1280px}
 .defer-row{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
 .defer-row input[type=date],.defer-row input[type=text]{flex:1 1 10rem;min-width:0;min-height:44px;font:inherit;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);padding:8px 10px}
 .defer-row button{min-height:44px;flex:0 0 auto;text-align:center}
+.listen-strip{background:var(--accent-soft);border:1px solid var(--accent);border-radius:12px;padding:8px 14px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+.listen-strip .listen-title{flex:1 1 11rem;min-width:0;min-height:44px;display:inline-flex;align-items:center;color:var(--ink);text-decoration:none;font-weight:600;overflow-wrap:anywhere}
+.listen-strip .listen-title:hover{text-decoration:underline}
+.listen-strip .listen-play,.listen-strip a.listen-go{min-height:44px;padding:8px 16px;flex:0 0 auto;border-radius:8px;font-weight:600;text-decoration:none}
+.listen-strip a.listen-go{background:var(--accent);color:var(--accent-ink);display:inline-flex;align-items:center;justify-content:center}
+.listen-strip audio.listen-audio{width:100%;min-height:44px}
 `;
 
 const JS = `
@@ -219,6 +231,11 @@ function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
 document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.fresh!==undefined){fresh(true);return}
+if(b.dataset.listenPlay){const strip=b.closest('.listen-strip');const au=strip&&strip.querySelector('audio.listen-audio');const src=b.dataset.listenPlay;
+if(au&&typeof src==='string'&&src.indexOf('/reports/')===0){if(!au.getAttribute('src')){au.src=src;au.hidden=false;
+au.addEventListener('play',()=>{b.textContent='Pause'});au.addEventListener('pause',()=>{b.textContent='Play'});au.addEventListener('ended',()=>{b.textContent='Play'});
+if(b.dataset.listenKey)fetch('/api/reports/opened',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:b.dataset.listenKey})}).catch(()=>{})}
+if(au.paused){au.play().catch(()=>{})}else{au.pause()}}return}
 if(b.dataset.renewStart){const rc=b.closest('[data-renew-box]');if(!rc)return;say(rc,'');b.disabled=true;const orig=b.textContent;b.textContent='Starting...';rc.classList.add('renew-active');
 try{const r=await fetch('/api/claude-auth/'+encodeURIComponent(b.dataset.renewStart)+'/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok||!j.ok)throw new Error(j.message||('refused ('+r.status+')'));
@@ -353,8 +370,11 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
 function layout(title, active, body, who, { wide = false, head = '' } = {}) {
-  const nav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']]
-    .map(([h, l]) => `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
+  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...extraNavLinks.map((l) => [l.url, l.label, true]), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
+  const nav = localNav
+    .map(([h, l, ext]) => ext
+      ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
+      : `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
@@ -717,9 +737,19 @@ function renewCard(b, now, { transportOk = true, meshUrl = null } = {}) {
 ${action}<p class="err" hidden role="alert"></p></article>`;
 }
 
+function listenStrip(m) {
+  if (!m) return '';
+  const meta = [m.length, m.moreCount > 0 ? `+${m.moreCount} more` : ''].filter(Boolean).join(' · ');
+  const action = m.audioSrc
+    ? `<button type="button" class="go listen-play" data-listen-play="${esc(m.audioSrc)}" data-listen-key="${esc(m.key)}">Play</button><audio class="listen-audio" controls preload="none" hidden></audio>`
+    : `<a class="listen-go" href="${esc(m.href)}">Read</a>`;
+  return `<div class="listen-strip" role="region" aria-label="New report or episode" data-listen-key="${esc(m.key)}"><a class="listen-title" href="${esc(m.href)}">${esc(m.title)}</a>${meta ? `<span class="small muted">${esc(meta)}</span>` : ''}${action}</div>`;
+}
+
 export function home(x, who, opts = {}) {
   const now = x.at;
   const by = opts.by === 'project' || opts.by === 'seat' ? opts.by : 'now';
+  const listenHtml = listenStrip(opts.unopenedMedia);
   const ca = x.claudeAuth || { due: [], recentlyRenewed: [], boxes: [], meshUrl: null };
   const transportOk = opts.transportOk !== false;
   const renewCards = (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
@@ -772,7 +802,7 @@ export function home(x, who, opts = {}) {
     const summaryLine = allActive.length
       ? `<p class="small muted">${allActive.length} open item${allActive.length === 1 ? '' : 's'} across ${keys.length} ${by}${keys.length === 1 ? '' : 's'} (questions and to-dos together; newest first in each ${by}).</p>`
       : (!renewCards ? '<p class="calm">Nothing waits on you right now.</p>' : '');
-    const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}${summaryLine}</div>
+    const body = `${listenHtml}<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}${summaryLine}</div>
 ${renewCards ? `<section class="stack" aria-label="Claude sign-ins"><h2>Claude sign-in (${(ca.due || []).length})</h2>${renewCards}</section>` : ''}
 ${groupsHtml}
 ${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
@@ -809,7 +839,7 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
     return bits.length ? `<section><h2>Forge checks</h2>${bits.join('')}</section>` : '';
   })();
   const rv = x.reviews;
-  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}</div>
+  const body = `${listenHtml}<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}</div>
 ${nextBlock}
 ${newBlock}
 ${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length || his.next ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || his.next || (x.todo && x.todo.length) || deferredList.length ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
@@ -877,11 +907,18 @@ ${section('Closed (latest 10)', rows(closed, now))}
   return layout(v.name, '/p', body, who);
 }
 
+function mediaLinkLine(m) {
+  if (!m) return '';
+  const prefix = m.kind === 'episode' ? 'Latest episode' : 'Latest log';
+  const suffix = m.length ? ` (${m.length})` : '';
+  return `<p class="small"><a class="tap" href="${esc(m.href)}">${prefix}: ${esc(m.title)}${esc(suffix)}</a></p>`;
+}
+
 export function seat(v, who) {
   const now = v.at;
   const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span class="pill ${v.live ? 'ok' : ''}">${v.live ? 'live' : 'quiet'}</span>
 <span>${[v.vendor, v.box].filter(Boolean).map(esc).join(' on ')}</span><span>seen ${ago(v.lastSeen, now)}</span><span>woken ${v.wakes} time${v.wakes === 1 ? '' : 's'} this week</span>
-${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p></div>
+${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p>${mediaLinkLine(v.latestMedia)}</div>
 ${section('What it holds', rows(v.holds, now, (t) => (asksAt(t).length ? `asks: ${asksAt(t).map((a) => esc(a.what)).join('; ')}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
 ${v.days && v.days.length ? `<section class="stack"><h2>Its days</h2>${v.days.map((d) => dayCard(d)).join('')}</section>` : ''}
 ${section('Reviews it owes', rows(v.reviews, now))}
@@ -954,10 +991,11 @@ ${section(ended.length > most ? `Closed (latest ${most} of ${ended.length})` : '
   return layout('Tickets', '/tickets', body, who);
 }
 
-export function crew(x, who) {
+export function crew(x, who, opts = {}) {
   const now = x.at;
+  const seatMedia = opts.seatMedia instanceof Map ? opts.seatMedia : new Map();
   const body = `<h1>Crew</h1><p><a class="tap" href="/days">Daily pages</a></p><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>${s.lastDay ? `<a href="${dayLink(s.lastDay, s.name)}">day ${esc(s.lastDay)}</a>` : ''}
-<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>
+<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>${mediaLinkLine(seatMedia.get(s.name))}
 ${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
 }

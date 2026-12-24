@@ -435,7 +435,7 @@ export function collectEpisodes(S, blobs, { label = EPISODE_LABEL } = {}) {
     .map(({ ep }) => ep);
 }
 
-function fmtShortDate(day) {
+export function fmtShortDate(day) {
   const m = DATE_RE.exec(String(day || ''));
   if (!m) return String(day || '');
   return `${MONTHS_SHORT[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
@@ -447,7 +447,7 @@ function fmtLongDate(day) {
   return `${MONTHS_LONG[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
 }
 
-function fmtDurationWords(sec) {
+export function fmtDurationWords(sec) {
   if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
   const total = Math.round(sec);
   if (total < 60) return `${total}s`;
@@ -930,9 +930,16 @@ function renderEpisodes(episodes, { showAll = false, basePath = '/reports', onTo
   return `<h2 class="section-label" id="logs">${esc(title)}</h2><ul class="older-list">${rows}</ul>${more}`;
 }
 
-export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
+function renderTopLinks(navLinks = []) {
+  return (Array.isArray(navLinks) ? navLinks : [])
+    .map((l) => `<a class="top-link" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label)}</a>`)
+    .join('');
+}
+
+export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [] } = {}) {
+  const extra = renderTopLinks(navLinks);
   const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${esc(l.text)}</div></li>`).join('');
-  return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div><a class="top-link" href="/">Board</a></header>
+  return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div>${extra}<a class="top-link" href="/">Board</a></header>
 <section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(ep.title)}</h1></div>
 <p class="checked-meta">${esc(episodeSub(ep))}. Checked by ${esc(ep.checkedBy)}</p>
@@ -951,8 +958,9 @@ function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
 <body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main></body></html>`;
 }
 
-export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
-  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div><a class="top-link" href="/advisors">Advisors</a></header>`;
+export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [] } = {}) {
+  const extra = renderTopLinks(navLinks);
+  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div>${extra}<a class="top-link" href="/advisors">Advisors</a></header>`;
 
   // The newest log comes before a report that is no newer: a long report would push it out of sight.
   const all = view.episodes || [];

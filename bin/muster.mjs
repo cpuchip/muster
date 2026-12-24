@@ -39,6 +39,9 @@ function config() {
   if (process.env.MUSTER_PUBLIC_URL) cfg.publicUrl = process.env.MUSTER_PUBLIC_URL;
   if (process.env.MUSTER_CANVAS_URL !== undefined) cfg.canvas_url = process.env.MUSTER_CANVAS_URL;
   if (process.env.MUSTER_THEME_DIR !== undefined) cfg.theme_dir = process.env.MUSTER_THEME_DIR;
+  if (process.env.MUSTER_NAV_LINKS !== undefined) {
+    try { cfg.nav_links = JSON.parse(process.env.MUSTER_NAV_LINKS); } catch { /* ignore invalid env JSON */ }
+  }
   cfg.db = cfg.db || 'muster.db';
   return cfg;
 }
