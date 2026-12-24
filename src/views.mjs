@@ -655,7 +655,7 @@ const heldWhy = (t) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t))
  * A hold only he can lift is not here; it has its own section above */
 function house(x, now) {
   // who, and the words; with the line's own age when something lesser (a file, a link) touched the ticket since
-  const said = (t) => `${t.last.you ? 'you' : esc(t.last.by)}${t.touched - t.last.at > 90000 ? ', ' + ago(t.last.at, now) : ''}: ${esc(t.last.text)}`;
+  const said = (t) => `${t.checkProblem ? esc(t.checkProblem) + ' · ' : ''}${t.last.you ? 'you' : esc(t.last.by)}${t.touched - t.last.at > 90000 ? ', ' + ago(t.last.at, now) : ''}: ${esc(t.last.text)}`;
   const working = (x.working || []).map((t) => ({ ...t, updated: t.touched })); const queued = x.queuedUp || [];
   // a finished row's age is the age of its close, not of a note someone filed on it afterwards
   const finished = (x.finished || []).map((t) => ({ ...t, updated: t.closedAt || t.updated }));
@@ -794,7 +794,20 @@ ${putOffBlock}
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
-  const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0);
+  const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0) + (x.forge && x.forge.unseen ? x.forge.unseen.length : 0);
+  const forgeWarn = (() => {
+    if (!x.forge) return '';
+    const bits = [];
+    if (x.forge.unseen && x.forge.unseen.length) {
+      const total = x.forge.unseen.reduce((a, u) => a + u.count, 0);
+      const names = x.forge.unseen.map((u) => `${esc(u.repo)} (${u.count})`).join(', ');
+      bits.push(`<div class="warn">${total} finished ticket${total === 1 ? '' : 's'} cannot be verified because the board can't see this repo: ${names}.</div>`);
+    }
+    if (x.forge.rateLimitedUntil && x.forge.rateLimitedUntil > now) {
+      bits.push(`<div class="warn">GitHub rate limit reached; forge checks paused until ${esc(utcShort(x.forge.rateLimitedUntil))}.</div>`);
+    }
+    return bits.length ? `<section><h2>Forge checks</h2>${bits.join('')}</section>` : '';
+  })();
   const rv = x.reviews;
   const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}</div>
 ${nextBlock}
@@ -810,12 +823,13 @@ ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his),
 ${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
 ${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
 ${x.door && x.door.problems.length ? `<section><h2>The HTTPS address</h2><div class="warn">${x.door.problems.map(esc).join('; ')}. The http address still works.</div></section>` : ''}
+${forgeWarn}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
 ${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.${t.state === 'blocked' && t.blocked ? ' It was parked: ' + esc(t.blocked) : ''}`))}
 ${section('Could start, and nobody has touched it for over a day', rows(x.idle, now, (t) => (t.worker ? `assigned to ${esc(t.worker)}; told after a day, then its lead, then the router` : t.lead ? `no worker; its lead ${esc(t.lead)} is told, then the router` : 'no worker and no lead; the router is told')))}
 ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
-${section('Marked done, not yet checked for over a day', rows(x.unchecked, now))}
+${section('Marked done, not yet checked for over a day', rows(x.unchecked, now, (t) => (t.checkProblem ? esc(t.checkProblem) : '')))}
 ${section('Failed this week', rows(x.failed, now))}
 ${house(x, now)}
 ${wakeQueueBlock(x.wakeQueue, now)}
@@ -1336,7 +1350,7 @@ ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section 
 ${early.map((a) => `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(a.to === 'lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard({ ...t, approval: a }, now)}</details></section>`).join('')}
 ${childrenBlock(t, now)}${filesBlock(t)}
 <section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
-<dt>Done when</dt><dd>${checkWords(t)}</dd>${t.gate ? `<dt>Gate</dt><dd>dated gate · closes itself at ${esc(utcShort(t.notBefore))}</dd>` : ''}${t.notBefore ? `<dt>Wakes at</dt><dd>${esc(utcShort(t.notBefore))}${t.waitingTime ? ` (in ${span(t.notBefore - now)})` : ''}</dd>` : ''}${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
+<dt>Done when</dt><dd>${checkWords(t)}</dd>${t.checkProblem ? `<dt>Check status</dt><dd><span class="pill bad">${esc(t.checkProblem)}</span></dd>` : ''}${t.gate ? `<dt>Gate</dt><dd>dated gate · closes itself at ${esc(utcShort(t.notBefore))}</dd>` : ''}${t.notBefore ? `<dt>Wakes at</dt><dd>${esc(utcShort(t.notBefore))}${t.waitingTime ? ` (in ${span(t.notBefore - now)})` : ''}</dd>` : ''}${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
 ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${esc(t.heldAfter.reason)}</dd>` : ''}${(t.dropped || []).length ? `<dt>Asks closed unanswered</dt><dd>${t.dropped.map((d) => `${esc(d.approval)} &quot;${esc(d.what)}&quot; (asked by ${esc(d.asker)}), by ${esc(d.by)}: ${esc(d.reason)}`).join('<br>')}</dd>` : ''}${(t.leftOpen || []).length ? `<dt>Closed with children open</dt><dd>${t.leftOpen.map((id) => tLink(id)).join(', ')}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo)}</dd>` : ''}
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}

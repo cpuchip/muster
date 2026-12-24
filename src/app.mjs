@@ -241,7 +241,58 @@ export function makeApp(cfg = {}, deps = {}) {
   const unansweredMs = cfg.unansweredMinutes === 0 ? 0 : num(cfg.unansweredMinutes, 30) * MIN;
   const ACT_KINDS = new Set(['assigned', 'review', 'said', 'decided', 'check_failed', 'triage', 'answered', 'unblocked', 'reopened']);
   const expectsAct = (kind) => ACT_KINDS.has(kind) || String(kind).startsWith('file:');
-  const nextVerify = new Map(); // ticket -> {at, wait}: the forge is asked again with a growing gap
+  const FORGE_UNAUTH_CAP = 20;
+  const FORGE_UNSEEN_WAIT = DAY;
+  const FORGE_MAX_WAIT = 15 * MIN;
+  // Persisted forge rate-limit and unseen-repo guard (T506): survives restarts so a deploy never re-hammers GitHub.
+  const loadForgeGuard = () => {
+    const empty = { tokenHash: verify.tokenFingerprint(), rateLimitedUntil: 0, recent: [], repos: {}, tickets: {} };
+    try {
+      const raw = JSON.parse(store.meta.get('forge_guard') || 'null');
+      if (!raw || typeof raw !== 'object') return empty;
+      return {
+        tokenHash: typeof raw.tokenHash === 'string' ? raw.tokenHash : '',
+        rateLimitedUntil: Number.isFinite(raw.rateLimitedUntil) ? raw.rateLimitedUntil : 0,
+        recent: Array.isArray(raw.recent) ? raw.recent.filter((x) => Number.isFinite(x)) : [],
+        repos: raw.repos && typeof raw.repos === 'object' && !Array.isArray(raw.repos) ? raw.repos : {},
+        tickets: raw.tickets && typeof raw.tickets === 'object' && !Array.isArray(raw.tickets) ? raw.tickets : {},
+      };
+    } catch { return empty; }
+  };
+  let forgeGuard = loadForgeGuard();
+  const saveForgeGuard = () => store.meta.set('forge_guard', JSON.stringify(forgeGuard));
+  const bumpForgeMark = () => {
+    store.meta.set('forge_n', String(Number(store.meta.get('forge_n') || 0) + 1));
+    for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
+  };
+  const syncForgeToken = (at = now()) => {
+    const fp = verify.tokenFingerprint();
+    if (fp === forgeGuard.tokenHash) return false;
+    const hadNotice = Object.values(forgeGuard.repos).some((r) => r && r.status === 'unseen') || forgeGuard.rateLimitedUntil > at;
+    forgeGuard.tokenHash = fp;
+    forgeGuard.repos = {};
+    forgeGuard.rateLimitedUntil = 0;
+    forgeGuard.tickets = {};
+    saveForgeGuard();
+    if (hadNotice) bumpForgeMark();
+    return true;
+  };
+  const clearExpiredRateLimit = (at = now()) => {
+    if (forgeGuard.rateLimitedUntil > 0 && at >= forgeGuard.rateLimitedUntil) {
+      forgeGuard.rateLimitedUntil = 0;
+      saveForgeGuard();
+      bumpForgeMark();
+    }
+  };
+  syncForgeToken(now());
+  clearExpiredRateLimit(now());
+  const forgeCheckProblem = (t, at = now()) => {
+    if (!t || t.state !== 'claimed_done' || !t.check || (t.check.kind !== 'commit' && t.check.kind !== 'ci') || !t.check.repo) return null;
+    const rs = forgeGuard.repos[t.check.repo.toLowerCase()];
+    if (rs && rs.status === 'unseen') return "the board can't see this repo";
+    if (forgeGuard.rateLimitedUntil > at) return 'GitHub rate limit reached; waiting for reset';
+    return null;
+  };
   const urgentTold = new Set(); // one page per problem per day
   // problems he has not been told yet. Kept in the record's meta, like the page that is owed, so one that is
   // raised in his quiet hours is still told in the morning if the board restarts in between
@@ -354,7 +405,10 @@ export function makeApp(cfg = {}, deps = {}) {
     for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
   };
   // strictly monotonic mark an open page compares to know it is behind (never goes down)
-  const pageMark = () => store.eventCount() + Number(store.meta.get('next_n') || 0) + Number(store.meta.get('defer_n') || 0);
+  const pageMark = () => {
+    clearExpiredRateLimit(now());
+    return store.eventCount() + Number(store.meta.get('next_n') || 0) + Number(store.meta.get('defer_n') || 0) + Number(store.meta.get('forge_n') || 0);
+  };
   const hisPage = (at) => {
     const next = nextChoice(at); const rest = (x) => !next || !x.a || x.a.id !== next.approval;
     const w = waiting(at).filter(rest); const td = todos(at).filter(rest);
@@ -696,7 +750,8 @@ export function makeApp(cfg = {}, deps = {}) {
     approval: t.approval, asks: asksOf(t), blocked: t.blocked || null, hold: t.hold || null, lastCheck: t.lastCheck, closedHow: t.closedHow, closedSelf: !!t.closedSelf, closedWhy: t.closedWhy || null,
     selfOpened: !!t.selfOpened, reopened: t.reopened || 0, updated: t.updated, opened: t.opened, fileCount: (t.files || []).length,
     // true when the ticket closed on its worker's word, or is open and will; one that waits for his tap is not
-    onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()) });
+    onWord: t.state === 'checked_done' ? t.closedHow === 'none' : !['claimed_done', 'failed', 'canceled'].includes(t.state) && onWord(t, store.human.names()),
+    ...((cp) => (cp ? { checkProblem: cp } : {}))(forgeCheckProblem(t, at)) });
 
   /* seats actively holding a non-stale claimed ticket right now: new-work wakes wait until they free up (E276) */
   const busySeatsAt = (at = now()) => {
@@ -902,6 +957,7 @@ export function makeApp(cfg = {}, deps = {}) {
   }
   function exceptionsNow() {
     const at = now();
+    clearExpiredRateLimit(at);
     const all = [...S.tickets.values()];
     const calls = [];
     let reviewsPassed = 0; let reviewsFailed = 0; let selfChecked = 0; let onTheirWord = 0;
@@ -998,8 +1054,27 @@ export function makeApp(cfg = {}, deps = {}) {
     const closedAt = (t) => (t.lastCheck && t.lastCheck.pass ? t.lastCheck.at : t.updated);
     // a ticket given to a name with no token has its own section, which asks him to give it to another seat: it is not house news
     const noSeat = (t) => [t.worker, t.reviewer, ...(t.readers || [])].some((n) => n && !holders.includes(n));
+    const forgeUnseenMap = new Map();
+    for (const t of all) {
+      if (t.state !== 'claimed_done' || !t.check || (t.check.kind !== 'commit' && t.check.kind !== 'ci') || !t.check.repo) continue;
+      const rk = t.check.repo.toLowerCase();
+      const rs = forgeGuard.repos[rk];
+      if (!rs || rs.status !== 'unseen') continue;
+      if (!forgeUnseenMap.has(rk)) {
+        forgeUnseenMap.set(rk, { repo: t.check.repo, tickets: [], at: rs.at, nextAt: rs.nextAt, text: "the board can't see this repo" });
+      }
+      forgeUnseenMap.get(rk).tickets.push(t.id);
+    }
+    const forgeUnseen = [...forgeUnseenMap.values()].map((u) => ({ ...u, count: u.tickets.length })).sort((a, b) => b.count - a.count || a.repo.localeCompare(b.repo));
+    const forgeRecent = forgeGuard.recent.filter((ts) => at - ts < HOUR);
     return {
       at,
+      forge: {
+        unseen: forgeUnseen,
+        rateLimitedUntil: forgeGuard.rateLimitedUntil > at ? forgeGuard.rateLimitedUntil : null,
+        recentUnauth: forgeGuard.tokenHash ? 0 : forgeRecent.length,
+        unauthCap: FORGE_UNAUTH_CAP,
+      },
       // held by a seat now, or done and with a seat or the forge to check: not his, and nowhere else on his page.
       // One whose worker went quiet, or that has sat unchecked for a day, has its own section and is not "in work"
       working: all.filter((t) => !noSeat(t) && ((t.state === 'claimed' && !isStale(t, at)) || (t.state === 'claimed_done' && !(t.check && t.check.kind === 'human') && at - t.updated <= DAY)))
@@ -1923,6 +1998,9 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       const queuedResources = new Set([...S.holdRequests.values()].filter((r) => r.state === 'queued').map((r) => r.resource));
       for (const res of queuedResources) advanceHoldQueue(res, at);
+      syncForgeToken(at);
+      clearExpiredRateLimit(at);
+      const forgeCandidates = [];
       for (const t of [...S.tickets.values()]) {
         // 2. Queued non-gate ticket whose notBefore has now passed (and blockers are done) wakes once (E276)
         if (t.state === 'queued' && t.gate !== true && Number.isFinite(t.notBefore) && at >= t.notBefore && openBlockers(S, t).length === 0) {
@@ -2005,17 +2083,96 @@ export function makeApp(cfg = {}, deps = {}) {
           }
         }
         if (t.state === 'claimed_done' && t.check && (t.check.kind === 'commit' || t.check.kind === 'ci')) {
-          const v = nextVerify.get(t.id) || { at: 0, wait: MIN };
-          if (at >= v.at) {
-            nextVerify.set(t.id, { at: at + v.wait, wait: Math.min(v.wait * 2, 15 * MIN) });
-            const seq = t.seq; // the answer counts only for the check that was asked about
-            try {
-              const got = await verify(t.check);
-              // an epic's pass waits on its open children (T243): the forge is asked again on its growing gap, not every tick
-              if (got.pass !== null) { const r = act(BOARD, { kind: 'check_result', ticket: t.id, seq, pass: got.pass, evidence: got.evidence }); if (r.ok || r.code !== 'open_children') nextVerify.delete(t.id); }
-            } catch (err) { log('check failed to run for ' + t.id + ': ' + err.message); }
+          forgeCandidates.push(t);
+        } else if (forgeGuard.tickets[t.id]) {
+          delete forgeGuard.tickets[t.id];
+          saveForgeGuard();
+        }
+      }
+      // Fair forge scheduling (T506): ask tickets that waited longest since their last question first (never-asked first)
+      // so repeated waiting checks cannot starve newer tickets under the 20/hr unauthenticated cap.
+      forgeCandidates.sort((a, b) => {
+        const la = (forgeGuard.tickets[a.id] && forgeGuard.tickets[a.id].lastAt) || 0;
+        const lb = (forgeGuard.tickets[b.id] && forgeGuard.tickets[b.id].lastAt) || 0;
+        return la - lb || a.id.localeCompare(b.id, 'en', { numeric: true });
+      });
+      for (const t of forgeCandidates) {
+        if (t.state !== 'claimed_done' || !t.check || (t.check.kind !== 'commit' && t.check.kind !== 'ci')) continue;
+        const hasToken = !!forgeGuard.tokenHash;
+        const repo = t.check.repo || '';
+        const repoKey = repo.toLowerCase();
+        const repoState = repoKey ? forgeGuard.repos[repoKey] : null;
+        // Rate limit applies both without and with a token: wait for GitHub's own reset time.
+        if (forgeGuard.rateLimitedUntil > at) break;
+        // After a confirmed unseen 404 (without token) or permission-denied 403 (with token), ask at most once a day.
+        if (repoState && repoState.status === 'unseen' && at < repoState.nextAt) continue;
+        const v = forgeGuard.tickets[t.id] || { at: 0, wait: MIN, lastAt: 0 };
+        const unseenDue = !!(repoState && repoState.status === 'unseen' && at >= repoState.nextAt);
+        if (!unseenDue && at < v.at) continue;
+        if (!hasToken) {
+          forgeGuard.recent = forgeGuard.recent.filter((ts) => at - ts < HOUR);
+          if (forgeGuard.recent.length >= FORGE_UNAUTH_CAP) break;
+          forgeGuard.recent.push(at);
+        }
+        forgeGuard.tickets[t.id] = { at: at + v.wait, wait: Math.min(v.wait * 2, FORGE_MAX_WAIT), lastAt: at };
+        saveForgeGuard();
+        const seq = t.seq; // the answer counts only for the check that was asked about
+        try {
+          const got = await verify(t.check);
+          let markChanged = false;
+          if (got.rateLimitedUntil && got.rateLimitedUntil > at) {
+            if (got.rateLimitedUntil > forgeGuard.rateLimitedUntil) {
+              log(`forge: rate limited (${got.status}); waiting until ${new Date(got.rateLimitedUntil).toISOString()}`);
+              markChanged = true;
+            }
+            forgeGuard.rateLimitedUntil = Math.max(forgeGuard.rateLimitedUntil, got.rateLimitedUntil);
           }
-        } else nextVerify.delete(t.id);
+          if (got.status === 404 && !got.hasToken && repoKey) {
+            const prev = forgeGuard.repos[repoKey];
+            if (!prev || prev.status !== 'ok' || at >= prev.nextAt) {
+              // Distinguish an unseen private repo from a not-yet-pushed commit on a public repo by probing /repos/<repo> once.
+              forgeGuard.recent = forgeGuard.recent.filter((ts) => at - ts < HOUR);
+              if (forgeGuard.rateLimitedUntil <= at && forgeGuard.recent.length < FORGE_UNAUTH_CAP) {
+                forgeGuard.recent.push(at);
+                saveForgeGuard();
+                const pr = await verify.repoStatus(repo);
+                if (pr.rateLimitedUntil && pr.rateLimitedUntil > at) {
+                  if (pr.rateLimitedUntil > forgeGuard.rateLimitedUntil) {
+                    log(`forge: rate limited (${pr.status}); waiting until ${new Date(pr.rateLimitedUntil).toISOString()}`);
+                    markChanged = true;
+                  }
+                  forgeGuard.rateLimitedUntil = Math.max(forgeGuard.rateLimitedUntil, pr.rateLimitedUntil);
+                } else if (pr.status === 404) {
+                  if (!prev || prev.status !== 'unseen') {
+                    log(`forge: ${repo}: the board can't see this repo (404); will try again in 24h or when a token changes`);
+                    markChanged = true;
+                  }
+                  forgeGuard.repos[repoKey] = { status: 'unseen', at, nextAt: at + FORGE_UNSEEN_WAIT };
+                } else if (pr.status === 200) {
+                  if (prev && prev.status === 'unseen') markChanged = true;
+                  forgeGuard.repos[repoKey] = { status: 'ok', at, nextAt: at + FORGE_UNSEEN_WAIT };
+                }
+              }
+            }
+          } else if (got.status === 403 && got.hasToken && !got.rateLimitedUntil && repoKey) {
+            const prev = forgeGuard.repos[repoKey];
+            if (!prev || prev.status !== 'unseen') {
+              log(`forge: ${repo}: the board can't see this repo (403); will try again in 24h or when a token changes`);
+              markChanged = true;
+            }
+            forgeGuard.repos[repoKey] = { status: 'unseen', at, nextAt: at + FORGE_UNSEEN_WAIT };
+          } else if (got.status === 200 && repoKey) {
+            if (forgeGuard.repos[repoKey] && forgeGuard.repos[repoKey].status === 'unseen') markChanged = true;
+            forgeGuard.repos[repoKey] = { status: 'ok', at, nextAt: at + FORGE_UNSEEN_WAIT };
+          }
+          // an epic's pass waits on its open children (T243): the forge is asked again on its growing gap, not every tick
+          if (got.pass !== null) {
+            const r = act(BOARD, { kind: 'check_result', ticket: t.id, seq, pass: got.pass, evidence: got.evidence });
+            if (r.ok || r.code !== 'open_children') delete forgeGuard.tickets[t.id];
+          }
+          saveForgeGuard();
+          if (markChanged) bumpForgeMark();
+        } catch (err) { log('check failed to run for ' + t.id + ': ' + err.message); }
       }
       // sent and nothing since (the council's ruling, T57): the room took a wake that expects an act, and half an
       // hour after the seat could act it has written nothing on the ticket. The router is told once per silence.
