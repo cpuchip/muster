@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS claude_auth (box TEXT PRIMARY KEY, at INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS watchers (key TEXT PRIMARY KEY, at INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, human TEXT NOT NULL, name TEXT NOT NULL, credential_id TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0, transports TEXT NOT NULL DEFAULT '[]', backup_eligible INTEGER NOT NULL DEFAULT 0, backup_state INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, added_from TEXT NOT NULL DEFAULT '', last_used_at INTEGER, revoked_at INTEGER);
 CREATE INDEX IF NOT EXISTS passkeys_human ON passkeys(human, revoked_at, added_at);
+CREATE TABLE IF NOT EXISTS house_screens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, room TEXT NOT NULL DEFAULT 'bridge', client_ip TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, created_by TEXT NOT NULL, last_seen INTEGER NOT NULL, revoked_at INTEGER);
+CREATE INDEX IF NOT EXISTS house_screens_active ON house_screens(revoked_at, created_at);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
@@ -555,5 +557,70 @@ export function openStore(path = ':memory:', opts = {}) {
     all: () => db.prepare('SELECT body, received FROM watchers ORDER BY key').all().map((r) => ({ ...JSON.parse(r.body), received: r.received })),
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
+  /* paired view-only House screens (T515): operational display keys beside the log, never backed up and never in events. */
+  const HOUSE_ROOMS_SET = new Set(['bridge', 'logs', 'projects', 'engineering', 'crew']);
+  const hsRow = (r, inactivityMs = 7 * 24 * 60 * 60 * 1000) => (r ? {
+    id: r.id,
+    name: r.name,
+    room: HOUSE_ROOMS_SET.has(r.room) ? r.room : 'bridge',
+    clientIp: r.client_ip || '',
+    createdAt: r.created_at,
+    createdBy: r.created_by,
+    lastSeen: r.last_seen,
+    expiresAt: r.last_seen + inactivityMs,
+    revokedAt: r.revoked_at ?? null,
+  } : null);
+  const houseScreens = {
+    create({ name, room = 'bridge', clientIp = '', createdBy, now = Date.now() }) {
+      const cleanName = typeof name === 'string' && name.isWellFormed() ? name.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+      if (!cleanName) return { ok: false, code: 'bad_request', message: 'give this screen a name' };
+      const cleanRoom = HOUSE_ROOMS_SET.has(room) ? room : 'bridge';
+      const activeCount = db.prepare('SELECT COUNT(*) c FROM house_screens WHERE revoked_at IS NULL').get().c;
+      if (activeCount >= 32) return { ok: false, code: 'limit', message: 'at most 32 active House screens; cut one off first' };
+      const id = 'hs_' + randomBytes(8).toString('hex');
+      const token = newSecret('hst_');
+      const ip = typeof clientIp === 'string' && clientIp.isWellFormed() ? clientIp.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 80) : '';
+      db.prepare(`INSERT INTO house_screens (id, token_hash, name, room, client_ip, created_at, created_by, last_seen, revoked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`)
+        .run(id, sha256(token), cleanName, cleanRoom, ip, now, String(createdBy || ''), now);
+      return { ok: true, token, screen: houseScreens.byId(id) };
+    },
+    byId(id, inactivityMs = 7 * 24 * 60 * 60 * 1000) {
+      const r = db.prepare('SELECT * FROM house_screens WHERE id = ?').get(String(id || ''));
+      return hsRow(r, inactivityMs);
+    },
+    verify(token, now = Date.now(), inactivityMs = 7 * 24 * 60 * 60 * 1000) {
+      if (typeof token !== 'string' || !token) return { ok: false, code: 'no_screen' };
+      const r = db.prepare('SELECT * FROM house_screens WHERE token_hash = ?').get(sha256(token));
+      if (!r) return { ok: false, code: 'no_screen' };
+      if (r.revoked_at != null) return { ok: false, code: 'screen_revoked' };
+      if (now - r.last_seen > inactivityMs) {
+        db.prepare('UPDATE house_screens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, r.id);
+        return { ok: false, code: 'screen_expired' };
+      }
+      return { ok: true, screen: hsRow(r, inactivityMs) };
+    },
+    touch(id, now = Date.now()) {
+      return db.prepare('UPDATE house_screens SET last_seen = ? WHERE id = ? AND revoked_at IS NULL').run(now, String(id || '')).changes > 0;
+    },
+    list(now = Date.now(), inactivityMs = 7 * 24 * 60 * 60 * 1000) {
+      db.prepare('UPDATE house_screens SET revoked_at = ? WHERE revoked_at IS NULL AND last_seen < ?').run(now, now - inactivityMs);
+      return db.prepare('SELECT * FROM house_screens WHERE revoked_at IS NULL ORDER BY created_at DESC')
+        .all()
+        .map((r) => hsRow(r, inactivityMs));
+    },
+    setRoom(id, room) {
+      if (!HOUSE_ROOMS_SET.has(room)) return null;
+      const ch = db.prepare('UPDATE house_screens SET room = ? WHERE id = ? AND revoked_at IS NULL').run(room, String(id || '')).changes;
+      return ch ? houseScreens.byId(id) : null;
+    },
+    revoke(id, now = Date.now()) {
+      const r = db.prepare('SELECT * FROM house_screens WHERE id = ? AND revoked_at IS NULL').get(String(id || ''));
+      if (!r) return null;
+      db.prepare('UPDATE house_screens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, r.id);
+      return hsRow({ ...r, revoked_at: now });
+    },
+  };
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, houseScreens, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
 }

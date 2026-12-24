@@ -2310,6 +2310,7 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
     <div class="ship-mobile-title" id="ship-mobile-title">${esc(activeMeta.label)}</div>
     <div class="ship-meta">
       <span class="ship-pill" id="ship-pill">${esc(pillLabel)}</span>
+      <a class="ship-signout" href="/house-screens">House screens</a>
       <button type="button" class="ship-signout" id="ship-signout">Sign out</button>
     </div>
   </header>
