@@ -228,24 +228,26 @@ test('T514 Engineering room: machines, services, and GPU holdings from board sta
     assert.equal(alpha.liveSeats, 1);
     assert.equal(alpha.watchersUp, 1);
 
-    // GPU holdings + queue
+    // GPU holdings + queue (holder, machine, until only; zero free-text terms or ticket IDs)
     const gpu = eng.gpus.find((g) => g.resource === 'gpu-north');
     assert.ok(gpu, 'gpu-north present');
     assert.equal(gpu.state, 'held');
     assert.equal(gpu.holder, 'crew1');
     assert.equal(gpu.queue.length, 1);
     assert.equal(gpu.queue[0].seat, 'crew2');
-    assert.equal(gpu.queue[0].terms, 'voice pass');
+    assert.equal('terms' in gpu.queue[0], false, 'GPU queue must not carry free-text terms');
     assert.equal('ticket' in gpu.queue[0], false, 'GPU queue must not carry ticket IDs');
 
     // Services from watchersView
     const deck = eng.services.find((s) => s.name === 'deck-watch');
     assert.ok(deck && deck.status === 'up' && deck.checked === 4);
 
-    // Zero helper URLs, IPs, secrets, or ticket IDs in engineering JSON
+    // Zero helper URLs, IPs, secrets, free-text terms, or ticket IDs in engineering JSON
     const engJson = JSON.stringify(eng);
     assert.ok(!engJson.includes('198.51.100.77'), 'no helper IP in engineering snapshot');
     assert.ok(!engJson.includes('secret-helper-tok'), 'no helper secret in engineering snapshot');
+    assert.ok(!engJson.includes('render pass'), 'no holding terms in engineering snapshot');
+    assert.ok(!engJson.includes('voice pass'), 'no queued request terms in engineering snapshot');
     assert.ok(!engJson.includes(tGpu), 'no ticket ID in engineering snapshot');
   } finally {
     srv.server?.closeAllConnections?.();
@@ -325,6 +327,76 @@ test('T514 round 2 regressions: watcher fault counts in issueCount, paused GPU k
     } finally {
       srvAuth.server?.closeAllConnections?.();
       await srvAuth.close();
+    }
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+  }
+});
+
+test('T514 Engineering source errors, stale watcher alert, and terms omission (#30808)', async () => {
+  const { srv, app, now, advance } = setupBoard({
+    watchers: {
+      boxes: [
+        { watcher: 'deck-watch', box: 'node-alpha', token: WATCHER_TOK_NAME, everyMinutes: 5, graceMinutes: 15 },
+      ],
+    },
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const cookie = await signInHuman(base, srv);
+
+    // 1. Holding and request with marker words in terms must never appear in Engineering data
+    assert.equal(app.api(FOREMAN, 'POST', '/api/holdings', {
+      resource: 'gpu-north', holder: 'crew1', until: now() + 30 * 60 * 1000, terms: 'PRIVATE-TERM-MARKER-A',
+    }).status, 200);
+    assert.equal(app.api(WORKER2, 'POST', '/api/holdings/requests', {
+      resource: 'gpu-north', lengthMinutes: 15, terms: 'PRIVATE-TERM-MARKER-B',
+    }).status, 200);
+    assert.equal(app.api(FOREMAN, 'POST', '/api/holdings/queues/gpu-north/pause', {
+      paused: true, reason: 'PRIVATE-PAUSE-MARKER-C',
+    }).status, 200);
+
+    // 2. Watcher checks in OK, then clock advances past everyMinutes + graceMinutes -> stale (red, in issueCount)
+    assert.equal(app.api({ name: WATCHER_TOK_NAME, role: 'collector' }, 'POST', '/api/watchers', {
+      watcher: 'deck-watch', box: 'node-alpha', ok: true, checked: 3, stalled: 0,
+    }).status, 200);
+    advance(25 * 60 * 1000);
+
+    const snapStale = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: cookie } })).json();
+    const engText = JSON.stringify(snapStale.engineering);
+    assert.ok(!engText.includes('PRIVATE-TERM-MARKER-A'), 'holding terms must not be sent');
+    assert.ok(!engText.includes('PRIVATE-TERM-MARKER-B'), 'queue terms must not be sent');
+    assert.ok(!engText.includes('PRIVATE-PAUSE-MARKER-C'), 'pause reason free text must not be sent');
+    const deck = snapStale.engineering.services.find((s) => s.name === 'deck-watch');
+    assert.equal(deck.status, 'stale', 'old watcher report must be marked stale');
+    assert.equal(snapStale.engineering.issueCount, 1);
+    assert.equal(snapStale.counts.engineering, 1);
+
+    // 3. Throwing watchersView -> Needs attention card "Couldn't read the watchers", counted in badge
+    const origWatchers = app.watchersView;
+    app.watchersView = () => { throw new Error('disk read failed'); };
+    try {
+      const snapW = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: cookie } })).json();
+      assert.ok(snapW.engineering.sourceErrors.some((e) => e.message === "Couldn't read the watchers"));
+      assert.equal(snapW.engineering.issueCount, 1);
+      assert.equal(snapW.counts.engineering, 1);
+    } finally {
+      app.watchersView = origWatchers;
+    }
+
+    // 4. Throwing holdingsView -> Needs attention card "Couldn't read the shared hardware", counted in badge
+    const origHoldings = app.holdingsView;
+    app.holdingsView = () => { throw new Error('holdings read failed'); };
+    try {
+      const snapH = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: cookie } })).json();
+      assert.ok(snapH.engineering.sourceErrors.some((e) => e.message === "Couldn't read the shared hardware"));
+      // 1 stale watcher + 1 holdings source error = 2
+      assert.equal(snapH.engineering.issueCount, 2);
+      assert.equal(snapH.counts.engineering, 2);
+    } finally {
+      app.holdingsView = origHoldings;
     }
   } finally {
     srv.server?.closeAllConnections?.();

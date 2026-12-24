@@ -434,10 +434,16 @@ function buildShipEngineering(app, ex) {
     })
     : [];
 
+  const sourceErrors = [];
   let rawWatchers = [];
   try {
-    rawWatchers = typeof app.watchersView === 'function' ? app.watchersView(at) : [];
-  } catch { rawWatchers = []; }
+    if (typeof app.watchersView !== 'function') throw new Error('watchersView unavailable');
+    rawWatchers = app.watchersView(at);
+    if (!Array.isArray(rawWatchers)) throw new Error('watchersView returned non-array');
+  } catch {
+    rawWatchers = [];
+    sourceErrors.push({ name: 'Watchers', message: "Couldn't read the watchers" });
+  }
 
   const services = rawWatchers.map((w) => {
     let status = 'up';
@@ -521,34 +527,35 @@ function buildShipEngineering(app, ex) {
     return m;
   }).sort((a, b) => a.name.localeCompare(b.name));
 
-  // Shared GPU and hardware holdings from the board's own holdingsView (no ticket numbers, no IPs).
+  // Shared GPU and hardware holdings from the board's own holdingsView (no ticket numbers, no IPs, no free-text terms).
   let gpus = [];
   try {
-    const hv = typeof app.holdingsView === 'function' ? app.holdingsView(at) : null;
-    if (hv && Array.isArray(hv.queues)) {
-      gpus = hv.queues.map((q) => ({
-        resource: cleanLine(q.resource, 64),
-        state: q.heldBy ? 'held' : 'free',
-        holder: q.heldBy ? cleanLine(q.heldBy.holder, 64) : null,
-        until: q.heldBy && Number.isFinite(q.heldBy.until) ? q.heldBy.until : null,
-        overdue: Boolean(q.heldBy && q.heldBy.overdue),
-        manualQueue: Boolean(q.paused),
-        failedCheck: Boolean(q.failedCheck),
-        pauseReason: q.paused && q.pauseReason ? cleanLine(q.pauseReason, 160) : null,
-        waitingForCheck: Boolean(q.waitingForCheck),
-        checkPass: q.lastCheck && typeof q.lastCheck.pass === 'boolean' ? q.lastCheck.pass : null,
-        checkAt: q.lastCheck && Number.isFinite(q.lastCheck.at) ? q.lastCheck.at : null,
-        queue: Array.isArray(q.requests)
-          ? q.requests.slice(0, 8).map((r) => ({
-            seat: cleanLine(r.seat, 64),
-            lengthMs: Number.isFinite(r.lengthMs) ? r.lengthMs : null,
-            terms: cleanLine(r.terms || '', 120),
-            place: r.place || 0,
-          }))
-          : [],
-      }));
-    }
-  } catch { gpus = []; }
+    if (typeof app.holdingsView !== 'function') throw new Error('holdingsView unavailable');
+    const hv = app.holdingsView(at);
+    if (!hv || !Array.isArray(hv.queues)) throw new Error('holdingsView returned invalid shape');
+    gpus = hv.queues.map((q) => ({
+      resource: cleanLine(q.resource, 64),
+      state: q.heldBy ? 'held' : 'free',
+      holder: q.heldBy ? cleanLine(q.heldBy.holder, 64) : null,
+      until: q.heldBy && Number.isFinite(q.heldBy.until) ? q.heldBy.until : null,
+      overdue: Boolean(q.heldBy && q.heldBy.overdue),
+      manualQueue: Boolean(q.paused),
+      failedCheck: Boolean(q.failedCheck),
+      waitingForCheck: Boolean(q.waitingForCheck),
+      checkPass: q.lastCheck && typeof q.lastCheck.pass === 'boolean' ? q.lastCheck.pass : null,
+      checkAt: q.lastCheck && Number.isFinite(q.lastCheck.at) ? q.lastCheck.at : null,
+      queue: Array.isArray(q.requests)
+        ? q.requests.slice(0, 8).map((r) => ({
+          seat: cleanLine(r.seat, 64),
+          lengthMs: Number.isFinite(r.lengthMs) ? r.lengthMs : null,
+          place: r.place || 0,
+        }))
+        : [],
+    }));
+  } catch {
+    gpus = [];
+    sourceErrors.push({ name: 'Shared hardware', message: "Couldn't read the shared hardware" });
+  }
 
   const backup = ex.backup ? {
     configured: Boolean(ex.backup.configured),
@@ -583,9 +590,10 @@ function buildShipEngineering(app, ex) {
   const rateLimitedUntil = (ex.forge && ex.forge.rateLimitedUntil) || null;
   const forgeAlert = (rateLimitedUntil || forgeUnseen.length > 0) ? 1 : 0;
   // Exact 1-to-1 match with Needs attention cards (waiting messages count only when waiting over an hour).
-  const issueCount = machineAlerts + gpuAlerts + faultWatchers + (staleCount > 0 ? 1 : 0) + (uncheckedCount > 0 ? 1 : 0) + (wakeStaleSeats > 0 ? 1 : 0) + backupAlert + forgeAlert;
+  const issueCount = sourceErrors.length + machineAlerts + gpuAlerts + faultWatchers + (staleCount > 0 ? 1 : 0) + (uncheckedCount > 0 ? 1 : 0) + (wakeStaleSeats > 0 ? 1 : 0) + backupAlert + forgeAlert;
 
   return {
+    sourceErrors,
     problems,
     forgeUnseen,
     rateLimitedUntil,
@@ -2730,6 +2738,11 @@ export const SHIP_JS = `(() => {
       untrackedRows.push(row);
     };
 
+    // 0. Source read errors: a missing source never looks like a quiet house.
+    for (const se of (eng.sourceErrors || [])) {
+      attentionCards.push(makeCard(se.name || 'System source', se.message || "Couldn't read source", ' bad', 'Unreadable'));
+    }
+
     // 1. Machines (confirmed sign-in faults only; unknown expiry and unchecked go to grey untracked strip)
     for (const m of (eng.machines || [])) {
       const bits = [];
@@ -2777,7 +2790,6 @@ export const SHIP_JS = `(() => {
         const prefix = idx === 0 ? 'Next: ' : (idx + 1) + ': ';
         const parts = [prefix + r.seat];
         if (r.lengthMs) parts.push(fmtDurWords(r.lengthMs));
-        if (r.terms) parts.push(r.terms);
         return parts.join(', ');
       });
 
