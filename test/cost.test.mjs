@@ -9,7 +9,7 @@ import { makeApp } from '../src/app.mjs';
 import { makeServer } from '../src/server.mjs';
 import * as views from '../src/views.mjs';
 import { checkBox, usageView, DAY, MAX_POST } from '../src/usage.mjs';
-import { dollars, compactDollars, rates } from '../src/prices.mjs';
+import { dollars, compactDollars, rates, planDollars } from '../src/prices.mjs';
 
 const PY = process.platform === 'win32' ? 'python' : 'python3';
 const REDUCER = fileURLToPath(new URL('../scripts/usage-reduce.py', import.meta.url));
@@ -352,7 +352,7 @@ test('a codex or agy seat: its turns are shown and its models named as plan, not
   assert.equal(cx.cost.total, 0);
   assert.equal(cx.plan, true);
   assert.equal(ag.plan, true);
-  assert.equal(agb.plan, true, 'an agy seat running a harness-named Claude model stays plan, not priced');
+  assert.equal(agb.plan, true, 'an agy seat running a harness-named Claude model stays on its plan');
   assert.equal(pc.plan, true, 'a Codex seat with a non-codex name is still recognized by its gpt-* model');
   assert.deepEqual(v.unpriced, {}, 'flat-plan Codex and agy models do not trigger the missing-price warning');
   assert.equal(v.house.cost.unpricedTotal, 0, 'flat-plan models do not flag days as not all priced');
@@ -363,20 +363,54 @@ test('a codex or agy seat: its turns are shown and its models named as plan, not
   assert.doesNotMatch(page, /Not priced:/);
   assert.match(page, /codex-a<\/b> <span class="small muted">boxa · 7 messages · 6 turns · gpt-x, plan, not priced/);
   assert.match(page, /agy-a<\/b> <span class="small muted">boxa · 3 messages · 2 turns · gem-y, plan, not priced/);
-  assert.match(page, /agy-b<\/b> <span class="small muted">boxa · 2 messages · 1 turn · claude-opus-5-5-medium, plan, not priced/);
+  assert.match(page, /agy-b<\/b> <span class="small muted">boxa · 2 messages · 1 turn · claude-opus-5-5-medium, plan, under \$0\.01 at list price</);
   assert.match(page, /plan-c<\/b> <span class="small muted">boxa · 2 messages · 1 turn · gpt-5\.4, plan, not priced/);
   assert.match(page, /ann<\/b> <span class="small muted">boxa · 2 messages · 4 turns</);
   const seatsTable = (page.split('<h3>Seats</h3>')[1] || '').split('</section>')[0];
   assert.ok(seatsTable.includes('ann'), 'the cost table has the priced seat');
   for (const s of ['codex-a', 'agy-a', 'agy-b', 'plan-c']) {
     const row = seatsTable.match(new RegExp(`<tr[^>]*><td[^>]*><b>${s}<\\/b>.*?<\\/tr>`))?.[0] || '';
-    assert.match(row, /plan, not priced/, `${s} says plan, not priced in the Seats cost table`);
+    assert.match(row, s === 'agy-b' ? /plan, estimated below/ : /plan, not priced/, `${s} says it is on a plan in the Seats cost table`);
     assert.doesNotMatch(row, /\$0/, `${s} never reads as $0`);
   }
   const projTable = (page.split('<h3>Projects</h3>')[1] || '').split('<h3>Seats</h3>')[0];
   const planProjRow = projTable.match(/<tr[^>]*><td[^>]*><b>PlanProj<\/b>.*?<\/tr>/)?.[0] || '';
   assert.match(planProjRow, /plan, not priced/, 'a project with only flat-plan seats says plan, not priced');
   assert.doesNotMatch(planProjRow, /\$0/, 'a flat-plan project never reads as $0');
+});
+
+test('plan estimate: agy models at list price, apart from the Claude dollars, and a model with no price named and not guessed', () => {
+  // ai.google.dev/gemini-api/docs/pricing, standard paid tier, read 2026-12-24
+  near(planDollars('gemini-4-neon-high', [1e6, 1e6, 1e6, 0, 0, 1, 0]), 18.15, 'Neon $3 in, $15 out, $0.15 cached');
+  near(planDollars('gemini-4-neon-medium', [1e6, 0, 0, 0, 0, 1, 0]), 3, 'the effort in the name changes no price');
+  near(planDollars('gemini-4-hydrogen-tiered-high', [1e6, 1e6, 1e6, 0, 0, 1, 0]), 9.075, 'Hydrogen $1.50, $7.50, $0.075');
+  near(planDollars('gemini-helium-low', [1e6, 1e6, 1e6, 0, 0, 1, 0]), 9.075, 'Helium $1.50, $7.50, $0.075');
+  near(planDollars('claude-opus-5-5-medium', [1e6, 1e6, 1e6, 0, 0, 1, 0]), 24.2, 'a Claude model run through agy, from the Claude list');
+  for (const k of ['gpt-5.4', 'gemini-9-new-high', 'other-model', 'constructor']) assert.equal(planDollars(k, [1e6, 0, 0, 0, 0, 1, 0]), null, `${k} is not guessed`);
+  const box = checkBox(v2({
+    sessions: { ann: 1, 'agy-a': 1, 'codex-a': 1 },
+    labels: { ann: { [D(1)]: [1e6, 0, 0, 0, 1] }, 'agy-a': { [D(1)]: [2e6, 1e6, 1e7, 0, 3], [D(0)]: [1e6, 0, 0, 0, 1] }, 'codex-a': { [D(1)]: [5000, 300, 0, 0, 7] } },
+    priced: {
+      ann: { [D(1)]: { 'claude-opus-5-6': [1e6, 0, 0, 0, 0, 1, 0] } },
+      'agy-a': { [D(1)]: { 'gemini-4-neon-high': [1e6, 1e6, 1e7, 0, 0, 2, 0], 'gemini-9-new-high': [1e6, 0, 0, 0, 0, 1, 0] }, [D(0)]: { 'claude-opus-5-5-medium': [1e6, 0, 0, 0, 0, 1, 0] } },
+      'codex-a': { [D(1)]: { 'gpt-x': [5000, 300, 0, 0, 0, 7, 0] } },
+    },
+    turns: { ann: { [D(1)]: 1 }, 'agy-a': { [D(1)]: 2 } },
+  }), NOW);
+  assert.equal(box.ok, true, box.message);
+  const v = usageView([box.box], ['ann', 'agy-a', 'codex-a'], NOW);
+  near(v.house.plan.total, 23.5, 'Neon 3 + 15 + 1.50, and Opus 5.5 at 4');
+  near(v.house.cost.total, 4, 'the Claude dollars hold only the Claude seat');
+  assert.equal(v.seats.find((r) => r.name === 'agy-a').cost.total, 0);
+  assert.deepEqual(v.house.plan.unpriced, { 'gemini-9-new-high': 1, 'gpt-x': 7 });
+  const page = views.usage(v, null);
+  const [cost, plan] = [page.split('<h2>Cost at API prices</h2>')[1].split('</section>')[0], (page.split('<h2>Plan seats at list price, an estimate</h2>')[1] || '').split('</section>')[0]];
+  assert.doesNotMatch(cost, /23\.50|27\.50/, 'the estimate is not in the Claude section');
+  assert.match(plan, /About \$19\.50 in the 7 whole days to 01-19; about \$23\.50 in these 15 days\. 01-20 so far: about \$4\.00\./);
+  assert.match(plan, /not in the estimate: gemini-9-new-high \(1 message\), gpt-x \(7 messages\)/);
+  assert.match(plan, /<b>agy-a<\/b> <span class="muted">claude-opus-5-5, gemini-4-neon, gemini-9-new<\/span>.*?>\$23\.50 <span class="muted">\(not all estimated\)/);
+  assert.doesNotMatch(plan, /<b>(?:ann|codex-a)<\/b>/, 'only seats with an estimate');
+  assert.match(page, /plan, about \$23\.50 at list price \(not all estimated\)/, 'the seat\'s own row says it too');
 });
 
 test('a day with an unpriced model says not all priced instead of showing only a low figure', () => {

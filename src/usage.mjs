@@ -10,9 +10,10 @@
  * A box in the second shape (v: 2) also carries, per seat and day, the counts a price needs for each model (see
  * prices.mjs), the turns the harness ended, and the compactions with the size each recorded. The page prices them:
  * messages at the list, compactions as an estimate shown apart, and a model the list does not have is named, not
- * guessed. A seat's project is its team's (a box may carry the house's teams), else the one it holds most tickets in.
+ * guessed. Codex and agy run on flat plans: their tokens never enter those dollars, and the ones with a list price get an
+ * estimate of their own (plan). A seat's project is its team's (a box may carry the house's teams), else the one it holds most tickets in.
  */
-import { dollars, compactDollars, isPlanModel } from './prices.mjs';
+import { dollars, compactDollars, isPlanModel, planDollars } from './prices.mjs';
 export const DAY = 86400000;
 export const DAYS = 15; // fourteen whole days and today so far
 export const STALE_MS = 26 * 3600000; // a box whose numbers are older than a day and a bit is said to be old
@@ -160,6 +161,8 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   const houseTurns = new Map(dates.map((d) => [d, 0]));
   const houseUnpricedDays = new Map(dates.map((d) => [d, 0]));
   const unpriced = new Map(); // model -> messages the list has no price for (excluding flat-plan Codex/agy models)
+  const housePlan = new Map(dates.map((d) => [d, 0])); // what the flat-plan tokens would cost at list price, an estimate
+  const planUnpriced = new Map(); // flat-plan model -> messages with no list price to estimate them at
   const unestimated = new Map(); // model -> compactions with no price to estimate them at
   const skipped = new Map();
   const boxList = [];
@@ -172,7 +175,7 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
     for (const [k, n] of Object.entries(b.skipped || {})) skipped.set(k, (skipped.get(k) || 0) + n);
     for (const t of b.teams || []) if (!teams.has(t.team) || teams.get(t.team).at < b.at) teams.set(t.team, { ...t, at: b.at });
     for (const [name, byDay] of Object.entries(b.labels)) {
-      if (!rows.has(name)) rows.set(name, { name, seat: known.has(name), boxes: [], sessions: 0, byDay: new Map(dates.map((d) => [d, zero()])), cost: new Map(dates.map((d) => [d, [0, 0]])), turns: new Map(dates.map((d) => [d, 0])), unpriced: new Map(), unpricedByDay: new Map(dates.map((d) => [d, 0])), planModels: new Map(), oldShape: [] });
+      if (!rows.has(name)) rows.set(name, { name, seat: known.has(name), boxes: [], sessions: 0, byDay: new Map(dates.map((d) => [d, zero()])), cost: new Map(dates.map((d) => [d, [0, 0]])), turns: new Map(dates.map((d) => [d, 0])), unpriced: new Map(), unpricedByDay: new Map(dates.map((d) => [d, 0])), planModels: new Map(), planCost: new Map(dates.map((d) => [d, 0])), planUnpriced: new Map(), oldShape: [] });
       const r = rows.get(name);
       if (!r.boxes.includes(b.box)) r.boxes.push(b.box);
       if (b.v !== 2 && !r.oldShape.includes(b.box)) r.oldShape.push(b.box);
@@ -185,6 +188,14 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
         for (const [key, x] of Object.entries(b.priced[name][d])) {
           if (isPlanKey(key, name)) {
             r.planModels.set(key, (r.planModels.get(key) || 0) + x[5]);
+            const est = planDollars(key, x);
+            if (est === null) {
+              r.planUnpriced.set(key, (r.planUnpriced.get(key) || 0) + x[5]);
+              planUnpriced.set(key, (planUnpriced.get(key) || 0) + x[5]);
+            } else {
+              r.planCost.set(d, r.planCost.get(d) + est);
+              housePlan.set(d, housePlan.get(d) + est);
+            }
             continue;
           }
           const usd = dollars(key, x);
@@ -230,13 +241,19 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
       unpricedLater: week ? wholeUnpriced.slice(-7).reduce((a, n) => a + n, 0) : 0,
       unpricedEarlier: week ? wholeUnpriced.slice(-14, -7).reduce((a, n) => a + n, 0) : 0 };
   };
+  const planOf = (byDay, missing) => {
+    const days = dates.map((d) => byDay.get(d));
+    const whole = days.slice(0, cut);
+    const sum = (list) => list.reduce((a, v) => a + v, 0);
+    return { days, total: sum(days), later: week ? sum(whole.slice(-7)) : null, earlier: week ? sum(whole.slice(-14, -7)) : null, unpriced: Object.fromEntries([...missing].sort()) };
+  };
   const shaped = [...rows.values()].map((r) => {
     const cost = costOf(r.cost, r.turns, r.unpricedByDay);
     const planModels = Object.fromEntries([...r.planModels].sort());
     const plan = Object.keys(planModels).length > 0 && cost.total === 0 && cost.unpricedTotal === 0;
     return { name: r.name, seat: r.seat, boxes: r.boxes.sort(), sessions: r.sessions,
       days: dates.map((d) => r.byDay.get(d)), total: total(r.byDay), cost,
-      unpriced: Object.fromEntries([...r.unpriced].sort()), planModels, plan, oldShape: r.oldShape.sort() };
+      unpriced: Object.fromEntries([...r.unpriced].sort()), planModels, plan, planCost: planOf(r.planCost, r.planUnpriced), oldShape: r.oldShape.sort() };
   }).filter((r) => r.total[4] > 0)
     .sort((a, b) => b.total[1] - a.total[1] || a.name.localeCompare(b.name));
   const counted = new Set(shaped.map((r) => r.name));
@@ -277,7 +294,7 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
     const members = placed.filter((r) => g.seats.includes(r.name));
     const pt = perTurnOf(members);
     const planOnly = members.length > 0 && members.every((r) => r.plan);
-    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn, nTurns: pt.n }, turnless: pt.turnless, planOnly };
+    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn, nTurns: pt.n }, turnless: pt.turnless, planOnly, planEstimated: members.some((r) => r.planCost.total > 0) };
   }).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name));
   const houseCostOf = costOf(houseCost, houseTurns, houseUnpricedDays);
   const housePt = perTurnOf(shaped);
@@ -286,7 +303,7 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
     at: read, oldest, dates, kinds: KINDS, boxes: boxList,
     house: { days: houseDays, total: sum(houseDays), whole: cut, week, lastWhole: cut ? dates[cut - 1] : null,
       earlier: week ? sum(whole.slice(-14, -7)) : null, later: week ? sum(whole.slice(-7)) : null,
-      cost: { ...houseCostOf, perTurn: housePt.perTurn }, turnless: housePt.turnless },
+      cost: { ...houseCostOf, perTurn: housePt.perTurn }, turnless: housePt.turnless, plan: planOf(housePlan, planUnpriced) },
     seats: seatRows, others: shaped.filter((r) => !r.seat), notCounted,
     unpriced: Object.fromEntries([...unpriced].sort()), unestimated: Object.fromEntries([...unestimated].sort()), oldShape: boxList.filter((b) => !b.leftOut && b.v !== 2).map((b) => b.box),
     projects, noProject: noProject.sort(), teams: teamList,

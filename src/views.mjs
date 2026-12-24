@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import { LIMITS, READY_FOR_LABELS, effectText, isDeferred } from './state.mjs';
-import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
+import { SOURCE as PRICE_SOURCE, READ as PRICE_READ, GOOGLE_SOURCE, GOOGLE_READ, planName } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -1160,6 +1160,28 @@ function costTable(head, rows) {
   const th = head.map((h, i) => `<th style="text-align:${i ? 'right' : 'left'};padding:4px 6px;color:var(--muted);font-weight:600">${h}</th>`).join('');
   return `<div style="overflow-x:auto"><table class="small" style="border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums"><thead><tr>${th}</tr></thead><tbody>${rows.map((r) => `<tr style="border-top:1px solid var(--line)">${r.map((c, i) => `<td style="text-align:${i ? 'right' : 'left'};padding:4px 6px;${i ? 'white-space:nowrap' : ''}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
+/* a flat plan's tokens at list price: always "about", never "$0.00", and it says when a model in it has no price */
+const about = (n) => (n < 0.01 ? 'under $0.01' : `about ${usd(n)}`);
+const planWords = (p) => (!p || !p.total ? 'plan, not priced' : `plan, ${about(p.total)} at list price${Object.keys(p.unpriced).length ? ' (not all estimated)' : ''}`);
+function planSection(x) {
+  const p = x.house.plan;
+  const rows = [...(x.seats || []), ...(x.others || [])].filter((r) => r.planCost && r.planCost.total > 0)
+    .sort((a, b) => b.planCost.total - a.planCost.total || a.name.localeCompare(b.name));
+  if (!p || !rows.length) return '';
+  const h = x.house, last = x.dates.length - 1;
+  const cell = (n) => (!n ? '' : n < 0.01 ? about(n) : usd(n)); // the heading says it is an estimate
+  const missing = Object.entries(p.unpriced);
+  const trend = h.week && p.earlier ? pct(p.later, p.earlier) : '';
+  const sentence = h.week && p.later
+    ? `${about(p.later)} in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${about(p.earlier)})` : ''}; ${about(p.total)} in these ${x.dates.length} days.`
+    : `${about(p.total)} in these ${x.dates.length} days.`;
+  return `<section><h2>Plan seats at list price, an estimate</h2>
+<p>${sentence[0].toUpperCase() + sentence.slice(1)}${p.days[last] ? ` ${esc(x.dates[last].slice(5))} so far: ${about(p.days[last])}.` : ''}</p>
+<p class="small muted">Nobody pays this, and it is in none of the dollars above: these seats run on a flat plan. It is what their tokens would cost at the makers' list prices: Google's standard tier (${esc(GOOGLE_SOURCE)}, read ${esc(GOOGLE_READ)}), and the list above for a Claude model run through agy. agy logs no cache writes, so its Claude tokens read a little low.</p>
+${missing.length ? `<p class="small muted">No list price here, so not in the estimate: ${missing.map(([k, n]) => `${esc(k)} (${nOf(n, 'message', 'messages')})`).join(', ')}.</p>` : ''}
+${costTable(['seat', h.week ? `${h.week} days` : '', `${x.dates.length} days`, 'turns'], rows.map((r) => [`<b>${esc(r.name)}</b> <span class="muted">${esc([...new Set(Object.keys(r.planModels).map(planName))].join(', '))}</span>`, h.week ? cell(r.planCost.later) : '', cell(r.planCost.total) + (Object.keys(r.planCost.unpriced).length ? ' <span class="muted">(not all estimated)</span>' : ''), r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '']))}
+<details class="more"><summary>Each day</summary>${costTable(['day', 'estimate'], p.days.map((v, i) => [esc(x.dates[i].slice(5)) + (i === last ? ' so far' : ''), cell(v)]).reverse())}</details></section>`;
+}
 function costSection(x) {
   const c = x.house.cost;
   const hasPlanSeat = (x.seats || []).some((r) => r.plan);
@@ -1185,7 +1207,7 @@ function costSection(x) {
   const perTurn = (k) => (k.perTurn === null ? '' : usd(k.perTurn));
   const projects = (x.projects || []).map((p) => {
     const label = `<b>${esc(p.name)}</b> <span class="muted">${esc(p.seats.map((s) => (p.how[s] === 'team' ? s : s + '*')).join(', '))}</span>`;
-    if (p.planOnly) return [label, '', '<span class="muted">plan, not priced</span>', '', ''];
+    if (p.planOnly) return [label, '', `<span class="muted">plan, ${p.planEstimated ? 'estimated below' : 'not priced'}</span>`, '', ''];
     return [label,
       h.week ? fmtCell(p.cost.later, p.cost.unpricedLater) : '',
       fmtCell(p.cost.total, p.cost.unpricedTotal),
@@ -1196,7 +1218,7 @@ function costSection(x) {
   const seats = x.seats.filter((r) => r.cost.total || r.cost.unpricedTotal || r.plan)
     .sort((a, b) => seatRank(a) - seatRank(b) || b.cost.total - a.cost.total || a.name.localeCompare(b.name))
     .map((r) => {
-      if (r.plan) return [`<b>${esc(r.name)}</b>`, '', '<span class="muted">plan, not priced</span>', r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', ''];
+      if (r.plan) return [`<b>${esc(r.name)}</b>`, '', `<span class="muted">plan, ${r.planCost && r.planCost.total > 0 ? 'estimated below' : 'not priced'}</span>`, r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', ''];
       return [`<b>${esc(r.name)}</b>`,
         h.week ? fmtCell(r.cost.later, r.cost.unpricedLater) : '',
         fmtCell(r.cost.total, r.cost.unpricedTotal),
@@ -1222,7 +1244,7 @@ ${projects.length ? `<h3>Projects</h3>${costTable(['project and its seats', ...c
 ${seats.length ? `<h3>Seats</h3>${costTable(['seat', ...cols], seats)}` : ''}</section>`;
 }
 export function usage(x, who) {
-  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code, Codex or agy logs on each box, and what the Claude tokens would cost at API prices (Codex and agy run on flat plans and are counted, not priced). Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
+  const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code, Codex or agy logs on each box, and what the Claude tokens would cost at API prices (Codex and agy run on flat plans: their tokens are counted, and what agy's would cost is an estimate of its own). Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
   if (!x.at) return layout('Tokens', '/usage', `${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p>`, who);
   const now = x.at;
   const boxes = x.boxes.map((b) => `${esc(b.box)} ${stampOf(b.at)}`).join(' · ');
@@ -1235,7 +1257,7 @@ export function usage(x, who) {
   const seatNote = (r) => {
     if (r.plan) {
       const models = Object.keys(r.planModels || {});
-      return models.length ? ` · ${esc(models.join(', '))}, plan, not priced` : ' · plan, not priced';
+      return `${models.length ? ` · ${esc(models.join(', '))},` : ' ·'} ${planWords(r.planCost)}`;
     }
     if (r.unpriced && Object.keys(r.unpriced).length && !(r.cost && r.cost.total)) {
       return ` · ${esc(Object.keys(r.unpriced).join(', '))}, not priced`;
@@ -1257,6 +1279,7 @@ export function usage(x, who) {
 ${stale.length ? `<p class="warn">${stale.map((b) => `${esc(b.box)} was last read ${span(b.staleMs)} ago`).join('; ')}, so its numbers may be out of date.</p>` : ''}
 ${gone.length ? `<p class="warn">Left out of every count, not read for more than three days: ${gone.map((b) => `${esc(b.box)} (last read ${stampOf(b.at)})`).join(', ')}.</p>` : ''}
 ${costSection(x)}
+${planSection(x)}
 <section><h2>The house</h2>
 <p>${h.week ? `${tok(h.later[1])} output tokens in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${tok(h.earlier[1])})` : ''}.` : 'The two weeks are compared once every box has two whole weeks read.'} ${last} so far: ${tok(h.days[h.days.length - 1][1])}.</p>
 ${bars(h.days.map((v) => v[1]), { w: 720, h: 120, label: 'house output per day; the list below has every number' })}

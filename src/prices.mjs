@@ -41,9 +41,29 @@ const LONG = { 'claude-haiku-5-5': [T(0.10, 0.125, 0.20, 0.01, 0.50), T(0.50, 0.
 const FAST = new Set(['claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8']);
 const NO_US = new Set(['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-1', 'claude-opus-4', 'claude-sonnet-4']);
 
-/* models run on flat-plan harnesses (Codex and agy), counted in tokens and shown as "plan, not priced" instead of $0 */
+/* models run on flat-plan harnesses (Codex and agy), counted in tokens and never in the Claude dollars */
 const PLAN_MODEL = /^(?:gpt-|o[134](?:$|[-.])|codex(?:$|[-.])|chatgpt-|gemini-|gem-|agy(?:$|[-.])|antigravity-|model-placeholder-)/;
 export const isPlanModel = (key) => PLAN_MODEL.test(String(key).split('+')[0]);
+
+/* what a plan's tokens would cost at list price: an estimate, never added to the Claude dollars. Google's standard paid
+ * tier, copied from GOOGLE_SOURCE on the day in GOOGLE_READ; output includes thinking, as agy's own count does. Google
+ * lists no charge for writing its implicit cache and none of these models costs more for a long prompt, so a write, which
+ * agy does not log, would count as input. A Claude model run through agy is priced from the list above. */
+export const GOOGLE_SOURCE = 'ai.google.dev/gemini-api/docs/pricing';
+export const GOOGLE_READ = '2026-12-24';
+const G = (input, read, output) => T(input, input, input, read, output);
+const GOOGLE = {
+  'gemini-4-neon': G(3, 0.15, 15),
+  'gemini-4-hydrogen': G(1.5, 0.075, 7.5),
+  'gemini-helium': G(1.5, 0.075, 7.5),
+};
+/* agy adds how hard the model thinks to its name (gemini-4-neon-high, gemini-4-hydrogen-tiered-high) */
+export const planName = (key) => String(key).replace(/(?:-tiered)?-(?:minimal|low|medium|high|xhigh|max)$/, '');
+export function planDollars(key, v) {
+  const name = planName(key);
+  const r = Object.hasOwn(GOOGLE, name) ? GOOGLE[name] : rates(name);
+  return r ? (v[0] * r.input + v[1] * r.output + v[2] * r.read + v[3] * r.w5 + v[4] * r.w1) / 1e6 : null;
+}
 
 /* a model name as the logs give it, to the name the list uses: a date suffix dropped (claude-haiku-4-5-20251001) */
 export const listName = (model) => String(model).replace(/-\d{8}$/, '');
