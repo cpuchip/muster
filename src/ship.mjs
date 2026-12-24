@@ -3042,41 +3042,49 @@ export const SHIP_JS = `(() => {
     box.appendChild(tabs);
 
     // 2. Selected seat header (with optional room-level warm touch and single room visibility badge).
+    const houseView = Boolean(
+      (latestSnap && latestSnap.houseView)
+      || (typeof location !== 'undefined' && new URLSearchParams(location.search).get('view') === 'house'),
+    );
+    const visibleItems = houseView ? items.filter((it) => it.visibility === 'house' || it.kind === 'touch') : items;
     const ALLOWED_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
-    const touchItem = items.find((it) => it.kind === 'touch');
+    const touchItem = visibleItems.find((it) => it.kind === 'touch');
     const touchCode = touchItem ? String(touchItem.body || touchItem.title || '').trim().toLowerCase() : '';
     const shell = el('div', 'crew-room-shell' + (ALLOWED_TOUCHES.has(touchCode) ? ' touch-' + touchCode : ''));
 
-    const contentItems = items.filter((it) => it.kind !== 'touch');
-    const allSignedInOnly = contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
+    const contentItems = visibleItems.filter((it) => it.kind !== 'touch');
+    const allSignedInOnly = !houseView && contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
     const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
 
     const headBar = el('div', 'proj-head-bar');
     const headMain = el('div', 'proj-head-main');
     headMain.appendChild(el('h2', 'proj-name', seat.name));
     const metaBits = [seat.live ? 'on watch' : (seat.lastSeen ? 'seen ' + fmtAge(seat.lastSeen, nowMs) : 'quiet')];
-    if (seat.openCount > 0) metaBits.push(seat.openCount + ' open');
+    if (!houseView && seat.openCount > 0) metaBits.push(seat.openCount + ' open');
     if (seat.leads && seat.leads.length) metaBits.push('leads ' + seat.leads.join(', '));
     headMain.appendChild(el('div', 'proj-stats', metaBits.join(' · ')));
     headBar.appendChild(headMain);
     const linksWrap = el('div', 'ship-meta');
-    if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', 'Signed-in only'));
+    if (houseView) linksWrap.appendChild(el('span', 'state-tag ok', 'House view'));
+    else if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', 'Signed-in only'));
     else if (allHouse) linksWrap.appendChild(el('span', 'state-tag ok', 'House screens'));
-    if (seat.latestMedia && seat.latestMedia.href) {
-      const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
-      ma.href = seat.latestMedia.href;
-      linksWrap.appendChild(ma);
+    if (!houseView) {
+      if (seat.latestMedia && seat.latestMedia.href) {
+        const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
+        ma.href = seat.latestMedia.href;
+        linksWrap.appendChild(ma);
+      }
+      const pageLink = el('a', 'call-strip-link', 'Seat page');
+      pageLink.href = seat.href;
+      linksWrap.appendChild(pageLink);
     }
-    const pageLink = el('a', 'call-strip-link', 'Seat page');
-    pageLink.href = seat.href;
-    linksWrap.appendChild(pageLink);
     headBar.appendChild(linksWrap);
     shell.appendChild(headBar);
 
     // 3. Empty room: calm, asks for nothing.
     if (!contentItems.length) {
       const emptyFrame = el('div', 'room-frame');
-      emptyFrame.appendChild(el('div', 'room-empty', 'This room is empty.'));
+      emptyFrame.appendChild(el('div', 'room-empty', houseView ? 'Nothing marked for House screens yet.' : 'This room is empty.'));
       shell.appendChild(emptyFrame);
       box.appendChild(shell);
       return;
@@ -3084,7 +3092,7 @@ export const SHIP_JS = `(() => {
 
     // Show per-card visibility pill only when items in the room have mixed visibility.
     const visTag = (it) => {
-      if (allSignedInOnly || allHouse) return null;
+      if (houseView || allSignedInOnly || allHouse) return null;
       if (it.visibility === 'house') {
         const lbl = it.reviewedBy ? 'House · read by ' + it.reviewedBy : 'House';
         return el('span', 'state-tag ok', lbl);
@@ -3268,7 +3276,7 @@ export const SHIP_JS = `(() => {
     }
 
     shell.appendChild(sections);
-    shell.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
+    if (!houseView) shell.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
     box.appendChild(shell);
   }
 
