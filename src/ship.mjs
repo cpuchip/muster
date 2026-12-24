@@ -684,6 +684,7 @@ export const SHIP_JS = `(() => {
   function setRoom(room, push) {
     if (!VALID_ROOMS.includes(room) || locked) return;
     activeRoom = room;
+    document.body.dataset.room = room;
     for (const r of VALID_ROOMS) {
       const panel = $('room-' + r);
       if (panel) panel.classList.toggle('active', r === room);
@@ -2153,7 +2154,7 @@ export const SHIP_JS = `(() => {
   function connect() {
     if (locked) return;
     try {
-      es = new EventSource('/ship/events');
+      es = new EventSource('/ship/events?room=' + encodeURIComponent(activeRoom));
     } catch {
       markDisconnected();
       return;
@@ -2184,6 +2185,13 @@ export const SHIP_JS = `(() => {
       let msg = 'Station screen locked after 30 minutes idle. Sign in again to unlock.';
       try { const d = JSON.parse(ev.data); if (d && d.message) msg = d.message; } catch {}
       engageLock(msg);
+    });
+    es.addEventListener('room', (ev) => {
+      if (locked) return;
+      try {
+        const d = JSON.parse(ev.data);
+        if (d && VALID_ROOMS.includes(d.room)) setRoom(d.room, true);
+      } catch {}
     });
     es.onerror = () => {
       if (locked) return;
@@ -2310,7 +2318,7 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
     <div class="ship-mobile-title" id="ship-mobile-title">${esc(activeMeta.label)}</div>
     <div class="ship-meta">
       <span class="ship-pill" id="ship-pill">${esc(pillLabel)}</span>
-      <a class="ship-signout" href="/house-screens">House screens</a>
+      <a class="ship-signout" href="/screens">Screens</a>
       <button type="button" class="ship-signout" id="ship-signout">Sign out</button>
     </div>
   </header>

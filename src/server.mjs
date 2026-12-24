@@ -14,12 +14,12 @@ import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
-import { SHIP_CSP, SHIP_CSS, SHIP_JS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
+import { SHIP_CSP, SHIP_CSS, SHIP_JS, SHIP_ROOMS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
 import {
   HOUSE_ADMIN_CSP, HOUSE_ADMIN_CSS, HOUSE_ADMIN_JS, HOUSE_CSP, HOUSE_CSS, HOUSE_HEARTBEAT_MS,
   HOUSE_INACTIVITY_MS, HOUSE_JS, HOUSE_OFFLINE_BLANK_MS, HOUSE_OFFLINE_NOTICE_MS, HOUSE_ROOM_SURFACES,
-  buildHouseSnapshot, buildSharedDrawing, cleanHouseRoom, houseAdminPageHtml, housePageHtml,
-  makeHousePairing, makeHouseShares,
+  buildHouseSnapshot, buildSharedDrawing, cleanHouseRoom, hasForbiddenVoiceContent, houseAdminPageHtml, housePageHtml,
+  makeHousePairing, makeHouseShares, parseSpokenRoom,
 } from './house.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
@@ -645,10 +645,11 @@ export function makeServer(cfg = {}, deps = {}) {
     return undefined;
   }
 
-  function shipEvents(req, res, actor, session, sessionHash, lockState) {
+  function shipEvents(req, res, actor, session, sessionHash, lockState, initialRoom = 'bridge') {
     if (shipStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
-    const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
+    const startRoom = cleanHouseRoom(initialRoom) || 'bridge';
+    const entry = { res, session, sessionHash, humanName: actor.name, room: startRoom, connectedAt: now(), beat: null };
     shipStreams.add(entry);
     const snap = buildShipSnapshot(app, callHub, {
       humanName: actor.name,
@@ -663,6 +664,19 @@ export function makeServer(cfg = {}, deps = {}) {
     res.on('close', () => dropStream(shipStreams, entry));
     ensureStationSweep();
     return undefined;
+  }
+
+  function pushShipRoom(sessionHash, room, by) {
+    const meta = SHIP_ROOMS.find((r) => r.id === room) || SHIP_ROOMS[0];
+    let delivered = 0;
+    for (const entry of [...shipStreams]) {
+      if (entry.sessionHash !== sessionHash) continue;
+      entry.room = room;
+      if (verifyAndWrite(shipStreams, entry, `event: room\ndata: ${JSON.stringify({ room, roomLabel: meta.label, by })}\n\n`)) {
+        delivered += 1;
+      }
+    }
+    return delivered;
   }
 
   function whoIs(req) {
@@ -1412,6 +1426,131 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 200, { ok: true });
         }
       }
+      if (path === '/api/screens' || path.startsWith('/api/screens/')) {
+        const at = now();
+        const isHumanCookie = !!(actor && actor.role === 'human' && via === 'cookie');
+        const isVoiceFeed = !!(actor && actor.role === 'call_feed' && via === 'token');
+        const activeStreamByHash = new Map();
+        for (const entry of shipStreams) {
+          const prev = activeStreamByHash.get(entry.sessionHash);
+          if (!prev || entry.connectedAt >= prev.connectedAt) activeStreamByHash.set(entry.sessionHash, entry);
+        }
+        const sessionIsLocked = (s) => Boolean(s.lockedAt != null || (s.isStation && !isCallActive() && at - (s.lastActive ?? s.created) >= stationIdleMs));
+        const hisDisplayName = (s) => s.screenName || s.label || ('Browser ' + s.sid.slice(0, 6));
+
+        if (path === '/api/screens' && req.method === 'GET') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in first' });
+          if (!isHumanCookie && !isVoiceFeed) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may list screens' });
+          const houseList = app.store.houseScreens.list(at, houseInactivityMs).map((s) => ({
+            ...s,
+            hasSharedDrawing: Boolean(houseShares.get(s.id)),
+          }));
+          const rawHis = isHumanCookie ? app.store.human.listSessions(actor.name, at) : app.store.human.listAllSessions(at);
+          const hisList = rawHis.map((s) => {
+            const live = activeStreamByHash.get(s.hash);
+            return {
+              sid: s.sid,
+              name: hisDisplayName(s),
+              screenName: s.screenName || '',
+              label: s.label || '',
+              isStation: !!s.isStation,
+              locked: sessionIsLocked(s),
+              online: Boolean(live),
+              room: live ? live.room : '',
+              current: isHumanCookie && s.hash === sessionHash,
+            };
+          });
+          if (isVoiceFeed) {
+            // Least-privilege list for voice: short names and rooms only (no IPs, no pending codes, no human name).
+            const screens = [
+              ...houseList.map((s) => ({ id: s.id, kind: 'house', name: s.name, room: s.room })),
+              ...hisList.filter((s) => !s.locked).map((s) => ({ id: s.sid, kind: 'his', name: s.name, room: s.room })),
+            ];
+            return send(res, 200, { ok: true, screens });
+          }
+          return send(res, 200, { ok: true, pending: housePairing.listPending(at), houseScreens: houseList, hisScreens: hisList });
+        }
+
+        if (path === '/api/screens/move' && req.method === 'POST') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in first' });
+          if (!isHumanCookie && !isVoiceFeed) {
+            return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may move rooms on screens' });
+          }
+          // Server-enforced rule (T516): private drawings or content NEVER go to a wall screen by voice.
+          if (isVoiceFeed && hasForbiddenVoiceContent(body)) {
+            return send(res, 403, {
+              ok: false,
+              code: 'human_tap_required',
+              message: 'Putting a private drawing or content on a wall screen takes a tap on your own signed-in screen, never a voice command.',
+            });
+          }
+          const targetRoom = parseSpokenRoom(body.room);
+          if (!targetRoom) {
+            return send(res, 400, { ok: false, code: 'bad_room', message: 'room must be Bridge, Log Room, Projects, Engineering, or Crew Quarters' });
+          }
+          const roomMeta = SHIP_ROOMS.find((r) => r.id === targetRoom) || SHIP_ROOMS[0];
+          const rawScreen = typeof body.screen === 'string' ? body.screen.trim() : '';
+          const houseList = app.store.houseScreens.list(at, houseInactivityMs);
+          const rawHis = isHumanCookie ? app.store.human.listSessions(actor.name, at) : app.store.human.listAllSessions(at);
+
+          if (!rawScreen) {
+            // "Show Logs" (no screen named): move the most recently active unlocked His ship screen (never a wall screen).
+            const unlockedLive = [...shipStreams]
+              .filter((e) => (!isHumanCookie || e.humanName === actor.name) && !stationLockFor(e.session, at).locked)
+              .sort((a, b) => b.connectedAt - a.connectedAt);
+            const chosen = unlockedLive[0];
+            if (!chosen) {
+              return send(res, 404, { ok: false, code: 'no_active_screen', message: 'No unlocked Ship screen is open right now. Name a screen (for example "Spare").' });
+            }
+            const sesObj = rawHis.find((s) => s.hash === chosen.sessionHash);
+            const delivered = pushShipRoom(chosen.sessionHash, targetRoom, isVoiceFeed ? 'voice' : 'tap');
+            return send(res, 200, {
+              ok: true,
+              kind: 'his',
+              screen: { id: chosen.sessionHash.slice(0, 12), name: sesObj ? hisDisplayName(sesObj) : 'Ship', room: targetRoom, roomLabel: roomMeta.label, delivered },
+            });
+          }
+
+          const needle = rawScreen.toLowerCase();
+          const houseMatches = houseList.filter((s) => s.id.toLowerCase() === needle || s.name.trim().toLowerCase() === needle);
+          const hisMatches = rawHis.filter((s) => s.sid.toLowerCase() === needle || hisDisplayName(s).trim().toLowerCase() === needle);
+          const totalMatches = houseMatches.length + hisMatches.length;
+          if (totalMatches === 0) {
+            const avail = [...houseList.map((s) => s.name), ...rawHis.filter((s) => !sessionIsLocked(s)).map(hisDisplayName)];
+            return send(res, 404, { ok: false, code: 'screen_not_found', message: `No screen named "${rawScreen}".`, available: avail });
+          }
+          if (totalMatches > 1) {
+            return send(res, 409, { ok: false, code: 'screen_ambiguous', message: `More than one screen is named "${rawScreen}". Rename one on /screens first.` });
+          }
+          if (houseMatches.length === 1) {
+            const target = houseMatches[0];
+            const updated = app.store.houseScreens.setRoom(target.id, targetRoom);
+            if (!updated) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
+            await pushHouseUpdate(target.id);
+            return send(res, 200, { ok: true, kind: 'house', screen: { id: updated.id, name: updated.name, room: updated.room, roomLabel: roomMeta.label } });
+          }
+          const targetHis = hisMatches[0];
+          if (sessionIsLocked(targetHis)) {
+            return send(res, 409, { ok: false, code: 'station_locked', message: 'That station screen is locked. Unlock it directly on that screen first.' });
+          }
+          const delivered = pushShipRoom(targetHis.hash, targetRoom, isVoiceFeed ? 'voice' : 'tap');
+          return send(res, 200, {
+            ok: true,
+            kind: 'his',
+            screen: { id: targetHis.sid, name: hisDisplayName(targetHis), room: targetRoom, roomLabel: roomMeta.label, delivered },
+          });
+        }
+
+        const renameHisMatch = /^\/api\/screens\/([0-9a-f]{12})\/name$/.exec(path);
+        if (renameHisMatch && req.method === 'POST') {
+          if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+          if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may name screens' });
+          const resRen = app.store.human.renameSessionBySid(renameHisMatch[1], actor.name, body.name);
+          if (!resRen) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid screen id' });
+          return send(res, resRen.ok ? 200 : (resRen.code === 'not_found' ? 404 : 400), resRen);
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such screens endpoint' });
+      }
       if (path === '/api/house-screens' || path.startsWith('/api/house-screens/')) {
         const at = now();
         const isHumanCookie = !!(actor && actor.role === 'human' && via === 'cookie');
@@ -1448,10 +1587,18 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, approved.ok ? 200 : (approved.status || 400), approved);
         }
 
-        const scrMatch = /^\/api\/house-screens\/([^/]+)\/(revoke|room|share|unshare)$/.exec(path);
+        const scrMatch = /^\/api\/house-screens\/([^/]+)\/(revoke|room|name|share|unshare)$/.exec(path);
         if (scrMatch && req.method === 'POST') {
           const screenId = decodeURIComponent(scrMatch[1]);
           const action = scrMatch[2];
+          if (action === 'name') {
+            if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+            if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may rename a House screen' });
+            const renamed = app.store.houseScreens.rename(screenId, body.name);
+            if (!renamed.ok) return send(res, renamed.code === 'not_found' ? 404 : 400, renamed);
+            await pushHouseUpdate(screenId);
+            return send(res, 200, renamed);
+          }
           if (action === 'share' || action === 'unshare') {
             if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
             if (!isHumanCookie) {
@@ -1479,7 +1626,14 @@ export function makeServer(cfg = {}, deps = {}) {
             if (!isHumanCookie && !isVoiceFeed) {
               return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human or call desk may move a House screen between rooms' });
             }
-            const nextRoom = cleanHouseRoom(body.room);
+            if (isVoiceFeed && hasForbiddenVoiceContent(body)) {
+              return send(res, 403, {
+                ok: false,
+                code: 'human_tap_required',
+                message: 'Putting a private drawing or content on a wall screen takes a tap on your own signed-in screen, never a voice command.',
+              });
+            }
+            const nextRoom = parseSpokenRoom(body.room);
             if (!nextRoom) return send(res, 400, { ok: false, code: 'bad_room', message: 'room must be bridge, logs, projects, engineering, or crew' });
             const updated = app.store.houseScreens.setRoom(screenId, nextRoom);
             if (!updated) return send(res, 404, { ok: false, code: 'not_found', message: 'no such active House screen' });
@@ -1540,7 +1694,7 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     if (path === '/ship/events') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship events require a signed-in browser session' });
-      return shipEvents(req, res, actor, session, sessionHash, stationState);
+      return shipEvents(req, res, actor, session, sessionHash, stationState, url.searchParams.get('room') || 'bridge');
     }
     if (path === '/house-screens.js') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'House screen management requires a signed-in browser session' });
@@ -1552,8 +1706,8 @@ export function makeServer(cfg = {}, deps = {}) {
       res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       return res.end(HOUSE_ADMIN_CSS);
     }
-    if (path === '/house-screens' || path === '/house-screens/') {
-      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'House screen management requires a signed-in browser session' });
+    if (path === '/house-screens' || path === '/house-screens/' || path === '/screens' || path === '/screens/') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'Screen management requires a signed-in browser session' });
       return send(res, 200, houseAdminPageHtml({ humanName: actor.name }), {
         'Content-Security-Policy': HOUSE_ADMIN_CSP,
         'Cache-Control': 'private, no-store',

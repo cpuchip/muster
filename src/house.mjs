@@ -72,6 +72,41 @@ export function cleanHouseRoom(raw) {
   return SHIP_ROOM_IDS.has(s) ? s : null;
 }
 
+const SPOKEN_ROOM_ALIASES = {
+  bridge: 'bridge',
+  'the bridge': 'bridge',
+  log: 'logs',
+  logs: 'logs',
+  'log room': 'logs',
+  'the log room': 'logs',
+  project: 'projects',
+  projects: 'projects',
+  eng: 'engineering',
+  engineering: 'engineering',
+  crew: 'crew',
+  'crew quarters': 'crew',
+};
+
+export function parseSpokenRoom(raw) {
+  if (typeof raw !== 'string' || !raw.isWellFormed()) return null;
+  const norm = raw.replace(BIDI_CTRL_RE, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (SHIP_ROOM_IDS.has(norm)) return norm;
+  return SPOKEN_ROOM_ALIASES[norm] || null;
+}
+
+const FORBIDDEN_VOICE_KEYS = new Set([
+  'drawing', 'share', 'shared', 'html', 'widgets', 'widget', 'panel', 'panels',
+  'body', 'text', 'private', 'ask', 'asks', 'ticket', 'tickets', 'url', 'src', 'image', 'note',
+]);
+
+export function hasForbiddenVoiceContent(body) {
+  if (!body || typeof body !== 'object') return false;
+  for (const k of Object.keys(body)) {
+    if (FORBIDDEN_VOICE_KEYS.has(String(k).toLowerCase())) return true;
+  }
+  return false;
+}
+
 export function formatPairCode(code) {
   const s = String(code || '').replace(/\D/g, '').slice(0, 6);
   return s.length === 6 ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
@@ -1179,6 +1214,13 @@ a:hover{text-decoration:underline}
 .btn-ok{background:var(--amber);color:var(--amber-ink);border-color:var(--amber)}
 .btn-danger{background:var(--red-bg);color:#fecaca;border-color:#9e3c4a}
 .btn-danger:hover{background:#431b23}
+.room-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.room-pill-btn{min-height:40px;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:#0c172b;color:var(--ink);font:inherit;font-size:13.5px;font-weight:650;cursor:pointer}
+.room-pill-btn.active{background:var(--amber);color:var(--amber-ink);border-color:var(--amber)}
+.room-pill-btn:disabled{opacity:.45;cursor:not-allowed}
+.name-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;background:#163044;color:var(--teal);margin-left:6px}
+.tag.lock{background:var(--red-bg);color:#fecaca}
 .msg{margin-top:10px;font-size:14px;min-height:20px;color:var(--teal)}
 .msg.err{color:#fecaca}
 `;
@@ -1187,6 +1229,7 @@ export const HOUSE_ADMIN_JS = `(() => {
   const $ = (id) => document.getElementById(id);
   const pendingBox = $('hs-pending');
   const activeBox = $('hs-active');
+  const hisBox = $('hs-his');
   const msgEl = $('hs-msg');
   const ROOMS = [
     ['bridge', 'Bridge'],
@@ -1239,9 +1282,21 @@ export const HOUSE_ADMIN_JS = `(() => {
     return sel;
   }
 
+  function roomPills(currentRoom, disabled, onPick) {
+    const bar = el('div', 'room-pills');
+    for (const [val, label] of ROOMS) {
+      const b = el('button', 'room-pill-btn' + (val === currentRoom ? ' active' : ''), label);
+      b.type = 'button';
+      b.disabled = Boolean(disabled);
+      b.addEventListener('click', () => onPick(val, label));
+      bar.appendChild(b);
+    }
+    return bar;
+  }
+
   async function refresh() {
-    const r = await fetch('/api/house-screens', { credentials: 'same-origin' });
-    if (!r.ok) { showMsg('Could not load House screens.', true); return; }
+    const r = await fetch('/api/screens', { credentials: 'same-origin' });
+    if (!r.ok) { showMsg('Could not load screens.', true); return; }
     const data = await r.json();
     const nowMs = Date.now();
 
@@ -1294,10 +1349,11 @@ export const HOUSE_ADMIN_JS = `(() => {
     }
 
     activeBox.textContent = '';
-    if (!data.screens || !data.screens.length) {
+    const houseList = data.houseScreens || [];
+    if (!houseList.length) {
       activeBox.appendChild(el('p', 'muted', 'No paired House screens yet.'));
     } else {
-      for (const sc of data.screens) {
+      for (const sc of houseList) {
         const card = el('div', 'item');
         const head = el('div', 'item-head');
         head.appendChild(el('div', 'item-title', sc.name));
@@ -1311,14 +1367,22 @@ export const HOUSE_ADMIN_JS = `(() => {
         head.appendChild(cutBtn);
         card.appendChild(head);
         card.appendChild(el('div', 'item-meta', 'Address: ' + sc.clientIp + ' · last seen ' + fmtAge(nowMs - sc.lastSeen) + (sc.hasSharedDrawing ? ' · showing shared drawing' : '')));
-        const ctrls = el('div', 'controls');
-        const rSel = roomSelect(sc.room);
-        rSel.addEventListener('change', async () => {
-          const res = await postJson('/api/house-screens/' + encodeURIComponent(sc.id) + '/room', { room: rSel.value });
-          showMsg(res.ok ? ('Moved "' + sc.name + '" to ' + rSel.options[rSel.selectedIndex].text + '.') : (res.j.message || 'Could not move.'), !res.ok);
+
+        const nameRow = el('div', 'name-row');
+        const nIn = el('input', 'inp');
+        nIn.type = 'text';
+        nIn.maxLength = 40;
+        nIn.value = sc.name;
+        nIn.setAttribute('aria-label', 'House screen name');
+        const saveBtn = el('button', 'btn', 'Save name');
+        saveBtn.type = 'button';
+        saveBtn.addEventListener('click', async () => {
+          const res = await postJson('/api/house-screens/' + encodeURIComponent(sc.id) + '/name', { name: nIn.value });
+          showMsg(res.ok ? ('Renamed screen to "' + (res.j.screen && res.j.screen.name) + '".') : (res.j.message || 'Could not rename.'), !res.ok);
           await refresh();
         });
-        ctrls.appendChild(rSel);
+        nameRow.appendChild(nIn);
+        nameRow.appendChild(saveBtn);
         if (sc.hasSharedDrawing) {
           const clr = el('button', 'btn', 'Clear shared drawing');
           clr.type = 'button';
@@ -1327,10 +1391,59 @@ export const HOUSE_ADMIN_JS = `(() => {
             showMsg(res.ok ? 'Cleared shared drawing.' : (res.j.message || 'Could not clear.'), !res.ok);
             await refresh();
           });
-          ctrls.appendChild(clr);
+          nameRow.appendChild(clr);
         }
-        card.appendChild(ctrls);
+        card.appendChild(nameRow);
+
+        card.appendChild(roomPills(sc.room, false, async (roomVal, roomLabel) => {
+          const res = await postJson('/api/screens/move', { screen: sc.id, room: roomVal });
+          showMsg(res.ok ? ('Moved "' + sc.name + '" to ' + roomLabel + '.') : (res.j.message || 'Could not move.'), !res.ok);
+          await refresh();
+        }));
         activeBox.appendChild(card);
+      }
+    }
+
+    if (hisBox) {
+      hisBox.textContent = '';
+      const hisList = data.hisScreens || [];
+      if (!hisList.length) {
+        hisBox.appendChild(el('p', 'muted', 'No active signed-in screens.'));
+      } else {
+        for (const hs of hisList) {
+          const card = el('div', 'item');
+          const title = el('div', 'item-title', hs.name);
+          if (hs.current) title.appendChild(el('span', 'tag', 'This screen'));
+          if (hs.online) title.appendChild(el('span', 'tag', 'Live on Ship'));
+          if (hs.locked) title.appendChild(el('span', 'tag lock', 'Locked'));
+          card.appendChild(title);
+          card.appendChild(el('div', 'item-meta', (hs.label || 'Browser') + (hs.isStation ? ' · station' : '') + (hs.room ? ' · on ' + hs.room : '')));
+
+          const nameRow = el('div', 'name-row');
+          const nIn = el('input', 'inp');
+          nIn.type = 'text';
+          nIn.maxLength = 40;
+          nIn.placeholder = 'Name (e.g. Desk, Phone)';
+          nIn.value = hs.screenName || '';
+          nIn.setAttribute('aria-label', 'Signed-in screen name');
+          const saveBtn = el('button', 'btn', 'Save name');
+          saveBtn.type = 'button';
+          saveBtn.addEventListener('click', async () => {
+            const res = await postJson('/api/screens/' + encodeURIComponent(hs.sid) + '/name', { name: nIn.value });
+            showMsg(res.ok ? ('Named screen "' + res.j.screenName + '".') : (res.j.message || 'Could not save name.'), !res.ok);
+            await refresh();
+          });
+          nameRow.appendChild(nIn);
+          nameRow.appendChild(saveBtn);
+          card.appendChild(nameRow);
+
+          card.appendChild(roomPills(hs.room || '', hs.locked || !hs.online, async (roomVal, roomLabel) => {
+            const res = await postJson('/api/screens/move', { screen: hs.sid, room: roomVal });
+            showMsg(res.ok ? ('Moved "' + hs.name + '" to ' + roomLabel + '.') : (res.j.message || 'Could not move.'), !res.ok);
+            await refresh();
+          }));
+          hisBox.appendChild(card);
+        }
       }
     }
   }
@@ -1338,7 +1451,7 @@ export const HOUSE_ADMIN_JS = `(() => {
   refresh();
   setInterval(() => {
     const active = document.activeElement;
-    if (active && (pendingBox.contains(active) || activeBox.contains(active))) return;
+    if (active && (pendingBox.contains(active) || activeBox.contains(active) || (hisBox && hisBox.contains(active)))) return;
     if ([...pendingBox.querySelectorAll('.code-inp')].some((i) => i.value.trim())) return;
     refresh();
   }, 5000);
@@ -1351,14 +1464,14 @@ export function houseAdminPageHtml({ humanName = '' } = {}) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>House screens - muster</title>
+<title>Screens - muster</title>
 <link rel="stylesheet" href="/house-screens.css">
 </head>
 <body>
 <main>
 <div class="wrap">
   <header class="top">
-    <h1>House screens</h1>
+    <h1>Screens</h1>
     <nav class="nav">
       <a href="/ship">Ship</a>
       <a href="/">Short list</a>
@@ -1373,6 +1486,10 @@ export function houseAdminPageHtml({ humanName = '' } = {}) {
   <section class="sec">
     <h2>Paired House screens (view only)</h2>
     <div id="hs-active"><p class="muted">Loading...</p></div>
+  </section>
+  <section class="sec">
+    <h2>Your signed-in screens</h2>
+    <div id="hs-his"><p class="muted">Loading...</p></div>
   </section>
 </div>
 </main>

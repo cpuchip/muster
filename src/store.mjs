@@ -63,6 +63,7 @@ export function openStore(path = ':memory:', opts = {}) {
   if (!sesCols.has('is_station')) db.exec('ALTER TABLE sessions ADD COLUMN is_station INTEGER NOT NULL DEFAULT 0');
   if (!sesCols.has('last_active')) db.exec('ALTER TABLE sessions ADD COLUMN last_active INTEGER');
   if (!sesCols.has('locked_at')) db.exec('ALTER TABLE sessions ADD COLUMN locked_at INTEGER');
+  if (!sesCols.has('screen_name')) db.exec("ALTER TABLE sessions ADD COLUMN screen_name TEXT NOT NULL DEFAULT ''");
   // when the room refused a seat's name five times and the board stopped sending: kept apart from delivered, so a
   // page can say "not sent" instead of "sent"
   if (!db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up')) {
@@ -200,7 +201,7 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     sessionInfo(session) {
       if (typeof session !== 'string' || !session) return null;
-      const row = db.prepare('SELECT hash, name, created, expires, label, added_from, is_station, last_active, locked_at FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
+      const row = db.prepare('SELECT hash, name, created, expires, label, added_from, is_station, last_active, locked_at, screen_name FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
       return row ? {
         sid: row.hash.slice(0, 12),
         hash: row.hash,
@@ -208,6 +209,7 @@ export function openStore(path = ':memory:', opts = {}) {
         created: row.created,
         expires: row.expires,
         label: row.label || '',
+        screenName: row.screen_name || '',
         addedFrom: row.added_from || '',
         isStation: !!row.is_station,
         lastActive: row.last_active ?? row.created,
@@ -258,9 +260,23 @@ export function openStore(path = ':memory:', opts = {}) {
       return { isStation: true, locked: false, lastActive: last, lockedAt: null, remainingMs: Math.max(0, idleMs - (now - last)) };
     },
     listSessions(name, now = Date.now()) {
-      return db.prepare('SELECT hash, created, expires, label, added_from, is_station, last_active, locked_at FROM sessions WHERE name = ? AND kind = ? AND expires >= ? ORDER BY created DESC')
+      return db.prepare('SELECT hash, created, expires, label, added_from, is_station, last_active, locked_at, screen_name FROM sessions WHERE name = ? AND kind = ? AND expires >= ? ORDER BY created DESC')
         .all(name, 'session', now)
-        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, created: r.created, expires: r.expires, label: r.label || '', addedFrom: r.added_from || '', isStation: !!r.is_station, lastActive: r.last_active ?? r.created, lockedAt: r.locked_at ?? null }));
+        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, created: r.created, expires: r.expires, label: r.label || '', screenName: r.screen_name || '', addedFrom: r.added_from || '', isStation: !!r.is_station, lastActive: r.last_active ?? r.created, lockedAt: r.locked_at ?? null }));
+    },
+    listAllSessions(now = Date.now()) {
+      return db.prepare('SELECT hash, name, created, expires, label, added_from, is_station, last_active, locked_at, screen_name FROM sessions WHERE kind = ? AND expires >= ? ORDER BY COALESCE(last_active, created) DESC')
+        .all('session', now)
+        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, human: r.name, created: r.created, expires: r.expires, label: r.label || '', screenName: r.screen_name || '', addedFrom: r.added_from || '', isStation: !!r.is_station, lastActive: r.last_active ?? r.created, lockedAt: r.locked_at ?? null }));
+    },
+    renameSessionBySid(sid, name, screenName) {
+      if (typeof sid !== 'string' || !/^[0-9a-f]{12}$/.test(sid)) return null;
+      const clean = typeof screenName === 'string' && screenName.isWellFormed()
+        ? screenName.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+        : '';
+      if (!clean) return { ok: false, code: 'bad_request', message: 'give this screen a short name (1 to 40 characters)' };
+      const ch = db.prepare("UPDATE sessions SET screen_name = ? WHERE name = ? AND kind = 'session' AND substr(hash, 1, 12) = ?").run(clean, name, sid).changes;
+      return ch ? { ok: true, sid, screenName: clean } : { ok: false, code: 'not_found', message: 'no such session' };
     },
     revokeSessionBySid(sid, name) {
       if (typeof sid !== 'string' || !/^[0-9a-f]{12}$/.test(sid)) return null;
@@ -613,6 +629,14 @@ export function openStore(path = ':memory:', opts = {}) {
       if (!HOUSE_ROOMS_SET.has(room)) return null;
       const ch = db.prepare('UPDATE house_screens SET room = ? WHERE id = ? AND revoked_at IS NULL').run(room, String(id || '')).changes;
       return ch ? houseScreens.byId(id) : null;
+    },
+    rename(id, newName) {
+      const cleanName = typeof newName === 'string' && newName.isWellFormed()
+        ? newName.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+        : '';
+      if (!cleanName) return { ok: false, code: 'bad_request', message: 'give this screen a short name (1 to 40 characters)' };
+      const ch = db.prepare('UPDATE house_screens SET name = ? WHERE id = ? AND revoked_at IS NULL').run(cleanName, String(id || '')).changes;
+      return ch ? { ok: true, screen: houseScreens.byId(id) } : { ok: false, code: 'not_found', message: 'no such active House screen' };
     },
     revoke(id, now = Date.now()) {
       const r = db.prepare('SELECT * FROM house_screens WHERE id = ? AND revoked_at IS NULL').get(String(id || ''));
