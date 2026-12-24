@@ -3,6 +3,7 @@
  * Bridge and Log Room are live first; Projects, Engineering, and Crew Quarters carry read-only summaries
  * ready for follow-on room work. The existing board at / and /call remain untouched.
  */
+import { createHash } from 'node:crypto';
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
@@ -23,7 +24,18 @@ export const SHIP_ROOMS = [
 
 export const SHIP_ROOM_IDS = new Set(SHIP_ROOMS.map((r) => r.id));
 
-export const SHIP_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const SEAT_FRAME_CSS = `
+body{margin:0;padding:12px 14px;background:#0f1828;color:#e6edf7;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
+p{margin:0 0 8px}p:last-child{margin-bottom:0}
+h1,h2,h3,h4{margin:0 0 8px;color:#f3c86b;font-weight:700}
+pre,code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;background:#08101d;border-radius:6px}
+code{padding:1px 5px}pre{padding:8px 10px;overflow-x:auto}
+ul,ol{margin:0 0 8px;padding-left:20px}
+`;
+
+const SEAT_FRAME_STYLE_HASH = 'sha256-' + createHash('sha256').update(SEAT_FRAME_CSS, 'utf8').digest('base64');
+
+export const SHIP_CSP = `default-src 'none'; script-src 'self'; style-src 'self' '${SEAT_FRAME_STYLE_HASH}'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
 const FRAME_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'";
 
@@ -57,14 +69,7 @@ export function seatFrameSrcdoc(rawHtml, title = 'Seat note') {
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">
 <title>${esc(title)}</title>
-<style>
-body{margin:0;padding:12px 14px;background:#0f1828;color:#e6edf7;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
-p{margin:0 0 8px}p:last-child{margin-bottom:0}
-h1,h2,h3,h4{margin:0 0 8px;color:#f3c86b;font-weight:700}
-pre,code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;background:#08101d;border-radius:6px}
-code{padding:1px 5px}pre{padding:8px 10px;overflow-x:auto}
-ul,ol{margin:0 0 8px;padding-left:20px}
-</style>
+<style>${SEAT_FRAME_CSS}</style>
 </head>
 <body>${clean}</body>
 </html>`;

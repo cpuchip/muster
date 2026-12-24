@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { makeServer } from '../src/server.mjs';
 import { MAX_ITEMS_PER_ROOM } from '../src/crew-rooms.mjs';
+import { SHIP_CSP, seatFrameSrcdoc } from '../src/ship.mjs';
 
 const HUMAN = { name: 'owner1', role: 'human' };
 
@@ -567,4 +569,15 @@ test('T513 shared station gets only house items and loses signed-in-only items l
     srv.server?.closeAllConnections?.();
     await srv.close();
   }
+});
+
+test('T513 SHIP_CSP allows the exact seatFrameSrcdoc <style> by sha256 hash without unsafe-inline', () => {
+  assert.ok(!SHIP_CSP.includes('unsafe-inline'), 'SHIP_CSP must never allow unsafe-inline');
+  const doc = seatFrameSrcdoc('<p>Calm note</p>', 'Note');
+  const m = /<style>([\s\S]*?)<\/style>/.exec(doc);
+  assert.ok(m, 'seatFrameSrcdoc must contain a <style> block');
+  const expectedHash = 'sha256-' + createHash('sha256').update(m[1], 'utf8').digest('base64');
+  const styleDirective = SHIP_CSP.split(';').map((s) => s.trim()).find((s) => s.startsWith('style-src '));
+  assert.ok(styleDirective, 'SHIP_CSP must have a style-src directive');
+  assert.ok(styleDirective.includes(`'${expectedHash}'`), `style-src must include exact hash '${expectedHash}'`);
 });
