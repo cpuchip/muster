@@ -14,6 +14,7 @@ import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
+import { SHIP_CSP, SHIP_CSS, SHIP_JS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
 import { makeTheme } from './theme.mjs';
@@ -118,7 +119,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -182,6 +183,9 @@ export function makeServer(cfg = {}, deps = {}) {
   const callCfg = parseCallScreenConfig(cfg);
   const navLinks = parseNavLinks(cfg.nav_links !== undefined ? cfg.nav_links : cfg.navLinks);
   const callHub = makeCallHub({ now, staleTtlMs: callCfg.staleTtlMs });
+  const stationIdleMs = Number.isFinite(Number(cfg.stationIdleMs)) && Number(cfg.stationIdleMs) >= 100 ? Math.floor(Number(cfg.stationIdleMs)) : STATION_IDLE_MS;
+  const isCallActive = () => callCfg.enabled && callHub.snapshot().active;
+  const stationLockFor = (session, at = now()) => app.store.human.checkStationLock(session, at, stationIdleMs, isCallActive());
   const sha256Hex = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
   // Ephemeral in-memory map of active Claude sign-in attempts (L1): never persisted, logged, or backed up.
   const renewAttempts = new Map();
@@ -253,10 +257,14 @@ export function makeServer(cfg = {}, deps = {}) {
    * Every open stream tracks its session so sign-out immediately ends it, and re-verifies before every write. */
   const streams = new Set();
   const callStreams = new Set();
+  const shipStreams = new Set();
   let canvasPollTimer = null;
   let callSweepTimer = null;
+  let stationSweepTimer = null;
   let lastCanvasJson = '';
   let lastCardsJson = '[]';
+
+  const LOCKED_MSG = 'Station screen locked after 30 minutes idle. Sign in again to unlock.';
 
   const ensureCallSweep = () => {
     if (!callCfg.enabled || callSweepTimer) return;
@@ -281,10 +289,55 @@ export function makeServer(cfg = {}, deps = {}) {
       canvasPollTimer = null;
       lastCanvasJson = '';
     }
+    if (shipStreams.size === 0 && stationSweepTimer) {
+      clearInterval(stationSweepTimer);
+      stationSweepTimer = null;
+    }
+  };
+  const lockSessionStreams = (sessionHash, message = LOCKED_MSG) => {
+    if (!sessionHash) return;
+    for (const entry of [...shipStreams]) {
+      if (entry.sessionHash !== sessionHash) continue;
+      try {
+        if (!entry.res.writableEnded) entry.res.write(`event: locked\ndata: ${JSON.stringify({ locked: true, message })}\n\n`);
+      } catch {}
+      dropStream(shipStreams, entry);
+    }
+    for (const set of [streams, callStreams]) {
+      for (const entry of [...set]) {
+        if (entry.sessionHash === sessionHash) dropStream(set, entry);
+      }
+    }
+  };
+  const ensureStationSweep = () => {
+    if (stationSweepTimer) return;
+    const step = Math.min(15000, Math.max(25, Math.floor(stationIdleMs / 6)));
+    stationSweepTimer = setInterval(() => {
+      if (shipStreams.size === 0) {
+        clearInterval(stationSweepTimer);
+        stationSweepTimer = null;
+        return;
+      }
+      const at = now();
+      const checked = new Set();
+      for (const entry of [...shipStreams]) {
+        if (!entry.session || checked.has(entry.sessionHash)) continue;
+        checked.add(entry.sessionHash);
+        const st = stationLockFor(entry.session, at);
+        if (st.locked) lockSessionStreams(entry.sessionHash);
+      }
+    }, step);
+    stationSweepTimer.unref();
   };
   const verifyAndWrite = (set, entry, chunk) => {
-    if (!entry.session || !app.store.human.verify(entry.session, now())) {
+    const at = now();
+    if (!entry.session || !app.store.human.verify(entry.session, at)) {
       dropStream(set, entry);
+      return false;
+    }
+    const st = stationLockFor(entry.session, at);
+    if (st.locked) {
+      lockSessionStreams(entry.sessionHash);
       return false;
     }
     try {
@@ -298,7 +351,7 @@ export function makeServer(cfg = {}, deps = {}) {
   };
   const closeStreamsForSession = (sessionHash) => {
     if (!sessionHash) return;
-    for (const set of [streams, callStreams]) {
+    for (const set of [streams, callStreams, shipStreams]) {
       for (const entry of [...set]) {
         if (entry.sessionHash === sessionHash) dropStream(set, entry);
       }
@@ -306,7 +359,7 @@ export function makeServer(cfg = {}, deps = {}) {
   };
   const closeStreamsForHuman = (humanName) => {
     if (!humanName) return;
-    for (const set of [streams, callStreams]) {
+    for (const set of [streams, callStreams, shipStreams]) {
       for (const entry of [...set]) {
         if (entry.humanName === humanName) dropStream(set, entry);
       }
@@ -353,11 +406,21 @@ export function makeServer(cfg = {}, deps = {}) {
       const chunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, callHub.snapshot().cards))}\n\n`;
       for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
     }
+    if (shipStreams.size > 0) {
+      const baseSnap = buildShipSnapshot(app, callHub, { callEnabled: callCfg.enabled });
+      for (const entry of [...shipStreams]) {
+        const st = stationLockFor(entry.session, now());
+        if (st.locked) { lockSessionStreams(entry.sessionHash); continue; }
+        const snap = { ...baseSnap, human: entry.humanName, isStation: st.isStation, idleMs: stationIdleMs, idleRemainingMs: st.remainingMs };
+        verifyAndWrite(shipStreams, entry, `event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+      }
+    }
   });
   callHub.onChange(() => {
     if (!callCfg.enabled) return;
     const snap = callHub.snapshot();
     if (snap.active) {
+      app.store.human.touchAllActiveStations(now());
       ensureCallSweep();
     } else if (callSweepTimer) {
       clearInterval(callSweepTimer);
@@ -366,8 +429,20 @@ export function makeServer(cfg = {}, deps = {}) {
     const cardsJson = JSON.stringify(snap.cards || []);
     const cardsChanged = cardsJson !== lastCardsJson;
     lastCardsJson = cardsJson;
-    if (callStreams.size === 0) return;
     const chunk = `event: call\ndata: ${JSON.stringify(snap)}\n\n`;
+    if (shipStreams.size > 0) {
+      for (const entry of [...shipStreams]) verifyAndWrite(shipStreams, entry, chunk);
+      if (cardsChanged) {
+        const baseSnap = buildShipSnapshot(app, callHub, { callEnabled: callCfg.enabled });
+        for (const entry of [...shipStreams]) {
+          const st = stationLockFor(entry.session, now());
+          if (st.locked) { lockSessionStreams(entry.sessionHash); continue; }
+          const snap = { ...baseSnap, human: entry.humanName, isStation: st.isStation, idleMs: stationIdleMs, idleRemainingMs: st.remainingMs };
+          verifyAndWrite(shipStreams, entry, `event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+        }
+      }
+    }
+    if (callStreams.size === 0) return;
     for (const entry of [...callStreams]) verifyAndWrite(callStreams, entry, chunk);
     if (cardsChanged) {
       const asksChunk = `event: asks\ndata: ${JSON.stringify(buildAsksSnapshot(app, snap.cards))}\n\n`;
@@ -404,6 +479,26 @@ export function makeServer(cfg = {}, deps = {}) {
     entry.beat.unref();
     res.on('close', () => dropStream(callStreams, entry));
     ensureCanvasPoll();
+    return undefined;
+  }
+
+  function shipEvents(req, res, actor, session, sessionHash, lockState) {
+    if (shipStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+    const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
+    shipStreams.add(entry);
+    const snap = buildShipSnapshot(app, callHub, {
+      humanName: actor.name,
+      isStation: lockState.isStation,
+      idleMs: stationIdleMs,
+      idleRemainingMs: lockState.remainingMs,
+      callEnabled: callCfg.enabled,
+    });
+    res.write(`retry: 3000\nevent: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+    entry.beat = setInterval(() => { verifyAndWrite(shipStreams, entry, ': still here\n\n'); }, 25000);
+    entry.beat.unref();
+    res.on('close', () => dropStream(shipStreams, entry));
+    ensureStationSweep();
     return undefined;
   }
 
@@ -544,10 +639,23 @@ export function makeServer(cfg = {}, deps = {}) {
       const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link' });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
       const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
-      return send(res, 303, '', { Location: '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
+      return send(res, 303, '', { Location: got.isStation ? '/ship' : '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
     }
 
     const { actor, via, session, sessionHash } = whoIs(req);
+    const isLockExempt = path === '/api/signout' || path === '/api/signout-all' || path === '/api/passkeys/login/start' || path === '/api/passkeys/login/finish';
+    let stationState = { isStation: false, locked: false, lastActive: null, lockedAt: null, remainingMs: null };
+    if (via === 'cookie' && actor && actor.role === 'human' && !isLockExempt) {
+      stationState = stationLockFor(session, now());
+      if (stationState.locked) {
+        lockSessionStreams(sessionHash);
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
+          return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
+        }
+        const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
+        return send(res, 401, shipLockedHtml({ passkeyDoor: doorFor(req), hasPasskeys: app.store.passkeys.countActive() > 0, nextPath }));
+      }
+    }
     if (path.startsWith('/api/') && via === 'cookie' && !isHumanTransportAllowed(req)) {
       return send(res, 403, { ok: false, code: 'transport_not_encrypted', message: 'Open the board over the NetBird mesh or HTTPS to act with a browser session.' });
     }
@@ -569,6 +677,9 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, err.status || 400, { ok: false, code: err.status === 413 ? 'too_large' : 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
       }
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
+      if (via === 'cookie' && actor && actor.role === 'human' && stationState.isStation && !stationState.locked && !isLockExempt) {
+        app.store.human.touchStation(session, now());
+      }
     }
 
     if (path === '/mcp') {
@@ -655,10 +766,17 @@ export function makeServer(cfg = {}, deps = {}) {
           const v = verifyAssertion({ response: body.response, credential: cred, expectedChallenge: ch.challenge, expectedOrigin: ch.origin, expectedRpId: ch.rpId });
           if (!v.ok) return send(res, 403, { ok: false, code: v.code, message: v.message });
           app.store.passkeys.recordUse(cred.id, v.signCount, v.backupState, at);
-          const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name });
+          const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
+          const existingInfo = existingCookie ? app.store.human.sessionInfo(existingCookie) : null;
+          const keepStation = !!(body.station === true || (existingInfo && existingInfo.isStation));
+          const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name, station: keepStation });
           if (!ses) return send(res, 403, { ok: false, code: 'no_human', message: 'cannot create session for this passkey' });
+          if (existingCookie && existingInfo && existingInfo.isStation) {
+            app.store.human.signOutOne(existingCookie);
+            closeStreamsForSession(existingInfo.hash);
+          }
           const maxAge = Math.max(0, Math.floor((ses.expires - at) / 1000));
-          return send(res, 200, { ok: true, human: cred.human, passkey: cred.name }, { 'Set-Cookie': setCookie(req, ses.session, maxAge) });
+          return send(res, 200, { ok: true, human: cred.human, passkey: cred.name, isStation: !!ses.isStation }, { 'Set-Cookie': setCookie(req, ses.session, maxAge) });
         }
 
         // Everything below requires a signed-in human browser cookie
@@ -807,6 +925,43 @@ export function makeServer(cfg = {}, deps = {}) {
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such passkey endpoint' });
       }
+      if (path.startsWith('/api/ship/')) {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
+        if (via !== 'cookie' || actor.role !== 'human') {
+          const msg = actor.role === 'call_feed'
+            ? 'a call_feed token only feeds, clears and reads typed call messages'
+            : actor.role === 'viewer'
+              ? 'a spectator token cannot open signed-in ship rooms'
+              : `a ${actor.role} token cannot open signed-in ship rooms`;
+          return send(res, 403, { ok: false, code: 'role', message: msg });
+        }
+        if (path === '/api/ship/state') {
+          if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+          const snap = buildShipSnapshot(app, callHub, {
+            humanName: actor.name,
+            isStation: stationState.isStation,
+            idleMs: stationIdleMs,
+            idleRemainingMs: stationState.remainingMs,
+            callEnabled: callCfg.enabled,
+          });
+          return send(res, 200, snap, { 'Cache-Control': 'private, no-store' });
+        }
+        if (path === '/api/ship/touch') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          const at = now();
+          if (stationState.isStation) app.store.human.touchStation(session, at);
+          return send(res, 200, { ok: true, isStation: stationState.isStation, lastActive: at });
+        }
+        if (path === '/api/ship/station') {
+          if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (body.station === false || body.isStation === false) {
+            return send(res, 403, { ok: false, code: 'station_immutable', message: 'a station screen cannot unmark itself' });
+          }
+          const info = app.store.human.markStation(session, now());
+          return send(res, 200, { ok: true, isStation: !!(info && info.isStation) });
+        }
+        return send(res, 404, { ok: false, code: 'not_found', message: 'no such ship endpoint' });
+      }
       if (path.startsWith('/api/call/')) {
         if (!callCfg.enabled) return send(res, 404, { ok: false, code: 'not_found', message: 'call screen is not enabled' });
         if (path === '/api/call/feed') {
@@ -815,6 +970,8 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token may post call updates' });
           }
           if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          // Lock any station already idle past the limit before a new call (or a call after a stale one) touches active stations.
+          if (!callHub.snapshot().active) app.store.human.lockIdleStations(now(), stationIdleMs);
           const r = callHub.applyFeed(body);
           return r.ok ? send(res, 200, { ok: true, version: r.version }) : send(res, r.status, { ok: false, code: r.code, message: r.message });
         }
@@ -824,6 +981,7 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 403, { ok: false, code: 'role', message: 'only a call_feed token may clear call state' });
           }
           if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'POST required' }, { Allow: 'POST' });
+          if (callHub.snapshot().active) app.store.human.touchAllActiveStations(now());
           const r = callHub.clear(body);
           return r.ok ? send(res, 200, { ok: true, version: r.version }) : send(res, r.status, { ok: false, code: r.code, message: r.message });
         }
@@ -1011,6 +1169,16 @@ export function makeServer(cfg = {}, deps = {}) {
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
     if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
     if (!actor || actor.role !== 'human') {
+      const isShipRoute = path === '/ship' || path.startsWith('/ship/') || path === '/ship.js' || path === '/ship.css';
+      if (isShipRoute && (path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || actor)) {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
+        const roleMsg = actor.role === 'call_feed'
+          ? 'a call_feed token only feeds, clears and reads typed call messages'
+          : actor.role === 'viewer'
+            ? 'a spectator token cannot open signed-in ship rooms'
+            : `a ${actor.role} token cannot open signed-in ship rooms`;
+        return send(res, 403, views.signedOut(roleMsg));
+      }
       const retry = !actor && via === null ? sameBoardRetry(req.url, url) : '';
       const door = doorFor(req);
       const hasPasskeys = !actor && app.store.passkeys.countActive() > 0;
@@ -1021,6 +1189,20 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/call/events') {
       if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
       return callEvents(req, res, actor, session, sessionHash);
+    }
+    if (path === '/ship/events') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship events require a signed-in browser session' });
+      return shipEvents(req, res, actor, session, sessionHash, stationState);
+    }
+    if (path === '/ship.js') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship pages require a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(SHIP_JS);
+    }
+    if (path === '/ship.css') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship pages require a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(SHIP_CSS);
     }
     if (path === '/call.js') {
       if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
@@ -1080,6 +1262,22 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
       return send(res, 200, callPageHtml({ hasThemeStyle: theme.hasStyle() }), {
         'Content-Security-Policy': CALL_CSP,
+        'Cache-Control': 'private, no-store',
+      });
+    }
+    if (path === '/ship' || path.startsWith('/ship/')) {
+      const room = parseShipRoom(path);
+      if (!room) return send(res, 404, views.signedOut('No such room.'));
+      return send(res, 200, shipPageHtml({
+        room,
+        humanName: actor.name,
+        isStation: stationState.isStation,
+        hasThemeStyle: theme.hasStyle(),
+        passkeyDoor: doorFor(req),
+        hasPasskeys: app.store.passkeys.countActive() > 0,
+        callEnabled: callCfg.enabled,
+      }), {
+        'Content-Security-Policy': SHIP_CSP,
         'Cache-Control': 'private, no-store',
       });
     }
@@ -1263,8 +1461,10 @@ export function makeServer(cfg = {}, deps = {}) {
       if (timer) clearInterval(timer);
       if (canvasPollTimer) { clearInterval(canvasPollTimer); canvasPollTimer = null; }
       if (callSweepTimer) { clearInterval(callSweepTimer); callSweepTimer = null; }
+      if (stationSweepTimer) { clearInterval(stationSweepTimer); stationSweepTimer = null; }
       for (const entry of [...streams]) dropStream(streams, entry);
       for (const entry of [...callStreams]) dropStream(callStreams, entry);
+      for (const entry of [...shipStreams]) dropStream(shipStreams, entry);
       callHub.clear();
       renewAttempts.clear();
       passkeyLoginChallenges.clear();

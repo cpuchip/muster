@@ -58,6 +58,9 @@ export function openStore(path = ':memory:', opts = {}) {
   const sesCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
   if (!sesCols.has('label')) db.exec("ALTER TABLE sessions ADD COLUMN label TEXT NOT NULL DEFAULT ''");
   if (!sesCols.has('added_from')) db.exec("ALTER TABLE sessions ADD COLUMN added_from TEXT NOT NULL DEFAULT ''");
+  if (!sesCols.has('is_station')) db.exec('ALTER TABLE sessions ADD COLUMN is_station INTEGER NOT NULL DEFAULT 0');
+  if (!sesCols.has('last_active')) db.exec('ALTER TABLE sessions ADD COLUMN last_active INTEGER');
+  if (!sesCols.has('locked_at')) db.exec('ALTER TABLE sessions ADD COLUMN locked_at INTEGER');
   // when the room refused a seat's name five times and the board stopped sending: kept apart from delivered, so a
   // page can say "not sent" instead of "sent"
   if (!db.prepare('PRAGMA table_info(inbox)').all().some((c) => c.name === 'gave_up')) {
@@ -157,33 +160,36 @@ export function openStore(path = ':memory:', opts = {}) {
 
   /* the human signs in with a one-time code that becomes a session; neither is ever a seat token. */
   const human = {
-    signinCode(name, now = Date.now(), ttlMs = 15 * 60 * 1000) {
+    signinCode(name, now = Date.now(), ttlMs = 15 * 60 * 1000, opts = {}) {
       if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
       if (db.prepare('SELECT 1 FROM tokens WHERE name = ?').get(name)) throw new Error(`${name} is a token's name; the human needs his own`);
       const names = humanNames();
       if (!names.includes(name)) meta.set('humans', JSON.stringify([...names, name]));
       const code = newSecret('once_');
-      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(code), name, 'code', now, now + ttlMs);
+      const isStation = opts && opts.station ? 1 : 0;
+      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, is_station) VALUES (?, ?, ?, ?, ?, ?)').run(sha256(code), name, 'code', now, now + ttlMs, isStation);
       return code;
     },
     redeem(code, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000, info = {}) {
       if (typeof code !== 'string' || !code) return null;
-      const row = db.prepare('SELECT name, expires, used FROM sessions WHERE hash = ? AND kind = ?').get(sha256(code), 'code');
+      const row = db.prepare('SELECT name, expires, used, is_station FROM sessions WHERE hash = ? AND kind = ?').get(sha256(code), 'code');
       if (!row || row.used || now > row.expires) return null;
       db.prepare('UPDATE sessions SET used = ? WHERE hash = ?').run(now, sha256(code));
       const session = newSecret('ses_');
       const label = typeof info.label === 'string' ? info.label.trim().slice(0, 60) : '';
       const addedFrom = typeof info.addedFrom === 'string' && info.addedFrom.trim() ? info.addedFrom.trim().slice(0, 80) : 'one-time link';
-      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from) VALUES (?, ?, ?, ?, ?, ?, ?)').run(sha256(session), row.name, 'session', now, now + ttlMs, label, addedFrom);
-      return { session, name: row.name, expires: now + ttlMs };
+      const isStation = row.is_station || (info && info.station) ? 1 : 0;
+      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from, is_station, last_active, locked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)').run(sha256(session), row.name, 'session', now, now + ttlMs, label, addedFrom, isStation, now);
+      return { session, name: row.name, expires: now + ttlMs, isStation: !!isStation };
     },
     createSession(name, now = Date.now(), ttlMs = 90 * 24 * 60 * 60 * 1000, info = {}) {
       if (!validName(name) || !humanNames().includes(name)) return null;
       const session = newSecret('ses_');
       const label = typeof info.label === 'string' ? info.label.trim().slice(0, 60) : '';
       const addedFrom = typeof info.addedFrom === 'string' ? info.addedFrom.trim().slice(0, 80) : '';
-      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from) VALUES (?, ?, ?, ?, ?, ?, ?)').run(sha256(session), name, 'session', now, now + ttlMs, label, addedFrom);
-      return { session, name, expires: now + ttlMs };
+      const isStation = info && info.station ? 1 : 0;
+      db.prepare('INSERT INTO sessions (hash, name, kind, created, expires, label, added_from, is_station, last_active, locked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)').run(sha256(session), name, 'session', now, now + ttlMs, label, addedFrom, isStation, now);
+      return { session, name, expires: now + ttlMs, isStation: !!isStation };
     },
     verify(session, now = Date.now()) {
       if (typeof session !== 'string' || !session) return null;
@@ -192,13 +198,67 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     sessionInfo(session) {
       if (typeof session !== 'string' || !session) return null;
-      const row = db.prepare('SELECT hash, name, created, expires, label, added_from FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
-      return row ? { sid: row.hash.slice(0, 12), hash: row.hash, name: row.name, created: row.created, expires: row.expires, label: row.label || '', addedFrom: row.added_from || '' } : null;
+      const row = db.prepare('SELECT hash, name, created, expires, label, added_from, is_station, last_active, locked_at FROM sessions WHERE hash = ? AND kind = ?').get(sha256(session), 'session');
+      return row ? {
+        sid: row.hash.slice(0, 12),
+        hash: row.hash,
+        name: row.name,
+        created: row.created,
+        expires: row.expires,
+        label: row.label || '',
+        addedFrom: row.added_from || '',
+        isStation: !!row.is_station,
+        lastActive: row.last_active ?? row.created,
+        lockedAt: row.locked_at ?? null,
+      } : null;
+    },
+    /* Station screens are marked on the server only (one-way: once marked, a session can never unmark itself). */
+    markStation(session, now = Date.now()) {
+      if (typeof session !== 'string' || !session) return null;
+      const h = sha256(session);
+      db.prepare("UPDATE sessions SET is_station = 1, last_active = COALESCE(last_active, ?) WHERE hash = ? AND kind = 'session'").run(now, h);
+      return human.sessionInfo(session);
+    },
+    /* Real human use (tap, key, board action) resets the idle clock if the station is not already locked. */
+    touchStation(session, now = Date.now()) {
+      if (typeof session !== 'string' || !session) return false;
+      return db.prepare("UPDATE sessions SET last_active = ? WHERE hash = ? AND kind = 'session' AND locked_at IS NULL AND expires >= ?").run(now, sha256(session), now).changes > 0;
+    },
+    /* Every station idle past the limit is locked now, even one nobody has asked about since. */
+    lockIdleStations(now = Date.now(), idleMs = 30 * 60 * 1000) {
+      return db.prepare("UPDATE sessions SET locked_at = ? WHERE kind = 'session' AND is_station = 1 AND locked_at IS NULL AND COALESCE(last_active, created) <= ?").run(now, now - idleMs).changes;
+    },
+    /* An active call keeps unlocked station screens alive, and never unlocks a station that already locked. */
+    touchAllActiveStations(now = Date.now()) {
+      return db.prepare("UPDATE sessions SET last_active = ? WHERE kind = 'session' AND is_station = 1 AND locked_at IS NULL AND expires >= ?").run(now, now).changes;
+    },
+    /* Server-enforced station idle lock: polling never touches last_active; once idleMs elapses without use
+     * (and without an active call), locked_at is recorded so a later call cannot unlock it. */
+    checkStationLock(session, now = Date.now(), idleMs = 30 * 60 * 1000, callActive = false) {
+      if (typeof session !== 'string' || !session) return { isStation: false, locked: false, lastActive: null, lockedAt: null, remainingMs: null };
+      const h = sha256(session);
+      const row = db.prepare("SELECT created, expires, is_station, last_active, locked_at FROM sessions WHERE hash = ? AND kind = 'session'").get(h);
+      if (!row || now > row.expires || !row.is_station) {
+        return { isStation: false, locked: false, lastActive: row ? (row.last_active ?? row.created) : null, lockedAt: null, remainingMs: null };
+      }
+      if (row.locked_at != null) {
+        return { isStation: true, locked: true, lastActive: row.last_active ?? row.created, lockedAt: row.locked_at, remainingMs: 0 };
+      }
+      const last = row.last_active ?? row.created;
+      if (callActive) {
+        db.prepare("UPDATE sessions SET last_active = ? WHERE hash = ? AND kind = 'session' AND locked_at IS NULL").run(now, h);
+        return { isStation: true, locked: false, lastActive: now, lockedAt: null, remainingMs: idleMs };
+      }
+      if (now - last >= idleMs) {
+        db.prepare("UPDATE sessions SET locked_at = ? WHERE hash = ? AND kind = 'session' AND locked_at IS NULL").run(now, h);
+        return { isStation: true, locked: true, lastActive: last, lockedAt: now, remainingMs: 0 };
+      }
+      return { isStation: true, locked: false, lastActive: last, lockedAt: null, remainingMs: Math.max(0, idleMs - (now - last)) };
     },
     listSessions(name, now = Date.now()) {
-      return db.prepare('SELECT hash, created, expires, label, added_from FROM sessions WHERE name = ? AND kind = ? AND expires >= ? ORDER BY created DESC')
+      return db.prepare('SELECT hash, created, expires, label, added_from, is_station, last_active, locked_at FROM sessions WHERE name = ? AND kind = ? AND expires >= ? ORDER BY created DESC')
         .all(name, 'session', now)
-        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, created: r.created, expires: r.expires, label: r.label || '', addedFrom: r.added_from || '' }));
+        .map((r) => ({ sid: r.hash.slice(0, 12), hash: r.hash, created: r.created, expires: r.expires, label: r.label || '', addedFrom: r.added_from || '', isStation: !!r.is_station, lastActive: r.last_active ?? r.created, lockedAt: r.locked_at ?? null }));
     },
     revokeSessionBySid(sid, name) {
       if (typeof sid !== 'string' || !/^[0-9a-f]{12}$/.test(sid)) return null;

@@ -7,7 +7,7 @@
  *                                        its owner can read, and print nothing; --own limits a seat token to
  *                                        the tickets its seat works, reviews or owns
  *   muster token revoke <name> | muster token list
- *   muster signin <name> [--page] [--https]
+ *   muster signin <name> [--page] [--https] [--station]
  *                                        a one-time sign-in link for the human; --page sends it to his phone;
  *                                        --https makes it a link to the HTTPS door
  *                                        through ntfy and prints nothing
@@ -102,10 +102,11 @@ async function main() {
     } else if (cmd === 'token' && sub === 'list') {
       for (const t of store.tokens.list()) console.log(`${t.name}\t${t.role}${t.scope === 'own' ? ' (own tickets only)' : ''}\t${t.revoked ? 'revoked' : 'active'}`);
     } else if (cmd === 'signin') {
-      const name = sub || die('signin <name> [--page] [--https]');
+      const name = sub || die('signin <name> [--page] [--https] [--station]');
       const door = flag('https') ? parseHttpsDoor(cfg) : null;
       if (flag('https') && !door) die('no httpsDoor in the configuration');
-      const code = store.human.signinCode(name);
+      const station = !!flag('station');
+      const code = store.human.signinCode(name, Date.now(), undefined, { station });
       const link = `${((door && door.origin) || cfg.publicUrl || `http://${cfg.bind || '127.0.0.1'}:${cfg.port || 8150}`).replace(/\/+$/, '')}/signin?code=${code}`;
       if (flag('page')) {
         const page = makeNtfy(cfg.ntfy);
