@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { makeServer } from '../src/server.mjs';
 import { DRAFT_TTL_MS, TALK_SEATS, makeCallHub } from '../src/call.mjs';
 
@@ -223,10 +224,10 @@ test('T476: after a call its words are on his own /call only: not in the ship bo
     await b.ok('/api/call/feed', { token: b.tok.desk, body: { active: false } });
     await until(() => (drafts(live.own) || []).length === 2 && (drafts(live.later) || []).length === 2, 'and the next one');
     assert.deepEqual(drafts(live.stationCall), []);
-    // while a call is on, its lines are everywhere he is signed in; what counts is what is sent once it is over
+    // while a call is on, his own ship board has its lines; what counts here is what is sent once it is over
     const afterEnd = (g) => { const e = g.text.split('\n\n').filter((x) => /^(?:retry: \d+\n)?event:/.test(x)); const i = e.findLastIndex((x) => x.includes('"active":true')); return e.slice(i + 1).join('\n'); };
     for (const k of ['ownShip', 'stationShip', 'stationCall']) { assert.ok(afterEnd(live[k]).length > 10, k); assert.doesNotMatch(afterEnd(live[k]), SAID, k); }
-    for (const [path, cookie] of [['/api/ship/state', b.cookie], ['/api/ship/state', station], ['/api/call/state', station], ['/api/call/desk', station], ['/call', station], ['/ship', station]]) {
+    for (const [path, cookie] of [['/api/ship/state', b.cookie], ['/api/ship/state', station], ['/api/call/state', station], ['/call', station], ['/ship', station]]) {
       const r = await b.req(path, { cookie });
       assert.equal(r.status, 200, path);
       assert.doesNotMatch(r.text, SAID, path);
@@ -234,7 +235,7 @@ test('T476: after a call its words are on his own /call only: not in the ship bo
     assert.match((await b.req('/api/call/state', { cookie: b.cookie })).text, SAID);
     // a station can't keep or drop one either, by its number
     const id = (await b.state()).drafts[0].id;
-    for (const [path, body] of [['/api/call/keep', { draft: id, about: b.ask, lines: [1] }], ['/api/call/drop', { draft: id }]]) {
+    for (const [path, body] of [['/api/call/keep', { draft: id, about: b.ask, lines: [1] }], ['/api/call/drop', { draft: id }], ['/api/call/talk', { about: b.ask, seats: ['ann'] }], ['/api/call/say', { callId: 'c2', text: 'hi' }], ['/api/call/desk', undefined]]) {
       const r = await b.req(path, { cookie: station, body });
       assert.deepEqual([r.status, r.j.code], [403, 'station'], path);
     }
@@ -244,6 +245,84 @@ test('T476: after a call its words are on his own /call only: not in the ship bo
     await until(() => (drafts(live.later) || [1]).length === 0, 'let go');
     assert.equal(drafts(live.own).length, 2);
   } finally { stop.abort(); await b.s.close(); }
+});
+
+test('T476: while a call is on, a shared station is told only that; a screen that becomes one during the call lets go of it', async () => {
+  let drawn = 1;
+  const canvas = createServer((q, a) => { a.setHeader('Content-Type', 'application/json'); a.end(JSON.stringify({ panels: [{ panel: 'p', title: 'PANELWORD ' + drawn }] })); });
+  await new Promise((ok) => canvas.listen(0, '127.0.0.1', ok));
+  const b = await boot({ callScreen: { enabled: true, canvasPollMs: 200 }, canvasUrl: `http://127.0.0.1:${canvas.address().port}` });
+  const stop = new AbortController();
+  // every kind of thing a call says of itself
+  const WORDS = /LINEWORD|SHOWWORD|PENDWORD|PANELWORD|c-secret|"ann"\s*,\s*"state"|"pinned":true|"about":\["/;
+  try {
+    const signIn = async (station) => (await fetch(b.base + '/signin', {
+      method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `code=${encodeURIComponent(b.s.app.store.human.signinCode('boss', b.at(), undefined, { station }))}`,
+    })).headers.get('set-cookie').split(';')[0];
+    const station = await signIn(true), later = await signIn(false);
+    const open = async (path, cookie) => {
+      const got = { text: '' };
+      const res = await fetch(b.base + path, { headers: { Cookie: cookie }, signal: stop.signal });
+      assert.equal(res.status, 200, path);
+      (async () => { try { for await (const c of res.body) got.text += Buffer.from(c).toString(); } catch {} })();
+      return got;
+    };
+    const until = async (ok, what) => { for (let i = 0; i < 150 && !ok(); i++) await new Promise((r) => setTimeout(r, 20)); assert.ok(ok(), what); };
+    const say = (n) => b.ok('/api/call/feed', { token: b.tok.desk, body: {
+      active: true, callId: 'c-secret', seats: [{ name: 'ann', state: 'speaking' }], talking: false, speaking: 'ann', about: [b.ask], cards: [b.ask],
+      lines: [{ who: 'boss', text: 'LINEWORD ' + n, at: b.at() }], show: [{ who: 'ann', text: 'SHOWWORD' }], pending: { text: 'PENDWORD', mode: 'held', why: 'key' },
+    } });
+    const before = { ship: await open('/ship/events', station), call: await open('/call/events', station) }; // open when it starts
+    await say(1);
+    const during = { ship: await open('/ship/events', station), call: await open('/call/events', station) }; // opened while it is on
+    const own = { ship: await open('/ship/events', later), call: await open('/call/events', later) };
+    await say(2);
+    for (const k of ['ship', 'call']) {
+      await until(() => /LINEWORD 2/.test(own[k].text) && /SHOWWORD/.test(own[k].text) && /"pinned":true/.test(own[k].text), 'his own ' + k + ' has it all');
+      for (const g of [before, during]) await until(() => /"station":true,"active":true/.test(g[k].text), 'a station knows a call is on: ' + k);
+    }
+    drawn = 2;
+    await until(() => /PANELWORD 1/.test(own.call.text) && /PANELWORD 2/.test(own.call.text), 'and the room screen, as it changes');
+    await b.ok('/api/tickets', { token: b.tok.dov, body: { title: 'Another job', project: 'alpha' } }); // the board changes, everything is sent again
+    await until(() => /Another job|event: update/.test(before.ship.text), 'sent again');
+    await new Promise((r) => setTimeout(r, 300));
+    for (const [n, g] of [['before', before], ['during', during]]) for (const k of ['ship', 'call']) assert.doesNotMatch(g[k].text, WORDS, n + ' ' + k);
+    for (const path of ['/api/ship/state', '/api/call/state']) {
+      assert.doesNotMatch((await b.req(path, { cookie: station })).text, WORDS, path);
+      assert.match((await b.req(path, { cookie: later })).text, /LINEWORD 2/, path);
+    }
+    // the page of a question offers no call there
+    assert.match((await b.req('/advisors/' + b.ask, { cookie: later })).text, /id="talk-open"/);
+    assert.doesNotMatch((await b.req('/advisors/' + b.ask, { cookie: station })).text, /id="talk-open"/);
+
+    // one of his own screens becomes a station in the middle of it
+    const cut = { ship: own.ship.text.length, call: own.call.text.length };
+    await b.ok('/api/ship/station', { cookie: later, body: {} });
+    for (const k of ['ship', 'call']) await until(() => /"station":true,"active":true/.test(own[k].text.slice(cut[k])), 'told at once, before anything else is said: ' + k);
+    await say(3);
+    assert.match(JSON.stringify(await b.state()), /LINEWORD 3/);
+    await new Promise((r) => setTimeout(r, 300));
+    for (const k of ['ship', 'call']) assert.doesNotMatch(own[k].text.slice(cut[k]), WORDS, 'after it became one: ' + k);
+    for (const path of ['/api/ship/state', '/api/call/state']) assert.doesNotMatch((await b.req(path, { cookie: later })).text, WORDS, path);
+
+    // a browser that signs in once more, as a station: the pages it has open under the old sign-in are cut and come back as one
+    const third = await signIn(false);
+    let ended = 0;
+    for (const path of ['/call/events', '/ship/events']) {
+      const res = await fetch(b.base + path, { headers: { Cookie: third }, signal: stop.signal });
+      (async () => { try { for await (const _ of res.body); ended++; } catch {} })();
+    }
+    await fetch(b.base + '/signin', {
+      method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: third },
+      body: `code=${encodeURIComponent(b.s.app.store.human.signinCode('boss', b.at(), undefined, { station: true }))}`,
+    });
+    await until(() => ended === 2, 'cut');
+
+    // over: the station hears that too
+    await b.ok('/api/call/feed', { token: b.tok.desk, body: { active: false } });
+    for (const k of ['ship', 'call']) await until(() => /"station":true,"active":false/.test(before[k].text), 'over: ' + k);
+  } finally { stop.abort(); await b.s.close(); canvas.close(); }
 });
 
 test('T476: the words of a call about an ask wait as a draft however it ends; any other call leaves nothing', async () => {

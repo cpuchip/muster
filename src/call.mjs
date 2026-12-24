@@ -653,6 +653,15 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
     };
   }
 
+  /* All a shared station is told: that a call is on. Written out field by field, so what is added to a call later stays off it. */
+  function stationSnapshot() {
+    sweep();
+    return {
+      station: true, active: state.active, callId: null, seats: [], talking: false, speaking: null, lastMinute: false,
+      endsAt: null, pending: null, lines: [], show: [], cards: [], about: [], drafts: [],
+    };
+  }
+
   /* What waits to be kept, for his own /call screen only. Apart from snapshot() on purpose: other pages send that whole. */
   function waitingDrafts() {
     sweepDrafts();
@@ -666,7 +675,7 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
 
   const expireDrafts = () => { if (sweepDrafts()) notify(); };
 
-  return { applyFeed, clear, sweep, expireDrafts, addTyped, readTyped, ready, talk, deskView, addSummary, compose, drop, snapshot, waitingDrafts, onChange };
+  return { applyFeed, clear, sweep, expireDrafts, addTyped, readTyped, ready, talk, deskView, addSummary, compose, drop, snapshot, stationSnapshot, waitingDrafts, onChange };
 }
 
 /* Quarantine untrusted canvas panels into strict plain text:
@@ -942,7 +951,7 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .signout-confirm, .call-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 10px; padding: 10px 16px; background: #2b1d22; border-bottom: 1px solid var(--bad); font-size: 14px; }
 .call-banner { background: #1d2836; border-bottom-color: var(--accent); }
-.signout-confirm[hidden], .call-banner[hidden], .talk-pending[hidden], .talk-show[hidden], .typed-list[hidden], .confirm-bar[hidden] { display: none; }
+.signout-confirm[hidden], .call-banner[hidden], .talk-pending[hidden], .talk-show[hidden], .typed-list[hidden], .confirm-bar[hidden], .say-form[hidden] { display: none; }
 .confirm-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .call-grid { display: grid; grid-template-columns: minmax(300px, 1.15fr) minmax(300px, 1.1fr) minmax(260px, 0.85fr);
   gap: 14px; padding: 14px; align-items: start; max-width: 1920px; margin: 0 auto; }
@@ -1142,6 +1151,7 @@ export const CALL_JS = `(function () {
   let lastLinesSig = null;
   let lastCanvasSig = null;
   let wasCallActive = false;
+  let onStation = false;
   let lastAboutSig = null;
   const draftNodes = new Map(); // draft id -> { node, setSummary }
   const PRIVACY = privacyNote.textContent;
@@ -2022,6 +2032,23 @@ export const CALL_JS = `(function () {
   }
 
   function renderCall(c) {
+    onStation = Boolean(c && c.station);
+    sayForm.hidden = onStation;
+    if (onStation) {
+      // wipe whatever this page showed while it was one of his own screens, then say only this much
+      myTyped = [];
+      renderTyped();
+      sayInput.value = '';
+      renderCall(null);
+      onStation = true;
+      sayForm.hidden = true;
+      callStatus.textContent = c.active ? 'A call is on.' : 'No active call.';
+      callLines.textContent = '';
+      callLines.appendChild(el('p', 'empty', 'This is a shared station. What is said on a call shows only on your own screens.'));
+      lastLinesSig = 'station';
+      renderCanvas([]);
+      return;
+    }
     reconcileTyped(c);
     renderDrafts(c && c.drafts);
     renderAbout((c && c.active && c.about) || []);
@@ -2186,13 +2213,13 @@ export const CALL_JS = `(function () {
   /* Quarantined view-only canvas panels: plain text ONLY (textContent), zero links, zero buttons, zero HTML. */
   function renderCanvas(panels) {
     const list = Array.isArray(panels) ? panels : [];
-    const sig = JSON.stringify(list);
+    const sig = JSON.stringify([onStation, list]);
     if (sig === lastCanvasSig) return;
     lastCanvasSig = sig;
     canvasBody.textContent = '';
     canvasCount.textContent = list.length ? String(list.length) : '';
     if (!list.length) {
-      canvasBody.appendChild(el('p', 'empty', 'No room panels showing.'));
+      canvasBody.appendChild(el('p', 'empty', onStation ? 'Not shown on a shared station.' : 'No room panels showing.'));
       return;
     }
     for (const p of list) {
