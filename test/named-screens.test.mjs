@@ -511,3 +511,152 @@ test('T516 voice contract 3: GET /api/screens exposes online (exact 5 keys) and 
     await srv.close();
   }
 });
+
+test('T516 canvas on shared station: no frame, no canvas address in body or headers, exact message; non-station unchanged', async () => {
+  let clock = 1798154000000;
+  let canvasFetches = 0;
+  const canvasUrl = 'http://canvas.example:8186';
+  const srv = makeServer({
+    stationIdleMs: 5000,
+    canvas_url: canvasUrl,
+    nav_links: [{ label: 'Bridge', url: `${canvasUrl}/s/bridge` }],
+  }, {
+    now: () => clock,
+    fetch: async () => {
+      canvasFetches += 1;
+      return { ok: true, json: async () => ({ surfaces: { house: 2, bridge: 1 } }) };
+    },
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const station = await signIn(port, srv, 'owner1', clock, { station: true });
+    const own = await signIn(port, srv, 'owner1', clock, { station: false });
+
+    // Shared station: no iframe, no canvas URL/origin in body or CSP, no fetch to canvas server.
+    const stRes = await req(port, 'GET', '/canvas?surface=house', { headers: { Cookie: station.cookie } });
+    assert.equal(stRes.status, 200);
+    assert.equal(canvasFetches, 0);
+    assert.ok(stRes.text.includes("The canvas isn't shown on shared screens."));
+    assert.equal(stRes.text.includes('<iframe'), false);
+    assert.equal(stRes.text.includes('canvas.example'), false);
+    assert.equal(stRes.text.includes('8186'), false);
+    const stCsp = String(stRes.headers['content-security-policy'] || '');
+    assert.equal(stCsp.includes('frame-src'), false);
+    assert.equal(stCsp.includes('canvas.example'), false);
+
+    // Owner's own unlocked non-station screen: keeps /canvas frame and CSP as before.
+    const ownRes = await req(port, 'GET', '/canvas?surface=house', { headers: { Cookie: own.cookie } });
+    assert.equal(ownRes.status, 200);
+    assert.ok(canvasFetches >= 1);
+    assert.match(ownRes.text, /<iframe class="canvas-frame"[^>]+src="http:\/\/canvas\.example:8186\/s\/house\?embed=1"/);
+    assert.match(String(ownRes.headers['content-security-policy'] || ''), /frame-src http:\/\/canvas\.example:8186/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T516 canvas live wipe: a session becoming a station while /canvas is open emits station event on /events at once', async () => {
+  let clock = 1798155000000;
+  const canvasUrl = 'http://canvas.example:8186';
+  const srv = makeServer({
+    stationIdleMs: 5000,
+    canvas_url: canvasUrl,
+  }, {
+    now: () => clock,
+    fetch: async () => ({ ok: true, json: async () => ({ surfaces: { house: 1 } }) }),
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const desk = await signIn(port, srv, 'owner1', clock, { station: false });
+    const before = await req(port, 'GET', '/canvas', { headers: { Cookie: desk.cookie } });
+    assert.equal(before.status, 200);
+    assert.match(before.text, /<iframe class="canvas-frame"/);
+    assert.match(before.text, /data-canvas-guard="1"/);
+
+    // Open /events SSE as /canvas does, then turn this session into a station via POST /api/ship/station.
+    const evSse = await openSse(port, '/events', desk.cookie);
+    assert.equal(evSse.status, 200);
+    assert.ok(await waitFor(() => evSse.events.length >= 1));
+    assert.equal(evSse.events.some((e) => e.event === 'station'), false);
+
+    const mk = await req(port, 'POST', '/api/ship/station', {
+      headers: { Cookie: desk.cookie, Origin: origin },
+      body: { station: true },
+    });
+    assert.equal(mk.status, 200);
+    assert.equal(mk.json.isStation, true);
+
+    assert.ok(await waitFor(() => evSse.events.some((e) => e.event === 'station' && e.data.includes('"isStation":true'))));
+
+    // Subsequent GET /canvas on the same session shows the shared-screen line with no frame or address.
+    const after = await req(port, 'GET', '/canvas', { headers: { Cookie: desk.cookie } });
+    assert.equal(after.status, 200);
+    assert.ok(after.text.includes("The canvas isn't shown on shared screens."));
+    assert.equal(after.text.includes('<iframe'), false);
+    assert.equal(after.text.includes('canvas.example'), false);
+
+    // Connecting /events after already becoming a station also emits event: station immediately (race guard).
+    const lateSse = await openSse(port, '/events', desk.cookie);
+    assert.equal(lateSse.status, 200);
+    assert.ok(await waitFor(() => lateSse.events.some((e) => e.event === 'station' && e.data.includes('"isStation":true'))));
+
+    // Also test one-time station sign-in link while an old non-station cookie is held on the browser.
+    const oldSes = await signIn(port, srv, 'owner1', clock, { station: false });
+    const oldSse = await openSse(port, '/events', oldSes.cookie);
+    assert.ok(await waitFor(() => oldSse.events.length >= 1));
+    const stCode = srv.app.store.human.signinCode('owner1', clock, undefined, { station: true });
+    const stLogin = await req(port, 'POST', '/signin', {
+      headers: { Cookie: oldSes.cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `code=${encodeURIComponent(stCode)}`,
+    });
+    assert.equal(stLogin.status, 303);
+    assert.ok(await waitFor(() => oldSse.events.some((e) => e.event === 'station' && e.data.includes('"isStation":true'))));
+
+    evSse.close();
+    lateSse.close();
+    oldSse.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T516 screens page delivered=0 wording: wall and his screens report honest status and his offline move saves nothing', async () => {
+  let clock = 1798156000000;
+  const srv = makeServer({ stationIdleMs: 5000, callScreen: { enabled: true } }, { now: () => clock });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const phone = await signIn(port, srv, 'owner1', clock, { station: false });
+    const desk = await signIn(port, srv, 'owner1', clock, { station: false });
+    await req(port, 'POST', `/api/screens/${desk.sid}/name`, {
+      headers: { Cookie: phone.cookie, Origin: origin },
+      body: { name: 'Desk' },
+    });
+
+    // Offline His screen move: delivered is 0 and nothing is saved on the session.
+    const beforeSes = srv.app.store.human.listSessions('owner1', clock).find((s) => s.sid === desk.sid);
+    const mvOff = await req(port, 'POST', '/api/screens/move', {
+      headers: { Cookie: phone.cookie, Origin: origin },
+      body: { screen: desk.sid, room: 'logs' },
+    });
+    assert.equal(mvOff.status, 200);
+    assert.equal(mvOff.json.screen.delivered, 0);
+    const afterSes = srv.app.store.human.listSessions('owner1', clock).find((s) => s.sid === desk.sid);
+    assert.deepEqual(afterSes, beforeSes);
+    const listAfter = await req(port, 'GET', '/api/screens', { headers: { Cookie: phone.cookie } });
+    const deskRow = listAfter.json.hisScreens.find((s) => s.sid === desk.sid);
+    assert.equal(deskRow.online, false);
+    assert.equal(deskRow.room, '');
+
+    // Verify /house-screens.js contains both honest delivered===0 messages (wall and his).
+    const jsRes = await req(port, 'GET', '/house-screens.js', { headers: { Cookie: phone.cookie } });
+    assert.equal(jsRes.status, 200);
+    new Function(jsRes.text);
+    assert.ok(jsRes.text.includes("isn\\'t open right now. It will show ") || jsRes.text.includes("isn't open right now. It will show "));
+    assert.ok(jsRes.text.includes("when it\\'s next on.") || jsRes.text.includes("when it's next on."));
+    assert.ok(jsRes.text.includes("isn\\'t open right now, so nothing moved.") || jsRes.text.includes("isn't open right now, so nothing moved."));
+  } finally {
+    await srv.close();
+  }
+});

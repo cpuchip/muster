@@ -1397,7 +1397,13 @@ export const HOUSE_ADMIN_JS = `(() => {
 
         card.appendChild(roomPills(sc.room, false, async (roomVal, roomLabel) => {
           const res = await postJson('/api/screens/move', { screen: sc.id, room: roomVal });
-          showMsg(res.ok ? ('Moved "' + sc.name + '" to ' + roomLabel + '.') : (res.j.message || 'Could not move.'), !res.ok);
+          const del = res.ok && res.j && res.j.screen ? res.j.screen.delivered : null;
+          const msg = !res.ok
+            ? (res.j.message || 'Could not move.')
+            : (del === 0
+              ? ('"' + sc.name + '" isn\\'t open right now. It will show ' + roomLabel + ' when it\\'s next on.')
+              : ('Moved "' + sc.name + '" to ' + roomLabel + '.'));
+          showMsg(msg, !res.ok);
           await refresh();
         }));
         activeBox.appendChild(card);
@@ -1439,7 +1445,13 @@ export const HOUSE_ADMIN_JS = `(() => {
 
           card.appendChild(roomPills(hs.room || '', hs.locked || !hs.online, async (roomVal, roomLabel) => {
             const res = await postJson('/api/screens/move', { screen: hs.sid, room: roomVal });
-            showMsg(res.ok ? ('Moved "' + hs.name + '" to ' + roomLabel + '.') : (res.j.message || 'Could not move.'), !res.ok);
+            const del = res.ok && res.j && res.j.screen ? res.j.screen.delivered : null;
+            const msg = !res.ok
+              ? (res.j.message || 'Could not move.')
+              : (del === 0
+                ? ('"' + hs.name + '" isn\\'t open right now, so nothing moved.')
+                : ('Moved "' + hs.name + '" to ' + roomLabel + '.'));
+            showMsg(msg, !res.ok);
             await refresh();
           }));
           hisBox.appendChild(card);

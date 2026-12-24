@@ -362,6 +362,16 @@ else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
+const cg=document.querySelector('[data-canvas-guard]');
+if(cg&&window.EventSource){let ces=null;const wipeCanvas=()=>{cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
+document.querySelectorAll('header.top nav a[rel]').forEach((a)=>a.remove());
+cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
+const sec=document.createElement('section');sec.className='card';
+const p=document.createElement('p');p.textContent="The canvas isn't shown on shared screens.";
+sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(ces){ces.close();ces=null}};
+ces=new EventSource('/events');ces.addEventListener('station',wipeCanvas);
+ces.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
+if(r.status===401){wipeCanvas();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation)wipeCanvas()}}).catch(()=>{})}}
 if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
 `;
 
@@ -374,8 +384,8 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
  * nothing. Added 2026-11-17 for pages open across that day's deploy; take it out a release later. */
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
-function layout(title, active, body, who, { wide = false, head = '' } = {}) {
-  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...extraNavLinks.map((l) => [l.url, l.label, true]), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
+function layout(title, active, body, who, { wide = false, head = '', hideExternalNav = false } = {}) {
+  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...(hideExternalNav ? [] : extraNavLinks.map((l) => [l.url, l.label, true])), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
   const nav = localNav
     .map(([h, l, ext]) => ext
       ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
@@ -1461,6 +1471,11 @@ ${section('Who was told', wakeList(t.told, now, 'ticket'))}
  * The canvas address comes from config (canvas_url / MUSTER_CANVAS_URL / ~/.muster/canvas-url), never code.
  * Uses the wide layout (no main[data-n]) so board ticket events do not reload the live canvas frame. */
 export function canvas(v, who) {
+  if (v.stationBlocked) {
+    const body = `<div class="stack"><h1>Canvas</h1>
+<section class="card"><p>The canvas isn't shown on shared screens.</p></section></div>`;
+    return layout('Canvas · muster', '/canvas', body, who, { hideExternalNav: true });
+  }
   if (!v.canvas) {
     const body = `<div class="stack"><h1>Canvas</h1>
 <section class="card"><p>Canvas is not configured on this board.</p>
@@ -1503,6 +1518,6 @@ ${directUrl ? `<a class="small" href="${esc(directUrl)}" target="_blank" rel="no
     ? `<p class="small muted">Could not load the surface list from the canvas server (${esc(v.fetchError)}); showing <code>${esc(v.invalidSurface ? 'house' : v.surface)}</code> directly.</p>`
     : '';
 
-  const body = `<div class="stack"><h1>Canvas</h1>${picker}${fetchNote}${content}</div>`;
+  const body = `<div class="stack" data-canvas-guard="1"><h1>Canvas</h1>${picker}${fetchNote}${content}</div>`;
   return layout('Canvas · muster', '/canvas', body, who, { wide: true });
 }

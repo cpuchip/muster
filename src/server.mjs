@@ -626,6 +626,9 @@ export function makeServer(cfg = {}, deps = {}) {
     const entry = { res, session, sessionHash, humanName: actor.name, beat: null };
     streams.add(entry);
     res.write(`retry: 3000\ndata: ${app.pageMark()}\n\n`);
+    if (stationLockFor(session, now()).isStation) {
+      res.write(`event: station\ndata: ${JSON.stringify({ isStation: true })}\n\n`);
+    }
     entry.beat = setInterval(() => { verifyAndWrite(streams, entry, ': still here\n\n'); }, 25000);
     entry.beat.unref();
     res.on('close', () => dropStream(streams, entry));
@@ -678,12 +681,26 @@ export function makeServer(cfg = {}, deps = {}) {
     let delivered = 0;
     for (const entry of [...shipStreams]) {
       if (entry.sessionHash !== sessionHash) continue;
-      entry.room = room;
       if (verifyAndWrite(shipStreams, entry, `event: room\ndata: ${JSON.stringify({ room, roomLabel: meta.label, by })}\n\n`)) {
+        entry.room = room;
         delivered += 1;
       }
     }
     return delivered;
+  }
+
+  function pushSessionStation(sessionHash) {
+    if (!sessionHash) return;
+    const chunk = `event: station\ndata: ${JSON.stringify({ isStation: true })}\n\n`;
+    for (const entry of [...streams]) {
+      if (entry.sessionHash !== sessionHash) continue;
+      try {
+        if (!entry.res.writableEnded) entry.res.write(chunk);
+        else dropStream(streams, entry);
+      } catch {
+        dropStream(streams, entry);
+      }
+    }
   }
 
   function whoIs(req) {
@@ -822,6 +839,10 @@ export function makeServer(cfg = {}, deps = {}) {
       try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
       const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link' });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
+      if (got.isStation) {
+        const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
+        if (existingCookie) pushSessionStation(sha256Hex(existingCookie));
+      }
       const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
       return send(res, 303, '', { Location: got.isStation ? '/ship' : '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
     }
@@ -1053,6 +1074,9 @@ export function makeServer(cfg = {}, deps = {}) {
           const keepStation = !!(body.station === true || (existingInfo && existingInfo.isStation));
           const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name, station: keepStation });
           if (!ses) return send(res, 403, { ok: false, code: 'no_human', message: 'cannot create session for this passkey' });
+          if (ses.isStation && existingInfo) {
+            pushSessionStation(existingInfo.hash);
+          }
           if (existingCookie && existingInfo && existingInfo.isStation) {
             app.store.human.signOutOne(existingCookie);
             closeStreamsForSession(existingInfo.hash);
@@ -1240,6 +1264,7 @@ export function makeServer(cfg = {}, deps = {}) {
             return send(res, 403, { ok: false, code: 'station_immutable', message: 'a station screen cannot unmark itself' });
           }
           const info = app.store.human.markStation(session, now());
+          if (info && info.isStation) pushSessionStation(sessionHash);
           return send(res, 200, { ok: true, isStation: !!(info && info.isStation) });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such ship endpoint' });
@@ -1917,6 +1942,9 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), actor));
     if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), actor));
     if (path === '/canvas') {
+      if (stationState.isStation) {
+        return send(res, 200, views.canvas({ stationBlocked: true }, actor));
+      }
       const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
       const rawSurface = (url.searchParams.get('surface') || '').trim();
       const invalidSurface = rawSurface !== '' && !CANVAS_SURFACE_RE.test(rawSurface);
