@@ -835,8 +835,21 @@ button{font:inherit;color:inherit;cursor:pointer}
 .note-toggle-btn{align-self:flex-start;background:none;border:none;color:var(--teal);font-size:13px;font-weight:650;padding:4px 0;min-height:34px}
 .note-toggle-btn:hover{text-decoration:underline}
 .room-caption{margin:0 0 12px;font-size:13.5px;color:var(--muted);font-style:italic}
-.shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
-.shelf-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.crew-room-shell{position:relative;border-radius:14px}
+.crew-room-shell.touch-lamp-glow .proj-head-bar{background:radial-gradient(ellipse 60% 130% at 24% -20%,rgba(235,164,74,.26),transparent 65%),radial-gradient(ellipse 50% 120% at 78% -20%,rgba(79,165,214,.2),transparent 65%),var(--panel);border-color:rgba(232,189,99,.42)}
+.crew-room-shell.touch-amber-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(232,189,99,.24),transparent 70%),var(--panel);border-color:rgba(232,189,99,.42)}
+.crew-room-shell.touch-teal-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(79,209,197,.22),transparent 70%),var(--panel);border-color:rgba(79,209,197,.4)}
+.crew-room-shell.touch-rose-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(244,114,142,.22),transparent 70%),var(--panel);border-color:rgba(244,114,142,.4)}
+.feature-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.feature-img{width:100%;height:auto;max-height:480px;object-fit:cover;display:block;background:#09111f;border-bottom:1px solid var(--line)}
+.feature-img[hidden]{display:none}
+.feature-pairs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;padding:14px 16px}
+.feature-pair{display:flex;flex-direction:column;gap:3px;min-width:0}
+.feature-pair-head{margin:0;font-size:14px;font-weight:700;color:var(--amber);overflow-wrap:anywhere}
+.feature-pair-text{margin:0;font-size:13.5px;color:#d4e0f2;line-height:1.45;overflow-wrap:anywhere}
+.feature-prose{padding:14px 16px;font-size:14px;color:#d4e0f2;white-space:pre-line;line-height:1.5}
+.shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;align-items:stretch}
+.shelf-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-width:0;height:100%}
 .shelf-img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#09111f;border-bottom:1px solid var(--line)}
 .shelf-img[hidden]{display:none}
 .shelf-body{padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
@@ -855,7 +868,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .lock-err{margin:10px 0 0;color:var(--red);font-size:13px}
 .lock-err:empty{display:none}
 @media (max-width: 900px){
-  .bridge-grid,.logs-grid,.log-preview-grid{grid-template-columns:1fr}
+  .bridge-grid,.logs-grid,.log-preview-grid,.feature-pairs{grid-template-columns:1fr}
 }
 @media (max-width: 760px){
   .ship-wrap{padding:10px 10px 84px}
@@ -3028,17 +3041,27 @@ export const SHIP_JS = `(() => {
     }
     box.appendChild(tabs);
 
-    // 2. Selected seat header.
+    // 2. Selected seat header (with optional room-level warm touch and single room visibility badge).
+    const ALLOWED_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
+    const touchItem = items.find((it) => it.kind === 'touch');
+    const touchCode = touchItem ? String(touchItem.body || touchItem.title || '').trim().toLowerCase() : '';
+    const shell = el('div', 'crew-room-shell' + (ALLOWED_TOUCHES.has(touchCode) ? ' touch-' + touchCode : ''));
+
+    const contentItems = items.filter((it) => it.kind !== 'touch');
+    const allSignedInOnly = contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
+    const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
+
     const headBar = el('div', 'proj-head-bar');
     const headMain = el('div', 'proj-head-main');
     headMain.appendChild(el('h2', 'proj-name', seat.name));
     const metaBits = [seat.live ? 'on watch' : (seat.lastSeen ? 'seen ' + fmtAge(seat.lastSeen, nowMs) : 'quiet')];
-    if (seat.box) metaBits.push(seat.box);
     if (seat.openCount > 0) metaBits.push(seat.openCount + ' open');
     if (seat.leads && seat.leads.length) metaBits.push('leads ' + seat.leads.join(', '));
     headMain.appendChild(el('div', 'proj-stats', metaBits.join(' · ')));
     headBar.appendChild(headMain);
     const linksWrap = el('div', 'ship-meta');
+    if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', 'Signed-in only'));
+    else if (allHouse) linksWrap.appendChild(el('span', 'state-tag ok', 'House screens'));
     if (seat.latestMedia && seat.latestMedia.href) {
       const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
       ma.href = seat.latestMedia.href;
@@ -3048,17 +3071,20 @@ export const SHIP_JS = `(() => {
     pageLink.href = seat.href;
     linksWrap.appendChild(pageLink);
     headBar.appendChild(linksWrap);
-    box.appendChild(headBar);
+    shell.appendChild(headBar);
 
     // 3. Empty room: calm, asks for nothing.
-    if (!items.length) {
+    if (!contentItems.length) {
       const emptyFrame = el('div', 'room-frame');
       emptyFrame.appendChild(el('div', 'room-empty', 'This room is empty.'));
-      box.appendChild(emptyFrame);
+      shell.appendChild(emptyFrame);
+      box.appendChild(shell);
       return;
     }
 
+    // Show per-card visibility pill only when items in the room have mixed visibility.
     const visTag = (it) => {
+      if (allSignedInOnly || allHouse) return null;
       if (it.visibility === 'house') {
         const lbl = it.reviewedBy ? 'House · read by ' + it.reviewedBy : 'House';
         return el('span', 'state-tag ok', lbl);
@@ -3067,18 +3093,59 @@ export const SHIP_JS = `(() => {
       return el('span', 'state-tag', 'Signed-in only');
     };
 
-    const captions = items.filter((it) => it.kind === 'caption');
-    const shelf = items.filter((it) => it.kind === 'shelf');
-    const logs = items.filter((it) => it.kind === 'log');
-    const freetime = items.filter((it) => it.kind === 'freetime');
-    const notes = items.filter((it) => it.kind === 'note');
+    const features = contentItems.filter((it) => it.kind === 'feature');
+    const captions = contentItems.filter((it) => it.kind === 'caption');
+    const shelf = contentItems.filter((it) => it.kind === 'shelf');
+    const logs = contentItems.filter((it) => it.kind === 'log');
+    const freetime = contentItems.filter((it) => it.kind === 'freetime');
+    const notes = contentItems.filter((it) => it.kind === 'note');
 
     const sections = el('div', 'eng-sections');
+
+    // Full-width featured showcase card(s) on top (e.g. "The shelf").
+    for (const feat of features) {
+      const sec = el('div', 'room-frame');
+      const hd = el('div', 'room-head');
+      hd.appendChild(el('h3', 'room-title', feat.title));
+      const fTag = visTag(feat);
+      if (fTag) hd.appendChild(fTag);
+      sec.appendChild(hd);
+      const card = el('article', 'feature-card');
+      if (feat.mediaSrc) {
+        const img = document.createElement('img');
+        img.className = 'feature-img';
+        img.alt = feat.mediaAlt || feat.title;
+        img.src = feat.mediaSrc;
+        img.addEventListener('error', () => { img.hidden = true; });
+        card.appendChild(img);
+      }
+      if (feat.body) {
+        const rawLines = feat.body.split('\\n').map((l) => l.trim()).filter(Boolean);
+        const pairLines = rawLines.filter((l) => l.includes(' :: '));
+        if (pairLines.length === rawLines.length && pairLines.length > 0) {
+          const grid = el('div', 'feature-pairs');
+          for (const line of pairLines) {
+            const idx = line.indexOf(' :: ');
+            const head = line.slice(0, idx).trim();
+            const text = line.slice(idx + 4).trim();
+            const pair = el('div', 'feature-pair');
+            pair.appendChild(el('p', 'feature-pair-head', head));
+            if (text) pair.appendChild(el('p', 'feature-pair-text', text));
+            grid.appendChild(pair);
+          }
+          card.appendChild(grid);
+        } else {
+          card.appendChild(el('div', 'feature-prose', feat.body));
+        }
+      }
+      sec.appendChild(card);
+      sections.appendChild(sec);
+    }
 
     if (shelf.length || captions.length) {
       const sec = el('div', 'room-frame');
       const hd = el('div', 'room-head');
-      hd.appendChild(el('h3', 'room-title', 'Completed projects and shelf'));
+      hd.appendChild(el('h3', 'room-title', features.length ? 'Releases' : 'Completed projects and shelf'));
       hd.appendChild(el('span', 'room-pill', String(shelf.length)));
       sec.appendChild(hd);
       for (const cap of captions) {
@@ -3100,7 +3167,8 @@ export const SHIP_JS = `(() => {
           const body = el('div', 'shelf-body');
           const trow = el('div', 'shelf-title-row');
           trow.appendChild(el('h4', 'shelf-title', it.title));
-          trow.appendChild(visTag(it));
+          const vt = visTag(it);
+          if (vt) trow.appendChild(vt);
           body.appendChild(trow);
           if (it.body) body.appendChild(el('p', 'shelf-text', it.body));
           if (it.linkUrl) {
@@ -3119,7 +3187,7 @@ export const SHIP_JS = `(() => {
     }
 
     if (logs.length || freetime.length) {
-      const twoCol = el('div', 'bridge-grid');
+      const twoCol = el('div', logs.length && freetime.length ? 'bridge-grid' : 'eng-sections');
       if (logs.length) {
         const sec = el('div', 'room-frame');
         const hd = el('div', 'room-head');
@@ -3131,7 +3199,8 @@ export const SHIP_JS = `(() => {
           const row = el('div', 'note-item');
           const top = el('div', 'note-item-top');
           top.appendChild(el('div', 'note-item-title', it.title));
-          top.appendChild(visTag(it));
+          const vt = visTag(it);
+          if (vt) top.appendChild(vt);
           row.appendChild(top);
           if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
           if (it.updatedAt) row.appendChild(el('div', 'note-item-meta', fmtAge(it.updatedAt, nowMs)));
@@ -3151,7 +3220,8 @@ export const SHIP_JS = `(() => {
           const row = el('div', 'note-item');
           const top = el('div', 'note-item-top');
           top.appendChild(el('div', 'note-item-title', it.title));
-          top.appendChild(visTag(it));
+          const vt = visTag(it);
+          if (vt) top.appendChild(vt);
           row.appendChild(top);
           if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
           if (it.linkUrl) {
@@ -3180,7 +3250,8 @@ export const SHIP_JS = `(() => {
         const row = el('div', 'note-item');
         const top = el('div', 'note-item-top');
         top.appendChild(el('div', 'note-item-title', it.title));
-        top.appendChild(visTag(it));
+        const vt = visTag(it);
+        if (vt) top.appendChild(vt);
         row.appendChild(top);
         if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
         if (it.srcdoc) {
@@ -3197,8 +3268,9 @@ export const SHIP_JS = `(() => {
       sections.appendChild(sec);
     }
 
-    box.appendChild(sections);
-    box.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
+    shell.appendChild(sections);
+    shell.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
+    box.appendChild(shell);
   }
 
   function applySnapshot(snap) {
