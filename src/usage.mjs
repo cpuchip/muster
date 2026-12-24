@@ -12,7 +12,7 @@
  * messages at the list, compactions as an estimate shown apart, and a model the list does not have is named, not
  * guessed. A seat's project is its team's (a box may carry the house's teams), else the one it holds most tickets in.
  */
-import { dollars, compactDollars } from './prices.mjs';
+import { dollars, compactDollars, isPlanModel } from './prices.mjs';
 export const DAY = 86400000;
 export const DAYS = 15; // fourteen whole days and today so far
 export const STALE_MS = 26 * 3600000; // a box whose numbers are older than a day and a bit is said to be old
@@ -136,6 +136,8 @@ export function checkPost(body, now, never = []) {
 
 const zero = () => [0, 0, 0, 0, 0];
 const add = (a, b) => { for (let i = 0; i < a.length; i += 1) a[i] += b[i]; return a; };
+const PLAN_SEAT = /^(?:agy|codex)(?:$|[-_.])/i;
+const isPlanKey = (key, seat) => PLAN_SEAT.test(seat) || isPlanModel(String(key).split('+')[0]);
 
 /* the page: DAYS days of UTC dates ending on the day of the newest read, each seat per day, the house (every name,
  * seats and others) per day, and who is not counted. seats: the names the board knows as seats; a label that is not
@@ -152,11 +154,12 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   const dates = [];
   for (let i = days - 1; i >= 0; i -= 1) dates.push(dayOf(Date.parse(end + 'T00:00:00Z') - i * DAY));
   const known = new Set(seats);
-  const rows = new Map(); // label -> { name, seat, boxes, sessions, byDay: Map(date -> [5]), cost: Map(date -> [messages $, compactions $]), turns, unpriced }
+  const rows = new Map(); // label -> { name, seat, boxes, sessions, byDay: Map(date -> [5]), cost: Map(date -> [messages $, compactions $]), turns, unpriced, unpricedByDay, planModels }
   const house = new Map(dates.map((d) => [d, zero()]));
   const houseCost = new Map(dates.map((d) => [d, [0, 0]]));
   const houseTurns = new Map(dates.map((d) => [d, 0]));
-  const unpriced = new Map(); // model -> messages the list has no price for
+  const houseUnpricedDays = new Map(dates.map((d) => [d, 0]));
+  const unpriced = new Map(); // model -> messages the list has no price for (excluding flat-plan Codex/agy models)
   const unestimated = new Map(); // model -> compactions with no price to estimate them at
   const skipped = new Map();
   const boxList = [];
@@ -169,7 +172,7 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
     for (const [k, n] of Object.entries(b.skipped || {})) skipped.set(k, (skipped.get(k) || 0) + n);
     for (const t of b.teams || []) if (!teams.has(t.team) || teams.get(t.team).at < b.at) teams.set(t.team, { ...t, at: b.at });
     for (const [name, byDay] of Object.entries(b.labels)) {
-      if (!rows.has(name)) rows.set(name, { name, seat: known.has(name), boxes: [], sessions: 0, byDay: new Map(dates.map((d) => [d, zero()])), cost: new Map(dates.map((d) => [d, [0, 0]])), turns: new Map(dates.map((d) => [d, 0])), unpriced: new Map(), oldShape: [] });
+      if (!rows.has(name)) rows.set(name, { name, seat: known.has(name), boxes: [], sessions: 0, byDay: new Map(dates.map((d) => [d, zero()])), cost: new Map(dates.map((d) => [d, [0, 0]])), turns: new Map(dates.map((d) => [d, 0])), unpriced: new Map(), unpricedByDay: new Map(dates.map((d) => [d, 0])), planModels: new Map(), oldShape: [] });
       const r = rows.get(name);
       if (!r.boxes.includes(b.box)) r.boxes.push(b.box);
       if (b.v !== 2 && !r.oldShape.includes(b.box)) r.oldShape.push(b.box);
@@ -180,8 +183,18 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
         add(house.get(d), v);
         if (b.v !== 2) continue;
         for (const [key, x] of Object.entries(b.priced[name][d])) {
+          if (isPlanKey(key, name)) {
+            r.planModels.set(key, (r.planModels.get(key) || 0) + x[5]);
+            continue;
+          }
           const usd = dollars(key, x);
-          if (usd === null) { r.unpriced.set(key, (r.unpriced.get(key) || 0) + x[5]); unpriced.set(key, (unpriced.get(key) || 0) + x[5]); continue; }
+          if (usd === null) {
+            r.unpriced.set(key, (r.unpriced.get(key) || 0) + x[5]);
+            r.unpricedByDay.set(d, r.unpricedByDay.get(d) + x[5]);
+            unpriced.set(key, (unpriced.get(key) || 0) + x[5]);
+            houseUnpricedDays.set(d, houseUnpricedDays.get(d) + x[5]);
+            continue;
+          }
           r.cost.get(d)[0] += usd;
           houseCost.get(d)[0] += usd;
         }
@@ -202,19 +215,29 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   const cut = oldest === null ? 0 : dates.filter((d) => d < dayOf(oldest)).length; // days every counted box had finished
   const week = cut >= 14 ? 7 : 0;
   // dollars: each day messages plus the compaction estimate; the last whole week beside the one before it
-  const costOf = (byDay, turnsByDay) => {
+  const costOf = (byDay, turnsByDay, unpricedByDay) => {
     const perDay = dates.map((d) => byDay.get(d));
     const t = perDay.reduce((a, v) => [a[0] + v[0], a[1] + v[1]], [0, 0]);
     const days = perDay.map((v) => v[0] + v[1]);
     const turns = dates.map((d) => turnsByDay.get(d));
     const nTurns = turns.reduce((a, n) => a + n, 0);
     const whole = days.slice(0, cut);
-    return { days, split: perDay.map((v) => [...v]), messages: t[0], compactions: t[1], total: t[0] + t[1], turns, nTurns, perTurn: nTurns ? (t[0] + t[1]) / nTurns : null,
-      later: week ? whole.slice(-7).reduce((a, v) => a + v, 0) : null, earlier: week ? whole.slice(-14, -7).reduce((a, v) => a + v, 0) : null };
+    const unpricedDays = dates.map((d) => (unpricedByDay ? unpricedByDay.get(d) : 0));
+    const wholeUnpriced = unpricedDays.slice(0, cut);
+    return { days, split: perDay.map((v) => [...v]), messages: t[0], compactions: t[1], total: t[0] + t[1], turns, nTurns, perTurn: nTurns && t[0] + t[1] > 0 ? (t[0] + t[1]) / nTurns : null,
+      later: week ? whole.slice(-7).reduce((a, v) => a + v, 0) : null, earlier: week ? whole.slice(-14, -7).reduce((a, v) => a + v, 0) : null,
+      unpricedDays, unpricedTotal: unpricedDays.reduce((a, n) => a + n, 0),
+      unpricedLater: week ? wholeUnpriced.slice(-7).reduce((a, n) => a + n, 0) : 0,
+      unpricedEarlier: week ? wholeUnpriced.slice(-14, -7).reduce((a, n) => a + n, 0) : 0 };
   };
-  const shaped = [...rows.values()].map((r) => ({ name: r.name, seat: r.seat, boxes: r.boxes.sort(), sessions: r.sessions,
-    days: dates.map((d) => r.byDay.get(d)), total: total(r.byDay), cost: costOf(r.cost, r.turns),
-    unpriced: Object.fromEntries([...r.unpriced].sort()), oldShape: r.oldShape.sort() })).filter((r) => r.total[4] > 0)
+  const shaped = [...rows.values()].map((r) => {
+    const cost = costOf(r.cost, r.turns, r.unpricedByDay);
+    const planModels = Object.fromEntries([...r.planModels].sort());
+    const plan = Object.keys(planModels).length > 0 && cost.total === 0 && cost.unpricedTotal === 0;
+    return { name: r.name, seat: r.seat, boxes: r.boxes.sort(), sessions: r.sessions,
+      days: dates.map((d) => r.byDay.get(d)), total: total(r.byDay), cost,
+      unpriced: Object.fromEntries([...r.unpriced].sort()), planModels, plan, oldShape: r.oldShape.sort() };
+  }).filter((r) => r.total[4] > 0)
     .sort((a, b) => b.total[1] - a.total[1] || a.name.localeCompare(b.name));
   const counted = new Set(shaped.map((r) => r.name));
   const notCounted = [
@@ -235,11 +258,11 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
   for (const r of placed) {
     const p = projectOf ? projectOf(r.name, teamList) : null;
     if (!p) { noProject.push(r.name); continue; }
-    if (!byProject.has(p.name)) byProject.set(p.name, { name: p.name, seats: [], how: {}, cost: dates.map(() => [0, 0]), turns: new Map(dates.map((d) => [d, 0])) });
+    if (!byProject.has(p.name)) byProject.set(p.name, { name: p.name, seats: [], how: {}, cost: dates.map(() => [0, 0]), turns: new Map(dates.map((d) => [d, 0])), unpricedByDay: new Map(dates.map((d) => [d, 0])) });
     const g = byProject.get(p.name);
     g.seats.push(r.name);
     g.how[r.name] = p.how;
-    dates.forEach((d, i) => { g.cost[i][0] += r.cost.split[i][0]; g.cost[i][1] += r.cost.split[i][1]; g.turns.set(d, g.turns.get(d) + r.cost.turns[i]); });
+    dates.forEach((d, i) => { g.cost[i][0] += r.cost.split[i][0]; g.cost[i][1] += r.cost.split[i][1]; g.turns.set(d, g.turns.get(d) + r.cost.turns[i]); g.unpricedByDay.set(d, g.unpricedByDay.get(d) + r.cost.unpricedDays[i]); });
   }
   // cost per turn over a group counts only the names whose logs mark their turns: a name with dollars and no turns
   // (a run whose harness writes no end-of-turn entry) would otherwise be spread over other names' turns
@@ -250,11 +273,13 @@ export function usageView(allBoxes, seats, now, days = DAYS, projectOf = null) {
     return { perTurn: n ? marked.reduce((a, r) => a + r.cost.total, 0) / n : null, n, turnless: rows.filter((r) => !r.cost.nTurns && r.cost.total > 0).map((r) => r.name).sort() };
   };
   const projects = [...byProject.values()].map((g) => {
-    const cost = costOf(new Map(dates.map((d, i) => [d, g.cost[i]])), g.turns);
-    const pt = perTurnOf(placed.filter((r) => g.seats.includes(r.name)));
-    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn, nTurns: pt.n }, turnless: pt.turnless };
+    const cost = costOf(new Map(dates.map((d, i) => [d, g.cost[i]])), g.turns, g.unpricedByDay);
+    const members = placed.filter((r) => g.seats.includes(r.name));
+    const pt = perTurnOf(members);
+    const planOnly = members.length > 0 && members.every((r) => r.plan);
+    return { name: g.name, seats: g.seats.sort(), how: g.how, cost: { ...cost, perTurn: pt.perTurn, nTurns: pt.n }, turnless: pt.turnless, planOnly };
   }).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name));
-  const houseCostOf = costOf(houseCost, houseTurns);
+  const houseCostOf = costOf(houseCost, houseTurns, houseUnpricedDays);
   const housePt = perTurnOf(shaped);
   houseCostOf.nTurns = housePt.n; // the turns the cost per turn is over
   return {

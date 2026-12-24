@@ -1094,14 +1094,16 @@ ${last.length ? `<details class="more"><summary>${nOf(last.length, 'reply', 'rep
 /* the tokens page: tokens each seat used per day, from the session logs on each box, as numbers only */
 const tok = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : n >= 1e3 ? Math.round(n / 1e3) + ' k' : String(n));
 const KIND_WORDS = ['input', 'output', 'cache read', 'cache write', 'messages'];
-function bars(values, { w, h, label, today = true, fmt = tok }) {
+function bars(values, { w, h, label, today = true, fmt = tok, title = null, mark = null }) {
   const max = Math.max(1, ...values);
   const n = values.length, gap = 2, bw = (w - gap * (n - 1)) / n;
   const f = (v) => v.toFixed(1);
   return `<svg viewBox="0 0 ${w} ${h + 1}" width="100%" role="img" aria-label="${esc(label)}" style="display:block;max-width:100%;height:auto"><rect x="0" y="${h}" width="${w}" height="1" style="fill:var(--line)"/>${values.map((v, i) => {
-    const bh = v ? Math.max(1.5, (h - 2) * v / max) : 0;
+    const marked = Boolean(mark && mark[i]);
+    const bh = v ? Math.max(1.5, (h - 2) * v / max) : marked ? 3 : 0;
     const last = today && i === n - 1;
-    return `<rect x="${f(i * (bw + gap))}" y="${f(h - bh)}" width="${f(bw)}" height="${f(bh)}" rx="1.5" style="fill:var(--accent);opacity:${last ? 0.45 : 0.85}"><title>${fmt(v)}</title></rect>`;
+    const fill = marked ? 'var(--wait)' : 'var(--accent)';
+    return `<rect x="${f(i * (bw + gap))}" y="${f(h - bh)}" width="${f(bw)}" height="${f(bh)}" rx="1.5" style="fill:${fill};opacity:${last ? 0.45 : 0.85}"><title>${esc(title ? title(v, i) : fmt(v))}</title></rect>`;
   }).join('')}</svg>`;
 }
 function dayTable(dates, days) {
@@ -1122,31 +1124,62 @@ function costTable(head, rows) {
 }
 function costSection(x) {
   const c = x.house.cost;
-  if (!c || (!c.total && !Object.keys(x.unpriced || {}).length)) return x.oldShape && x.oldShape.length ? `<section><h2>Cost at API prices</h2><p class="calm">No box has sent the counts a price needs yet.</p></section>` : '';
-  const last = esc(x.dates[x.dates.length - 1].slice(5));
+  const hasPlanSeat = (x.seats || []).some((r) => r.plan);
+  if (!c || (!c.total && !Object.keys(x.unpriced || {}).length && !hasPlanSeat)) return x.oldShape && x.oldShape.length ? `<section><h2>Cost at API prices</h2><p class="calm">No box has sent the counts a price needs yet.</p></section>` : '';
+  const lastIdx = x.dates.length - 1;
+  const last = esc(x.dates[lastIdx].slice(5));
   const h = x.house;
-  const trend = h.week ? pct(c.later, c.earlier) : '';
-  const sentence = h.week ? `${usd(c.later)} in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${usd(c.earlier)})` : ''}.` : `${usd(c.total)} in these ${x.dates.length} days.`;
+  const uDays = c.unpricedDays || [];
+  const fmtPeriod = (amount, uCount) => (uCount ? (amount ? `${usd(amount)} (not all priced)` : 'not all priced') : usd(amount));
+  const fmtCell = (amount, uCount) => (uCount ? (amount ? `${usd(amount)} <span class="muted">(not all priced)</span>` : '<span class="muted">not all priced</span>') : usd(amount));
+  const trend = h.week && !c.unpricedLater && !c.unpricedEarlier ? pct(c.later, c.earlier) : '';
+  const onlyPlan = !c.total && !c.unpricedTotal && hasPlanSeat;
+  const sentence = onlyPlan
+    ? `No priced Claude tokens in these ${x.dates.length} days (flat-plan seats are counted below).`
+    : h.week
+      ? (c.unpricedLater && !c.later
+        ? `In the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}: not all priced.`
+        : `${fmtPeriod(c.later, c.unpricedLater)} in the ${h.week} whole days to ${esc(h.lastWhole.slice(5))}${trend ? `, ${trend} the ${h.week} days before (${usd(c.earlier)})` : ''}.`)
+      : (c.unpricedTotal && !c.total
+        ? `In these ${x.dates.length} days: not all priced.`
+        : `${fmtPeriod(c.total, c.unpricedTotal)} in these ${x.dates.length} days.`);
   const turnLine = c.nTurns ? ` Over the ${x.dates.length} days, ${usd(c.perTurn)} a turn across ${c.nTurns.toLocaleString('en-US')} turns${h.turnless && h.turnless.length ? `, counting only the names whose logs mark their turns (${h.turnless.length <= 4 ? `not ${esc(h.turnless.join(', '))}` : `${h.turnless.length} names with dollars and no turns recorded are left out of it`})` : ''}.` : '';
   const perTurn = (k) => (k.perTurn === null ? '' : usd(k.perTurn));
-  const projects = (x.projects || []).map((p) => [`<b>${esc(p.name)}</b> <span class="muted">${esc(p.seats.map((s) => (p.how[s] === 'team' ? s : s + '*')).join(', '))}</span>`,
-    h.week ? usd(p.cost.later) : '', usd(p.cost.total), p.cost.nTurns ? p.cost.nTurns.toLocaleString('en-US') : '', perTurn(p.cost)]);
-  const seats = x.seats.filter((r) => r.cost.total).sort((a, b) => b.cost.total - a.cost.total || a.name.localeCompare(b.name))
-    .map((r) => [`<b>${esc(r.name)}</b>`, h.week ? usd(r.cost.later) : '', usd(r.cost.total), r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', perTurn(r.cost)]);
+  const projects = (x.projects || []).map((p) => {
+    const label = `<b>${esc(p.name)}</b> <span class="muted">${esc(p.seats.map((s) => (p.how[s] === 'team' ? s : s + '*')).join(', '))}</span>`;
+    if (p.planOnly) return [label, '', '<span class="muted">plan, not priced</span>', '', ''];
+    return [label,
+      h.week ? fmtCell(p.cost.later, p.cost.unpricedLater) : '',
+      fmtCell(p.cost.total, p.cost.unpricedTotal),
+      p.cost.nTurns ? p.cost.nTurns.toLocaleString('en-US') : '',
+      perTurn(p.cost)];
+  });
+  const seatRank = (r) => (r.cost.total > 0 ? 0 : r.cost.unpricedTotal > 0 ? 1 : 2);
+  const seats = x.seats.filter((r) => r.cost.total || r.cost.unpricedTotal || r.plan)
+    .sort((a, b) => seatRank(a) - seatRank(b) || b.cost.total - a.cost.total || a.name.localeCompare(b.name))
+    .map((r) => {
+      if (r.plan) return [`<b>${esc(r.name)}</b>`, '', '<span class="muted">plan, not priced</span>', r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '', ''];
+      return [`<b>${esc(r.name)}</b>`,
+        h.week ? fmtCell(r.cost.later, r.cost.unpricedLater) : '',
+        fmtCell(r.cost.total, r.cost.unpricedTotal),
+        r.cost.nTurns ? r.cost.nTurns.toLocaleString('en-US') : '',
+        perTurn(r.cost)];
+    });
   const cols = [h.week ? `${h.week} days` : '', `${x.dates.length} days`, 'turns', 'per turn'];
   const unpriced = Object.entries(x.unpriced || {});
   const unestimated = Object.entries(x.unestimated || {});
   const why = (k) => (k === 'other-model' ? 'other-model, models past eight on a seat\'s day or a name not shaped like a model' : k);
   const whyC = (k) => (k === 'other-model' ? 'other-model, a compaction with no message before it in its log, or past four models on a seat\'s day' : k);
-  const days = c.split.map((v, i) => [esc(x.dates[i].slice(5)) + (i === x.dates.length - 1 ? ' so far' : ''), usd(v[0]), v[1] ? usd(v[1]) : '', c.turns[i] ? String(c.turns[i]) : '']).reverse();
+  const days = c.split.map((v, i) => [esc(x.dates[i].slice(5)) + (i === lastIdx ? ' so far' : ''), fmtCell(v[0], uDays[i]), v[1] ? usd(v[1]) : '', c.turns[i] ? String(c.turns[i]) : '']).reverse();
+  const todayLine = onlyPlan ? '' : ` ${last} so far: ${fmtPeriod(c.days[lastIdx], uDays[lastIdx])}.`;
   return `<section><h2>Cost at API prices</h2>
-<p>${sentence} ${last} so far: ${usd(c.days[c.days.length - 1])}.${turnLine}</p>
-${bars(c.days, { w: 720, h: 90, label: 'cost per day at API prices; the list below has every number', fmt: usd })}
+<p>${sentence}${todayLine}${turnLine}</p>
+${onlyPlan ? '' : bars(c.days, { w: 720, h: 90, label: 'cost per day at API prices; the list below has every number', fmt: usd, mark: uDays, title: (v, i) => (uDays[i] ? (v ? `${usd(v)}, not all priced` : 'not all priced') : usd(v)) })}
 <p class="small muted">What the API would charge for the same tokens at its published list (${esc(PRICE_SOURCE)}, read ${esc(PRICE_READ)}), not what a plan costs. A turn is one stretch of work from a prompt or a wake to the seat going idle, counted when Claude Code writes its end, so a turn cut off before its end is not counted and the cost per turn can read a little high. Each message is priced from its own counts. Compactions, ${usd(c.compactions)} of the ${x.dates.length} days, are an estimate: the log has no usage for the call, so each is priced at the size it records and the model's input price, which against Claude Code's own counter on fermion's long sessions came to about four fifths of what it counted beyond the messages (measured 2026-11-27). Calls the log does not hold at all are not counted.</p>
 ${unpriced.length ? `<p class="warn">Not priced: ${unpriced.map(([k, n]) => `${esc(why(k))} (${nOf(n, 'message', 'messages')})`).join(', ')}. The list has no price for these, so they are left out of the dollars; their tokens are counted below.</p>` : ''}
 ${unestimated.length ? `<p class="warn">Compactions not estimated, with no model the list prices to estimate them at: ${unestimated.map(([k, n]) => `${esc(whyC(k))} (${nOf(n, 'compaction', 'compactions')})`).join(', ')}.</p>` : ''}
 ${x.oldShape && x.oldShape.length ? `<p class="warn">${esc(x.oldShape.join(', '))} sent ${x.oldShape.length === 1 ? 'its' : 'their'} numbers without what a price needs, so ${x.oldShape.length === 1 ? 'its' : 'their'} tokens count and ${x.oldShape.length === 1 ? 'its' : 'their'} dollars do not.</p>` : ''}
-<details class="more"><summary>Each day</summary>${costTable(['day', 'messages', 'compactions', 'turns'], days)}</details>
+${onlyPlan ? '' : `<details class="more"><summary>Each day</summary>${costTable(['day', 'messages', 'compactions', 'turns'], days)}</details>`}
 ${projects.length ? `<h3>Projects</h3>${costTable(['project and its seats', ...cols], projects)}<p class="small muted">A seat counts toward its team's project. A seat marked * is in no team that has a project of the same name, so it counts toward the project it is worker or owner on the most tickets of (a tie goes to one it leads).${x.noProject && x.noProject.length ? ` In no project: ${esc(x.noProject.join(', '))}.` : ''}</p>` : ''}
 ${seats.length ? `<h3>Seats</h3>${costTable(['seat', ...cols], seats)}` : ''}</section>`;
 }
@@ -1161,7 +1194,17 @@ export function usage(x, who) {
   const h = x.house;
   const ch = h.week && h.earlier[1] ? Math.round(100 * (h.later[1] - h.earlier[1]) / h.earlier[1]) : null;
   const trend = ch === null ? '' : Math.abs(ch) < 3 ? 'about the same as' : ch < 0 ? `down ${-ch}% from` : `up ${ch}% from`;
-  const seatRow = (r) => `<li><span class="t"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.boxes.join(', '))} · ${r.total[4]} messages${r.sessions > 1 ? ` in ${r.sessions} sessions` : ''}${r.cost && r.cost.turns && r.cost.turns.some((n) => n) ? ` · ${nOf(r.cost.turns.reduce((a, n) => a + n, 0), 'turn', 'turns')}` : ''}${r.unpriced && Object.keys(r.unpriced).length && !(r.cost && r.cost.total) ? ` · ${esc(Object.keys(r.unpriced).join(', '))}, not priced` : ''}</span></span><span class="pill">${tok(r.total[1])} out</span>
+  const seatNote = (r) => {
+    if (r.plan) {
+      const models = Object.keys(r.planModels || {});
+      return models.length ? ` · ${esc(models.join(', '))}, plan, not priced` : ' · plan, not priced';
+    }
+    if (r.unpriced && Object.keys(r.unpriced).length && !(r.cost && r.cost.total)) {
+      return ` · ${esc(Object.keys(r.unpriced).join(', '))}, not priced`;
+    }
+    return '';
+  };
+  const seatRow = (r) => `<li><span class="t"><b>${esc(r.name)}</b> <span class="small muted">${esc(r.boxes.join(', '))} · ${r.total[4]} messages${r.sessions > 1 ? ` in ${r.sessions} sessions` : ''}${r.cost && r.cost.turns && r.cost.turns.some((n) => n) ? ` · ${nOf(r.cost.turns.reduce((a, n) => a + n, 0), 'turn', 'turns')}` : ''}${seatNote(r)}</span></span><span class="pill">${tok(r.total[1])} out</span>
 <span class="sub" style="min-width:0"><span style="display:block;max-width:240px">${bars(r.days.map((v) => v[1]), { w: 240, h: 28, label: `${r.name}: output per day` })}</span><details class="more"><summary>Each day</summary>${dayTable(x.dates, r.days)}</details></span></li>`;
   const notWhy = { skipped: 'not counted, by the house rule; its known logs are not read past the line that names it', 'no logs': 'no numbers in these days on a box the board reads' };
   const readOf = (b) => {

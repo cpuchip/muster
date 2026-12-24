@@ -22,6 +22,23 @@ const near = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${what}: ${a} is
 const lane = (seat) => JSON.stringify({ type: 'attachment', attachment: { type: 'hook_additional_context', hookEvent: 'SessionStart', content: [`SessionStart hook additional context: Your lane: .mind/sessions/${seat}.md (claimed)`] } });
 
 test('prices: the published list, fast, US-only and long prompts, web searches, a dated model name, and nothing guessed', () => {
+  // Opus 5.6 and Sonnet 5.6 (platform.claude.com/docs/en/about-claude/pricing, read 2026-12-24)
+  near(dollars('claude-opus-5-6', [50000, 15000, 0, 0, 0, 1, 0]), 0.50, 'Opus 5.6 worked example');
+  near(dollars('claude-opus-5-6', [10000, 15000, 40000, 0, 0, 1, 0]), 0.348, 'Opus 5.6 worked example with cache');
+  near(dollars('claude-opus-5-6', [0, 0, 0, 1e6, 1e6, 1, 0]), 13, 'Opus 5.6 cache writes: $5 5-minute and $8 1-hour');
+  near(dollars('claude-opus-5-6+fast', [1e6, 1e6, 0, 0, 0, 1, 0]), 48, 'Opus 5.6 fast mode doubles input ($8) and output ($40)');
+  near(dollars('claude-opus-5-6+us', [1e6, 0, 0, 0, 0, 1, 0]), 4.4, 'Opus 5.6 US-only is 1.1 times');
+  near(dollars('claude-opus-5-6+fast+us', [1e6, 0, 0, 0, 0, 1, 0]), 8.8, 'Opus 5.6 fast and US-only stack');
+  near(dollars('claude-opus-5-6+long', [1e6, 0, 0, 0, 0, 1, 0]), 4, 'no long-prompt tier on Opus 5.6');
+  near(dollars('claude-opus-5-6-20261201', [1e6, 1e6, 0, 0, 0, 1, 0]), 24, 'Opus 5.6 dated suffix');
+  near(compactDollars('claude-opus-5-6', 500000), 2, 'Opus 5.6 compaction at $4 a million');
+  near(compactDollars('claude-opus-5-6+fast', 500000), 4, 'Opus 5.6 fast compaction at $8 a million');
+  near(dollars('claude-sonnet-5-6', [1e6, 1e6, 0, 0, 0, 1, 0]), 12, 'Sonnet 5.6 $2 input and $10 output');
+  near(dollars('claude-sonnet-5-6', [0, 0, 1e6, 1e6, 1e6, 1, 0]), 6.6, 'Sonnet 5.6 cache: $0.10 read, $2.50 5m write, $4 1h write');
+  near(dollars('claude-sonnet-5-6+us', [1e6, 0, 0, 0, 0, 1, 0]), 2.2, 'Sonnet 5.6 US-only is 1.1 times');
+  near(dollars('claude-sonnet-5-6-20261201', [1e6, 1e6, 0, 0, 0, 1, 0]), 12, 'Sonnet 5.6 dated suffix');
+  near(compactDollars('claude-sonnet-5-6', 500000), 1, 'Sonnet 5.6 compaction at $2 a million');
+  assert.equal(dollars('claude-sonnet-5-6+fast', [1, 1, 1, 1, 1, 1, 1]), null, 'no fast mode listed for Sonnet 5.6');
   // the pricing page's own worked example for Opus 5.5: 50,000 in and 15,000 out is $0.50; with 40,000 of the input read from cache, $0.348
   near(dollars('claude-opus-5-5', [50000, 15000, 0, 0, 0, 1, 0]), 0.50, 'worked example');
   near(dollars('claude-opus-5-5', [10000, 15000, 40000, 0, 0, 1, 0]), 0.348, 'worked example with cache');
@@ -230,9 +247,9 @@ test('through the board: a seat\'s project is its team\'s, else where it holds m
   assert.equal(v.others.some((r) => r.name === 'quill'), true, 'quill stays among the other names on the tokens list');
   const page = views.usage(v, H);
   assert.match(page, /<h2>Cost at API prices<\/h2>/);
-  assert.match(page, /\$54\.40 in the 7 whole days to 01-19\. 01-20 so far: \$0\.00\. Over the 15 days, \$3\.60 a turn across 4 turns, counting only the names whose logs mark their turns \(not bob, dee\)\./,
-    '$14.40 ann (with a $0.40 compaction) over her 4 turns; bob\'s and dee\'s $20 each have no turns to spread over; the week before had nothing to compare');
-  assert.match(page, /platform\.claude\.com\/docs\/en\/about-claude\/pricing, read 2026-11-27/);
+  assert.match(page, /\$54\.40 \(not all priced\) in the 7 whole days to 01-19\. 01-20 so far: \$0\.00\. Over the 15 days, \$3\.60 a turn across 4 turns, counting only the names whose logs mark their turns \(not bob, dee\)\./,
+    '$14.40 ann (with a $0.40 compaction) over her 4 turns; bob\'s and dee\'s $20 each have no turns to spread over; eve\'s claude-new-9 marks the week not all priced');
+  assert.match(page, /platform\.claude\.com\/docs\/en\/about-claude\/pricing, read 2026-12-24/);
   assert.match(page, /Compactions, \$0\.40 of the 15 days, are an estimate/);
   assert.match(page, /<b>Abacus<\/b> <span class="muted">ann, bob, quill<\/span>/);
   assert.match(page, /<b>Docs<\/b> <span class="muted">dee\*<\/span>/);
@@ -307,20 +324,98 @@ test('the collector sends the house\'s teams with its own box, from their lines 
   assert.equal(code, 2, 'a teams file that is not there is refused');
 });
 
-test('a codex or agy seat: its turns are shown and its models named, and its unpriced turns never lower the cost per turn', () => {
-  const box = checkBox(v2({ sessions: { ann: 1, 'codex-a': 1 }, labels: { ann: { [D(1)]: [1e6, 1e6, 0, 0, 2] }, 'codex-a': { [D(1)]: [5000, 300, 90000, 0, 7] } },
-    priced: { ann: { [D(1)]: { 'claude-opus-5-5': [1e6, 0, 0, 0, 0, 1, 0], 'claude-sonnet-5-5': [0, 1e6, 0, 0, 0, 1, 0] } }, 'codex-a': { [D(1)]: { 'gpt-x': [5000, 300, 90000, 0, 0, 7, 0] } } },
-    turns: { ann: { [D(1)]: 4 }, 'codex-a': { [D(1)]: 6 } } }), NOW);
+test('a codex or agy seat: its turns are shown and its models named as plan, not priced instead of $0, without diluting cost per turn or flagging days', () => {
+  const box = checkBox(v2({
+    sessions: { ann: 1, 'codex-a': 1, 'agy-a': 1, 'agy-b': 1, 'plan-c': 1 },
+    labels: {
+      ann: { [D(1)]: [1e6, 1e6, 0, 0, 2] },
+      'codex-a': { [D(1)]: [5000, 300, 90000, 0, 7] },
+      'agy-a': { [D(1)]: [600, 70, 4000, 0, 3] },
+      'agy-b': { [D(1)]: [500, 50, 1000, 0, 2] },
+      'plan-c': { [D(1)]: [800, 90, 2000, 0, 2] },
+    },
+    priced: {
+      ann: { [D(1)]: { 'claude-opus-5-6': [1e6, 0, 0, 0, 0, 1, 0], 'claude-sonnet-5-6': [0, 1e6, 0, 0, 0, 1, 0] } },
+      'codex-a': { [D(1)]: { 'gpt-x': [5000, 300, 90000, 0, 0, 7, 0] } },
+      'agy-a': { [D(1)]: { 'gem-y': [600, 70, 4000, 0, 0, 3, 0] } },
+      'agy-b': { [D(1)]: { 'claude-opus-5-5-medium': [500, 50, 1000, 0, 0, 2, 0] } },
+      'plan-c': { [D(1)]: { 'gpt-5.4': [800, 90, 2000, 0, 0, 2, 0] } },
+    },
+    turns: { ann: { [D(1)]: 4 }, 'codex-a': { [D(1)]: 6 }, 'agy-a': { [D(1)]: 2 }, 'agy-b': { [D(1)]: 1 }, 'plan-c': { [D(1)]: 1 } },
+    teams: [{ team: 'planproj', lead: 'agy-a', members: ['agy-a', 'codex-a'] }],
+  }), NOW);
   assert.equal(box.ok, true, box.message);
-  const v = usageView([box.box], ['ann', 'codex-a'], NOW);
-  const ann = v.seats.find((r) => r.name === 'ann'), cx = v.seats.find((r) => r.name === 'codex-a');
+  const projectOf = (name, teams) => (teams.some((t) => t.members.includes(name)) ? { name: 'PlanProj', how: 'team' } : null);
+  const v = usageView([box.box], ['ann', 'codex-a', 'agy-a', 'agy-b', 'plan-c'], NOW, undefined, projectOf);
+  const ann = v.seats.find((r) => r.name === 'ann'), cx = v.seats.find((r) => r.name === 'codex-a'), ag = v.seats.find((r) => r.name === 'agy-a'), agb = v.seats.find((r) => r.name === 'agy-b'), pc = v.seats.find((r) => r.name === 'plan-c');
+  near(ann.cost.total, 14, 'Opus 5.6 $4 input + Sonnet 5.6 $10 output');
   assert.equal(cx.cost.total, 0);
+  assert.equal(cx.plan, true);
+  assert.equal(ag.plan, true);
+  assert.equal(agb.plan, true, 'an agy seat running a harness-named Claude model stays plan, not priced');
+  assert.equal(pc.plan, true, 'a Codex seat with a non-codex name is still recognized by its gpt-* model');
+  assert.deepEqual(v.unpriced, {}, 'flat-plan Codex and agy models do not trigger the missing-price warning');
+  assert.equal(v.house.cost.unpricedTotal, 0, 'flat-plan models do not flag days as not all priced');
   assert.equal(v.house.cost.nTurns, 4, 'the turns the cost per turn is over are the priced seat\'s');
   near(v.house.cost.perTurn, ann.cost.total / 4, 'cost per turn');
   const page = views.usage(v, null);
-  assert.match(page, /codex-a<\/b> <span class="small muted">boxa · 7 messages · 6 turns · gpt-x, not priced/);
+  assert.doesNotMatch(page, /not all priced/);
+  assert.doesNotMatch(page, /Not priced:/);
+  assert.match(page, /codex-a<\/b> <span class="small muted">boxa · 7 messages · 6 turns · gpt-x, plan, not priced/);
+  assert.match(page, /agy-a<\/b> <span class="small muted">boxa · 3 messages · 2 turns · gem-y, plan, not priced/);
+  assert.match(page, /agy-b<\/b> <span class="small muted">boxa · 2 messages · 1 turn · claude-opus-5-5-medium, plan, not priced/);
+  assert.match(page, /plan-c<\/b> <span class="small muted">boxa · 2 messages · 1 turn · gpt-5\.4, plan, not priced/);
   assert.match(page, /ann<\/b> <span class="small muted">boxa · 2 messages · 4 turns</);
   const seatsTable = (page.split('<h3>Seats</h3>')[1] || '').split('</section>')[0];
-  assert.ok(seatsTable.includes('ann'), 'the cost table is there');
-  assert.ok(!seatsTable.includes('codex-a'), 'an unpriced seat is not listed among the dollars');
+  assert.ok(seatsTable.includes('ann'), 'the cost table has the priced seat');
+  for (const s of ['codex-a', 'agy-a', 'agy-b', 'plan-c']) {
+    const row = seatsTable.match(new RegExp(`<tr[^>]*><td[^>]*><b>${s}<\\/b>.*?<\\/tr>`))?.[0] || '';
+    assert.match(row, /plan, not priced/, `${s} says plan, not priced in the Seats cost table`);
+    assert.doesNotMatch(row, /\$0/, `${s} never reads as $0`);
+  }
+  const projTable = (page.split('<h3>Projects</h3>')[1] || '').split('<h3>Seats</h3>')[0];
+  const planProjRow = projTable.match(/<tr[^>]*><td[^>]*><b>PlanProj<\/b>.*?<\/tr>/)?.[0] || '';
+  assert.match(planProjRow, /plan, not priced/, 'a project with only flat-plan seats says plan, not priced');
+  assert.doesNotMatch(planProjRow, /\$0/, 'a flat-plan project never reads as $0');
+});
+
+test('a day with an unpriced model says not all priced instead of showing only a low figure', () => {
+  // D(1) has $1.00 of Haiku 4.5 alongside unpriced claude-new-9; D(2) has only priced Opus 5.6; D(3) has only unpriced claude-new-9; D(0) today has $0.50 Haiku + unpriced claude-new-9
+  const box = checkBox(v2({
+    sessions: { ann: 1, eve: 1 },
+    labels: {
+      ann: { [D(2)]: [1e6, 0, 0, 0, 1], [D(1)]: [1e6, 0, 0, 0, 1], [D(0)]: [5e5, 0, 0, 0, 1] },
+      eve: { [D(3)]: [0, 1e6, 0, 0, 1], [D(1)]: [0, 1e6, 0, 0, 1], [D(0)]: [0, 1e6, 0, 0, 1] },
+    },
+    priced: {
+      ann: {
+        [D(2)]: { 'claude-opus-5-6': [1e6, 0, 0, 0, 0, 1, 0] },
+        [D(1)]: { 'claude-haiku-4-5': [1e6, 0, 0, 0, 0, 1, 0] },
+        [D(0)]: { 'claude-haiku-4-5': [5e5, 0, 0, 0, 0, 1, 0] },
+      },
+      eve: {
+        [D(3)]: { 'claude-new-9': [0, 1e6, 0, 0, 0, 1, 0] },
+        [D(1)]: { 'claude-new-9': [0, 1e6, 0, 0, 0, 1, 0] },
+        [D(0)]: { 'claude-new-9': [0, 1e6, 0, 0, 0, 1, 0] },
+      },
+    },
+    turns: { ann: { [D(2)]: 2 }, eve: { [D(1)]: 3 } },
+  }), NOW);
+  assert.equal(box.ok, true, box.message);
+  const v = usageView([box.box], ['ann', 'eve'], NOW);
+  const page = views.usage(v, null);
+  const eachDay = (page.split('<summary>Each day</summary>')[1] || '').split('</details>')[0];
+  const rowOf = (md) => eachDay.match(new RegExp(`<tr[^>]*><td[^>]*>${md}(?: so far)?<\\/td>.*?<\\/tr>`))?.[0] || '';
+  assert.match(rowOf(D(0).slice(5)), /not all priced/, 'today with unpriced messages says not all priced');
+  assert.match(rowOf(D(1).slice(5)), /not all priced/, 'D(1) with $1 Haiku plus unpriced model says not all priced');
+  assert.match(rowOf(D(3).slice(5)), /not all priced/, 'D(3) with only unpriced messages says not all priced');
+  assert.doesNotMatch(rowOf(D(3).slice(5)), /\$0/, 'D(3) with only unpriced messages does not read as $0.00');
+  assert.doesNotMatch(rowOf(D(2).slice(5)), /not all priced/, 'D(2) with all models priced is not flagged');
+  assert.match(rowOf(D(2).slice(5)), /\$4\.00/, 'D(2) shows its Opus 5.6 price');
+  assert.match(page, /01-20 so far: \$0\.50 \(not all priced\)\./, 'today so far warns that not all messages are priced');
+  const seatsTable = (page.split('<h3>Seats</h3>')[1] || '').split('</section>')[0];
+  const eveRow = seatsTable.match(/<tr[^>]*><td[^>]*><b>eve<\/b>.*?<\/tr>/)?.[0] || '';
+  assert.match(eveRow, /not all priced/, 'an unpriced Claude seat says not all priced');
+  assert.doesNotMatch(eveRow, /plan, not priced/, 'an unpriced Claude seat is not mislabeled as plan');
+  assert.doesNotMatch(eveRow, /\$0/, 'an unpriced Claude seat with turns never reads as $0.00 per turn');
 });

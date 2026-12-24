@@ -1,11 +1,13 @@
 /* prices.mjs: what the API would charge for the tokens a seat used, at the published list prices.
  *
- * Dollars per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output. Copied from the
- * pricing page named in SOURCE on the day in READ; a change there is a change here, by hand, with the date. A model
- * this table does not know is never guessed at: its tokens are counted and the page names it as not priced.
+ * Dollars per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output. Copied from
+ * https://platform.claude.com/docs/en/about-claude/pricing (SOURCE) on the day in READ (2026-12-24); a change there
+ * is a change here, by hand, with the date. Opus 5.6 ($4/$5/$8/$0.20/$20, fast mode 2x at $8/$40, US-only 1.1x) and
+ * Sonnet 5.6 ($2/$2.50/$4/$0.10/$10, US-only 1.1x, no fast mode listed) were read from that page on 2026-12-24.
+ * A model this table does not know is never guessed at: its tokens are counted and the page names it as not priced.
  */
 export const SOURCE = 'platform.claude.com/docs/en/about-claude/pricing';
-export const READ = '2026-11-27';
+export const READ = '2026-12-24';
 export const WEB_SEARCH = 0.01; // dollars per search
 const T = (input, w5, w1, read, output) => ({ input, w5, w1, read, output });
 const LIST = {
@@ -15,12 +17,14 @@ const LIST = {
   'claude-mythos-5-1': T(10, 12.5, 20, 0.25, 50),
   'claude-fable-5': T(10, 12.5, 20, 1, 50),
   'claude-mythos-5': T(10, 12.5, 20, 1, 50),
+  'claude-opus-5-6': T(4, 5, 8, 0.20, 20),
   'claude-opus-5-5': T(4, 5, 8, 0.20, 20),
   'claude-opus-5': T(5, 6.25, 10, 0.50, 25),
   'claude-opus-4-8': T(5, 6.25, 10, 0.50, 25),
   'claude-opus-4-7': T(5, 6.25, 10, 0.50, 25),
   'claude-opus-4-6': T(5, 6.25, 10, 0.50, 25),
   'claude-opus-4-5': T(5, 6.25, 10, 0.50, 25),
+  'claude-sonnet-5-6': T(2, 2.5, 4, 0.10, 10),
   'claude-sonnet-5-5': T(2, 2.5, 4, 0.10, 10),
   'claude-sonnet-5': T(2, 2.5, 4, 0.20, 10),
   'claude-sonnet-4-6': T(3, 3.75, 6, 0.30, 15),
@@ -34,8 +38,12 @@ export const LONG_PROMPT = 100000; // a prompt longer than this pays the dearer 
 // Haiku 5.5 is priced by the request's prompt length: over 100,000 tokens, every count of that request is dearer
 const LONG = { 'claude-haiku-5-5': [T(0.10, 0.125, 0.20, 0.01, 0.50), T(0.50, 0.625, 1, 0.05, 2.50)] };
 // fast mode doubles every count on the models that have it; US-only inference is 1.1 times on 4.6 and later
-const FAST = new Set(['claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8']);
+const FAST = new Set(['claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8']);
 const NO_US = new Set(['claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-1', 'claude-opus-4', 'claude-sonnet-4']);
+
+/* models run on flat-plan harnesses (Codex and agy), counted in tokens and shown as "plan, not priced" instead of $0 */
+const PLAN_MODEL = /^(?:gpt-|o[134](?:$|[-.])|codex(?:$|[-.])|chatgpt-|gemini-|gem-|agy(?:$|[-.])|antigravity-|model-placeholder-)/;
+export const isPlanModel = (key) => PLAN_MODEL.test(String(key).split('+')[0]);
 
 /* a model name as the logs give it, to the name the list uses: a date suffix dropped (claude-haiku-4-5-20251001) */
 export const listName = (model) => String(model).replace(/-\d{8}$/, '');
