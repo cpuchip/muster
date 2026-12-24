@@ -5,8 +5,8 @@ import { MAX_ITEMS_PER_ROOM } from '../src/crew-rooms.mjs';
 
 const HUMAN = { name: 'owner1', role: 'human' };
 
-async function signInHuman(baseUrl, srv) {
-  const code = srv.app.store.human.signinCode(HUMAN.name);
+async function signInHuman(baseUrl, srv, opts = {}) {
+  const code = srv.app.store.human.signinCode(HUMAN.name, Date.now(), undefined, opts);
   const r = await fetch(`${baseUrl}/signin`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -106,12 +106,12 @@ test('T513 access walls: per-seat ownership, private isolation, second-seat hous
     assert.equal(peerRead.items.length, 1);
     assert.equal(peerRead.items[0].id, shelfItem.id);
     assert.equal((await fetch(`${base}/api/crew-rooms/crew1/items/${shelfItem.id}/review-house`, {
-      method: 'POST', headers: auth(seat1Tok), body: JSON.stringify({ pass: true }),
+      method: 'POST', headers: auth(seat1Tok), body: JSON.stringify({ pass: true, contentHash: shelfItem.contentHash }),
     })).status, 403);
 
     // 7. crew2 approves house_pending -> visibility becomes 'house' with reviewedBy/reviewedAt
     const approve = await fetch(`${base}/api/crew-rooms/crew1/items/${shelfItem.id}/review-house`, {
-      method: 'POST', headers: auth(seat2Tok), body: JSON.stringify({ pass: true }),
+      method: 'POST', headers: auth(seat2Tok), body: JSON.stringify({ pass: true, contentHash: shelfItem.contentHash }),
     });
     assert.equal(approve.status, 200);
     const approved = (await approve.json()).item;
@@ -217,6 +217,323 @@ test('T513 takedown, limits, sandboxed HTML notes, and empty rooms in /api/ship/
       method: 'POST', headers: auth, body: JSON.stringify({ kind: 'log', title: 'One too many' }),
     });
     assert.equal(over.status, 400);
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+  }
+});
+
+test('T513 House view filters on the server (state + SSE stream), strips empty-room metadata, and drops revoked items live', async () => {
+  const srv = makeServer({ db: ':memory:' }, {});
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const tCrew1 = srv.app.store.tokens.mint('crew1', 'seat', Date.now());
+    const tCrew2 = srv.app.store.tokens.mint('crew2', 'seat', Date.now());
+    const tCrew3 = srv.app.store.tokens.mint('crew3', 'seat', Date.now());
+    srv.app.store.tokens.mint('foreman1', 'foreman', Date.now());
+    srv.app.api({ name: 'foreman1', role: 'foreman' }, 'POST', '/api/projects', { name: 'Atlas', lead: 'crew3' });
+    // Give crew3 live presence, project lead, and an open ticket, but NO house yes.
+    srv.app.api({ name: 'foreman1', role: 'foreman' }, 'POST', '/api/tickets', {
+      title: 'Internal work', why: 'Never in house empty room', project: 'Atlas', worker: 'crew3',
+    });
+
+    const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${tCrew1}` };
+    const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${tCrew2}` };
+    const h3 = { 'Content-Type': 'application/json', Authorization: `Bearer ${tCrew3}` };
+
+    // crew1: one private ('his') item, one pending ('house_pending') item, one approved ('house') item.
+    const rPriv = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'note', title: 'PRIV_TITLE_77', body: 'PRIV_MARKER_ALPHA', html: '<p>PRIV_HTML_ALPHA</p>' }),
+    });
+    assert.equal(rPriv.status, 200);
+
+    const rPend = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'note', title: 'PEND_TITLE_88', body: 'PEND_MARKER_BETA', html: '<p>PEND_HTML_BETA</p>', visibility: 'house_pending' }),
+    });
+    assert.equal(rPend.status, 200);
+
+    const rPub = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'shelf', title: 'PUB_TITLE_99', body: 'PUB_MARKER_GAMMA', visibility: 'house_pending' }),
+    });
+    assert.equal(rPub.status, 200);
+    const pubItem = (await rPub.json()).item;
+    const pubId = pubItem.id;
+    const rev = await fetch(`${base}/api/crew-rooms/crew1/items/${pubId}/review-house`, {
+      method: 'POST', headers: h2, body: JSON.stringify({ pass: true, contentHash: pubItem.contentHash }),
+    });
+    assert.equal(rev.status, 200);
+
+    // crew3: private item only (no house yes).
+    await fetch(`${base}/api/crew-rooms/crew3/items`, {
+      method: 'POST', headers: h3,
+      body: JSON.stringify({ kind: 'log', title: 'CREW3_PRIV_TITLE', body: 'CREW3_PRIV_BODY' }),
+    });
+
+    const cookie = await signInHuman(base, srv);
+
+    // 1. /api/ship/state?view=house sends ONLY isEffectiveHouse items: zero private/pending markers anywhere.
+    const houseRes = await fetch(`${base}/api/ship/state?view=house`, { headers: { Cookie: cookie } });
+    assert.equal(houseRes.status, 200);
+    const houseRaw = await houseRes.text();
+    const houseSnap = JSON.parse(houseRaw);
+    assert.equal(houseSnap.houseView, true);
+    for (const marker of ['PRIV_TITLE_77', 'PRIV_MARKER_ALPHA', 'PRIV_HTML_ALPHA', 'PEND_TITLE_88', 'PEND_MARKER_BETA', 'PEND_HTML_BETA', 'CREW3_PRIV_TITLE', 'CREW3_PRIV_BODY']) {
+      assert.ok(!houseRaw.includes(marker), `House state must not contain ${marker}`);
+    }
+    assert.ok(houseRaw.includes('PUB_MARKER_GAMMA'), 'House state includes approved house item');
+    const hc1 = houseSnap.crew.find((c) => c.name === 'crew1');
+    assert.equal(hc1.roomCount, 1, 'House roomCount counts only effective house items');
+    assert.equal(hc1.room.items.length, 1);
+
+    // 2. Room without a yes in House view sends name and nothing else (no live, lastSeen, leads, openCount, href, latestMedia).
+    const hc3 = houseSnap.crew.find((c) => c.name === 'crew3');
+    assert.ok(hc3, 'crew3 present by name');
+    assert.equal(hc3.name, 'crew3');
+    assert.equal(hc3.roomCount, 0);
+    assert.deepEqual(hc3.room.items, []);
+    assert.equal(hc3.live, undefined, 'no live flag on unapproved room in House view');
+    assert.equal(hc3.lastSeen, undefined, 'no lastSeen on unapproved room in House view');
+    assert.equal(hc3.leads, undefined, 'no leads on unapproved room in House view');
+    assert.equal(hc3.openCount, undefined, 'no openCount on unapproved room in House view');
+    assert.equal(hc3.href, undefined, 'no Seat page href on unapproved room in House view');
+    assert.equal(hc3.latestMedia, undefined, 'no latestMedia on unapproved room in House view');
+
+    // 3. Signed-in human state (no ?view=house) still receives all items and full crew metadata.
+    const fullSnap = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: cookie } })).json();
+    assert.equal(fullSnap.houseView, false);
+    assert.equal(fullSnap.crew.find((c) => c.name === 'crew1').roomCount, 3);
+    const fc3 = fullSnap.crew.find((c) => c.name === 'crew3');
+    assert.equal(fc3.roomCount, 1);
+    assert.deepEqual(fc3.leads, ['Atlas']);
+    assert.equal(fc3.href, '/s/crew3');
+
+    // 4. /ship/events?view=house SSE stream: initial snapshot + live updates never leak private/pending markers,
+    //    and taking a yes back removes the item immediately on the stream.
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/ship/events?view=house`, { headers: { Cookie: cookie }, signal: ac.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const nextEvent = async () => {
+      while (true) {
+        const idx = buf.indexOf('\n\n');
+        if (idx >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const evLine = chunk.split('\n').find((l) => l.startsWith('event: '));
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) return { event: evLine ? evLine.slice(7) : '', raw: dataLine.slice(6), data: JSON.parse(dataLine.slice(6)) };
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error('SSE closed early');
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    const ev0 = await nextEvent();
+    assert.equal(ev0.event, 'snapshot');
+    assert.equal(ev0.data.houseView, true);
+    assert.ok(!ev0.raw.includes('PRIV_MARKER_ALPHA'));
+    assert.ok(!ev0.raw.includes('PEND_MARKER_BETA'));
+    assert.ok(ev0.raw.includes('PUB_MARKER_GAMMA'));
+
+    // Live update: add a new private item and a new pending item; neither may appear on the House SSE stream.
+    await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'log', title: 'LIVE_PRIV_TITLE', body: 'LIVE_PRIV_MARKER_DELTA' }),
+    });
+    const ev1 = await nextEvent();
+    assert.equal(ev1.event, 'update');
+    assert.ok(!ev1.raw.includes('LIVE_PRIV_MARKER_DELTA'), 'live private item must not reach House SSE');
+    assert.ok(!ev1.raw.includes('PRIV_MARKER_ALPHA'));
+    assert.ok(!ev1.raw.includes('PEND_MARKER_BETA'));
+
+    await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'log', title: 'LIVE_PEND_TITLE', body: 'LIVE_PEND_MARKER_EPSILON', visibility: 'house_pending' }),
+    });
+    const ev2 = await nextEvent();
+    assert.equal(ev2.event, 'update');
+    assert.ok(!ev2.raw.includes('LIVE_PEND_MARKER_EPSILON'), 'live pending item must not reach House SSE');
+
+    // Seat takes its yes back (PUT visibility: 'his') while House view is open -> item disappears on stream immediately.
+    const revoke = await fetch(`${base}/api/crew-rooms/crew1/items/${pubId}`, {
+      method: 'PUT', headers: h1,
+      body: JSON.stringify({ kind: 'shelf', title: 'PUB_TITLE_99', body: 'PUB_MARKER_GAMMA', visibility: 'his' }),
+    });
+    assert.equal(revoke.status, 200);
+    const ev3 = await nextEvent();
+    assert.equal(ev3.event, 'update');
+    assert.ok(!ev3.raw.includes('PUB_MARKER_GAMMA'), 'revoked item must disappear from House SSE immediately');
+    assert.equal(ev3.data.crew.find((c) => c.name === 'crew1').roomCount, 0);
+
+    ac.abort();
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+  }
+});
+
+test('T513 review-house requires matching contentHash (400 missing, 409 changed on pre-approval edit)', async () => {
+  const srv = makeServer({ db: ':memory:' }, {});
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const tAnn = srv.app.store.tokens.mint('ann', 'seat', Date.now());
+    const tBen = srv.app.store.tokens.mint('ben', 'seat', Date.now());
+    const hAnn = { 'Content-Type': 'application/json', Authorization: `Bearer ${tAnn}` };
+    const hBen = { 'Content-Type': 'application/json', Authorization: `Bearer ${tBen}` };
+
+    // ann posts a harmless waiting item
+    const created = await (await fetch(`${base}/api/crew-rooms/ann/items`, {
+      method: 'POST', headers: hAnn,
+      body: JSON.stringify({ kind: 'note', title: 'Harmless', body: 'A harmless text', visibility: 'house_pending' }),
+    })).json();
+    const id = created.item.id;
+
+    // ben reads ann's waiting item and records its contentHash
+    const read1 = await (await fetch(`${base}/api/crew-rooms/ann`, { headers: hBen })).json();
+    assert.equal(read1.items.length, 1);
+    const readHash = read1.items[0].contentHash;
+    assert.ok(readHash);
+
+    // Missing contentHash is 400 for both yes (pass: true) and no (pass: false)
+    assert.equal((await fetch(`${base}/api/crew-rooms/ann/items/${id}/review-house`, {
+      method: 'POST', headers: hBen, body: JSON.stringify({ pass: true }),
+    })).status, 400);
+    assert.equal((await fetch(`${base}/api/crew-rooms/ann/items/${id}/review-house`, {
+      method: 'POST', headers: hBen, body: JSON.stringify({ pass: false }),
+    })).status, 400);
+
+    // Before ben answers, ann edits the text and leaves it house_pending
+    const edit = await fetch(`${base}/api/crew-rooms/ann/items/${id}`, {
+      method: 'PUT', headers: hAnn,
+      body: JSON.stringify({ kind: 'note', title: 'Harmless', body: 'Changed text nobody read', visibility: 'house_pending' }),
+    });
+    assert.equal(edit.status, 200);
+    const newHash = (await edit.json()).item.contentHash;
+    assert.notEqual(newHash, readHash);
+
+    // ben's yes against the old contentHash returns 409 changed and saves nothing
+    const staleYes = await fetch(`${base}/api/crew-rooms/ann/items/${id}/review-house`, {
+      method: 'POST', headers: hBen, body: JSON.stringify({ pass: true, contentHash: readHash }),
+    });
+    assert.equal(staleYes.status, 409);
+    const staleBody = await staleYes.json();
+    assert.equal(staleBody.code, 'changed');
+
+    // Item is still house_pending with no reviewedBy
+    const read2 = await (await fetch(`${base}/api/crew-rooms/ann`, { headers: hBen })).json();
+    assert.equal(read2.items[0].visibility, 'house_pending');
+    assert.equal(read2.items[0].reviewedBy, null);
+
+    // Approving with the current contentHash succeeds and includes plain-word audience
+    const goodYes = await fetch(`${base}/api/crew-rooms/ann/items/${id}/review-house`, {
+      method: 'POST', headers: hBen, body: JSON.stringify({ pass: true, contentHash: newHash }),
+    });
+    assert.equal(goodYes.status, 200);
+    const goodItem = (await goodYes.json()).item;
+    assert.equal(goodItem.visibility, 'house');
+    assert.equal(goodItem.audience, 'Also on shared house screens, after another seat has read it');
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+  }
+});
+
+test('T513 shared station gets only house items and loses signed-in-only items live when marked station', async () => {
+  const srv = makeServer({ db: ':memory:' }, {});
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const t1 = srv.app.store.tokens.mint('crew1', 'seat', Date.now());
+    const t2 = srv.app.store.tokens.mint('crew2', 'seat', Date.now());
+    const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${t1}` };
+    const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${t2}` };
+
+    const privRes = await (await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'log', title: 'STATION_PRIV_TITLE', body: 'STATION_PRIV_MARKER' }),
+    })).json();
+    assert.equal(privRes.item.audience, 'Only the owner, on their own screens');
+
+    const pubRes = await (await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'shelf', title: 'STATION_PUB_TITLE', body: 'STATION_PUB_MARKER', visibility: 'house_pending' }),
+    })).json();
+    assert.equal((await fetch(`${base}/api/crew-rooms/crew1/items/${pubRes.item.id}/review-house`, {
+      method: 'POST', headers: h2, body: JSON.stringify({ pass: true, contentHash: pubRes.item.contentHash }),
+    })).status, 200);
+
+    // 1. A session signed in as a station immediately gets only house items on /api/ship/state and /api/crew-rooms/:seat.
+    const stCookie = await signInHuman(base, srv, { station: true });
+    const stStateRaw = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: stCookie } })).text();
+    assert.ok(!stStateRaw.includes('STATION_PRIV_MARKER'), 'station /api/ship/state must never include signed-in-only items');
+    assert.ok(stStateRaw.includes('STATION_PUB_MARKER'), 'station /api/ship/state includes approved house items');
+    assert.equal(JSON.parse(stStateRaw).houseView, true);
+
+    const stRoomRaw = await (await fetch(`${base}/api/crew-rooms/crew1`, { headers: { Cookie: stCookie } })).text();
+    assert.ok(!stRoomRaw.includes('STATION_PRIV_MARKER'), 'station /api/crew-rooms/:seat must never include signed-in-only items');
+    assert.ok(stRoomRaw.includes('STATION_PUB_MARKER'));
+
+    // 2. A non-station browser session sees signed-in-only items, then loses them AT ONCE on open SSE when marked station.
+    const cookie = await signInHuman(base, srv);
+    const ac = new AbortController();
+    const sseRes = await fetch(`${base}/ship/events`, { headers: { Cookie: cookie }, signal: ac.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const nextEvent = async () => {
+      while (true) {
+        const idx = buf.indexOf('\n\n');
+        if (idx >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const evLine = chunk.split('\n').find((l) => l.startsWith('event: '));
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) return { event: evLine ? evLine.slice(7) : '', raw: dataLine.slice(6), data: JSON.parse(dataLine.slice(6)) };
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error('SSE closed early');
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+
+    const ev0 = await nextEvent();
+    assert.equal(ev0.event, 'snapshot');
+    assert.ok(ev0.raw.includes('STATION_PRIV_MARKER'), 'non-station human sees signed-in-only items');
+
+    // Mark session as a station -> open SSE stream immediately receives update without STATION_PRIV_MARKER
+    const mark = await fetch(`${base}/api/ship/station`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ station: true }),
+    });
+    assert.equal(mark.status, 200);
+    const ev1 = await nextEvent();
+    assert.equal(ev1.event, 'update');
+    assert.equal(ev1.data.houseView, true);
+    assert.ok(!ev1.raw.includes('STATION_PRIV_MARKER'), 'marking station drops signed-in-only items live on open SSE');
+    assert.ok(ev1.raw.includes('STATION_PUB_MARKER'));
+
+    // Subsequent live private item also stays off the now-station SSE stream
+    await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({ kind: 'log', title: 'LIVE_ST_PRIV', body: 'LIVE_ST_PRIV_MARKER' }),
+    });
+    const ev2 = await nextEvent();
+    assert.equal(ev2.event, 'update');
+    assert.ok(!ev2.raw.includes('LIVE_ST_PRIV_MARKER'), 'live private item must not reach newly-marked station SSE');
+
+    ac.abort();
   } finally {
     srv.server?.closeAllConnections?.();
     await srv.close();

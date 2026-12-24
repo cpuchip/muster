@@ -6,7 +6,7 @@
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
-import { serializeRoomItem } from './crew-rooms.mjs';
+import { isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -210,6 +210,7 @@ function buildShipLogs(app) {
 }
 
 export function buildShipSnapshot(app, callHub, opts = {}) {
+  const houseView = Boolean(opts.houseView || opts.isStation);
   const callSnap = opts.callEnabled && callHub ? callHub.snapshot() : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
   const ex = app.exceptions();
   const asks = buildShipAsks(app, callSnap);
@@ -220,6 +221,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
   const allRoomItems = app.store && app.store.crewRooms ? app.store.crewRooms.listAll() : [];
   const roomItemsBySeat = new Map();
   for (const rawItem of allRoomItems) {
+    if (houseView && !isEffectiveHouse(rawItem)) continue;
     const it = serializeRoomItem(rawItem);
     const enriched = {
       ...it,
@@ -234,6 +236,13 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     .filter((s) => s.holdsToken || s.live || (s.open && s.open.length > 0) || roomItemsBySeat.has(s.name))
     .map((s) => {
       const items = roomItemsBySeat.get(s.name) || [];
+      if (houseView) {
+        return {
+          name: s.name,
+          roomCount: items.length,
+          room: { items },
+        };
+      }
       return {
         name: s.name,
         box: s.box || null,
@@ -247,7 +256,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
         room: { items },
       };
     })
-    .sort((a, b) => (b.roomCount > 0 ? 1 : 0) - (a.roomCount > 0 ? 1 : 0) || (b.live ? 1 : 0) - (a.live ? 1 : 0) || b.openCount - a.openCount || a.name.localeCompare(b.name));
+    .sort((a, b) => (b.roomCount > 0 ? 1 : 0) - (a.roomCount > 0 ? 1 : 0) || (b.live ? 1 : 0) - (a.live ? 1 : 0) || (b.openCount || 0) - (a.openCount || 0) || a.name.localeCompare(b.name));
 
   const projects = buildShipProjects(app, ex, callSnap);
   const engineering = buildShipEngineering(app, ex);
@@ -258,6 +267,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     at: ex.at || Date.now(),
     human: opts.humanName || '',
     isStation: !!opts.isStation,
+    houseView,
     locked: false,
     idleMs: opts.idleMs ?? STATION_IDLE_MS,
     idleRemainingMs: opts.idleRemainingMs ?? null,
@@ -1120,10 +1130,12 @@ export const SHIP_JS = `(() => {
     return { status: res.status, ok: res.ok, data };
   }
 
+  const houseViewQuery = (typeof location !== 'undefined' && new URLSearchParams(location.search).get('view') === 'house') ? '?view=house' : '';
+
   async function fetchState(apply = true) {
     if (locked) return null;
     try {
-      const r = await fetch('/api/ship/state', { credentials: 'same-origin', cache: 'no-store' });
+      const r = await fetch('/api/ship/state' + houseViewQuery, { credentials: 'same-origin', cache: 'no-store' });
       const j = await r.json().catch(() => ({}));
       if (r.status === 401 && j && j.code === 'station_locked') {
         engageLock(j.message);
@@ -3017,6 +3029,8 @@ export const SHIP_JS = `(() => {
     const seat = list.find((c) => c.name === selectedSeat) || list[0];
     const items = (seat.room && Array.isArray(seat.room.items)) ? seat.room.items : [];
 
+    const houseView = Boolean(latestSnap && latestSnap.houseView);
+
     // 1. Crew room selector pills (furnished rooms first, then rest of crew).
     const tabs = el('div', 'proj-tabs');
     tabs.setAttribute('role', 'tablist');
@@ -3028,7 +3042,7 @@ export const SHIP_JS = `(() => {
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', on ? 'true' : 'false');
       btn.dataset.crewTab = c.name;
-      btn.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
+      if (!houseView) btn.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
       btn.appendChild(el('span', '', c.name));
       if (c.roomCount > 0) btn.appendChild(el('span', 'badge', String(c.roomCount)));
       btn.addEventListener('click', () => {
@@ -3042,11 +3056,7 @@ export const SHIP_JS = `(() => {
     box.appendChild(tabs);
 
     // 2. Selected seat header (with optional room-level warm touch and single room visibility badge).
-    const houseView = Boolean(
-      (latestSnap && latestSnap.houseView)
-      || (typeof location !== 'undefined' && new URLSearchParams(location.search).get('view') === 'house'),
-    );
-    const visibleItems = houseView ? items.filter((it) => it.visibility === 'house' || it.kind === 'touch') : items;
+    const visibleItems = items;
     const ALLOWED_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
     const touchItem = visibleItems.find((it) => it.kind === 'touch');
     const touchCode = touchItem ? String(touchItem.body || touchItem.title || '').trim().toLowerCase() : '';
@@ -3056,29 +3066,37 @@ export const SHIP_JS = `(() => {
     const allSignedInOnly = !houseView && contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
     const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
 
+    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the owner';
+    const ownScreensLabel = 'Only ' + ownerName + ', on their own screens';
+    const houseScreensLabel = 'Also on shared house screens, after another seat has read it';
+
     const headBar = el('div', 'proj-head-bar');
     const headMain = el('div', 'proj-head-main');
     headMain.appendChild(el('h2', 'proj-name', seat.name));
-    const metaBits = [seat.live ? 'on watch' : (seat.lastSeen ? 'seen ' + fmtAge(seat.lastSeen, nowMs) : 'quiet')];
-    if (!houseView && seat.openCount > 0) metaBits.push(seat.openCount + ' open');
-    if (seat.leads && seat.leads.length) metaBits.push('leads ' + seat.leads.join(', '));
-    headMain.appendChild(el('div', 'proj-stats', metaBits.join(' · ')));
-    headBar.appendChild(headMain);
-    const linksWrap = el('div', 'ship-meta');
-    if (houseView) linksWrap.appendChild(el('span', 'state-tag ok', 'House view'));
-    else if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', 'Signed-in only'));
-    else if (allHouse) linksWrap.appendChild(el('span', 'state-tag ok', 'House screens'));
     if (!houseView) {
-      if (seat.latestMedia && seat.latestMedia.href) {
-        const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
-        ma.href = seat.latestMedia.href;
-        linksWrap.appendChild(ma);
-      }
-      const pageLink = el('a', 'call-strip-link', 'Seat page');
-      pageLink.href = seat.href;
-      linksWrap.appendChild(pageLink);
+      const metaBits = [seat.live ? 'on watch' : (seat.lastSeen ? 'seen ' + fmtAge(seat.lastSeen, nowMs) : 'quiet')];
+      if (seat.openCount > 0) metaBits.push(seat.openCount + ' open');
+      if (seat.leads && seat.leads.length) metaBits.push('leads ' + seat.leads.join(', '));
+      headMain.appendChild(el('div', 'proj-stats', metaBits.join(' · ')));
     }
-    headBar.appendChild(linksWrap);
+    headBar.appendChild(headMain);
+    if (!houseView || contentItems.length > 0) {
+      const linksWrap = el('div', 'ship-meta');
+      if (houseView) linksWrap.appendChild(el('span', 'state-tag ok', 'House view'));
+      else if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', ownScreensLabel));
+      else if (allHouse) linksWrap.appendChild(el('span', 'state-tag ok', houseScreensLabel));
+      if (!houseView) {
+        if (seat.latestMedia && seat.latestMedia.href) {
+          const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
+          ma.href = seat.latestMedia.href;
+          linksWrap.appendChild(ma);
+        }
+        const pageLink = el('a', 'call-strip-link', 'Seat page');
+        pageLink.href = seat.href;
+        linksWrap.appendChild(pageLink);
+      }
+      headBar.appendChild(linksWrap);
+    }
     shell.appendChild(headBar);
 
     // 3. Empty room: calm, asks for nothing.
@@ -3094,11 +3112,11 @@ export const SHIP_JS = `(() => {
     const visTag = (it) => {
       if (houseView || allSignedInOnly || allHouse) return null;
       if (it.visibility === 'house') {
-        const lbl = it.reviewedBy ? 'House · read by ' + it.reviewedBy : 'House';
+        const lbl = it.reviewedBy ? houseScreensLabel + ' · read by ' + it.reviewedBy : houseScreensLabel;
         return el('span', 'state-tag ok', lbl);
       }
-      if (it.visibility === 'house_pending') return el('span', 'state-tag warn', 'House read pending');
-      return el('span', 'state-tag', 'Signed-in only');
+      if (it.visibility === 'house_pending') return el('span', 'state-tag warn', 'Waiting for another seat to read');
+      return el('span', 'state-tag', ownScreensLabel);
     };
 
     const features = contentItems.filter((it) => it.kind === 'feature');
@@ -3489,7 +3507,7 @@ export const SHIP_JS = `(() => {
   function connect() {
     if (locked) return;
     try {
-      es = new EventSource('/ship/events');
+      es = new EventSource('/ship/events' + houseViewQuery);
     } catch {
       markDisconnected();
       return;
