@@ -371,6 +371,46 @@ function buildShipProjects(app, ex, callSnap) {
       at: (t.last && t.last.at) || t.touched || t.updated || 0,
     });
   }
+  for (const t of ex.stale || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'in work',
+      by: (t.last && t.last.by) || t.worker || '',
+      text: cleanLine((t.last && t.last.text) || '', 200),
+      at: (t.last && t.last.at) || t.touched || t.updated || 0,
+    });
+  }
+  for (const t of ex.checks || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'waiting check',
+      by: t.worker || '',
+      text: cleanLine((t.doneNote && t.doneNote.evidence) || '', 200),
+      at: t.updated || 0,
+    });
+  }
+  for (const t of ex.lead || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'with lead',
+      by: t.worker || t.lead || '',
+      text: cleanLine((t.approval && t.approval.what) || '', 200),
+      at: t.updated || 0,
+    });
+  }
+  for (const t of ex.foreman || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'with router',
+      by: t.worker || '',
+      text: cleanLine((t.approval && t.approval.what) || '', 200),
+      at: t.updated || 0,
+    });
+  }
   for (const t of ex.blocked || []) {
     addNoteItem(t.project, {
       ticketId: t.id,
@@ -390,6 +430,20 @@ function buildShipProjects(app, ex, callSnap) {
       text: '',
       at: t.updated || t.opened || 0,
     });
+  }
+  if (app.S && app.S.tickets) {
+    for (const t of app.S.tickets.values()) {
+      if (t.state === 'claimed' || t.state === 'claimed_done') {
+        addNoteItem(t.project, {
+          ticketId: t.id,
+          title: cleanLine(t.title, 160),
+          state: t.state === 'claimed_done' ? 'waiting check' : 'in work',
+          by: t.worker || '',
+          text: '',
+          at: t.updated || t.opened || 0,
+        });
+      }
+    }
   }
   for (const t of ex.finished || []) {
     addNoteItem(t.project, {
@@ -456,7 +510,7 @@ function buildShipEngineering(app, ex) {
     if (w.alertState === 'down') status = 'down';
     else if (w.stale) status = 'stale';
     else if (w.ok === false) status = 'attention';
-    else if (w.lastAt === null) status = 'quiet';
+    else if (w.lastAt === null) status = 'never_seen';
     return {
       name: cleanLine(w.watcher, 64),
       box: cleanLine(w.box, 64),
@@ -489,6 +543,7 @@ function buildShipEngineering(app, ex) {
         lastSeen: null,
         watchersUp: 0,
         watchersDown: 0,
+        watchersNeverSeen: 0,
         status: 'ok',
       };
       machineMap.set(name, m);
@@ -518,6 +573,7 @@ function buildShipEngineering(app, ex) {
     if (!m) continue;
     if (w.status === 'up') m.watchersUp += 1;
     else if (w.status === 'down' || w.status === 'stale' || w.status === 'attention') m.watchersDown += 1;
+    else if (w.status === 'never_seen') m.watchersNeverSeen += 1;
   }
   const machines = [...machineMap.values()].map((m) => {
     const reasons = [];
@@ -526,6 +582,7 @@ function buildShipEngineering(app, ex) {
     else if (!m.authUnknownExpiry && m.authDue) reasons.push('Sign-in due soon');
     if (reasons.length > 0) m.status = 'attention';
     else if (m.authUnknownExpiry) m.status = 'quiet';
+    else if (m.totalSeats === 0 && m.watchersUp === 0 && m.watchersNeverSeen > 0 && m.loggedIn === null) m.status = 'never_seen';
     else if (m.totalSeats === 0 && m.watchersUp === 0 && m.loggedIn === null) m.status = 'quiet';
     else if (m.totalSeats > 0 && m.liveSeats === 0 && m.watchersUp === 0 && m.loggedIn !== true) m.status = 'quiet';
     else m.status = 'ok';
@@ -2665,14 +2722,15 @@ export const SHIP_JS = `(() => {
 
     // 5. Notes and active work panel: title, state, who, when by default; seat-written note text on a tap.
     const notes = Array.isArray(proj.notes) ? proj.notes : [];
-    const notesSig = JSON.stringify({ proj: proj.name, notes, expanded: [...expandedNotes] });
+    const hasOpen = Number(proj.open || 0) > 0 || askCount > 0;
+    const notesSig = JSON.stringify({ proj: proj.name, open: proj.open || 0, askCount, notes, expanded: [...expandedNotes] });
     if (notesSig !== lastProjNotesSig) {
       lastProjNotesSig = notesSig;
-      ui.notesPill.textContent = notes.length ? String(notes.length) : 'Quiet';
-      ui.notesPill.className = 'room-pill' + (notes.length === 0 ? ' ok' : '');
+      ui.notesPill.textContent = notes.length ? String(notes.length) : (hasOpen ? 'Active' : 'Quiet');
+      ui.notesPill.className = 'room-pill' + (notes.length === 0 && !hasOpen ? ' ok' : '');
       ui.notesBody.textContent = '';
       if (!notes.length) {
-        ui.notesBody.appendChild(el('div', 'room-empty', 'No recent notes or active work in this project.'));
+        ui.notesBody.appendChild(el('div', 'room-empty', hasOpen ? 'Open work is waiting on your answer above.' : 'No recent notes or active work in this project.'));
       } else {
         const nList = el('div', 'asks-stack');
         for (const n of notes) {
@@ -2772,13 +2830,14 @@ export const SHIP_JS = `(() => {
       if (m.totalSeats > 0) bits.push(m.liveSeats + ' of ' + m.totalSeats + ' crew online');
       if (m.authStatus && m.status !== 'attention') bits.push('Sign-in: ' + m.authStatus);
       if (m.watchersUp > 0 && m.watchersDown === 0) bits.push(m.watchersUp + ' service' + (m.watchersUp === 1 ? '' : 's') + ' up');
+      if (m.watchersNeverSeen > 0) bits.push(m.watchersNeverSeen + ' service' + (m.watchersNeverSeen === 1 ? '' : 's') + ' never checked in');
       if (m.lastSeen) bits.push('seen ' + fmtAgeWords(m.lastSeen, nowMs));
       const isBad = m.status === 'attention';
-      const isUntracked = !isBad && (m.status === 'quiet' || m.authStatus === 'not checked yet' || m.authUnknownExpiry);
+      const isUntracked = !isBad && (m.status === 'quiet' || m.status === 'never_seen' || m.authStatus === 'not checked yet' || m.authUnknownExpiry);
       if (isBad) {
         attentionCards.push(makeCard(m.name, bits.join(' · ') || 'Needs attention', ' bad', 'Needs attention'));
       } else if (isUntracked) {
-        const tag = m.authUnknownExpiry ? 'Unknown' : (m.authStatus === 'not checked yet' ? 'Not checked' : 'Quiet');
+        const tag = m.authUnknownExpiry ? 'Unknown' : (m.status === 'never_seen' ? 'Never checked in' : (m.authStatus === 'not checked yet' ? 'Not checked' : 'Quiet'));
         addUntracked(m.name, bits.join(' · ') || 'not checked yet', tag);
       } else {
         okCards.push(makeCard(m.name, bits.join(' · ') || 'OK', ' ok', 'OK'));
@@ -2830,13 +2889,13 @@ export const SHIP_JS = `(() => {
       if (s.status === 'down') { tagCls = ' bad'; tagTxt = 'Down'; }
       else if (s.status === 'stale') { tagCls = ' bad'; tagTxt = 'Stale'; }
       else if (s.status === 'attention') { tagCls = ' bad'; tagTxt = 'Fault'; }
-      else if (s.status === 'quiet') { tagCls = ''; tagTxt = 'Never seen'; }
+      else if (s.status === 'never_seen' || s.status === 'quiet') { tagCls = ''; tagTxt = 'Never seen'; }
 
       const bits = [];
       if (s.status === 'attention') bits.push('Reported a fault');
       else if (s.status === 'down') bits.push('Service is down');
       else if (s.status === 'stale') bits.push('Stopped reporting');
-      else if (s.status === 'quiet') bits.push('never checked in');
+      else if (s.status === 'never_seen' || s.status === 'quiet') bits.push('never checked in');
       if (s.box) bits.push('on ' + s.box);
       if (s.checked !== null) bits.push(s.checked + ' checked');
       if (s.stalled) bits.push(s.stalled + ' stalled');
@@ -2844,7 +2903,7 @@ export const SHIP_JS = `(() => {
 
       if (isBad) {
         attentionCards.push(makeCard(s.name, bits.join(' · '), tagCls, tagTxt));
-      } else if (s.status === 'quiet') {
+      } else if (s.status === 'never_seen' || s.status === 'quiet') {
         addUntracked(s.name, bits.join(' · '), 'Never seen');
       } else {
         okCards.push(makeCard(s.name, bits.join(' · '), tagCls, tagTxt));
