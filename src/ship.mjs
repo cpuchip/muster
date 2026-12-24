@@ -219,10 +219,11 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
   const seatMedia = app.seatLatestMedia ? app.seatLatestMedia() : new Map();
 
   const allRoomItems = app.store && app.store.crewRooms ? app.store.crewRooms.listAll() : [];
+  const snapHumanName = opts.humanName || (app.store && app.store.human && app.store.human.names ? app.store.human.names()[0] : '');
   const roomItemsBySeat = new Map();
   for (const rawItem of allRoomItems) {
     if (houseView && !isEffectiveHouse(rawItem)) continue;
-    const it = serializeRoomItem(rawItem);
+    const it = serializeRoomItem(rawItem, { humanName: snapHumanName });
     const enriched = {
       ...it,
       srcdoc: it.html ? seatFrameSrcdoc(it.html, it.title) : null,
@@ -3066,7 +3067,7 @@ export const SHIP_JS = `(() => {
     const allSignedInOnly = !houseView && contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
     const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
 
-    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the owner';
+    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the signed-in human';
     const ownScreensLabel = 'Only ' + ownerName + ', on their own screens';
     const houseScreensLabel = 'Also on shared house screens, after another seat has read it';
 

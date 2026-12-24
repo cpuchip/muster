@@ -467,7 +467,7 @@ test('T513 shared station gets only house items and loses signed-in-only items l
         media: { type: 'image/jpeg', data: privJpg.toString('base64'), alt: 'Private img' },
       }),
     })).json();
-    assert.equal(privRes.item.audience, 'Only the owner, on their own screens');
+    assert.equal(privRes.item.audience, 'Only the signed-in human, on their own screens');
 
     const pubRes = await (await fetch(`${base}/api/crew-rooms/crew1/items`, {
       method: 'POST', headers: h1,
@@ -482,6 +482,12 @@ test('T513 shared station gets only house items and loses signed-in-only items l
 
     // 1. A session signed in as a station immediately gets only house items on /api/ship/state and /api/crew-rooms/:seat.
     const stCookie = await signInHuman(base, srv, { station: true });
+
+    // Seat GET carries the human's actual name from store.human.names() in choices and item.audience (never ambiguous "the owner")
+    const seatGet = await (await fetch(`${base}/api/crew-rooms/crew1`, { headers: h1 })).json();
+    assert.equal(seatGet.choices.his, 'Only owner1, on their own screens');
+    assert.equal(seatGet.choices.house_pending, 'Also on shared house screens, after another seat has read it');
+    assert.equal(seatGet.items.find((it) => it.id === privRes.item.id).audience, 'Only owner1, on their own screens');
     const stStateRaw = await (await fetch(`${base}/api/ship/state`, { headers: { Cookie: stCookie } })).text();
     assert.ok(!stStateRaw.includes('STATION_PRIV_MARKER'), 'station /api/ship/state must never include signed-in-only items');
     assert.ok(stStateRaw.includes('STATION_PUB_MARKER'), 'station /api/ship/state includes approved house items');

@@ -16,8 +16,8 @@ import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { SHIP_CSP, SHIP_CSS, SHIP_JS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
 import {
-  MAX_ITEMS_PER_ROOM, ROOM_AUDIENCE, isEffectiveHouse, isValidItemId, isValidMediaSha, isValidSeatRoomName,
-  newItemId, serializeRoomItem, validateRoomItemInput,
+  MAX_ITEMS_PER_ROOM, isEffectiveHouse, isValidItemId, isValidMediaSha, isValidSeatRoomName,
+  newItemId, roomAudience, serializeRoomItem, validateRoomItemInput,
 } from './crew-rooms.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
@@ -993,6 +993,11 @@ export function makeServer(cfg = {}, deps = {}) {
         const isOwner = isCrewToken && actor.name === roomSeat;
         const isStationCookie = isHumanCookie && stationState.isStation;
         const canSeeItem = (item) => (isHumanCookie && !isStationCookie) || isOwner || (!isStationCookie && item.visibility === 'house_pending') || isEffectiveHouse(item);
+        const humanNames = app.store.human && app.store.human.names ? app.store.human.names() : [];
+        const boardHuman = isHumanCookie && actor.name ? actor.name : (humanNames[0] || '');
+        const aud = roomAudience(boardHuman);
+        const choices = { his: aud.his, house_pending: aud.house_pending };
+        const ser = (it) => serializeRoomItem(it, { humanName: boardHuman });
 
         // GET /api/crew-rooms/:seat/media/:sha256
         if (parts.length === 3 && parts[1] === 'media') {
@@ -1018,18 +1023,17 @@ export function makeServer(cfg = {}, deps = {}) {
         if (parts.length === 1) {
           if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
           const allItems = app.store.crewRooms.listBySeat(roomSeat);
-          const choices = { his: ROOM_AUDIENCE.his, house_pending: ROOM_AUDIENCE.house_pending };
           if (isStationCookie) {
-            return send(res, 200, { ok: true, seat: roomSeat, choices, items: allItems.filter(isEffectiveHouse).map(serializeRoomItem) }, { 'Cache-Control': 'private, no-store' });
+            return send(res, 200, { ok: true, seat: roomSeat, choices, items: allItems.filter(isEffectiveHouse).map(ser) }, { 'Cache-Control': 'private, no-store' });
           }
           if (!isHumanCookie && !isOwner) {
             const visible = allItems.filter((it) => it.visibility === 'house_pending' || isEffectiveHouse(it));
             if (!visible.length) {
               return send(res, 403, { ok: false, code: 'forbidden', message: 'another seat cannot read private items in this room' });
             }
-            return send(res, 200, { ok: true, seat: roomSeat, choices, items: visible.map(serializeRoomItem) }, { 'Cache-Control': 'private, no-store' });
+            return send(res, 200, { ok: true, seat: roomSeat, choices, items: visible.map(ser) }, { 'Cache-Control': 'private, no-store' });
           }
-          return send(res, 200, { ok: true, seat: roomSeat, choices, items: allItems.map(serializeRoomItem) }, { 'Cache-Control': 'private, no-store' });
+          return send(res, 200, { ok: true, seat: roomSeat, choices, items: allItems.map(ser) }, { 'Cache-Control': 'private, no-store' });
         }
 
         // POST /api/crew-rooms/:seat/items
@@ -1052,7 +1056,7 @@ export function makeServer(cfg = {}, deps = {}) {
             updatedAt: at,
           });
           pushShipUpdate();
-          return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+          return send(res, 200, { ok: true, item: ser(saved) });
         }
 
         // PUT / DELETE /api/crew-rooms/:seat/items/:id
@@ -1123,7 +1127,7 @@ export function makeServer(cfg = {}, deps = {}) {
             updatedAt: at,
           });
           pushShipUpdate();
-          return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+          return send(res, 200, { ok: true, item: ser(saved) });
         }
 
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such crew-rooms endpoint' });

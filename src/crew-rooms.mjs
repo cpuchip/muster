@@ -28,11 +28,15 @@ export const MAX_MEDIA_BYTES = 512 * 1024;
 export const MAX_LINK_LEN = 512;
 export const ROOM_KINDS = new Set(['feature', 'shelf', 'log', 'freetime', 'note', 'caption', 'touch']);
 export const ROOM_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
-export const ROOM_AUDIENCE = {
-  his: 'Only the owner, on their own screens',
-  house_pending: 'Also on shared house screens, after another seat has read it',
-  house: 'Also on shared house screens, after another seat has read it',
-};
+export function roomAudience(humanName = '') {
+  const who = typeof humanName === 'string' && humanName.trim() ? humanName.trim() : 'the signed-in human';
+  const house = 'Also on shared house screens, after another seat has read it';
+  return {
+    his: `Only ${who}, on their own screens`,
+    house_pending: house,
+    house,
+  };
+}
 export const ALLOWED_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const ITEM_ID_RE = /^r_[a-z0-9]{8,24}$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
@@ -229,9 +233,10 @@ export function isValidMediaSha(sha) {
   return typeof sha === 'string' && SHA_RE.test(sha);
 }
 
-export function serializeRoomItem(item) {
+export function serializeRoomItem(item, opts = {}) {
   const houseOk = isEffectiveHouse(item);
   const vis = houseOk ? 'house' : (item.visibility === 'house_pending' ? 'house_pending' : 'his');
+  const aud = roomAudience(opts && opts.humanName);
   return {
     id: item.id,
     seat: item.seat,
@@ -246,7 +251,7 @@ export function serializeRoomItem(item) {
     mediaAlt: item.mediaAlt || '',
     mediaSrc: item.mediaSha ? `/api/crew-rooms/${encodeURIComponent(item.seat)}/media/${encodeURIComponent(item.mediaSha)}` : null,
     visibility: vis,
-    audience: ROOM_AUDIENCE[vis],
+    audience: aud[vis],
     contentHash: item.contentHash,
     reviewedBy: houseOk ? item.reviewedBy : null,
     reviewedAt: houseOk ? item.reviewedAt : null,
