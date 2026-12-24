@@ -254,7 +254,7 @@ test('T476: while a call is on, a shared station is told only that; a screen tha
   const b = await boot({ callScreen: { enabled: true, canvasPollMs: 200 }, canvasUrl: `http://127.0.0.1:${canvas.address().port}` });
   const stop = new AbortController();
   // every kind of thing a call says of itself
-  const WORDS = /LINEWORD|SHOWWORD|PENDWORD|PANELWORD|c-secret|"ann"\s*,\s*"state"|"pinned":true|"about":\["/;
+  const WORDS = /LINEWORD|SHOWWORD|PENDWORD|PANELWORD|ROOMWORD|c-secret|"ann"\s*,\s*"state"|"pinned":true|"about":\["/;
   try {
     const signIn = async (station) => (await fetch(b.base + '/signin', {
       method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -286,6 +286,16 @@ test('T476: while a call is on, a shared station is told only that; a screen tha
     await until(() => /PANELWORD 1/.test(own.call.text) && /PANELWORD 2/.test(own.call.text), 'and the room screen, as it changes');
     await b.ok('/api/tickets', { token: b.tok.dov, body: { title: 'Another job', project: 'alpha' } }); // the board changes, everything is sent again
     await until(() => /Another job|event: update/.test(before.ship.text), 'sent again');
+    // a seat puts something private in its room meanwhile: that is sent by the room, to every open ship page
+    const preview = await open('/ship/events?view=house', later);
+    const updates = (g) => g.text.split('event: update').length;
+    const had = { station: updates(before.ship), preview: updates(preview) };
+    await b.ok('/api/crew-rooms/ann/items', { token: b.tok.ann, body: { kind: 'log', title: 'ROOMWORD', body: 'mine' } });
+    await until(() => /ROOMWORD/.test(own.ship.text) && updates(before.ship) > had.station && updates(preview) > had.preview, 'sent to all three');
+    const last = (g) => g.text.slice(g.text.lastIndexOf('event: update'));
+    assert.match(last(own.ship), /LINEWORD 2/);
+    assert.match(last(preview), /LINEWORD 2/, 'his own preview of the house still shows him his call');
+    assert.doesNotMatch(preview.text, /ROOMWORD/, 'but nothing of a room that has no yes');
     await new Promise((r) => setTimeout(r, 300));
     for (const [n, g] of [['before', before], ['during', during]]) for (const k of ['ship', 'call']) assert.doesNotMatch(g[k].text, WORDS, n + ' ' + k);
     for (const path of ['/api/ship/state', '/api/call/state']) {
@@ -309,15 +319,18 @@ test('T476: while a call is on, a shared station is told only that; a screen tha
     // a browser that signs in once more, as a station: the pages it has open under the old sign-in are cut and come back as one
     const third = await signIn(false);
     let ended = 0;
-    for (const path of ['/call/events', '/ship/events']) {
+    const heard = {};
+    for (const path of ['/call/events', '/ship/events', '/events']) {
       const res = await fetch(b.base + path, { headers: { Cookie: third }, signal: stop.signal });
-      (async () => { try { for await (const _ of res.body); ended++; } catch {} })();
+      heard[path] = '';
+      (async () => { try { for await (const c of res.body) heard[path] += Buffer.from(c).toString(); ended++; } catch {} })();
     }
     await fetch(b.base + '/signin', {
       method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: third },
       body: `code=${encodeURIComponent(b.s.app.store.human.signinCode('boss', b.at(), undefined, { station: true }))}`,
     });
-    await until(() => ended === 2, 'cut');
+    await until(() => ended === 3, 'cut');
+    assert.match(heard['/events'], /event: station/, 'an open canvas page is told before it is cut, so it lets go of the canvas at once');
 
     // over: the station hears that too
     await b.ok('/api/call/feed', { token: b.tok.desk, body: { active: false } });
