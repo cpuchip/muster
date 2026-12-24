@@ -5,6 +5,7 @@
  */
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
+import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -229,30 +230,9 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     }))
     .sort((a, b) => (b.live ? 1 : 0) - (a.live ? 1 : 0) || b.openCount - a.openCount || a.name.localeCompare(b.name));
 
-  const projects = (ex.projects || []).map((p) => ({
-    name: p.name,
-    lead: p.lead || null,
-    open: p.open || 0,
-    waiting: p.waiting || 0,
-    done: p.done || 0,
-    total: p.total || 0,
-    href: '/p/' + encodeURIComponent(p.name),
-  }));
-
-  const problems = (ex.backup && Array.isArray(ex.backup.problems)) ? ex.backup.problems : [];
-  const forgeUnseen = (ex.forge && Array.isArray(ex.forge.unseen)) ? ex.forge.unseen : [];
-  const engineering = {
-    problems,
-    forgeUnseen: forgeUnseen.map((u) => ({ repo: u.repo, count: u.count, text: u.text })),
-    rateLimitedUntil: (ex.forge && ex.forge.rateLimitedUntil) || null,
-    staleCount: (ex.stale || []).length,
-    uncheckedCount: (ex.unchecked || []).length,
-    wakeCount: (ex.wakeQueue && Array.isArray(ex.wakeQueue.queued)) ? ex.wakeQueue.queued.length : 0,
-    boxes: (ex.claudeAuth && Array.isArray(ex.claudeAuth.boxes))
-      ? ex.claudeAuth.boxes.map((b) => ({ name: b.box, status: b.status, loggedIn: b.loggedIn !== false }))
-      : [],
-  };
-  const engIssues = problems.length + forgeUnseen.length + engineering.staleCount;
+  const projects = buildShipProjects(app, ex, callSnap);
+  const engineering = buildShipEngineering(app, ex);
+  const engIssues = engineering.issueCount;
 
   return {
     ok: true,
@@ -273,11 +253,353 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     counts: {
       bridge: asks.total,
       logs: logs.episodes.length + logs.days.length,
-      projects: projects.length,
+      projects: projects.reduce((sum, p) => sum + ((p.asks && p.asks.length) || 0), 0),
       engineering: engIssues,
       crew: crew.filter((c) => c.live).length,
     },
     rooms: SHIP_ROOMS.map((r) => ({ id: r.id, label: r.label, path: r.path })),
+  };
+}
+
+function buildShipProjects(app, ex, callSnap) {
+  const at = ex.at || Date.now();
+  const pinnedIds = new Set(Array.isArray(callSnap && callSnap.cards) ? callSnap.cards : []);
+  const byProject = new Map();
+  for (const p of ex.projects || []) {
+    byProject.set(p.name, {
+      name: p.name,
+      lead: p.lead || null,
+      open: p.open || 0,
+      waiting: p.waiting || 0,
+      done: p.done || 0,
+      total: p.total || 0,
+      href: '/p/' + encodeURIComponent(p.name),
+      asks: [],
+      snoozed: [],
+      notes: [],
+    });
+  }
+
+  // Pull ALL open, non-deferred human asks from the board (never capped by the Bridge's asksAtOnce slice).
+  if (app.S && app.S.tickets) {
+    const allAsks = [];
+    for (const t of app.S.tickets.values()) {
+      if (!WAITING.has(t.state)) continue;
+      const entry = t.project ? byProject.get(t.project) : null;
+      if (!entry) continue;
+      for (const a of asksOf(t)) {
+        if (!a || a.to !== 'human' || !a.id || isDeferred(a, at)) continue;
+        const options = Array.isArray(a.options) ? a.options.map(String) : [];
+        let effects = null;
+        if (a.effects && typeof a.effects === 'object') {
+          const map = {};
+          for (const opt of options) {
+            if (Object.hasOwn(a.effects, opt)) {
+              const txt = effectText(a.effects[opt]);
+              if (txt) Object.defineProperty(map, opt, { value: txt, enumerable: true, writable: true, configurable: true });
+            }
+          }
+          if (Object.keys(map).length) effects = map;
+        }
+        allAsks.push({
+          project: t.project,
+          at: a.at || t.updated || 0,
+          card: {
+            id: a.id,
+            ticketId: t.id,
+            ticketName: t.name || t.id,
+            ticketTitle: t.title || '',
+            what: a.what || '',
+            why: a.why || '',
+            against: a.against || '',
+            options,
+            effects,
+            recommend: a.recommend || null,
+            action: Boolean(a.action),
+            worker: t.worker || t.lead || '',
+            pinned: pinnedIds.has(a.id),
+          },
+        });
+      }
+    }
+    allAsks.sort((x, y) => (y.card.pinned ? 1 : 0) - (x.card.pinned ? 1 : 0) || (y.at - x.at));
+    for (const row of allAsks) {
+      const entry = byProject.get(row.project);
+      if (entry) entry.asks.push(row.card);
+    }
+  }
+
+  for (const d of ex.deferred || []) {
+    const entry = d && d.project ? byProject.get(d.project) : null;
+    const a = d && d.approval;
+    if (!entry || !a || !a.id) continue;
+    entry.snoozed.push({
+      id: a.id,
+      ticketId: d.id,
+      what: cleanLine(a.what || d.title || '', 200),
+      worker: d.worker || d.lead || '',
+      until: a.deferred && Number.isFinite(a.deferred.until) ? a.deferred.until : null,
+      when: cleanLine(a.deferred && a.deferred.when ? a.deferred.when : '', 120),
+      at: (a.deferred && Number.isFinite(a.deferred.at) ? a.deferred.at : d.updated) || 0,
+    });
+  }
+
+  const seenNoteTicket = new Map();
+  const addNoteItem = (pname, item) => {
+    const entry = pname ? byProject.get(pname) : null;
+    if (!entry || !item.title) return;
+    let seen = seenNoteTicket.get(pname);
+    if (!seen) { seen = new Set(); seenNoteTicket.set(pname, seen); }
+    if (seen.has(item.ticketId)) return;
+    seen.add(item.ticketId);
+    entry.notes.push(item);
+  };
+
+  for (const t of ex.working || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'in work',
+      by: (t.last && t.last.by) || t.worker || '',
+      text: cleanLine((t.last && t.last.text) || '', 200),
+      at: (t.last && t.last.at) || t.touched || t.updated || 0,
+    });
+  }
+  for (const t of ex.blocked || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'blocked',
+      by: t.worker || '',
+      text: cleanLine(t.reason || '', 200),
+      at: t.updated || 0,
+    });
+  }
+  for (const t of ex.queuedUp || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'queued',
+      by: t.worker || '',
+      text: '',
+      at: t.updated || t.opened || 0,
+    });
+  }
+  for (const t of ex.finished || []) {
+    addNoteItem(t.project, {
+      ticketId: t.id,
+      title: cleanLine(t.title, 160),
+      state: 'done',
+      by: t.worker || '',
+      text: cleanLine(t.result || '', 200),
+      at: t.closedAt || t.updated || 0,
+    });
+  }
+
+  for (const entry of byProject.values()) {
+    entry.notes.sort((a, b) => (b.at || 0) - (a.at || 0));
+    entry.notes = entry.notes.slice(0, 12);
+    entry.snoozedCount = entry.snoozed.length;
+  }
+
+  return [...byProject.values()];
+}
+
+function buildShipEngineering(app, ex) {
+  const at = ex.at || Date.now();
+  const problems = (ex.backup && Array.isArray(ex.backup.problems))
+    ? ex.backup.problems.map((p) => cleanLine(p, 180)).filter(Boolean)
+    : [];
+  const forgeUnseen = (ex.forge && Array.isArray(ex.forge.unseen))
+    ? ex.forge.unseen.map((u) => ({ repo: cleanLine(u.repo, 120), count: u.count || 0, text: cleanLine(u.text, 160) }))
+    : [];
+  const boxes = (ex.claudeAuth && Array.isArray(ex.claudeAuth.boxes))
+    ? ex.claudeAuth.boxes.map((b) => {
+      let status = 'signed in';
+      if (b.loggedIn === null || b.loggedIn === undefined) status = 'not checked yet';
+      else if (b.loggedIn === false) status = 'signed out';
+      else if (b.expired) status = 'sign-in expired';
+      else if (b.unknownExpiry) status = 'sign-in expiry unknown';
+      else if (b.due) status = 'sign-in due soon';
+      return {
+        name: cleanLine(b.box, 64),
+        status,
+        loggedIn: b.loggedIn === true ? true : (b.loggedIn === false ? false : null),
+        due: Boolean(b.due),
+        expired: Boolean(b.expired),
+        unknownExpiry: Boolean(b.unknownExpiry),
+        expiresAt: Number.isFinite(b.expiresAt) ? b.expiresAt : null,
+        checkedAt: Number.isFinite(b.checkedAt) ? b.checkedAt : null,
+      };
+    })
+    : [];
+
+  let rawWatchers = [];
+  try {
+    rawWatchers = typeof app.watchersView === 'function' ? app.watchersView(at) : [];
+  } catch { rawWatchers = []; }
+
+  const services = rawWatchers.map((w) => {
+    let status = 'up';
+    if (w.alertState === 'down') status = 'down';
+    else if (w.stale) status = 'stale';
+    else if (w.ok === false) status = 'attention';
+    else if (w.lastAt === null) status = 'quiet';
+    return {
+      name: cleanLine(w.watcher, 64),
+      box: cleanLine(w.box, 64),
+      status,
+      lastAt: Number.isFinite(w.lastAt) ? w.lastAt : null,
+      everyMinutes: Number.isFinite(w.everyMinutes) ? w.everyMinutes : null,
+      checked: Number.isFinite(w.checked) ? w.checked : null,
+      stalled: Number.isFinite(w.stalled) ? w.stalled : null,
+    };
+  });
+
+  // Group machine state purely from what the board already knows (seats, claudeAuth, watchers) - zero URLs or IPs.
+  // Watcher faults appear once on their own service card; unknown sign-in expiry goes to the grey untracked strip.
+  const machineMap = new Map();
+  const ensureMachine = (rawName) => {
+    const name = cleanLine(rawName, 64);
+    if (!name) return null;
+    let m = machineMap.get(name);
+    if (!m) {
+      m = {
+        name,
+        authStatus: null,
+        loggedIn: null,
+        authDue: false,
+        authExpired: false,
+        authUnknownExpiry: false,
+        expiresAt: null,
+        liveSeats: 0,
+        totalSeats: 0,
+        lastSeen: null,
+        watchersUp: 0,
+        watchersDown: 0,
+        status: 'ok',
+      };
+      machineMap.set(name, m);
+    }
+    return m;
+  };
+  for (const b of boxes) {
+    const m = ensureMachine(b.name);
+    if (!m) continue;
+    m.authStatus = b.status;
+    m.loggedIn = b.loggedIn;
+    m.authDue = Boolean(b.due);
+    m.authExpired = Boolean(b.expired);
+    m.authUnknownExpiry = Boolean(b.unknownExpiry);
+    m.expiresAt = b.expiresAt;
+  }
+  for (const s of ex.seats || []) {
+    if (!s || !s.box) continue;
+    const m = ensureMachine(s.box);
+    if (!m) continue;
+    m.totalSeats += 1;
+    if (s.live) m.liveSeats += 1;
+    if (Number.isFinite(s.lastSeen) && (!m.lastSeen || s.lastSeen > m.lastSeen)) m.lastSeen = s.lastSeen;
+  }
+  for (const w of services) {
+    const m = ensureMachine(w.box);
+    if (!m) continue;
+    if (w.status === 'up') m.watchersUp += 1;
+    else if (w.status === 'down' || w.status === 'stale' || w.status === 'attention') m.watchersDown += 1;
+  }
+  const machines = [...machineMap.values()].map((m) => {
+    const reasons = [];
+    if (m.loggedIn === false) reasons.push('Signed out');
+    else if (m.authExpired) reasons.push('Sign-in expired');
+    else if (!m.authUnknownExpiry && m.authDue) reasons.push('Sign-in due soon');
+    if (reasons.length > 0) m.status = 'attention';
+    else if (m.authUnknownExpiry) m.status = 'quiet';
+    else if (m.totalSeats === 0 && m.watchersUp === 0 && m.loggedIn === null) m.status = 'quiet';
+    else if (m.totalSeats > 0 && m.liveSeats === 0 && m.watchersUp === 0 && m.loggedIn !== true) m.status = 'quiet';
+    else m.status = 'ok';
+    m.attentionReasons = reasons;
+    return m;
+  }).sort((a, b) => a.name.localeCompare(b.name));
+
+  // Shared GPU and hardware holdings from the board's own holdingsView (no ticket numbers, no IPs).
+  let gpus = [];
+  try {
+    const hv = typeof app.holdingsView === 'function' ? app.holdingsView(at) : null;
+    if (hv && Array.isArray(hv.queues)) {
+      gpus = hv.queues.map((q) => ({
+        resource: cleanLine(q.resource, 64),
+        state: q.heldBy ? 'held' : 'free',
+        holder: q.heldBy ? cleanLine(q.heldBy.holder, 64) : null,
+        until: q.heldBy && Number.isFinite(q.heldBy.until) ? q.heldBy.until : null,
+        overdue: Boolean(q.heldBy && q.heldBy.overdue),
+        manualQueue: Boolean(q.paused),
+        failedCheck: Boolean(q.failedCheck),
+        pauseReason: q.paused && q.pauseReason ? cleanLine(q.pauseReason, 160) : null,
+        waitingForCheck: Boolean(q.waitingForCheck),
+        checkPass: q.lastCheck && typeof q.lastCheck.pass === 'boolean' ? q.lastCheck.pass : null,
+        checkAt: q.lastCheck && Number.isFinite(q.lastCheck.at) ? q.lastCheck.at : null,
+        queue: Array.isArray(q.requests)
+          ? q.requests.slice(0, 8).map((r) => ({
+            seat: cleanLine(r.seat, 64),
+            lengthMs: Number.isFinite(r.lengthMs) ? r.lengthMs : null,
+            terms: cleanLine(r.terms || '', 120),
+            place: r.place || 0,
+          }))
+          : [],
+      }));
+    }
+  } catch { gpus = []; }
+
+  const backup = ex.backup ? {
+    configured: Boolean(ex.backup.configured),
+    lastAt: ex.backup.last && Number.isFinite(ex.backup.last.at) ? ex.backup.last.at : null,
+    restoreAt: ex.backup.restore && Number.isFinite(ex.backup.restore.at) ? ex.backup.restore.at : null,
+    problems,
+    copies: Array.isArray(ex.backup.copies)
+      ? ex.backup.copies.map((c) => ({
+        name: cleanLine(c.name || '', 64),
+        ok: !c.stale && c.ok !== false,
+        lastAt: Number.isFinite(c.at) ? c.at : (Number.isFinite(c.lastAt) ? c.lastAt : null),
+      }))
+      : [],
+  } : { configured: false, lastAt: null, restoreAt: null, problems, copies: [] };
+
+  const storage = ex.files ? {
+    bytes: Number.isFinite(ex.files.bytes) ? ex.files.bytes : 0,
+    cap: Number.isFinite(ex.files.cap) ? ex.files.cap : 0,
+    count: Number.isFinite(ex.files.count) ? ex.files.count : 0,
+  } : { bytes: 0, cap: 0, count: 0 };
+
+  const staleCount = (ex.stale || []).length;
+  const uncheckedCount = (ex.unchecked || []).length;
+  const wakeQueued = (ex.wakeQueue && Array.isArray(ex.wakeQueue.queued)) ? ex.wakeQueue.queued : [];
+  const wakeCount = wakeQueued.length;
+  const WAKE_STALE_MS = 60 * 60 * 1000;
+  const wakeStaleSeats = wakeQueued.filter((q) => Array.isArray(q.items) && q.items.some((i) => Number.isFinite(i.at) && (at - i.at) > WAKE_STALE_MS)).length;
+  const faultWatchers = services.filter((w) => w.status === 'down' || w.status === 'stale' || w.status === 'attention').length;
+  const gpuAlerts = gpus.filter((g) => g.overdue || g.failedCheck).length;
+  const machineAlerts = machines.filter((m) => m.status === 'attention').length;
+  const backupAlert = problems.length > 0 ? 1 : 0;
+  const rateLimitedUntil = (ex.forge && ex.forge.rateLimitedUntil) || null;
+  const forgeAlert = (rateLimitedUntil || forgeUnseen.length > 0) ? 1 : 0;
+  // Exact 1-to-1 match with Needs attention cards (waiting messages count only when waiting over an hour).
+  const issueCount = machineAlerts + gpuAlerts + faultWatchers + (staleCount > 0 ? 1 : 0) + (uncheckedCount > 0 ? 1 : 0) + (wakeStaleSeats > 0 ? 1 : 0) + backupAlert + forgeAlert;
+
+  return {
+    problems,
+    forgeUnseen,
+    rateLimitedUntil,
+    staleCount,
+    uncheckedCount,
+    wakeCount,
+    wakeStaleSeats,
+    boxes,
+    machines,
+    gpus,
+    services,
+    backup,
+    storage,
+    issueCount,
   };
 }
 
@@ -443,6 +765,48 @@ button{font:inherit;color:inherit;cursor:pointer}
 .summary-card{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);display:flex;flex-direction:column;gap:6px;min-width:0}
 .summary-card h3{margin:0;font-size:15px;color:var(--ink);overflow-wrap:anywhere}
 .summary-meta{font-size:13px;color:var(--muted)}
+.proj-tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.proj-tab{display:inline-flex;align-items:center;gap:7px;padding:8px 14px;min-height:44px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:14px;font-weight:650}
+.proj-tab:hover{border-color:#3a5580}
+.proj-tab.active{background:var(--amber);color:var(--amber-ink);border-color:var(--amber);font-weight:750}
+.proj-tab .badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:#163044;color:var(--teal);font-size:12px;font-weight:700}
+.proj-tab.active .badge{background:rgba(17,23,34,.18);color:var(--amber-ink)}
+.proj-tab .badge.wait{background:rgba(232,189,99,.22);color:var(--amber)}
+.proj-tab.active .badge.wait{background:rgba(17,23,34,.22);color:var(--amber-ink)}
+.proj-head-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:13px 16px;border-radius:14px;border:1px solid var(--line);background:var(--panel)}
+.proj-head-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+.proj-name{margin:0;font-size:18px;font-weight:750;color:var(--amber);overflow-wrap:anywhere}
+.proj-stats{font-size:13.5px;color:var(--muted)}
+.snooze-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:var(--panel2)}
+.snooze-info{min-width:0;flex:1 1 200px;display:flex;flex-direction:column;gap:3px}
+.snooze-what{font-size:14.5px;font-weight:650;color:var(--ink);overflow-wrap:anywhere}
+.snooze-what a{color:var(--ink)}
+.snooze-what a:hover{color:var(--teal)}
+.snooze-meta{font-size:12.5px;color:var(--muted)}
+.state-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid var(--line);background:var(--panel);color:var(--muted);flex:none}
+.state-tag.ok{border-color:rgba(61,220,151,.45);background:var(--green-bg);color:var(--green)}
+.state-tag.warn{border-color:rgba(232,189,99,.5);background:rgba(232,189,99,.14);color:var(--amber)}
+.state-tag.bad{border-color:rgba(248,113,113,.55);background:var(--red-bg);color:var(--red)}
+.note-item{display:flex;flex-direction:column;gap:5px;padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:var(--panel2);min-width:0}
+.note-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.note-item-title{font-size:14.5px;font-weight:650;color:var(--ink);overflow-wrap:anywhere}
+.note-item-title a{color:var(--ink)}
+.note-item-title a:hover{color:var(--teal)}
+.note-item-body{font-size:13.5px;color:#c3d2e8;overflow-wrap:anywhere}
+.note-item-meta{font-size:12px;color:var(--muted)}
+.eng-sections{display:flex;flex-direction:column;gap:14px}
+.eng-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.eng-queue{margin:4px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:4px}
+.eng-queue li{font-size:12.5px;color:#c3d2e8;padding:4px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--line);overflow-wrap:anywhere}
+.eng-ok-toggle{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 15px;min-height:46px;border-radius:12px;border:1px solid rgba(61,220,151,.4);background:var(--green-bg);color:var(--green);font-size:14.5px;font-weight:700;text-align:left}
+.eng-ok-toggle:hover{border-color:var(--green)}
+.eng-ok-body{margin-top:12px;display:flex;flex-direction:column;gap:12px}
+.eng-ok-body[hidden]{display:none}
+.eng-info-list{display:flex;flex-direction:column;gap:8px}
+.eng-info-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);font-size:13.5px;color:var(--muted);flex-wrap:wrap}
+.eng-info-row strong{color:var(--ink)}
+.note-toggle-btn{align-self:flex-start;background:none;border:none;color:var(--teal);font-size:13px;font-weight:650;padding:4px 0;min-height:34px}
+.note-toggle-btn:hover{text-decoration:underline}
 .seat-frame{width:100%;min-height:140px;border:1px solid var(--line);border-radius:10px;background:#0f1828;display:block}
 .ship-nav-phone{display:none}
 .lock-cover{position:fixed;inset:0;z-index:9999;background:rgba(9,17,31,.98);display:flex;align-items:center;justify-content:center;padding:20px}
@@ -513,6 +877,52 @@ export const SHIP_JS = `(() => {
   let latestJustDecided = [];
   let lastAsksSig = null;
   let lastDecidedSig = null;
+  let selectedProject = null;
+  const projAskNodes = new Map();
+  const projKnownAskKeys = new Set();
+  const projClosedNotices = new Map();
+  let lastProjTabsSig = null;
+  let lastProjHeadSig = null;
+  let lastProjSnoozeSig = null;
+  let lastProjNotesSig = null;
+  const expandedNotes = new Set();
+  let engOkExpanded = false;
+  const unsnoozing = new Set();
+
+  const bridgeCtx = {
+    room: 'bridge',
+    listEl: () => $('bridge-asks-list'),
+    pillEl: () => $('bridge-asks-pill'),
+    moreBtn: () => $('bridge-asks-more'),
+    behindBox: () => $('bridge-asks-behind'),
+    decidedBox: () => $('bridge-asks-decided'),
+    nodes: askNodes,
+    knownKeys: knownAskKeys,
+    closedNotices,
+    emptyText: 'Nothing waiting on you right now.',
+    allLocalDecided: true,
+    sliceEnabled: true,
+    pendingSnap: null,
+    pendingCount: 0,
+    lastSig: null,
+  };
+  const projCtx = {
+    room: 'projects',
+    listEl: () => $('proj-asks-list'),
+    pillEl: () => $('proj-asks-pill'),
+    moreBtn: () => null,
+    behindBox: () => null,
+    decidedBox: () => null,
+    nodes: projAskNodes,
+    knownKeys: projKnownAskKeys,
+    closedNotices: projClosedNotices,
+    emptyText: 'No open questions in this project.',
+    allLocalDecided: false,
+    sliceEnabled: false,
+    pendingSnap: null,
+    pendingCount: 0,
+    lastSig: null,
+  };
 
   const $ = (id) => document.getElementById(id);
   const mobileTitle = $('ship-mobile-title');
@@ -700,6 +1110,7 @@ export const SHIP_JS = `(() => {
       const target = '/ship/' + room;
       if (location.pathname !== target) history.pushState({ room }, '', target);
     }
+    syncPendingBannerForRoom();
   }
 
   function applyCounts(counts) {
@@ -783,8 +1194,7 @@ export const SHIP_JS = `(() => {
     return card;
   }
 
-  function renderDecidedInlineCard(rec) {
-    const list = $('bridge-asks-list');
+  function renderDecidedInlineCard(rec, ctx = bridgeCtx) {
     const card = el('article', 'ask-card decided-inline');
     card.setAttribute('role', 'status');
     card.dataset.askId = (rec.ask && rec.ask.id) || '';
@@ -817,13 +1227,17 @@ export const SHIP_JS = `(() => {
     dismiss.type = 'button';
     dismiss.addEventListener('click', () => {
       localDecided.delete(rec.key);
-      const e = askNodes.get(rec.key);
-      if (e && list && e.node.parentNode === list) e.node.remove();
-      askNodes.delete(rec.key);
-      if (list && !list.querySelector('.ask-card')) {
-        list.textContent = '';
-        list.appendChild(el('div', 'room-empty', 'Nothing waiting on you right now.'));
+      for (const c of [bridgeCtx, projCtx]) {
+        const clist = c.listEl();
+        const e = c.nodes.get(rec.key);
+        if (e && clist && e.node.parentNode === clist) e.node.remove();
+        c.nodes.delete(rec.key);
+        if (clist && !clist.querySelector('.ask-card')) {
+          clist.textContent = '';
+          clist.appendChild(el('div', 'room-empty', c.emptyText));
+        }
       }
+      schedulePendingFlush(20);
     });
     sub.appendChild(dismiss);
     card.appendChild(sub);
@@ -831,45 +1245,49 @@ export const SHIP_JS = `(() => {
   }
 
   function showPageAlert(msg) {
-    const box = $('bridge-asks-alert');
-    if (!box) return;
-    if (!msg) {
-      box.hidden = true;
-      box.textContent = '';
-      return;
+    for (const id of ['bridge-asks-alert', 'proj-asks-alert']) {
+      const box = $(id);
+      if (!box) continue;
+      if (!msg) {
+        box.hidden = true;
+        box.textContent = '';
+      } else {
+        box.textContent = msg;
+        box.hidden = false;
+      }
     }
-    box.textContent = msg;
-    box.hidden = false;
   }
 
   function renderOrphanDrafts() {
-    const box = $('bridge-asks-orphans');
-    if (!box) return;
-    box.textContent = '';
-    for (const [key, item] of orphanDrafts) {
-      const card = el('div', 'orphan-draft');
-      card.dataset.orphanKey = key;
-      card.appendChild(el('div', 'orphan-head', 'This question left the list (answered, withdrawn or put off).'));
-      if (item.what) card.appendChild(el('div', 'orphan-what', item.what));
-      const parts = [];
-      if (item.confirmNote && item.confirmNote.trim()) parts.push(item.confirmNote);
-      if (item.note && item.note.trim()) parts.push(item.note);
-      const ta = document.createElement('textarea');
-      ta.className = 'orphan-text';
-      ta.readOnly = true;
-      ta.value = parts.join('\\n');
-      ta.setAttribute('aria-label', 'Saved typed text from closed question');
-      card.appendChild(ta);
-      const actions = el('div', 'orphan-actions');
-      const dismiss = el('button', 'btn', 'Dismiss');
-      dismiss.type = 'button';
-      dismiss.addEventListener('click', () => {
-        orphanDrafts.delete(key);
-        renderOrphanDrafts();
-      });
-      actions.appendChild(dismiss);
-      card.appendChild(actions);
-      box.appendChild(card);
+    for (const id of ['bridge-asks-orphans', 'proj-asks-orphans']) {
+      const box = $(id);
+      if (!box) continue;
+      box.textContent = '';
+      for (const [key, item] of orphanDrafts) {
+        const card = el('div', 'orphan-draft');
+        card.dataset.orphanKey = key;
+        card.appendChild(el('div', 'orphan-head', 'This question left the list (answered, withdrawn or put off).'));
+        if (item.what) card.appendChild(el('div', 'orphan-what', item.what));
+        const parts = [];
+        if (item.confirmNote && item.confirmNote.trim()) parts.push(item.confirmNote);
+        if (item.note && item.note.trim()) parts.push(item.note);
+        const ta = document.createElement('textarea');
+        ta.className = 'orphan-text';
+        ta.readOnly = true;
+        ta.value = parts.join('\\n');
+        ta.setAttribute('aria-label', 'Saved typed text from closed question');
+        card.appendChild(ta);
+        const actions = el('div', 'orphan-actions');
+        const dismiss = el('button', 'btn', 'Dismiss');
+        dismiss.type = 'button';
+        dismiss.addEventListener('click', () => {
+          orphanDrafts.delete(key);
+          renderOrphanDrafts();
+        });
+        actions.appendChild(dismiss);
+        card.appendChild(actions);
+        box.appendChild(card);
+      }
     }
   }
 
@@ -1030,6 +1448,11 @@ export const SHIP_JS = `(() => {
       cur.confirmNote = confirmNote.value;
       if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
       else savedDrafts.delete(key);
+      for (const inst of liveCardInstances(key)) {
+        if (inst.confirmNote !== confirmNote && inst.confirmNote.value !== confirmNote.value) {
+          inst.confirmNote.value = confirmNote.value;
+        }
+      }
     });
     const confirmBtns = el('div', 'confirm-btns');
     const btnYes = el('button', 'btn btn-primary', 'Confirm');
@@ -1053,6 +1476,11 @@ export const SHIP_JS = `(() => {
       cur.note = noteInput.value;
       if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
       else savedDrafts.delete(key);
+      for (const inst of liveCardInstances(key)) {
+        if (inst.noteInput !== noteInput && inst.noteInput.value !== noteInput.value) {
+          inst.noteInput.value = noteInput.value;
+        }
+      }
     });
     const noteBtn = el('button', 'btn', 'Note');
     noteBtn.type = 'button';
@@ -1196,6 +1624,7 @@ export const SHIP_JS = `(() => {
         op.noteSaved = 'Note saved.';
         op.noteError = '';
         syncAskCards(key, { clearNoteInput: true });
+        schedulePendingFlush(20);
       } else {
         op.noteError = 'Could not save your note: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
         const shownOnCard = syncAskCards(key);
@@ -1235,7 +1664,7 @@ export const SHIP_JS = `(() => {
     entry.sig = JSON.stringify(entry.ask);
   }
 
-  function markCardClosedInPlace(key, entry, { keepHeight = false, dismissible = false } = {}) {
+  function markCardClosedInPlace(ctx, key, entry, { keepHeight = false, dismissible = false } = {}) {
     if (!entry || !entry.node) return;
     const prevH = keepHeight ? entry.node.getBoundingClientRect().height : 0;
     const node = entry.node;
@@ -1252,14 +1681,19 @@ export const SHIP_JS = `(() => {
       const dismiss = el('button', 'btn', 'Dismiss');
       dismiss.type = 'button';
       dismiss.addEventListener('click', () => {
-        closedNotices.delete(key);
-        askNodes.delete(key);
+        ctx.closedNotices.delete(key);
+        ctx.nodes.delete(key);
         if (node.parentNode) node.remove();
+        const clist = ctx.listEl();
+        if (clist && !clist.querySelector('.ask-card')) {
+          clist.textContent = '';
+          clist.appendChild(el('div', 'room-empty', ctx.emptyText));
+        }
         schedulePendingFlush(20);
       });
       actions.appendChild(dismiss);
       node.appendChild(actions);
-      closedNotices.set(key, { key, what, node });
+      ctx.closedNotices.set(key, { key, what, node });
     }
     entry.closed = true;
     entry.closedDismissible = dismissible;
@@ -1278,25 +1712,37 @@ export const SHIP_JS = `(() => {
     return false;
   }
 
+  function flushCtxIfFree(ctx) {
+    if (locked || !ctx.pendingSnap) return;
+    const list = ctx.listEl();
+    if (!list) return;
+    const displayedEntries = [...list.children]
+      .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, ctx.nodes.get(n.dataset.cardKey)] : null))
+      .filter((x) => x && x[1]);
+    if (displayedEntries.some(([k, e]) => isCardInUse(k, e))) return;
+    const snap = ctx.pendingSnap;
+    ctx.pendingSnap = null;
+    ctx.lastSig = null;
+    if (ctx === bridgeCtx) {
+      pendingAsksSnap = null;
+      lastAsksSig = null;
+    }
+    renderAskList(ctx, snap, { forceFlush: false });
+  }
+
   function schedulePendingFlush(delayMs = 150) {
     if (flushTimer) clearTimeout(flushTimer);
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      if (locked || !pendingAsksSnap) return;
-      const list = $('bridge-asks-list');
-      if (!list) return;
-      const displayedEntries = [...list.children]
-        .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, askNodes.get(n.dataset.cardKey)] : null))
-        .filter((x) => x && x[1]);
-      if (displayedEntries.some(([k, e]) => isCardInUse(k, e))) return;
-      const snap = pendingAsksSnap;
-      pendingAsksSnap = null;
-      lastAsksSig = null;
-      renderBridgeAsks(snap, { forceFlush: false });
+      if (locked) return;
+      flushCtxIfFree(bridgeCtx);
+      flushCtxIfFree(projCtx);
     }, delayMs);
   }
 
-  function updatePendingBanner(count) {
+  function syncPendingBannerForRoom() {
+    const ctx = activeRoom === 'projects' ? projCtx : (activeRoom === 'bridge' ? bridgeCtx : null);
+    const count = ctx ? ctx.pendingCount : 0;
     const box = $('bridge-asks-pending');
     if (!box) return;
     box.textContent = '';
@@ -1307,31 +1753,50 @@ export const SHIP_JS = `(() => {
     const btn = el('button', 'asks-pending-btn', count === 1 ? '1 new question' : count + ' new questions');
     btn.type = 'button';
     btn.addEventListener('click', () => {
-      const snap = pendingAsksSnap || (latestSnap && latestSnap.asks);
+      bridgeCtx.pendingCount = 0;
+      projCtx.pendingCount = 0;
+      const bSnap = bridgeCtx.pendingSnap || pendingAsksSnap || (latestSnap && latestSnap.asks);
+      bridgeCtx.pendingSnap = null;
       pendingAsksSnap = null;
+      const pSnap = projCtx.pendingSnap;
+      projCtx.pendingSnap = null;
       box.hidden = true;
-      if (snap) {
+      if (bSnap) {
+        bridgeCtx.lastSig = null;
         lastAsksSig = null;
-        renderBridgeAsks(snap, { forceFlush: true });
+        renderAskList(bridgeCtx, bSnap, { forceFlush: true });
+      }
+      if (pSnap) {
+        projCtx.lastSig = null;
+        renderAskList(projCtx, pSnap, { forceFlush: true });
+      } else if (latestSnap && latestSnap.projects) {
+        projCtx.lastSig = null;
+        renderProjectsRoom(latestSnap.projects, latestSnap.at, { forceFlush: true });
       }
     });
     box.appendChild(btn);
     box.hidden = false;
   }
 
-  function renderBridgeAsks(asks, opts = {}) {
-    const list = $('bridge-asks-list');
-    const pill = $('bridge-asks-pill');
-    const moreBtn = $('bridge-asks-more');
-    const behindBox = $('bridge-asks-behind');
-    const decidedBox = $('bridge-asks-decided');
+  function updatePendingBanner(count) {
+    bridgeCtx.pendingCount = Number(count) || 0;
+    if (bridgeCtx.pendingCount === 0 && activeRoom !== 'projects') projCtx.pendingCount = 0;
+    syncPendingBannerForRoom();
+  }
+
+  function renderAskList(ctx, asks, opts = {}) {
+    const list = ctx.listEl();
+    const pill = ctx.pillEl();
+    const moreBtn = ctx.moreBtn();
+    const behindBox = ctx.behindBox();
+    const decidedBox = ctx.decidedBox();
     if (!list || !pill) return;
 
     const all = Array.isArray(asks && asks.items) ? asks.items : [];
     const waitingBehind = Number((asks && asks.waitingBehind) || 0);
     const justDecided = Array.isArray(asks && asks.justDecided) ? asks.justDecided : [];
     const openIdSet = new Set(Array.isArray(asks && asks.openIds) ? asks.openIds : []);
-    latestJustDecided = justDecided;
+    if (ctx === bridgeCtx) latestJustDecided = justDecided;
 
     const allByKey = new Map();
     for (const a of all) allByKey.set(askKey(a), a);
@@ -1356,7 +1821,7 @@ export const SHIP_JS = `(() => {
       if (!isStillOpen(key) && !localDecided.has(key)) {
         const op = askOps.get(key);
         if (op && (op.decideSending || op.noteSending)) continue;
-        const entry = askNodes.get(key);
+        const entry = askNodes.get(key) || projAskNodes.get(key);
         const oldAsk = entry && entry.ask;
         orphanDrafts.set(key, {
           key,
@@ -1378,13 +1843,19 @@ export const SHIP_JS = `(() => {
         rec.choice = srv.choice || rec.choice;
         rec.applied = srv.applied || rec.applied || '';
         rec.note = srv.note || rec.note;
-        const entry = askNodes.get(key);
-        const nextSig = 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + rec.applied;
-        if (entry && entry.decided && entry.sig !== nextSig) {
-          const fresh = renderDecidedInlineCard(rec);
-          if (entry.node.parentNode === list) list.replaceChild(fresh, entry.node);
+      }
+      const entry = ctx.nodes.get(key);
+      if (entry) {
+        const nextSig = 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + (rec.applied || '');
+        if (!entry.decided || entry.sig !== nextSig || entry.node.parentNode !== list) {
+          const fresh = renderDecidedInlineCard(rec, ctx);
+          const existingDom = list.querySelector('[data-card-key="' + key.replace(/"/g, '') + '"]');
+          if (existingDom && existingDom.parentNode === list) list.replaceChild(fresh, existingDom);
+          else if (entry.node && entry.node.parentNode === list) list.replaceChild(fresh, entry.node);
           entry.node = fresh;
           entry.sig = nextSig;
+          entry.decided = true;
+          entry.cardRec = null;
         }
       }
     }
@@ -1415,13 +1886,14 @@ export const SHIP_JS = `(() => {
     }
 
     const displayedEntries = [...list.children]
-      .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, askNodes.get(n.dataset.cardKey)] : null))
+      .map((n) => (n.dataset && n.dataset.cardKey ? [n.dataset.cardKey, ctx.nodes.get(n.dataset.cardKey)] : null))
       .filter((x) => x && x[1]);
     const inUseEntries = displayedEntries.filter(([k, e]) => isCardInUse(k, e));
     const anyInUse = inUseEntries.length > 0;
 
     if (anyInUse && !opts.forceFlush) {
-      pendingAsksSnap = asks;
+      ctx.pendingSnap = asks;
+      if (ctx === bridgeCtx) pendingAsksSnap = asks;
       const displayedKeys = new Set();
       const otherInUse = (k) => inUseEntries.some(([ik]) => ik !== k);
       for (const [k, entry] of displayedEntries) {
@@ -1450,29 +1922,31 @@ export const SHIP_JS = `(() => {
             const hasOtherInUse = otherInUse(k);
             if (hasOtherInUse || hadConfirm) {
               // Preserve exact vertical height so cards in use below move 0 px, and tell user if their open confirm left.
-              markCardClosedInPlace(k, entry, { keepHeight: hasOtherInUse, dismissible: hadConfirm && !hasOtherInUse });
+              markCardClosedInPlace(ctx, k, entry, { keepHeight: hasOtherInUse, dismissible: hadConfirm && !hasOtherInUse });
               displayedKeys.add(k);
             } else {
               if (entry.node.parentNode === list) entry.node.remove();
-              askNodes.delete(k);
+              ctx.nodes.delete(k);
               if (entry.cardRec && cardInstances.has(k)) cardInstances.get(k).delete(entry.cardRec);
             }
           }
         }
       }
       // Count only truly new questions not already known before the card entered use.
-      const newCount = all.filter((a) => {
+      ctx.pendingCount = all.filter((a) => {
         const k = askKey(a);
-        return !displayedKeys.has(k) && !knownAskKeys.has(k) && !localDecided.has(k);
+        return !displayedKeys.has(k) && !ctx.knownKeys.has(k) && !localDecided.has(k);
       }).length;
-      updatePendingBanner(newCount);
+      syncPendingBannerForRoom();
     } else {
-      pendingAsksSnap = null;
-      updatePendingBanner(0);
+      ctx.pendingSnap = null;
+      ctx.pendingCount = 0;
+      if (ctx === bridgeCtx) pendingAsksSnap = null;
+      syncPendingBannerForRoom();
 
-      // Update knownAskKeys now that the list is flushing.
-      knownAskKeys.clear();
-      for (const a of all) knownAskKeys.add(askKey(a));
+      // Update knownKeys now that the list is flushing.
+      ctx.knownKeys.clear();
+      for (const a of all) ctx.knownKeys.add(askKey(a));
 
       // Under forceFlush (banner tap), keep in-use cards visible on top and put new/remaining cards right under them.
       const pinnedInUse = [];
@@ -1490,7 +1964,9 @@ export const SHIP_JS = `(() => {
       }
 
       const rest = all.filter((a) => !pinnedInUseKeys.has(askKey(a)));
-      const restSlice = showAllAsks ? rest : rest.slice(0, Math.max(3 - pinnedInUse.length, opts.forceFlush ? 3 : 3 - pinnedInUse.length));
+      const restSlice = (!ctx.sliceEnabled || showAllAsks)
+        ? rest
+        : rest.slice(0, Math.max(3 - pinnedInUse.length, opts.forceFlush ? 3 : 3 - pinnedInUse.length));
       const visible = pinnedInUse.concat(restSlice);
       const hiddenCount = Math.max(0, all.length - visible.length);
       if (moreBtn) {
@@ -1505,21 +1981,26 @@ export const SHIP_JS = `(() => {
         }
       }
 
-      const sig = JSON.stringify({ visible, showAllAsks, local: [...localDecided.keys()], closed: [...closedNotices.keys()] });
-      if (sig !== lastAsksSig) {
-        lastAsksSig = sig;
+      const localKeys = ctx.allLocalDecided
+        ? [...localDecided.keys()]
+        : [...ctx.nodes.keys()].filter((k) => localDecided.has(k));
+      const sig = JSON.stringify({ visible, showAllAsks: ctx.sliceEnabled ? showAllAsks : true, local: localKeys, closed: [...ctx.closedNotices.keys()], proj: ctx === projCtx ? selectedProject : '' });
+      const prevSig = ctx === bridgeCtx ? lastAsksSig : ctx.lastSig;
+      if (sig !== prevSig) {
+        ctx.lastSig = sig;
+        if (ctx === bridgeCtx) lastAsksSig = sig;
         const keepKeys = new Set();
         const ordered = [];
         for (const a of visible) {
           const key = askKey(a);
           keepKeys.add(key);
           if (localDecided.has(key)) {
-            const entry = askNodes.get(key);
+            const entry = ctx.nodes.get(key);
             if (entry) ordered.push(entry.node);
             continue;
           }
           const aSig = JSON.stringify(a);
-          const existing = askNodes.get(key);
+          const existing = ctx.nodes.get(key);
           if (existing && !existing.decided && !existing.closed && existing.sig === aSig) {
             ordered.push(existing.node);
           } else if (existing && !existing.decided && !existing.closed && existing.cardRec && JSON.stringify({ ...existing.ask, pinned: a.pinned }) === aSig) {
@@ -1528,41 +2009,42 @@ export const SHIP_JS = `(() => {
           } else {
             if (existing && existing.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(existing.cardRec);
             const cardRec = createAskCard(a, { key });
-            askNodes.set(key, { node: cardRec.node, sig: aSig, ask: a, decided: false, closed: false, cardRec });
+            ctx.nodes.set(key, { node: cardRec.node, sig: aSig, ask: a, decided: false, closed: false, cardRec });
             ordered.push(cardRec.node);
           }
         }
-        for (const [key, rec] of localDecided) {
-          if (!keepKeys.has(key)) {
+        for (const key of localKeys) {
+          const rec = localDecided.get(key);
+          if (rec && !keepKeys.has(key)) {
             keepKeys.add(key);
-            let entry = askNodes.get(key);
+            let entry = ctx.nodes.get(key);
             if (!entry) {
-              const node = renderDecidedInlineCard(rec);
+              const node = renderDecidedInlineCard(rec, ctx);
               entry = { node, sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note + '|' + (rec.applied || ''), ask: rec.ask, decided: true, closed: false, cardRec: null };
-              askNodes.set(key, entry);
+              ctx.nodes.set(key, entry);
             }
             ordered.unshift(entry.node);
           }
         }
-        for (const [key, notice] of closedNotices) {
+        for (const [key, notice] of ctx.closedNotices) {
           if (!keepKeys.has(key)) {
             keepKeys.add(key);
             ordered.unshift(notice.node);
           }
         }
-        for (const [key, entry] of [...askNodes.entries()]) {
+        for (const [key, entry] of [...ctx.nodes.entries()]) {
           const op = askOps.get(key);
           if (!keepKeys.has(key) && !(op && (op.decideSending || op.noteSending))) {
             if (op && (op.decideError || op.noteError) && !byApproval.has(key)) {
               showPageAlert(op.decideError || op.noteError);
             }
             if (entry.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(entry.cardRec);
-            askNodes.delete(key);
+            ctx.nodes.delete(key);
           }
         }
         if (!ordered.length) {
           list.textContent = '';
-          list.appendChild(el('div', 'room-empty', 'Nothing waiting on you right now.'));
+          list.appendChild(el('div', 'room-empty', ctx.emptyText));
         } else {
           const curNodes = [...list.children];
           const sameOrder = curNodes.length === ordered.length && curNodes.every((n, i) => n === ordered[i]);
@@ -1607,6 +2089,10 @@ export const SHIP_JS = `(() => {
         }
       }
     }
+  }
+
+  function renderBridgeAsks(asks, opts = {}) {
+    renderAskList(bridgeCtx, asks, opts);
   }
 
   function renderBridgeStatuses(statuses, nowMs) {
@@ -1860,62 +2346,597 @@ export const SHIP_JS = `(() => {
     box.appendChild(grid);
   }
 
-  function renderProjectsRoom(projects) {
-    const box = $('projects-room-body');
-    if (!box) return;
-    box.textContent = '';
-    const list = Array.isArray(projects) ? projects : [];
-    if (!list.length) {
-      box.appendChild(el('div', 'room-empty', 'No projects registered yet.'));
-      return;
-    }
-    const grid = el('div', 'summary-grid');
-    for (const p of list) {
-      const card = el('div', 'summary-card');
-      const h = el('h3', '');
-      const a = el('a', '', p.name);
-      a.href = p.href;
-      h.appendChild(a);
-      card.appendChild(h);
-      const bits = [p.open + ' open', p.done + ' done'];
-      if (p.waiting > 0) bits.unshift(p.waiting + ' waiting');
-      if (p.lead) bits.push('lead: ' + p.lead);
-      card.appendChild(el('div', 'summary-meta', bits.join(' · ')));
-      grid.appendChild(card);
-    }
-    box.appendChild(grid);
+  function fmtBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   }
 
-  function renderEngineeringRoom(eng) {
+  function fmtDurWords(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const min = Math.max(1, Math.round(ms / 60000));
+    if (min < 60) return min === 1 ? '1 minute' : min + ' minutes';
+    const hr = Math.floor(min / 60);
+    const rem = min % 60;
+    const hrTxt = hr === 1 ? '1 hour' : hr + ' hours';
+    return rem ? hrTxt + ' ' + (rem === 1 ? '1 minute' : rem + ' minutes') : hrTxt;
+  }
+
+  function fmtAgeWords(ms, nowMs) {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const sec = Math.max(0, Math.round(((nowMs || Date.now()) - ms) / 1000));
+    if (sec < 60) return 'just now';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return (min === 1 ? '1 minute' : min + ' minutes') + ' ago';
+    const hr = Math.floor(min / 60);
+    if (hr < 48) return (hr === 1 ? '1 hour' : hr + ' hours') + ' ago';
+    const d = Math.floor(hr / 24);
+    return (d === 1 ? '1 day' : d + ' days') + ' ago';
+  }
+
+  function fmtDateShort(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const d = new Date(ms);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return months[d.getMonth()] + ' ' + d.getDate();
+  }
+
+  function ensureProjectsScaffold(box) {
+    let tabs = $('proj-tabs');
+    if (tabs && tabs.parentNode === box) {
+      return {
+        tabs,
+        headBar: $('proj-head-bar'),
+        asksPill: $('proj-asks-pill'),
+        asksList: $('proj-asks-list'),
+        snoozePill: $('proj-snooze-pill'),
+        snoozeBody: $('proj-snooze-body'),
+        notesPill: $('proj-notes-pill'),
+        notesBody: $('proj-notes-body'),
+      };
+    }
+    box.textContent = '';
+    tabs = el('div', 'proj-tabs');
+    tabs.id = 'proj-tabs';
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', 'Projects');
+    box.appendChild(tabs);
+
+    const headBar = el('div', 'proj-head-bar');
+    headBar.id = 'proj-head-bar';
+    box.appendChild(headBar);
+
+    const grid = el('div', 'bridge-grid');
+    const left = el('div', 'bridge-col');
+    const right = el('div', 'bridge-col');
+
+    const asksFrame = el('div', 'room-frame');
+    const asksHead = el('div', 'room-head');
+    asksHead.appendChild(el('h3', 'room-title', 'Open questions'));
+    const asksPill = el('span', 'room-pill', 'All clear');
+    asksPill.id = 'proj-asks-pill';
+    asksHead.appendChild(asksPill);
+    asksFrame.appendChild(asksHead);
+    const asksAlert = el('div', 'asks-alert');
+    asksAlert.id = 'proj-asks-alert';
+    asksAlert.setAttribute('data-room-body', 'proj-alert');
+    asksAlert.setAttribute('role', 'alert');
+    asksAlert.hidden = true;
+    asksFrame.appendChild(asksAlert);
+    const asksOrphans = el('div', 'asks-orphans');
+    asksOrphans.id = 'proj-asks-orphans';
+    asksOrphans.setAttribute('data-room-body', 'proj-orphans');
+    asksOrphans.setAttribute('role', 'status');
+    asksFrame.appendChild(asksOrphans);
+    const asksList = el('div', 'asks-stack');
+    asksList.id = 'proj-asks-list';
+    asksList.addEventListener('focusout', () => {
+      schedulePendingFlush(150);
+    });
+    asksFrame.appendChild(asksList);
+    left.appendChild(asksFrame);
+
+    const snoozeFrame = el('div', 'room-frame');
+    const snoozeHead = el('div', 'room-head');
+    snoozeHead.appendChild(el('h3', 'room-title', 'Snoozed'));
+    const snoozePill = el('span', 'room-pill ok', 'None');
+    snoozePill.id = 'proj-snooze-pill';
+    snoozeHead.appendChild(snoozePill);
+    snoozeFrame.appendChild(snoozeHead);
+    const snoozeBody = el('div', '');
+    snoozeBody.id = 'proj-snooze-body';
+    snoozeFrame.appendChild(snoozeBody);
+    left.appendChild(snoozeFrame);
+
+    const notesFrame = el('div', 'room-frame');
+    const notesHead = el('div', 'room-head');
+    notesHead.appendChild(el('h3', 'room-title', 'Notes and active work'));
+    const notesPill = el('span', 'room-pill ok', 'Quiet');
+    notesPill.id = 'proj-notes-pill';
+    notesHead.appendChild(notesPill);
+    notesFrame.appendChild(notesHead);
+    const notesBody = el('div', '');
+    notesBody.id = 'proj-notes-body';
+    notesFrame.appendChild(notesBody);
+    right.appendChild(notesFrame);
+
+    grid.appendChild(left);
+    grid.appendChild(right);
+    box.appendChild(grid);
+    renderOrphanDrafts();
+    return { tabs, headBar, asksPill, asksList, snoozePill, snoozeBody, notesPill, notesBody };
+  }
+
+  function resetProjectsSigs() {
+    lastProjTabsSig = null;
+    lastProjHeadSig = null;
+    projCtx.lastSig = null;
+    lastProjSnoozeSig = null;
+    lastProjNotesSig = null;
+  }
+
+  function renderProjectsRoom(projects, nowMs, opts = {}) {
+    const box = $('projects-room-body');
+    if (!box) return;
+    const list = Array.isArray(projects) ? projects : [];
+    if (!list.length) {
+      box.textContent = '';
+      box.appendChild(el('div', 'room-empty', 'No projects registered yet.'));
+      resetProjectsSigs();
+      projAskNodes.clear();
+      projKnownAskKeys.clear();
+      projClosedNotices.clear();
+      projCtx.pendingSnap = null;
+      projCtx.pendingCount = 0;
+      syncPendingBannerForRoom();
+      return;
+    }
+
+    if (!selectedProject || !list.some((p) => p.name === selectedProject)) {
+      const firstWaiting = list.find((p) => (p.asks && p.asks.length > 0) || p.waiting > 0);
+      selectedProject = (firstWaiting || list[0]).name;
+    }
+    const proj = list.find((p) => p.name === selectedProject) || list[0];
+    const ui = ensureProjectsScaffold(box);
+
+    // 1. Project tabs (badge shown ONLY for questions waiting on the human).
+    const tabsSig = JSON.stringify({
+      selected: proj.name,
+      items: list.map((p) => [p.name, (p.asks && p.asks.length) || 0]),
+    });
+    if (tabsSig !== lastProjTabsSig) {
+      lastProjTabsSig = tabsSig;
+      ui.tabs.textContent = '';
+      for (const p of list) {
+        const on = p.name === proj.name;
+        const btn = el('button', 'proj-tab' + (on ? ' active' : ''));
+        btn.type = 'button';
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        btn.dataset.projectTab = p.name;
+        btn.appendChild(el('span', '', p.name));
+        const waitN = (p.asks && p.asks.length) || 0;
+        if (waitN > 0) btn.appendChild(el('span', 'badge wait', String(waitN)));
+        btn.addEventListener('click', () => {
+          if (selectedProject === p.name) return;
+          selectedProject = p.name;
+          for (const [k, e] of projAskNodes) {
+            if (e && e.cardRec && cardInstances.has(k)) cardInstances.get(k).delete(e.cardRec);
+          }
+          projAskNodes.clear();
+          projKnownAskKeys.clear();
+          projClosedNotices.clear();
+          projCtx.pendingSnap = null;
+          projCtx.pendingCount = 0;
+          resetProjectsSigs();
+          syncPendingBannerForRoom();
+          sendTouch();
+          if (latestSnap) renderProjectsRoom(latestSnap.projects, latestSnap.at, { forceFlush: true });
+        });
+        ui.tabs.appendChild(btn);
+      }
+    }
+
+    // 2. Single-project header bar (plain counts, omit zeros).
+    const askCount = (proj.asks && proj.asks.length) || 0;
+    const snoozeCount = (proj.snoozed && proj.snoozed.length) || 0;
+    const headSig = JSON.stringify([proj.name, proj.lead, askCount, proj.open, snoozeCount, proj.done, proj.href]);
+    if (headSig !== lastProjHeadSig) {
+      lastProjHeadSig = headSig;
+      ui.headBar.textContent = '';
+      const headMain = el('div', 'proj-head-main');
+      headMain.appendChild(el('h2', 'proj-name', proj.name));
+      const statBits = [];
+      if (proj.lead) statBits.push('Lead: ' + proj.lead);
+      if (askCount > 0) statBits.push(askCount === 1 ? '1 open question' : askCount + ' open questions');
+      if (proj.open > 0) statBits.push(proj.open === 1 ? '1 ticket open' : proj.open + ' tickets open');
+      if (snoozeCount > 0) statBits.push(snoozeCount + ' snoozed');
+      if (proj.done > 0) statBits.push(proj.done + ' done');
+      headMain.appendChild(el('div', 'proj-stats', statBits.join(' · ') || 'All clear'));
+      ui.headBar.appendChild(headMain);
+      if (proj.href) {
+        const boardLink = el('a', 'call-strip-link', 'Open on the board');
+        boardLink.href = proj.href;
+        ui.headBar.appendChild(boardLink);
+      }
+    }
+
+    // 3. Open questions panel: runs through the exact same renderAskList as the Bridge.
+    renderAskList(projCtx, {
+      items: Array.isArray(proj.asks) ? proj.asks : [],
+      waitingBehind: 0,
+      justDecided: (latestSnap && latestSnap.asks && latestSnap.asks.justDecided) || latestJustDecided,
+      openIds: (latestSnap && latestSnap.asks && latestSnap.asks.openIds) || [],
+    }, opts);
+
+    // 4. Snoozed panel: rebuild only when snoozed list changes.
+    const snoozed = Array.isArray(proj.snoozed) ? proj.snoozed : [];
+    const snoozeSig = JSON.stringify({ proj: proj.name, snoozed });
+    if (snoozeSig !== lastProjSnoozeSig) {
+      lastProjSnoozeSig = snoozeSig;
+      ui.snoozePill.textContent = snoozeCount > 0 ? String(snoozeCount) : 'None';
+      ui.snoozePill.className = 'room-pill' + (snoozeCount === 0 ? ' ok' : '');
+      ui.snoozeBody.textContent = '';
+      if (!snoozed.length) {
+        ui.snoozeBody.appendChild(el('div', 'room-empty', 'Nothing snoozed in this project.'));
+      } else {
+        const sList = el('div', 'asks-stack');
+        for (const s of snoozed) {
+          const row = el('div', 'snooze-row');
+          const info = el('div', 'snooze-info');
+          const whatDiv = el('div', 'snooze-what');
+          if (s.ticketId) {
+            const a = el('a', '', s.what);
+            a.href = '/t/' + encodeURIComponent(s.ticketId);
+            whatDiv.appendChild(a);
+          } else {
+            whatDiv.textContent = s.what;
+          }
+          info.appendChild(whatDiv);
+          const mBits = [];
+          if (s.worker) mBits.push(s.worker);
+          if (s.until) mBits.push('Until ' + fmtDateShort(s.until));
+          else if (s.when) mBits.push(s.when);
+          else mBits.push('Put off');
+          info.appendChild(el('div', 'snooze-meta', mBits.join(' · ')));
+          row.appendChild(info);
+
+          const bringBtn = el('button', 'btn', 'Bring back');
+          bringBtn.type = 'button';
+          const uKey = s.ticketId + ':' + s.id;
+          bringBtn.disabled = unsnoozing.has(uKey);
+          bringBtn.addEventListener('click', async () => {
+            if (unsnoozing.has(uKey)) return;
+            unsnoozing.add(uKey);
+            bringBtn.disabled = true;
+            bringBtn.textContent = 'Bringing back';
+            sendTouch();
+            const r = await postJson('/api/tickets/' + encodeURIComponent(s.ticketId) + '/defer', {
+              approval: s.id,
+              clear: true,
+            });
+            unsnoozing.delete(uKey);
+            if (r.ok) {
+              lastProjSnoozeSig = null;
+              projCtx.lastSig = null;
+              lastAsksSig = null;
+              fetchState(true);
+            } else {
+              bringBtn.disabled = false;
+              bringBtn.textContent = 'Try again';
+            }
+          });
+          row.appendChild(bringBtn);
+          sList.appendChild(row);
+        }
+        ui.snoozeBody.appendChild(sList);
+      }
+    }
+
+    // 5. Notes and active work panel: title, state, who, when by default; seat-written note text on a tap.
+    const notes = Array.isArray(proj.notes) ? proj.notes : [];
+    const notesSig = JSON.stringify({ proj: proj.name, notes, expanded: [...expandedNotes] });
+    if (notesSig !== lastProjNotesSig) {
+      lastProjNotesSig = notesSig;
+      ui.notesPill.textContent = notes.length ? String(notes.length) : 'Quiet';
+      ui.notesPill.className = 'room-pill' + (notes.length === 0 ? ' ok' : '');
+      ui.notesBody.textContent = '';
+      if (!notes.length) {
+        ui.notesBody.appendChild(el('div', 'room-empty', 'No recent notes or active work in this project.'));
+      } else {
+        const nList = el('div', 'asks-stack');
+        for (const n of notes) {
+          const card = el('div', 'note-item');
+          const top = el('div', 'note-item-top');
+          const titleDiv = el('div', 'note-item-title');
+          if (n.ticketId) {
+            const a = el('a', '', n.title);
+            a.href = '/t/' + encodeURIComponent(n.ticketId);
+            titleDiv.appendChild(a);
+          } else {
+            titleDiv.textContent = n.title;
+          }
+          top.appendChild(titleDiv);
+          const tagCls = n.state === 'done' ? ' ok' : (n.state === 'blocked' ? ' bad' : (n.state === 'in work' ? ' warn' : ''));
+          top.appendChild(el('span', 'state-tag' + tagCls, n.state));
+          card.appendChild(top);
+
+          const metaBits = [];
+          if (n.by) metaBits.push(n.by);
+          const age = fmtAge(n.at, nowMs);
+          if (age) metaBits.push(age);
+          if (metaBits.length) card.appendChild(el('div', 'note-item-meta', metaBits.join(' · ')));
+
+          if (n.text) {
+            const nKey = proj.name + ':' + (n.ticketId || n.title);
+            const isOpen = expandedNotes.has(nKey);
+            const bodyEl = el('div', 'note-item-body', n.text);
+            bodyEl.hidden = !isOpen;
+            const tBtn = el('button', 'note-toggle-btn', isOpen ? 'Hide note' : 'Show note');
+            tBtn.type = 'button';
+            tBtn.addEventListener('click', () => {
+              if (expandedNotes.has(nKey)) expandedNotes.delete(nKey);
+              else expandedNotes.add(nKey);
+              const nowOpen = expandedNotes.has(nKey);
+              bodyEl.hidden = !nowOpen;
+              tBtn.textContent = nowOpen ? 'Hide note' : 'Show note';
+              sendTouch();
+            });
+            card.appendChild(tBtn);
+            card.appendChild(bodyEl);
+          }
+          nList.appendChild(card);
+        }
+        ui.notesBody.appendChild(nList);
+      }
+    }
+  }
+
+  function renderEngineeringRoom(eng, nowMs) {
     const box = $('engineering-room-body');
     if (!box) return;
     box.textContent = '';
     if (!eng) {
-      box.appendChild(el('div', 'room-empty', 'No system telemetry yet.'));
+      box.appendChild(el('div', 'room-empty', 'No system state reported yet.'));
       return;
     }
-    const stack = el('div', 'asks-stack');
-    const summary = el('div', 'summary-grid');
-    const addMetric = (title, value) => {
-      const c = el('div', 'summary-card');
-      c.appendChild(el('h3', '', title));
-      c.appendChild(el('div', 'summary-meta', value));
-      summary.appendChild(c);
+
+    const attentionCards = [];
+    const untrackedRows = []; // off, unknown, not set up, or never seen: never counted as OK
+    const okCards = [];
+    const makeCard = (title, meta, tagCls, tagTxt, queueItems) => {
+      const card = el('div', 'summary-card');
+      const top = el('div', 'eng-card-head');
+      top.appendChild(el('h3', '', title));
+      if (tagTxt) top.appendChild(el('span', 'state-tag' + (tagCls || ''), tagTxt));
+      card.appendChild(top);
+      card.appendChild(el('div', 'summary-meta', meta));
+      if (queueItems && queueItems.length) {
+        const ul = el('ul', 'eng-queue');
+        for (const line of queueItems) ul.appendChild(el('li', '', line));
+        card.appendChild(ul);
+      }
+      return card;
     };
-    addMetric('Stale work', eng.staleCount ? eng.staleCount + ' stale' : 'None');
-    addMetric('Unchecked > 1d', eng.uncheckedCount ? eng.uncheckedCount + ' waiting' : 'None');
-    addMetric('Wake queue', eng.wakeCount ? (eng.wakeCount === 1 ? '1 seat waiting' : eng.wakeCount + ' seats waiting') : 'Clear');
-    if (eng.boxes && eng.boxes.length) {
-      for (const b of eng.boxes) addMetric(b.name, b.status || (b.loggedIn ? 'ok' : 'signed out'));
+    const addUntracked = (title, detail, tagTxt) => {
+      const row = el('div', 'eng-info-row');
+      const main = el('span', '');
+      main.appendChild(el('strong', '', title));
+      main.appendChild(document.createTextNode(': ' + detail));
+      row.appendChild(main);
+      if (tagTxt) row.appendChild(el('span', 'state-tag', tagTxt));
+      untrackedRows.push(row);
+    };
+
+    // 1. Machines (confirmed sign-in faults only; unknown expiry and unchecked go to grey untracked strip)
+    for (const m of (eng.machines || [])) {
+      const bits = [];
+      if (m.status === 'attention' && m.attentionReasons && m.attentionReasons.length) {
+        bits.push(m.attentionReasons.join('; '));
+      }
+      if (m.totalSeats > 0) bits.push(m.liveSeats + ' of ' + m.totalSeats + ' crew online');
+      if (m.authStatus && m.status !== 'attention') bits.push('Sign-in: ' + m.authStatus);
+      if (m.watchersUp > 0 && m.watchersDown === 0) bits.push(m.watchersUp + ' service' + (m.watchersUp === 1 ? '' : 's') + ' up');
+      if (m.lastSeen) bits.push('seen ' + fmtAgeWords(m.lastSeen, nowMs));
+      const isBad = m.status === 'attention';
+      const isUntracked = !isBad && (m.status === 'quiet' || m.authStatus === 'not checked yet' || m.authUnknownExpiry);
+      if (isBad) {
+        attentionCards.push(makeCard(m.name, bits.join(' · ') || 'Needs attention', ' bad', 'Needs attention'));
+      } else if (isUntracked) {
+        const tag = m.authUnknownExpiry ? 'Unknown' : (m.authStatus === 'not checked yet' ? 'Not checked' : 'Quiet');
+        addUntracked(m.name, bits.join(' · ') || 'not checked yet', tag);
+      } else {
+        okCards.push(makeCard(m.name, bits.join(' · ') || 'OK', ' ok', 'OK'));
+      }
     }
-    stack.appendChild(summary);
-    if (eng.problems && eng.problems.length) {
-      for (const p of eng.problems) stack.appendChild(el('div', 'status-msg err', p));
+
+    // 2. GPUs and shared hardware
+    for (const g of (eng.gpus || [])) {
+      const isBad = Boolean(g.overdue || g.failedCheck);
+      let tagCls = ' ok';
+      let tagTxt = 'Free';
+      if (g.overdue) { tagCls = ' bad'; tagTxt = 'Overdue'; }
+      else if (g.failedCheck) { tagCls = ' bad'; tagTxt = 'Check failed'; }
+      else if (g.state === 'held') { tagCls = ' warn'; tagTxt = 'In use'; }
+
+      const bits = [];
+      if (g.state === 'held' && g.holder) {
+        const leftMs = g.until ? g.until - (nowMs || Date.now()) : 0;
+        bits.push('Held by ' + g.holder + (g.overdue ? ' (overdue)' : (leftMs > 0 ? ' (' + fmtDurWords(leftMs) + ' left)' : '')));
+      } else {
+        bits.push('Free');
+      }
+      if (g.manualQueue) bits.push('given out by hand');
+      if (g.waitingForCheck) bits.push('waiting for hardware check');
+      else if (g.checkPass === true) bits.push('last check passed ' + fmtAgeWords(g.checkAt, nowMs));
+      else if (g.checkPass === false) bits.push('last check failed ' + fmtAgeWords(g.checkAt, nowMs));
+
+      const qLines = (g.queue || []).map((r, idx) => {
+        const prefix = idx === 0 ? 'Next: ' : (idx + 1) + ': ';
+        const parts = [prefix + r.seat];
+        if (r.lengthMs) parts.push(fmtDurWords(r.lengthMs));
+        if (r.terms) parts.push(r.terms);
+        return parts.join(', ');
+      });
+
+      if (isBad) {
+        attentionCards.push(makeCard(g.resource, bits.join(' · '), tagCls, tagTxt, qLines));
+      } else if (g.waitingForCheck) {
+        addUntracked(g.resource, bits.join(' · '), 'Unchecked');
+      } else {
+        okCards.push(makeCard(g.resource, bits.join(' · '), tagCls, tagTxt, qLines));
+      }
     }
-    if (eng.forgeUnseen && eng.forgeUnseen.length) {
-      for (const u of eng.forgeUnseen) stack.appendChild(el('div', 'status-row', u.repo + ' (' + u.count + '): ' + u.text));
+
+    // 3. Services (watchers)
+    for (const s of (eng.services || [])) {
+      const isBad = s.status === 'down' || s.status === 'stale' || s.status === 'attention';
+      let tagCls = ' ok';
+      let tagTxt = 'Up';
+      if (s.status === 'down') { tagCls = ' bad'; tagTxt = 'Down'; }
+      else if (s.status === 'stale') { tagCls = ' bad'; tagTxt = 'Stale'; }
+      else if (s.status === 'attention') { tagCls = ' bad'; tagTxt = 'Fault'; }
+      else if (s.status === 'quiet') { tagCls = ''; tagTxt = 'Never seen'; }
+
+      const bits = [];
+      if (s.status === 'attention') bits.push('Reported a fault');
+      else if (s.status === 'down') bits.push('Service is down');
+      else if (s.status === 'stale') bits.push('Stopped reporting');
+      else if (s.status === 'quiet') bits.push('never checked in');
+      if (s.box) bits.push('on ' + s.box);
+      if (s.checked !== null) bits.push(s.checked + ' checked');
+      if (s.stalled) bits.push(s.stalled + ' stalled');
+      if (s.lastAt) bits.push(fmtAgeWords(s.lastAt, nowMs));
+
+      if (isBad) {
+        attentionCards.push(makeCard(s.name, bits.join(' · '), tagCls, tagTxt));
+      } else if (s.status === 'quiet') {
+        addUntracked(s.name, bits.join(' · '), 'Never seen');
+      } else {
+        okCards.push(makeCard(s.name, bits.join(' · '), tagCls, tagTxt));
+      }
     }
-    box.appendChild(stack);
+
+    // 4. Board health checks in plain language
+    if (eng.staleCount > 0) {
+      attentionCards.push(makeCard('Work that has gone quiet', eng.staleCount + ' item' + (eng.staleCount === 1 ? '' : 's') + ' went quiet', ' warn', String(eng.staleCount)));
+    } else {
+      okCards.push(makeCard('Work that has gone quiet', 'None', ' ok', 'Clear'));
+    }
+
+    if (eng.uncheckedCount > 0) {
+      attentionCards.push(makeCard('Waiting for a check over a day', eng.uncheckedCount + ' waiting', ' warn', String(eng.uncheckedCount)));
+    } else {
+      okCards.push(makeCard('Waiting for a check over a day', 'None', ' ok', 'Clear'));
+    }
+
+    // Waiting messages are normal unless at least one has waited over an hour.
+    if (eng.wakeStaleSeats > 0) {
+      attentionCards.push(makeCard('Messages waiting for the crew', eng.wakeStaleSeats + (eng.wakeStaleSeats === 1 ? ' seat waiting over an hour' : ' seats waiting over an hour'), ' warn', String(eng.wakeStaleSeats)));
+    } else if (eng.wakeCount > 0) {
+      okCards.push(makeCard('Messages waiting for the crew', eng.wakeCount === 1 ? '1 seat waiting' : eng.wakeCount + ' seats waiting', ' ok', String(eng.wakeCount)));
+    } else {
+      okCards.push(makeCard('Messages waiting for the crew', 'Clear', ' ok', 'Clear'));
+    }
+
+    if (eng.backup) {
+      const bBad = eng.backup.problems && eng.backup.problems.length > 0;
+      if (bBad) {
+        const bBits = [];
+        bBits.push(eng.backup.lastAt ? 'Last backup ' + fmtAgeWords(eng.backup.lastAt, nowMs) : 'No backup yet');
+        if (eng.backup.restoreAt) bBits.push('test restore ' + fmtAgeWords(eng.backup.restoreAt, nowMs));
+        attentionCards.push(makeCard('Backups', bBits.join(' · '), ' bad', 'Needs attention'));
+      } else if (!eng.backup.configured) {
+        addUntracked('Backups', 'not set up', 'Off');
+      } else if (!eng.backup.lastAt) {
+        addUntracked('Backups', 'no backup yet', 'Not yet');
+      } else {
+        const bBits = ['Last backup ' + fmtAgeWords(eng.backup.lastAt, nowMs)];
+        if (eng.backup.restoreAt) bBits.push('test restore ' + fmtAgeWords(eng.backup.restoreAt, nowMs));
+        okCards.push(makeCard('Backups', bBits.join(' · '), ' ok', 'OK'));
+      }
+    }
+
+    if (eng.storage && eng.storage.cap > 0) {
+      okCards.push(makeCard('Board storage', fmtBytes(eng.storage.bytes) + ' of ' + fmtBytes(eng.storage.cap) + ' (' + eng.storage.count + ' files)', ' ok', 'OK'));
+    }
+
+    if (eng.rateLimitedUntil) {
+      attentionCards.push(makeCard('Code storage checks', 'Slowed until ' + fmtClock(eng.rateLimitedUntil).trim(), ' warn', 'Slowed'));
+    } else if (eng.forgeUnseen && eng.forgeUnseen.length) {
+      const n = eng.forgeUnseen.length;
+      attentionCards.push(makeCard('Code storage checks', 'The board cannot read ' + n + ' code repositor' + (n === 1 ? 'y' : 'ies'), ' warn', 'Needs attention'));
+    } else {
+      okCards.push(makeCard('Code storage checks', 'All clear', ' ok', 'OK'));
+    }
+
+    const sections = el('div', 'eng-sections');
+
+    // Attention-first section: count matches top-bar Engineering badge 1-to-1.
+    const alertCount = attentionCards.length;
+    if (alertCount > 0) {
+      const attFrame = el('div', 'room-frame');
+      const attHead = el('div', 'room-head');
+      attHead.appendChild(el('h3', 'room-title', 'Needs attention'));
+      attHead.appendChild(el('span', 'room-pill', alertCount === 1 ? '1 item' : alertCount + ' items'));
+      attFrame.appendChild(attHead);
+      const stack = el('div', 'asks-stack');
+      const grid = el('div', 'summary-grid');
+      for (const c of attentionCards) grid.appendChild(c);
+      stack.appendChild(grid);
+      if (eng.problems && eng.problems.length) {
+        for (const p of eng.problems) stack.appendChild(el('div', 'status-msg err', p));
+      }
+      if (eng.forgeUnseen && eng.forgeUnseen.length) {
+        for (const u of eng.forgeUnseen) stack.appendChild(el('div', 'status-row', u.repo + ' (' + u.count + '): ' + u.text));
+      }
+      attFrame.appendChild(stack);
+      sections.appendChild(attFrame);
+    }
+
+    // Off / unknown / not set up / never seen: always outside the green OK fold
+    if (untrackedRows.length > 0) {
+      const infoFrame = el('div', 'room-frame');
+      infoFrame.id = 'eng-untracked';
+      const infoList = el('div', 'eng-info-list');
+      for (const r of untrackedRows) infoList.appendChild(r);
+      infoFrame.appendChild(infoList);
+      sections.appendChild(infoFrame);
+    }
+
+    // Green items folded into one line ("N things OK") that stays open across SSE updates.
+    const okFrame = el('div', 'room-frame');
+    const okCount = okCards.length;
+    const toggleBtn = el('button', 'eng-ok-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.id = 'eng-ok-toggle';
+    toggleBtn.setAttribute('aria-expanded', engOkExpanded ? 'true' : 'false');
+    const lblText = (alertCount === 0 && untrackedRows.length === 0 ? 'All ' : '') + okCount + (okCount === 1 ? ' thing OK' : ' things OK');
+    toggleBtn.appendChild(el('span', '', lblText));
+    toggleBtn.appendChild(el('span', '', engOkExpanded ? 'Hide' : 'Show'));
+
+    const okBody = el('div', 'eng-ok-body');
+    okBody.id = 'eng-ok-body';
+    okBody.hidden = !engOkExpanded;
+    const okGrid = el('div', 'summary-grid');
+    for (const c of okCards) okGrid.appendChild(c);
+    okBody.appendChild(okGrid);
+
+    toggleBtn.addEventListener('click', () => {
+      engOkExpanded = !engOkExpanded;
+      toggleBtn.setAttribute('aria-expanded', engOkExpanded ? 'true' : 'false');
+      toggleBtn.lastChild.textContent = engOkExpanded ? 'Hide' : 'Show';
+      okBody.hidden = !engOkExpanded;
+      sendTouch();
+    });
+
+    okFrame.appendChild(toggleBtn);
+    okFrame.appendChild(okBody);
+    sections.appendChild(okFrame);
+
+    box.appendChild(sections);
   }
 
   function renderCrewRoom(crew, nowMs) {
@@ -1966,8 +2987,8 @@ export const SHIP_JS = `(() => {
     renderBridgeLogs(snap.logs);
     renderBridgeCrew(snap.crew);
     renderLogRoom(snap.logs);
-    renderProjectsRoom(snap.projects);
-    renderEngineeringRoom(snap.engineering);
+    renderProjectsRoom(snap.projects, snap.at);
+    renderEngineeringRoom(snap.engineering, snap.at);
     renderCrewRoom(snap.crew, snap.at);
   }
 
@@ -1982,6 +3003,16 @@ export const SHIP_JS = `(() => {
       roomsBox.querySelectorAll('[data-room-body]').forEach((node) => { node.textContent = ''; });
     }
     askNodes.clear();
+    projAskNodes.clear();
+    projKnownAskKeys.clear();
+    projClosedNotices.clear();
+    bridgeCtx.pendingSnap = null;
+    bridgeCtx.pendingCount = 0;
+    bridgeCtx.lastSig = null;
+    projCtx.pendingSnap = null;
+    projCtx.pendingCount = 0;
+    projCtx.lastSig = null;
+    resetProjectsSigs();
     cardInstances.clear();
     askOps.clear();
     localDecided.clear();
@@ -2220,7 +3251,6 @@ export function shipPageHtml({ room = 'bridge', humanName = '', isStation = fals
             <h2 class="room-title">Needs you</h2>
             <span class="room-pill" id="bridge-asks-pill">Loading...</span>
           </div>
-          <div class="asks-banner" id="bridge-asks-pending" hidden></div>
           <div class="asks-alert" id="bridge-asks-alert" data-room-body="bridge-alert" role="alert" hidden></div>
           <div class="asks-orphans" id="bridge-asks-orphans" data-room-body="bridge-orphans" role="status"></div>
           <div class="asks-stack" id="bridge-asks-list" data-room-body="bridge-asks"><div class="room-empty">Loading open questions...</div></div>
@@ -2314,6 +3344,7 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
     </div>
   </header>
   <div class="conn-banner" id="ship-conn-banner" role="alert" hidden></div>
+  <div class="asks-banner" id="bridge-asks-pending" hidden></div>
   ${callStripHtml}
   <div class="ship-rooms" id="ship-rooms">
     ${bridgeHtml}
