@@ -806,3 +806,157 @@ test('T495: sanitizeCanvasPanels handles malformed inputs safely', () => {
   assert.deepEqual(sanitizeCanvasPanels(null), []);
   assert.deepEqual(sanitizeCanvasPanels([null, {}, { panel: 'call-status', widgets: [{ type: 'text', text: 'x' }] }]), []);
 });
+
+test('T511: /call justDecided reports truthful delivery status and pushes live SSE update when seat is told', async () => {
+  let nowMs = 1_700_000_000_000;
+  const dmSent = [];
+  const { s, base, tok, req, signIn } = await boot(
+    { callScreen: { enabled: true }, chillacks: { url: 'http://room.example', from: 'board', token: 'tok-test' }, wakeGapMinutes: 0.01, wakeSettleSeconds: 0 },
+    {
+      now: () => nowMs,
+      fetch: async (url, init) => {
+        if (String(url).startsWith('http://room.example')) {
+          dmSent.push({ url: String(url), body: JSON.parse(init.body) });
+          return { ok: true, status: 200, json: async () => ({ ok: true, delivered_to: 0 }) };
+        }
+        return globalThis.fetch(url, init);
+      },
+    },
+  );
+  try {
+    const { cookie } = await signIn();
+    assert.equal((await req('/api/projects', {
+      method: 'POST', token: tok.foreman, body: { name: 'Ops', lead: 'lead' },
+    })).status, 200);
+    // Open and claim a ticket, then create a human ask from worker "other"
+    const opened = await (await req('/api/tickets', {
+      method: 'POST', token: tok.foreman,
+      body: { title: 'Keep service running', project: 'Ops', worker: 'other', why: 'watch task' },
+    })).json();
+    const tid = opened.ticket.id;
+    assert.equal((await req(`/api/tickets/${tid}/claim`, {
+      method: 'POST', token: tok.other, body: {},
+    })).status, 200);
+    const asked = await (await req(`/api/tickets/${tid}/ask`, {
+      method: 'POST', token: tok.other,
+      body: {
+        what: 'Keep both programs running?',
+        why: 'Same watch task as the other house services.',
+        against: 'Can be stopped any time.',
+        options: ['Yes, keep them running', 'Not now'],
+        recommend: 'Yes, keep them running',
+      },
+    })).json();
+    const aid = asked.ticket.asks[0].id;
+    // Promote ask to human
+    assert.equal((await req(`/api/tickets/${tid}/promote`, {
+      method: 'POST', token: tok.lead,
+      body: { approval: aid, recommend: 'Yes, keep them running', against: 'Can be stopped any time.' },
+    })).status, 200);
+
+    // Connect /call/events SSE
+    const ctrl = new AbortController();
+    const sseRes = await fetch(base + '/call/events', { headers: { Cookie: cookie }, signal: ctrl.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let sseBuf = '';
+    (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += dec.decode(value, { stream: true });
+        }
+      } catch {}
+    })();
+
+    const waitUntil = async (fn, ms = 2000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return fn();
+    };
+
+    // Human decides the ask via same-origin POST
+    const decRes = await req(`/api/tickets/${tid}/decide`, {
+      method: 'POST', cookie, origin: PUBLIC,
+      body: { approval: aid, choice: 'Yes, keep them running', note: 'looks good' },
+    });
+    assert.equal(decRes.status, 200);
+
+    // Immediately after deciding (before deliver() runs), told[].sent MUST be null (not yet told!)
+    let st = await (await req('/api/call/state', { cookie })).json();
+    assert.equal(st.asks.justDecided.length, 1);
+    const jd0 = st.asks.justDecided[0];
+    assert.equal(jd0.approval, aid);
+    assert.equal(jd0.ticketId, tid);
+    assert.equal(jd0.ticketName, tid);
+    assert.equal(jd0.choice, 'Yes, keep them running');
+    assert.equal(jd0.note, 'looks good');
+    assert.equal(jd0.told.length >= 1, true);
+    assert.equal(jd0.told[0].seat, 'other');
+    assert.equal(jd0.told[0].sent, null);
+    assert.equal(jd0.told[0].acked, null);
+    assert.equal(jd0.told[0].room, true);
+
+    // Now deliver wakes with delivered_to: 0 (seat away): sent is recorded, acked is still null,
+    // pageMark must NOT jump (no spurious '/' reload), and /call/events MUST push updated told[].sent!
+    const markBefore = s.app.pageMark();
+    sseBuf = '';
+    nowMs += 5000;
+    await s.app.deliver();
+    assert.equal(s.app.pageMark(), markBefore, 'delivering a wake should not bump main-board pageMark');
+    assert.equal(dmSent.some((d) => d.body && d.body.to === 'other'), true);
+    assert.equal(await waitUntil(() => sseBuf.includes('event: asks') && sseBuf.includes(`"sent":${nowMs}`)), true, 'SSE must push live delivery update to /call');
+
+    st = await (await req('/api/call/state', { cookie })).json();
+    assert.equal(st.asks.justDecided[0].told[0].sent, nowMs);
+    assert.equal(st.asks.justDecided[0].told[0].acked, null);
+
+    // Once the seat actually acks its inbox, told[].acked is set and pushed live over SSE without bumping pageMark.
+    const inboxList = await (await req('/api/inbox', { token: tok.other })).json();
+    assert.equal(inboxList.ok, true);
+    assert.equal(inboxList.items.length >= 1, true);
+    const maxId = inboxList.items[inboxList.items.length - 1].id;
+    sseBuf = '';
+    nowMs += 3000;
+    const ackRes = await req('/api/inbox/ack', { method: 'POST', token: tok.other, body: { upTo: maxId } });
+    assert.equal(ackRes.status, 200);
+    assert.equal(s.app.pageMark(), markBefore, 'acking inbox should not bump main-board pageMark');
+    assert.equal(await waitUntil(() => sseBuf.includes('event: asks') && sseBuf.includes(`"acked":${nowMs}`)), true, 'SSE must push live ack update to /call');
+    st = await (await req('/api/call/state', { cookie })).json();
+    assert.equal(st.asks.justDecided[0].told[0].acked, nowMs);
+
+    // A second decide POST (e.g. Retry after a lost reply) returns 409, while /api/call/state still carries
+    // the recorded decision in justDecided so /call can recover into the green confirmation card.
+    const dupRes = await req(`/api/tickets/${tid}/decide`, {
+      method: 'POST', cookie, origin: PUBLIC,
+      body: { approval: aid, choice: 'Yes, keep them running', note: 'looks good' },
+    });
+    assert.equal(dupRes.status, 409);
+    const recState = await (await req('/api/call/state', { cookie })).json();
+    assert.equal(recState.asks.justDecided.some((d) => d.approval === aid && d.choice === 'Yes, keep them running'), true);
+
+    // Verify /call.js and /call.css contain key T511 behaviors (including acked-only "has it",
+    // "was sent it" for sent-without-ack, status 0 / 409 state recovery, and clean error wording).
+    const js = await (await req('/call.js', { cookie })).text();
+    const css = await (await req('/call.css', { cookie })).text();
+    assert.match(js, /btnYes\.textContent = 'Sending'/);
+    assert.match(js, /noteBtn\.textContent = 'Sending'/);
+    assert.match(js, /It is on its way to /);
+    assert.match(js, /if \(w\.acked\) return seat \+ ' has it\.'/);
+    assert.match(js, /if \(w\.sent\) return seat \+ ' was sent it'/);
+    assert.match(js, /r\.status === 0 \|\| r\.status === 409/);
+    assert.match(js, /Note saved on /);
+    assert.match(js, /Decided in the last hour/);
+    assert.match(js, /Try again/);
+    assert.doesNotMatch(js, /Your text is still here; try again\. Your words/);
+    assert.match(css, /\.ask-card\.decided-inline/);
+    assert.match(css, /\.note-saved/);
+
+    ctrl.abort();
+  } finally { await s.close(); }
+});

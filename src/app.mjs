@@ -230,6 +230,9 @@ export function makeApp(cfg = {}, deps = {}) {
   let roomWakeTimes = []; // timestamps of room-wide DM sends within wakeRoomWindowMs (E276)
   let quietNow = false; // set for the length of one api() call whose body said quiet: true
   const listeners = new Set(); // told after every write, so an open page can show it
+  const notifyListeners = () => {
+    for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
+  };
   const wakeFails = new Map(); // seat -> sends that failed in a row
   // a watcher's news for a seat (`tell`) stays owed until the room hands it over. Each try is kept by the room for good,
   // so a seat that is away is tried again only this often, or as soon as another wake has reached it
@@ -1786,7 +1789,11 @@ export function makeApp(cfg = {}, deps = {}) {
 
     if (seg[1] === 'inbox') {
       if (method === 'GET') return { status: 200, body: { ok: true, items: store.inbox.pending(actor.name) } };
-      if (method === 'POST' && seg[2] === 'ack') return { status: 200, body: { ok: true, acked: store.inbox.ack(actor.name, Number.isFinite(body.upTo) ? body.upTo : 0, now()) } };
+      if (method === 'POST' && seg[2] === 'ack') {
+        const acked = store.inbox.ack(actor.name, Number.isFinite(body.upTo) ? body.upTo : 0, now());
+        if (acked > 0) notifyListeners();
+        return { status: 200, body: { ok: true, acked } };
+      }
     }
 
     if (seg[1] === 'seats' && method === 'GET') return { status: 200, body: { ok: true, seats: exceptions().seats.filter((s) => !own || s.name === actor.name) } };
@@ -1851,7 +1858,9 @@ export function makeApp(cfg = {}, deps = {}) {
           const handed = await dm(g.key, wakeText(g.items, cfg.publicUrl));
           roomWakeTimes.push(at); // only successful sends consume room-wide wake slots
           const owed = handed === 0 ? g.items.filter((i) => i.kind === 'watcher') : [];
-          store.inbox.markDelivered(g.items.filter((i) => !owed.includes(i)).map((i) => i.id), at);
+          const delivered = g.items.filter((i) => !owed.includes(i));
+          store.inbox.markDelivered(delivered.map((i) => i.id), at);
+          if (delivered.some((i) => i.kind === 'decided')) notifyListeners();
           if (owed.length) { watcherRetryAt.set(g.key, at + WATCHER_RETRY); log(g.key + ' is away; its watcher news stays owed'); }
           else if (handed !== 0) watcherRetryAt.delete(g.key); // a wake nobody got says nothing about the seat being back
           wakeFails.delete(g.key);
@@ -1860,7 +1869,9 @@ export function makeApp(cfg = {}, deps = {}) {
           wakeFails.set(g.key, n);
           log('wake failed for ' + g.key + ': ' + err.message);
           if (n >= 5) { // a name the hub will not take: stop sending; the items still wait in the seat's inbox
-            store.inbox.markGaveUp(g.items.filter((i) => i.kind !== 'watcher').map((i) => i.id), at);
+            const gaveUp = g.items.filter((i) => i.kind !== 'watcher');
+            store.inbox.markGaveUp(gaveUp.map((i) => i.id), at);
+            if (gaveUp.some((i) => i.kind === 'decided')) notifyListeners();
             watcherRetryAt.set(g.key, at + WATCHER_RETRY); // never given up on: tried again, less often
             wakeFails.delete(g.key);
             log('gave up waking ' + g.key + ' after 5 tries; its items stay in its inbox');

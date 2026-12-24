@@ -539,13 +539,22 @@ export function buildAsksSnapshot(app, cardIds = []) {
     .filter((t) => !(t.approval && t.approval.id && pinnedIds.has(t.approval.id)))
     .length;
 
-  const justDecided = (x.justDecided || []).slice(0, 5).map((d) => ({
+  const justDecided = (x.justDecided || []).slice(0, 8).map((d) => ({
     approval: d.approval || '',
     ticketId: d.ticket ? d.ticket.id : '',
+    ticketName: d.ticket ? (d.ticket.name || d.ticket.id) : '',
+    worker: d.ticket ? (d.ticket.worker || '') : '',
     what: d.what || '',
     choice: d.choice || '',
     note: d.note || '',
     at: d.at || 0,
+    told: (d.told || []).map((w) => ({
+      seat: w.seat || '',
+      sent: w.sent || null,
+      acked: w.acked || null,
+      gaveUp: w.gaveUp || null,
+      room: Boolean(w.room),
+    })),
   }));
   return { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
 }
@@ -702,8 +711,23 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
   border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 14px; font-family: inherit; }
 .note-row { display: flex; gap: 6px; margin-top: 4px; }
 .note-row input { flex: 1 1 auto; min-width: 0; }
-.decided-item { font-size: 13px; color: var(--ink-soft); padding: 8px 10px; border-radius: 8px;
-  border: 1px solid var(--line); background: var(--bg); overflow-wrap: anywhere; }
+.note-saved { padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(82, 209, 138, 0.55);
+  background: #12261d; color: var(--ink); font-size: 13px; overflow-wrap: anywhere; }
+.ask-card.decided-inline { border-color: var(--good); background: #12261d; gap: 6px; }
+.decided-main { margin: 0; font-size: 15px; color: var(--ink); overflow-wrap: anywhere; }
+.decided-main strong { color: var(--good); }
+.decided-sub { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.decided-sub a { color: var(--accent); text-decoration: none; font-weight: 600; }
+.decided-dismiss { min-height: 44px; min-width: 44px; padding: 6px 12px; font-size: 13px; }
+.decided-head { margin: 4px 0 0; font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
+  text-transform: uppercase; color: var(--ink-soft); }
+.decided-item { font-size: 14px; color: var(--ink); padding: 10px 12px; border-radius: 10px;
+  border: 1px solid rgba(82, 209, 138, 0.45); background: #12261d; display: flex; flex-direction: column;
+  gap: 4px; overflow-wrap: anywhere; }
+.decided-item strong { color: var(--good); }
+.decided-item-sub { font-size: 13px; color: var(--ink-soft); }
+.decided-item-sub a { color: var(--accent); text-decoration: none; font-weight: 600; }
 .talk-status { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); background: var(--bg); }
 .talk-status.live { color: var(--good); font-weight: 600; }
 .talk-status.warn { color: var(--warn); font-weight: 600; }
@@ -754,7 +778,8 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .canvas-title { font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
 .canvas-body { margin: 0; font-size: 13px; color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .status-msg { font-size: 13px; color: var(--ink-soft); }
-.status-msg.err { color: var(--bad); }
+.status-msg:empty { display: none; }
+.status-msg.err { color: var(--bad); padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(242, 109, 109, 0.55); background: #26181c; }
 @media (max-width: 1023px) {
   .call-grid { grid-template-columns: 1fr; padding: 10px; gap: 12px; }
   .call-top { padding: 8px 12px; }
@@ -800,9 +825,12 @@ export const CALL_JS = `(function () {
   let es = null;
   let signedOut = false;
   let myTyped = []; // tab-local: [{ id, callId, text, status: 'sending'|'delivered'|'undelivered' }]
-  const askNodes = new Map(); // key -> { node, sig, ask, closed?: boolean }
+  const askNodes = new Map(); // key -> { node, sig, ask, closed?: boolean, decided?: boolean }
   const savedDrafts = new Map(); // key -> { note, confirmNote }
+  const savedNoteMsg = new Map(); // key -> green note confirmation text
+  const localDecided = new Map(); // key -> { key, ask, choice, note, at, told, draftNote }
   const deciding = new Set(); // keys whose answer from this page is on its way
+  let latestJustDecided = [];
   let renderedLines = []; // [{ el, who, text }]
   let lastAsksSig = null;
   let lastDecidedSig = null;
@@ -835,7 +863,7 @@ export const CALL_JS = `(function () {
         body: JSON.stringify(body || {}),
       });
     } catch {
-      return { status: 0, ok: false, data: { message: 'The board did not answer. Your text is still here; try again.' } };
+      return { status: 0, ok: false, data: { message: 'The board did not answer.' } };
     }
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) handleSignedOut();
@@ -903,7 +931,10 @@ export const CALL_JS = `(function () {
     renderTyped();
     askNodes.clear();
     savedDrafts.clear();
+    savedNoteMsg.clear();
+    localDecided.clear();
     deciding.clear();
+    latestJustDecided = [];
     renderedLines = [];
     lastAsksSig = null;
     lastDecidedSig = null;
@@ -974,6 +1005,125 @@ export const CALL_JS = `(function () {
     return card;
   }
 
+  function fmtClock(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const dt = new Date(ms);
+    const hh = String(dt.getHours()).padStart(2, '0');
+    const mm = String(dt.getMinutes()).padStart(2, '0');
+    return ' at ' + hh + ':' + mm;
+  }
+
+  function deliverySentence(d) {
+    const told = Array.isArray(d && d.told) ? d.told : [];
+    if (!told.length) {
+      return d && d.worker ? 'Saved on the board.' : 'Saved on the board (no seat holds it).';
+    }
+    return told.map((w) => {
+      const seat = w.seat || 'the seat';
+      if (w.gaveUp) return 'Could not reach ' + seat + '; waits in its inbox.';
+      if (w.acked) return seat + ' has it.';
+      if (w.sent) return seat + ' was sent it' + fmtClock(w.sent) + '.';
+      if (!w.room) return 'Saved on the board; waits in ' + seat + "'s inbox.";
+      return 'It is on its way to ' + seat + '.';
+    }).join(' ');
+  }
+
+  function formatFailReason(r) {
+    const raw = (r && r.data && r.data.message) || ('Failed (' + (r ? r.status : 0) + ')');
+    const trimmed = String(raw).trim();
+    return /[.!?]$/.test(trimmed) ? trimmed : trimmed + '.';
+  }
+
+  function showDecidedInPlace(a, key, card, noteInput, { choice, note, srv }) {
+    if (openConfirm && openConfirm.askId === a.id) openConfirm = null;
+    const draftNote = noteInput ? noteInput.value.trim() : '';
+    savedDrafts.delete(key);
+    savedNoteMsg.delete(key);
+    const rec = {
+      key,
+      ask: a,
+      ticketId: a.ticketId,
+      ticketName: a.ticketName,
+      worker: a.worker,
+      what: (srv && srv.what) || a.what || a.ticketTitle,
+      choice: (srv && srv.choice) || choice,
+      note: (srv && typeof srv.note === 'string' && srv.note) ? srv.note : (note || ''),
+      at: (srv && srv.at) || Date.now(),
+      told: (srv && Array.isArray(srv.told))
+        ? srv.told
+        : (a.worker ? [{ seat: a.worker, sent: null, acked: null, gaveUp: null, room: true }] : []),
+      draftNote,
+    };
+    localDecided.set(key, rec);
+    const decidedNode = renderDecidedInlineCard(rec);
+    const entry = askNodes.get(key);
+    const oldNode = (entry && entry.node) || card;
+    if (oldNode.parentNode === asksList) {
+      asksList.replaceChild(decidedNode, oldNode);
+      const rect = decidedNode.getBoundingClientRect();
+      if (rect.top < 12) window.scrollBy(0, rect.top - 12);
+    }
+    askNodes.set(key, {
+      node: decidedNode,
+      sig: 'decided:' + JSON.stringify(rec.told) + '|' + rec.note,
+      ask: a,
+      closed: false,
+      decided: true,
+    });
+  }
+
+  function renderDecidedInlineCard(rec) {
+    const card = el('article', 'ask-card decided-inline');
+    card.setAttribute('role', 'status');
+    card.dataset.askId = (rec.ask && rec.ask.id) || '';
+    card.dataset.cardKey = rec.key;
+
+    const main = el('p', 'decided-main');
+    main.appendChild(document.createTextNode('You chose: '));
+    main.appendChild(el('strong', '', rec.choice));
+    const end = /[.!?]$/.test(rec.choice) ? ' ' : '. ';
+    main.appendChild(document.createTextNode(end + deliverySentence(rec)));
+    card.appendChild(main);
+
+    const sub = el('div', 'decided-sub');
+    const info = el('span', '');
+    const parts = [];
+    if (rec.ask && rec.ask.id) parts.push(rec.ask.id);
+    const what = rec.what || (rec.ask && (rec.ask.what || rec.ask.ticketTitle)) || '';
+    if (what) parts.push(what);
+    if (rec.note) parts.push('note "' + rec.note + '"');
+    info.appendChild(document.createTextNode(parts.join(' · ')));
+    const tid = (rec.ask && rec.ask.ticketId) || rec.ticketId || '';
+    const tname = (rec.ask && rec.ask.ticketName) || rec.ticketName || tid;
+    if (tid) {
+      if (parts.length) info.appendChild(document.createTextNode(' · '));
+      const link = el('a', '', 'Open ' + tname);
+      link.href = '/t/' + encodeURIComponent(tid);
+      info.appendChild(link);
+    }
+    sub.appendChild(info);
+
+    const dismiss = el('button', 'btn btn-quiet decided-dismiss', 'Dismiss');
+    dismiss.type = 'button';
+    dismiss.addEventListener('click', () => {
+      localDecided.delete(rec.key);
+      const e = askNodes.get(rec.key);
+      if (e && e.node.parentNode === asksList) e.node.remove();
+      askNodes.delete(rec.key);
+      if (!asksList.querySelector('.ask-card')) {
+        asksList.textContent = '';
+        asksList.appendChild(el('p', 'empty', 'No open questions waiting on you.'));
+      }
+    });
+    sub.appendChild(dismiss);
+    card.appendChild(sub);
+
+    if (rec.draftNote) {
+      card.appendChild(el('p', 'closed-draft-text', 'Unsent note draft: ' + rec.draftNote));
+    }
+    return card;
+  }
+
   function renderAskCard(a, key, carry) {
     const card = el('article', 'ask-card' + (a.pinned ? ' pinned' : ''));
     card.dataset.askId = a.id;
@@ -997,7 +1147,14 @@ export const CALL_JS = `(function () {
     if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
 
     const opts = el('div', 'ask-opts');
+    const optButtons = [];
     const statusMsg = el('div', 'status-msg');
+    const noteSaved = el('div', 'note-saved');
+    noteSaved.setAttribute('role', 'status');
+    const existingNoteMsg = savedNoteMsg.get(key) || '';
+    noteSaved.textContent = existingNoteMsg;
+    noteSaved.hidden = !existingNoteMsg;
+
     const confirmBar = el('div', 'confirm-bar');
     confirmBar.hidden = !(openConfirm && openConfirm.askId === a.id);
 
@@ -1025,8 +1182,13 @@ export const CALL_JS = `(function () {
     confirmBar.appendChild(confirmBtns);
 
     function showConfirm(choice) {
+      if (deciding.has(key)) return;
       openConfirm = { askId: a.id, choice };
       confirmLabel.textContent = 'Confirm "' + choice + '" on ' + a.id + '?';
+      btnYes.textContent = 'Confirm';
+      statusMsg.className = 'status-msg';
+      statusMsg.removeAttribute('role');
+      statusMsg.textContent = '';
       confirmBar.hidden = false;
     }
 
@@ -1038,44 +1200,18 @@ export const CALL_JS = `(function () {
       const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : ''), opt + (a.recommend === opt ? ' (recommended)' : ''));
       b.type = 'button';
       b.addEventListener('click', () => showConfirm(opt));
+      optButtons.push(b);
       opts.appendChild(b);
     }
 
     btnNo.addEventListener('click', () => {
+      if (deciding.has(key)) return;
       openConfirm = null;
-      confirmBar.hidden = true;
-    });
-
-    btnYes.addEventListener('click', async () => {
-      if (!openConfirm || openConfirm.askId !== a.id) return;
-      const choice = openConfirm.choice;
-      btnYes.disabled = true;
-      btnNo.disabled = true;
+      btnYes.textContent = 'Confirm';
       statusMsg.className = 'status-msg';
-      statusMsg.textContent = 'Sending...';
-      deciding.add(key);
-      const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
-        approval: a.id,
-        choice,
-        note: confirmNote.value.trim(),
-      });
-      deciding.delete(key);
-      lastAsksSig = null; // the card was left alone while the answer was on its way: draw it again
-      if (r.ok) {
-        if (openConfirm && openConfirm.askId === a.id) openConfirm = null;
-        confirmBar.hidden = true;
-        confirmNote.value = '';
-        const cur = savedDrafts.get(key);
-        if (cur) { cur.confirmNote = ''; if (!cur.note) savedDrafts.delete(key); }
-        statusMsg.textContent = 'Decided: ' + choice;
-        fetchState();
-      } else {
-        btnYes.disabled = false;
-        btnNo.disabled = false;
-        statusMsg.className = 'status-msg err';
-        statusMsg.textContent = (r.data && r.data.message) || ('Failed (' + r.status + ')');
-        if (r.status) fetchState();
-      }
+      statusMsg.removeAttribute('role');
+      statusMsg.textContent = '';
+      confirmBar.hidden = true;
     });
 
     const noteRow = el('div', 'note-row');
@@ -1091,21 +1227,108 @@ export const CALL_JS = `(function () {
     });
     const noteBtn = el('button', 'btn btn-quiet', 'Note');
     noteBtn.type = 'button';
+
+    btnYes.addEventListener('click', async () => {
+      if (deciding.has(key) || !openConfirm || openConfirm.askId !== a.id) return;
+      const choice = openConfirm.choice;
+      const sentNote = confirmNote.value.trim();
+      btnYes.disabled = true;
+      btnNo.disabled = true;
+      confirmNote.disabled = true;
+      for (const b of optButtons) b.disabled = true;
+      btnYes.textContent = 'Sending';
+      statusMsg.className = 'status-msg';
+      statusMsg.removeAttribute('role');
+      statusMsg.textContent = '';
+      deciding.add(key);
+      const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
+        approval: a.id,
+        choice,
+        note: sentNote,
+      });
+      if (r.ok) {
+        deciding.delete(key);
+        const srv = latestJustDecided.find((d) => d.approval === a.id) || null;
+        showDecidedInPlace(a, key, card, noteInput, { choice, note: sentNote, srv });
+        lastAsksSig = null;
+        fetchState();
+      } else if (r.status === 0 || r.status === 409) {
+        const chk = await fetchState(false);
+        const chkDecided = chk && chk.asks && Array.isArray(chk.asks.justDecided) ? chk.asks.justDecided : [];
+        const srv = chkDecided.find((d) => d.approval === a.id) || latestJustDecided.find((d) => d.approval === a.id) || null;
+        deciding.delete(key);
+        if (srv) {
+          showDecidedInPlace(a, key, card, noteInput, { choice: srv.choice || choice, note: srv.note || '', srv });
+          if (chk && chk.asks) {
+            lastAsksSig = null;
+            renderAsks(chk.asks);
+            renderCall(chk.call);
+            renderCanvas(chk.canvas);
+          }
+          return;
+        }
+        btnYes.disabled = false;
+        btnNo.disabled = false;
+        confirmNote.disabled = false;
+        for (const b of optButtons) b.disabled = false;
+        btnYes.textContent = 'Try again';
+        statusMsg.className = 'status-msg err';
+        statusMsg.setAttribute('role', 'alert');
+        statusMsg.textContent = 'Could not send your answer: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
+        const openIds = chk && chk.asks && Array.isArray(chk.asks.openIds) ? chk.asks.openIds : null;
+        if (chk && chk.asks && (r.status === 409 || (openIds && !openIds.includes(key)))) {
+          lastAsksSig = null;
+          renderAsks(chk.asks);
+          renderCall(chk.call);
+          renderCanvas(chk.canvas);
+        }
+      } else {
+        deciding.delete(key);
+        btnYes.disabled = false;
+        btnNo.disabled = false;
+        confirmNote.disabled = false;
+        for (const b of optButtons) b.disabled = false;
+        btnYes.textContent = 'Try again';
+        statusMsg.className = 'status-msg err';
+        statusMsg.setAttribute('role', 'alert');
+        statusMsg.textContent = 'Could not send your answer: ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
+        if (r.status === 404) {
+          lastAsksSig = null;
+          fetchState();
+        }
+      }
+    });
+
     noteBtn.addEventListener('click', async () => {
+      if (noteBtn.disabled) return;
       const text = noteInput.value.trim();
       if (!text) return;
       noteBtn.disabled = true;
+      noteInput.disabled = true;
+      noteBtn.textContent = 'Sending';
+      savedNoteMsg.delete(key);
+      noteSaved.textContent = '';
+      noteSaved.hidden = true;
+      statusMsg.className = 'status-msg';
+      statusMsg.removeAttribute('role');
+      statusMsg.textContent = '';
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/note', { text });
       noteBtn.disabled = false;
+      noteInput.disabled = false;
       if (r.ok) {
+        noteBtn.textContent = 'Note';
         noteInput.value = '';
         const cur = savedDrafts.get(key);
         if (cur) { cur.note = ''; if (!cur.confirmNote) savedDrafts.delete(key); }
-        statusMsg.className = 'status-msg';
-        statusMsg.textContent = 'Note added (decides nothing).';
+        const msg = 'Note saved on ' + a.ticketName + '.';
+        savedNoteMsg.set(key, msg);
+        noteSaved.textContent = msg;
+        noteSaved.hidden = false;
       } else {
+        noteBtn.textContent = 'Try again';
         statusMsg.className = 'status-msg err';
-        statusMsg.textContent = (r.data && r.data.message) || ('Failed (' + r.status + ')');
+        statusMsg.setAttribute('role', 'alert');
+        statusMsg.textContent = 'Could not save note on ' + a.ticketName + ': ' + formatFailReason(r) + ' Your words are still here; tap Try again.';
       }
     });
     noteRow.appendChild(noteInput);
@@ -1116,6 +1339,7 @@ export const CALL_JS = `(function () {
       card.appendChild(confirmBar);
     }
     card.appendChild(noteRow);
+    card.appendChild(noteSaved);
     card.appendChild(statusMsg);
     return card;
   }
@@ -1129,12 +1353,15 @@ export const CALL_JS = `(function () {
     const waiting = (asks && Array.isArray(asks.waiting)) ? asks.waiting : [];
     const behind = (asks && asks.waitingBehind) || 0;
     const decided = (asks && Array.isArray(asks.justDecided)) ? asks.justDecided : [];
+    latestJustDecided = decided;
     const openIdSet = new Set(Array.isArray(asks && asks.openIds) ? asks.openIds : []);
     const allCards = pinned.concat(waiting);
     asksCount.textContent = allCards.length ? String(allCards.length + behind) + ' open' : 'None';
 
     const nextKeys = new Set();
-    const desiredNodes = [];
+    const openNodes = [];
+    const curChildren = [...asksList.children];
+    const decidedSlots = []; // [{ idx, node }]
 
     // Remember active input + cursor in case a card is rebuilt or reordered.
     const activeEl = document.activeElement;
@@ -1157,29 +1384,50 @@ export const CALL_JS = `(function () {
     for (const a of allCards) {
       const key = a.id || ('check:' + a.ticketId);
       nextKeys.add(key);
+      localDecided.delete(key);
       const cardSig = JSON.stringify(a);
       const existing = askNodes.get(key);
-      if (existing && !existing.closed && existing.sig === cardSig) {
-        desiredNodes.push(existing.node);
+      if (existing && !existing.closed && !existing.decided && existing.sig === cardSig) {
+        openNodes.push(existing.node);
       } else {
-        const carry = existing
+        const carry = existing && !existing.decided
           ? readCardDraft(existing.node, key)
           : (savedDrafts.get(key) || null);
         const node = renderAskCard(a, key, carry);
         if (existing && existing.node.parentNode === asksList) {
           asksList.replaceChild(node, existing.node);
         }
-        askNodes.set(key, { node, sig: cardSig, ask: a, closed: false });
-        desiredNodes.push(node);
+        askNodes.set(key, { node, sig: cardSig, ask: a, closed: false, decided: false });
+        openNodes.push(node);
       }
     }
 
-    // Preserve any off-page card that still holds user draft text or an open Confirm bar.
+    // Preserve in-place green decided cards, in-flight decides, and off-page draft cards.
     for (const [key, entry] of [...askNodes.entries()]) {
       if (nextKeys.has(key)) continue;
-      // The board tells the page an ask is closed before his own answer has come back: leave that card as it is.
+      if (localDecided.has(key)) {
+        const rec = localDecided.get(key);
+        const srv = decided.find((d) => d.approval === key);
+        if (srv) {
+          rec.told = Array.isArray(srv.told) ? srv.told : [];
+          if (srv.what) rec.what = srv.what;
+          if (srv.note) rec.note = srv.note;
+        }
+        const curIdx = Math.max(0, curChildren.indexOf(entry.node));
+        const newSig = 'decided:' + JSON.stringify(rec.told) + '|' + rec.note;
+        let node = entry.node;
+        if (entry.sig !== newSig) {
+          node = renderDecidedInlineCard(rec);
+          if (entry.node.parentNode === asksList) asksList.replaceChild(node, entry.node);
+          askNodes.set(key, { node, sig: newSig, ask: entry.ask, closed: false, decided: true });
+        }
+        decidedSlots.push({ idx: curIdx, node });
+        continue;
+      }
+      // The board tells the page an ask is closed before his own answer has come back: keep it in its exact slot.
       if (entry.closed || deciding.has(key)) {
-        desiredNodes.push(entry.node);
+        const curIdx = Math.max(0, curChildren.indexOf(entry.node));
+        decidedSlots.push({ idx: curIdx, node: entry.node });
         continue;
       }
       const draft = readCardDraft(entry.node, key);
@@ -1187,19 +1435,27 @@ export const CALL_JS = `(function () {
         savedDrafts.set(key, { note: draft.note, confirmNote: draft.confirmNote });
         if (openIdSet.has(key)) {
           // Still open on the board (pushed past top 3 by newer asks): keep the live card intact.
-          desiredNodes.push(entry.node);
+          openNodes.push(entry.node);
         } else {
           // Answered, decided, or withdrawn meanwhile: keep text readable/copyable until dismissed.
           if (openConfirm && openConfirm.askId === key) openConfirm = null;
           const closedNode = renderClosedDraftCard(key, entry.ask || {}, draft);
           if (entry.node.parentNode === asksList) asksList.replaceChild(closedNode, entry.node);
-          askNodes.set(key, { node: closedNode, sig: 'closed:' + key, ask: entry.ask, closed: true });
-          desiredNodes.push(closedNode);
+          askNodes.set(key, { node: closedNode, sig: 'closed:' + key, ask: entry.ask, closed: true, decided: false });
+          openNodes.push(closedNode);
         }
       } else {
         if (entry.node.parentNode === asksList) entry.node.remove();
         askNodes.delete(key);
+        savedNoteMsg.delete(key);
       }
+    }
+
+    // Splice in-place decided cards back at their exact positions so the list never jumps under his thumb.
+    decidedSlots.sort((a, b) => a.idx - b.idx);
+    const desiredNodes = openNodes.slice();
+    for (const slot of decidedSlots) {
+      desiredNodes.splice(Math.min(slot.idx, desiredNodes.length), 0, slot.node);
     }
 
     if (!desiredNodes.length) {
@@ -1213,7 +1469,7 @@ export const CALL_JS = `(function () {
       }
       if (restoreFocus && document.activeElement !== activeEl) {
         const entry = askNodes.get(restoreFocus.key);
-        const target = entry && !entry.closed && entry.node.querySelector(restoreFocus.cls);
+        const target = entry && !entry.closed && !entry.decided && entry.node.querySelector(restoreFocus.cls);
         if (target) {
           target.focus();
           try {
@@ -1228,9 +1484,26 @@ export const CALL_JS = `(function () {
       lastDecidedSig = decSig;
       asksDecided.textContent = '';
       if (decided.length) {
-        asksDecided.appendChild(el('div', 'col-meta', 'Decided in the last hour'));
+        asksDecided.appendChild(el('h2', 'decided-head', 'Decided in the last hour'));
         for (const d of decided) {
-          asksDecided.appendChild(el('div', 'decided-item', 'You chose "' + d.choice + '" on ' + d.what + (d.note ? ' · ' + d.note : '')));
+          const item = el('div', 'decided-item');
+          const main = el('div', '');
+          main.appendChild(document.createTextNode('You chose: '));
+          main.appendChild(el('strong', '', d.choice));
+          if (d.what) main.appendChild(document.createTextNode(' on "' + d.what + '"'));
+          if (d.note) main.appendChild(document.createTextNode(' · note "' + d.note + '"'));
+          item.appendChild(main);
+
+          const sub = el('div', 'decided-item-sub');
+          sub.appendChild(document.createTextNode(deliverySentence(d)));
+          if (d.ticketId) {
+            sub.appendChild(document.createTextNode(' · '));
+            const link = el('a', '', 'Open ' + (d.ticketName || d.ticketId));
+            link.href = '/t/' + encodeURIComponent(d.ticketId);
+            sub.appendChild(link);
+          }
+          item.appendChild(sub);
+          asksDecided.appendChild(item);
         }
       }
     }
@@ -1419,19 +1692,23 @@ export const CALL_JS = `(function () {
     }
   }
 
-  async function fetchState() {
-    if (signedOut) return;
+  async function fetchState(apply = true) {
+    if (signedOut) return null;
     try {
       const r = await fetch('/api/call/state', { cache: 'no-store' });
-      if (r.status === 401) { handleSignedOut(); return; }
-      if (!r.ok) return;
+      if (r.status === 401) { handleSignedOut(); return null; }
+      if (!r.ok) return null;
       const data = await r.json();
       if (data && data.ok) {
-        renderAsks(data.asks);
-        renderCall(data.call);
-        renderCanvas(data.canvas);
+        if (apply) {
+          renderAsks(data.asks);
+          renderCall(data.call);
+          renderCanvas(data.canvas);
+        }
+        return data;
       }
     } catch {}
+    return null;
   }
 
   function connect() {
@@ -1483,7 +1760,7 @@ export const CALL_JS = `(function () {
       setTimeout(() => setBanner(''), 3000);
     } else {
       // Keep text in box on failure (e.g. 409 no call is on, 429 queue full, 413 too large).
-      setBanner((r.data && r.data.message) || 'Could not send.');
+      setBanner(r.status === 0 ? 'The board did not answer. Your text is still here; try again.' : ((r.data && r.data.message) || 'Could not send.'));
     }
   });
 
