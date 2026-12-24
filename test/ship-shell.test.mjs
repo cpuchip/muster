@@ -379,6 +379,39 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
     });
     assert.equal(epPass.status, 200, JSON.stringify(epPass.json));
 
+    // Publish two peer-reviewed daily reports (two report days) so Log Room lists both current and older days.
+    for (const rep of [
+      { day: '2026-12-23', title: 'Yesterday report', text: 'Shipped first slice.' },
+      { day: '2026-12-24', title: 'Today report', text: 'Shipped second slice.' },
+    ]) {
+      const rOpen = await req(port, 'POST', '/api/tickets', {
+        headers: { Authorization: `Bearer ${leadTok}` },
+        body: { title: rep.title, project: 'Alpha', why: 'daily report', labels: ['crew-report'], reviewer: 'rev1', check: { kind: 'review' } },
+      });
+      assert.equal(rOpen.status, 200);
+      const rTid = rOpen.json.ticket.id;
+      assert.equal((await req(port, 'POST', `/api/tickets/${rTid}/claim`, { headers: { Authorization: `Bearer ${epWorker}` }, body: {} })).status, 200);
+      const repJson = JSON.stringify({
+        day: rep.day,
+        title: rep.title,
+        report: [{ seat: 'lead1', text: rep.text }],
+        free: [],
+        work: [{ seat: 'lead1', text: rep.text }],
+      });
+      const rUp = await req(port, 'POST', `/api/tickets/${rTid}/attach`, {
+        headers: { Authorization: `Bearer ${epWorker}` },
+        body: { name: `${rep.day}.json`, type: 'application/json', data: Buffer.from(repJson, 'utf8').toString('base64') },
+      });
+      assert.equal(rUp.status, 200);
+      const rSha = (rUp.json.file || rUp.json.ticket.files.at(-1)).sha256;
+      assert.equal((await req(port, 'POST', `/api/tickets/${rTid}/done`, { headers: { Authorization: `Bearer ${epWorker}` }, body: { evidence: 'Report attached.', skipped: 'none' } })).status, 200);
+      const rPass = await req(port, 'POST', `/api/tickets/${rTid}/check-result`, {
+        headers: { Authorization: `Bearer ${revTok}` },
+        body: { pass: true, evidence: `Checked.\ncrew-report-json: ${rSha}` },
+      });
+      assert.equal(rPass.status, 200, JSON.stringify(rPass.json));
+    }
+
     // Check tight CSP on /ship/bridge (zero unsafe-inline) and zero ticket/ask ID wording in ship.js.
     const page = await req(port, 'GET', '/ship/bridge', { headers: { Cookie: cookie } });
     assert.equal(page.status, 200);
@@ -409,6 +442,12 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
     assert.equal(st.json.logs.episodes.length, 1);
     assert.equal(st.json.logs.episodes[0].title, 'How the shell came together');
     assert.equal(st.json.logs.episodes[0].audioSrc, `/reports/log/${epTid}/audio`);
+    assert.equal(st.json.logs.today.day, '2026-12-24');
+    assert.equal(st.json.logs.today.title, 'Today report');
+    assert.deepEqual(st.json.logs.days.map((d) => d.day), ['2026-12-24', '2026-12-23']);
+    assert.deepEqual(st.json.logs.days.map((d) => d.title), ['Today report', 'Yesterday report']);
+    assert.deepEqual(st.json.logs.days.map((d) => d.href), ['/reports/2026-12-24', '/reports/2026-12-23']);
+    assert.equal(st.json.counts.logs, 3);
     assert.equal(st.json.projects.length, 1);
     assert.equal(st.json.projects[0].name, 'Alpha');
 

@@ -222,8 +222,9 @@ function buildShipLogs(app) {
         href: '/reports/' + encodeURIComponent(c.day),
       };
     }
-    if (rv && Array.isArray(rv.days)) {
-      days = rv.days.filter((d) => !d.broken).slice(0, 20).map((d) => ({
+    if (rv) {
+      const allDays = [rv.current, ...(Array.isArray(rv.older) ? rv.older : [])].filter((d) => d && !d.broken);
+      days = allDays.slice(0, 20).map((d) => ({
         day: d.day,
         shortDate: fmtShortDate(d.day),
         title: d.title || ('Daily report · ' + fmtShortDate(d.day)),
