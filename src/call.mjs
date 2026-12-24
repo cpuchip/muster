@@ -9,6 +9,11 @@
  *   unread typed messages are never silently dropped (429 queue_full past 20 unread).
  * - Spoken words and typed chat approve nothing; decisions only happen via same-origin human
  *   POST /api/tickets/<id>/decide after a two-tap confirm bar.
+ * - A call can be about open asks ("Talk about this", T476): the signed-in human asks for it on a page, and the call
+ *   desk picks the request up within seconds or it lapses. The request calls seats; it never opens a microphone.
+ * - When a call about an ask ends, what was said waits as a draft, in memory like everything else, for a day at
+ *   most. Nothing reaches a ticket until the signed-in human picks the lines and taps Keep, and what is kept is
+ *   marked as a record from a call, never an answer or an approval.
  * - Canvas room panels are quarantined in their own marked view-only box as plain text (length limits, max 8 panels,
  *   zero links, zero buttons, zero HTML).
  * - /call serves CALL_CSP with script-src 'self' and style-src 'self' (zero inline scripts or inline styles).
@@ -30,11 +35,18 @@ const MAX_TYPED = 20;
 const MAX_CANVAS_PANELS = 8;
 const MAX_CANVAS_TITLE = 80;
 const MAX_CANVAS_BODY = 500;
+const MAX_ABOUT = 8;
+const MAX_DESK_SEATS = 32;
+export const TALK_SEATS = 4; // at most this many are called about an ask; each one costs a turn on every word he says
+const WANT_TTL_MS = 30 * 1000; // a request nobody picked up lapses: it must not start a call minutes later
+const DESK_HERE_MS = 15 * 1000; // the desk says it is there every few seconds
+export const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_DRAFTS = 10;
 const DEFAULT_STALE_TTL_MS = 60 * 1000;
 const DEFAULT_CANVAS_POLL_MS = 5000;
 
 const CONFIG_KEYS = new Set(['enabled', 'staleTtlMs', 'canvasPollMs']);
-const FEED_KEYS = new Set(['active', 'callId', 'seats', 'talking', 'speaking', 'lastMinute', 'endsAt', 'pending', 'lines', 'show', 'cards']);
+const FEED_KEYS = new Set(['active', 'callId', 'seats', 'talking', 'speaking', 'lastMinute', 'endsAt', 'pending', 'lines', 'show', 'cards', 'about']);
 const SEAT_KEYS = new Set(['name', 'state']);
 const PENDING_KEYS = new Set(['text', 'mode', 'why', 'goesAt']);
 const PENDING_MODES = new Set(['countdown', 'waiting', 'held']);
@@ -42,6 +54,13 @@ const PENDING_WHYS = new Set(['limit', 'silence', 'mic', 'key']);
 const LINE_KEYS = new Set(['who', 'text', 'at']);
 const SHOW_KEYS = new Set(['who', 'text']);
 const SAY_KEYS = new Set(['text']);
+const READY_KEYS = new Set(['seats', 'max', 'took', 'refused']);
+const REFUSED_KEYS = new Set(['id', 'why']);
+const REFUSED_WHYS = new Set(['too_many', 'nobody', 'busy']);
+const TALK_KEYS = new Set(['about', 'seats']);
+const SUMMARY_KEYS = new Set(['callId', 'who', 'text']);
+const KEEP_KEYS = new Set(['draft', 'about', 'lines', 'summary', 'text']);
+const DROP_KEYS = new Set(['draft']);
 const EMPTY_KEYS = new Set();
 const CARD_ID_RE = /^[AD][1-9]\d{0,7}$/;
 const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
@@ -134,6 +153,11 @@ export function parseCallScreenConfig(cfg = {}) {
 /* Pure in-memory hub for live call state, crew shows, card pins, and typed chat.
  * Never persisted to disk, SQLite, events, logs, or backups. */
 export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE_TTL_MS } = {}) {
+  let desk = null; // {seats, max, at}: the call desk as it last said it was there
+  let want = null; // {id, about, seats, at, state: waiting|taken|refused, why}: the last "Talk about this"
+  let lastWantId = Math.max(0, Math.floor(now()) - 1);
+  let drafts = []; // what was said on calls about an ask, until kept, dropped or a day old
+  let nextDraftId = 1;
   let version = 0;
   let nextLineId = 1;
   // Typed message IDs start from epoch ms so a board restart never resets IDs to 1 and breaks desk since=.
@@ -157,6 +181,8 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
       lines: [],
       show: [],
       cards: [],
+      about: [],
+      aboutSince: null,
     };
   }
 
@@ -167,7 +193,29 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
     }
   }
 
-  function wipeNow() {
+  /* The words of a call about an ask move here when it ends, however it ends. Not shown as kept, and not kept. */
+  function toDraft() {
+    if (!state.active || !state.about.length) return;
+    const lines = state.lines.filter((l) => l.at >= state.aboutSince);
+    if (!lines.length) return;
+    const at = now();
+    drafts = drafts.filter((d) => d.callId !== state.callId); // the feed was away and came back: one call, one draft
+    drafts.push({
+      id: nextDraftId++, callId: state.callId, at, until: at + DRAFT_TTL_MS, about: [...state.about],
+      lines: lines.map((l, i) => ({ id: i + 1, who: l.who, text: l.text, at: l.at })),
+      cut: state.lines.length >= MAX_LINES, summary: null,
+    });
+    drafts = drafts.slice(-MAX_DRAFTS);
+  }
+
+  function sweepDrafts() {
+    const had = drafts.length;
+    drafts = drafts.filter((d) => d.until > now());
+    return drafts.length !== had;
+  }
+
+  function wipeNow(keepDraft = true) {
+    if (keepDraft) toDraft();
     state = emptyState(now());
     typed = [];
     ackedTypedId = 0;
@@ -180,7 +228,7 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
       const bad = checkKeys(body, EMPTY_KEYS, 'clear body');
       if (bad) return bad;
     }
-    return wipeNow();
+    return wipeNow(false);
   }
 
   function sweep() {
@@ -313,11 +361,32 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
       }
     }
 
+    const about = [];
+    if (body.about !== undefined) {
+      if (!Array.isArray(body.about)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'about must be an array' };
+      }
+      if (body.about.length > MAX_ABOUT) {
+        return { ok: false, status: 413, code: 'too_large', message: `about exceeds ${MAX_ABOUT} entries` };
+      }
+      for (const a of body.about) {
+        if (typeof a !== 'string' || !CARD_ID_RE.test(a)) {
+          return { ok: false, status: 400, code: 'bad_request', message: 'each about must be an ask or to-do id like A407 or D405' };
+        }
+        if (!about.includes(a)) about.push(a);
+      }
+    }
+
     // All validation passed before mutating state. A new callId wipes all old state and typed queue.
-    if (!state.active || state.callId !== cid.value) {
+    const sameCall = state.active && state.callId === cid.value;
+    if (!sameCall) {
+      toDraft();
       typed = [];
       ackedTypedId = 0;
     }
+    // only what is said from here on is about the ask; what the call was about before stays out of its draft
+    const aboutSince = !about.length ? null : !sameCall ? 0 : state.aboutSince !== null ? state.aboutSince
+      : state.lines.reduce((m, l) => Math.max(m, l.at + 1), 0);
 
     state = {
       active: true,
@@ -332,6 +401,8 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
       lines,
       show,
       cards,
+      about,
+      aboutSince,
     };
     notify();
     return { ok: true, version };
@@ -404,6 +475,163 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
     };
   }
 
+  /* ---- "Talk about this" ---- */
+
+  const deskHere = () => Boolean(desk && now() - desk.at <= DESK_HERE_MS);
+
+  function sweepWant() {
+    if (want && want.state === 'waiting' && now() - want.at > WANT_TTL_MS) {
+      want = { ...want, state: 'refused', why: 'lapsed' };
+      notify();
+    }
+  }
+
+  /* The desk, every few seconds: I'm here, these seats can be called, and I took (or refused) that request. */
+  function ready(body) {
+    const bad = checkKeys(body, READY_KEYS, 'ready body');
+    if (bad) return bad;
+    if (!Array.isArray(body.seats) || body.seats.length > MAX_DESK_SEATS) {
+      return { ok: false, status: 400, code: 'bad_request', message: `seats is a list of up to ${MAX_DESK_SEATS} names` };
+    }
+    const seats = [];
+    for (const s of body.seats) {
+      const name = reqStr(s, MAX_NAME, 'seat');
+      if (!name.ok) return name;
+      seats.push(name.value);
+    }
+    if (!Number.isInteger(body.max) || body.max < 1 || body.max > MAX_SEATS) {
+      return { ok: false, status: 400, code: 'bad_request', message: `max is a whole number from 1 to ${MAX_SEATS}` };
+    }
+    if (body.took !== undefined && body.took !== null && !Number.isSafeInteger(body.took)) {
+      return { ok: false, status: 400, code: 'bad_request', message: 'took is a request id or null' };
+    }
+    if (body.refused !== undefined && body.refused !== null) {
+      const no = checkKeys(body.refused, REFUSED_KEYS, 'refused');
+      if (no) return no;
+      if (!Number.isSafeInteger(body.refused.id) || !REFUSED_WHYS.has(body.refused.why)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'refused is {id, why}, why one of too_many, nobody, busy' };
+      }
+    }
+    const was = deskHere();
+    desk = { seats, max: body.max, at: now() };
+    let changed = !was;
+    // before it lapses, and also after: the desk that took it late did call them, and the page must not say nobody was called
+    if (want && (want.state === 'waiting' || want.why === 'lapsed')) {
+      if (body.took === want.id) { want = { ...want, state: 'taken' }; changed = true; }
+      else if (body.refused && body.refused.id === want.id) { want = { ...want, state: 'refused', why: body.refused.why }; changed = true; }
+    }
+    sweepWant();
+    if (changed) notify();
+    const w = want && want.state === 'waiting' ? { id: want.id, about: want.about, seats: [...want.seats] } : null;
+    return { ok: true, want: w };
+  }
+
+  /* The signed-in human, from a page: call these seats about this ask, or bring them into the call that is on. */
+  function talk(body) {
+    const bad = checkKeys(body, TALK_KEYS, 'talk body');
+    if (bad) return bad;
+    if (typeof body.about !== 'string' || !CARD_ID_RE.test(body.about)) {
+      return { ok: false, status: 400, code: 'bad_request', message: 'about is an ask or to-do id like A407 or D405' };
+    }
+    if (!Array.isArray(body.seats) || !body.seats.length || body.seats.some((s) => typeof s !== 'string')) {
+      return { ok: false, status: 400, code: 'bad_request', message: 'pick at least one seat to call' };
+    }
+    sweep();
+    sweepWant();
+    if (!deskHere()) return { ok: false, status: 409, code: 'no_desk', message: 'The call program is not running at the desk.' };
+    const seats = [...new Set(body.seats)];
+    const unknown = seats.filter((s) => !desk.seats.includes(s));
+    if (unknown.length) return { ok: false, status: 400, code: 'not_callable', message: `The desk cannot call ${unknown.join(', ').slice(0, 200)}.` };
+    if (seats.length > TALK_SEATS) return { ok: false, status: 400, code: 'too_many', message: `At most ${TALK_SEATS} at once.` };
+    const together = new Set([...(state.active ? state.seats.map((s) => s.name) : []), ...seats]);
+    if (together.size > desk.max) return { ok: false, status: 409, code: 'too_many', message: `A call holds ${desk.max} of them at most.` };
+    // a second tab, the phone beside the desk, a request sent twice: they are on and it is about this, so nothing starts again
+    if (state.active && state.about.includes(body.about) && together.size === state.seats.length) return { ok: true, want: null };
+    if (want && want.state === 'waiting') return { ok: false, status: 409, code: 'busy', message: 'The desk is still picking up the last one. Try again in a moment.' };
+    lastWantId = Math.max(lastWantId + 1, Math.floor(now()));
+    want = { id: lastWantId, about: body.about, seats, at: now(), state: 'waiting', why: null };
+    notify();
+    return { ok: true, want: { ...want, seats: [...seats] } };
+  }
+
+  /* What a page needs to offer the button honestly. No words of the call. */
+  function deskView() {
+    sweep();
+    sweepWant();
+    return {
+      here: deskHere(),
+      seats: deskHere() ? [...desk.seats] : [],
+      max: desk ? desk.max : null,
+      most: TALK_SEATS,
+      call: state.active ? { seats: state.seats.map((s) => s.name), about: [...state.about], talking: state.talking } : null,
+      want: want ? { ...want, seats: [...want.seats] } : null,
+    };
+  }
+
+  /* ---- what was said about an ask, until he keeps or drops it ---- */
+
+  function addSummary(body) {
+    const bad = checkKeys(body, SUMMARY_KEYS, 'summary body');
+    if (bad) return bad;
+    const cid = reqStr(body.callId, MAX_CALL_ID, 'callId');
+    if (!cid.ok) return cid;
+    const who = reqStr(body.who, MAX_NAME, 'who');
+    if (!who.ok) return who;
+    const text = reqStr(body.text, MAX_SHOW_TEXT, 'text');
+    if (!text.ok) return text;
+    sweepDrafts();
+    const d = drafts.find((x) => x.callId === cid.value);
+    if (!d) return { ok: false, status: 404, code: 'no_draft', message: 'That call has no draft, or he dropped it already.' };
+    d.summary = { who: who.value, text: text.value };
+    notify();
+    return { ok: true };
+  }
+
+  const line = (l) => `${l.who}: ${l.text}`;
+
+  /* The text he is about to put on the record, exactly. Never written here: the caller writes it, then drops the draft. */
+  function compose(body) {
+    const bad = checkKeys(body, KEEP_KEYS, 'keep body');
+    if (bad) return bad;
+    sweepDrafts();
+    const d = drafts.find((x) => x.id === body.draft);
+    if (!d) return { ok: false, status: 404, code: 'no_draft', message: 'That draft is gone.' };
+    if (typeof body.about !== 'string' || !d.about.includes(body.about)) {
+      return { ok: false, status: 400, code: 'bad_request', message: 'about names one of the asks the call was about' };
+    }
+    const ids = body.lines === undefined ? [] : body.lines;
+    if (!Array.isArray(ids) || ids.some((i) => !d.lines.some((l) => l.id === i))) {
+      return { ok: false, status: 400, code: 'bad_request', message: 'lines names lines of this draft' };
+    }
+    if (body.summary !== undefined && typeof body.summary !== 'boolean') {
+      return { ok: false, status: 400, code: 'bad_request', message: 'summary is true or false' };
+    }
+    if (body.summary === true && !d.summary) return { ok: false, status: 400, code: 'bad_request', message: 'there is no summary' };
+    const parts = [];
+    if (body.summary === true) parts.push(`Summary by ${d.summary.who}: ${d.summary.text}`);
+    const picked = d.lines.filter((l) => ids.includes(l.id));
+    if (picked.length) parts.push(picked.map(line).join('\n'));
+    if (!parts.length) return { ok: false, status: 400, code: 'nothing_picked', message: 'Pick at least one line, or the summary.' };
+    const said = parts.join('\n\n');
+    let text = said;
+    if (body.text !== undefined) {
+      const t = reqStr(body.text, MAX_TEXT, 'text');
+      if (!t.ok) return t;
+      text = t.value;
+    }
+    return { ok: true, draft: d.id, about: body.about, at: d.at, text, edited: text !== said.trim() };
+  }
+
+  function drop(body) {
+    const bad = checkKeys(body, DROP_KEYS, 'drop body');
+    if (bad) return bad;
+    const had = drafts.length;
+    drafts = drafts.filter((d) => d.id !== body.draft);
+    if (drafts.length === had) return { ok: false, status: 404, code: 'no_draft', message: 'That draft is gone.' };
+    notify();
+    return { ok: true };
+  }
+
   function snapshot() {
     sweep();
     return {
@@ -421,7 +649,23 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
       lines: state.lines.map((l) => ({ ...l })),
       show: state.show.map((s) => ({ ...s })),
       cards: [...state.cards],
+      about: [...state.about],
     };
+  }
+
+  /* All a shared station is told: that a call is on. Written out field by field, so what is added to a call later stays off it. */
+  function stationSnapshot() {
+    sweep();
+    return {
+      station: true, active: state.active, callId: null, seats: [], talking: false, speaking: null, lastMinute: false,
+      endsAt: null, pending: null, lines: [], show: [], cards: [], about: [], drafts: [],
+    };
+  }
+
+  /* What waits to be kept, for his own /call screen only. Apart from snapshot() on purpose: other pages send that whole. */
+  function waitingDrafts() {
+    sweepDrafts();
+    return drafts.map((d) => ({ ...d, about: [...d.about], lines: d.lines.map((l) => ({ ...l })), summary: d.summary ? { ...d.summary } : null }));
   }
 
   const onChange = (fn) => {
@@ -429,7 +673,9 @@ export function makeCallHub({ now = () => Date.now(), staleTtlMs = DEFAULT_STALE
     return () => listeners.delete(fn);
   };
 
-  return { applyFeed, clear, sweep, addTyped, readTyped, snapshot, onChange };
+  const expireDrafts = () => { if (sweepDrafts()) notify(); };
+
+  return { applyFeed, clear, sweep, expireDrafts, addTyped, readTyped, ready, talk, deskView, addSummary, compose, drop, snapshot, stationSnapshot, waitingDrafts, onChange };
 }
 
 /* Quarantine untrusted canvas panels into strict plain text:
@@ -636,6 +882,8 @@ ${themeLink}
       <span class="col-meta" id="call-seats-count"></span>
     </div>
     <div class="talk-status" id="call-status">No active call.</div>
+    <div class="talk-about" id="call-about" hidden></div>
+    <div class="call-drafts" id="call-drafts" hidden></div>
     <div class="talk-seats" id="call-seats"></div>
     <div class="talk-pending" id="call-pending" hidden></div>
     <section class="talk-show" id="call-show" hidden aria-label="Shown by crew"></section>
@@ -648,7 +896,7 @@ ${themeLink}
       <textarea id="say-input" rows="2" autocomplete="off" placeholder="Type to the call (decides nothing)..."></textarea>
       <button type="submit" class="btn" id="say-send">Send</button>
     </form>
-    <p class="privacy-note">Spoken words and typed chat approve nothing. Kept in memory only, gone when the call ends.</p>
+    <p class="privacy-note" id="privacy-note">Spoken words and typed chat approve nothing. Kept in memory only, gone when the call ends.</p>
   </section>
 
   <section class="call-col col-canvas" id="canvas-section" aria-labelledby="h-canvas">
@@ -703,7 +951,7 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .signout-confirm, .call-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 10px; padding: 10px 16px; background: #2b1d22; border-bottom: 1px solid var(--bad); font-size: 14px; }
 .call-banner { background: #1d2836; border-bottom-color: var(--accent); }
-.signout-confirm[hidden], .call-banner[hidden], .talk-pending[hidden], .talk-show[hidden], .typed-list[hidden], .confirm-bar[hidden] { display: none; }
+.signout-confirm[hidden], .call-banner[hidden], .talk-pending[hidden], .talk-show[hidden], .typed-list[hidden], .confirm-bar[hidden], .say-form[hidden] { display: none; }
 .confirm-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 .call-grid { display: grid; grid-template-columns: minmax(300px, 1.15fr) minmax(300px, 1.1fr) minmax(260px, 0.85fr);
   gap: 14px; padding: 14px; align-items: start; max-width: 1920px; margin: 0 auto; }
@@ -771,6 +1019,26 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .talk-status { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); background: var(--bg); }
 .talk-status.live { color: var(--good); font-weight: 600; }
 .talk-status.warn { color: var(--warn); font-weight: 600; }
+.talk-about { padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.talk-about a, .draft-meta a { color: var(--accent); }
+.talk-about[hidden], .call-drafts[hidden], .draft-keep[hidden], .draft-again[hidden] { display: none; }
+.call-drafts { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-bottom: 1px solid var(--line); }
+.draft { border: 1px solid var(--accent); border-radius: 10px; background: var(--raised); padding: 12px; display: flex;
+  flex-direction: column; gap: 8px; min-width: 0; }
+.draft h3 { margin: 0; font-size: 15px; }
+.draft-meta { margin: 0; font-size: 13px; color: var(--ink-soft); }
+.draft-lines { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; overscroll-behavior: contain; }
+.draft-line { flex: none; display: flex; gap: 10px; align-items: flex-start; min-height: 44px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg); font-size: 14px; cursor: pointer; }
+.draft-line input { width: 20px; height: 20px; flex: none; margin: 1px 0 0; }
+.draft-line span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.draft-line b { color: var(--accent); }
+.draft-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.draft-keep { display: flex; flex-direction: column; gap: 8px; }
+.draft-keep textarea { width: 100%; min-height: 120px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--ink); font-size: 14px; font-family: inherit; resize: vertical; }
+.draft-warn { margin: 0; font-size: 13px; color: var(--warn); }
+.draft select { min-height: 44px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 0 10px; font-size: 14px; }
 .talk-seats { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .talk-seats:empty { display: none; }
 .seat-pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line);
@@ -842,6 +1110,9 @@ export const CALL_JS = `(function () {
   const callPending = document.getElementById('call-pending');
   const callShow = document.getElementById('call-show');
   const callLines = document.getElementById('call-lines');
+  const callAbout = document.getElementById('call-about');
+  const callDrafts = document.getElementById('call-drafts');
+  const privacyNote = document.getElementById('privacy-note');
   const callTyped = document.getElementById('call-typed');
   const canvasBody = document.getElementById('canvas-body');
   const canvasCount = document.getElementById('canvas-count');
@@ -880,6 +1151,10 @@ export const CALL_JS = `(function () {
   let lastLinesSig = null;
   let lastCanvasSig = null;
   let wasCallActive = false;
+  let onStation = false;
+  let lastAboutSig = null;
+  const draftNodes = new Map(); // draft id -> { node, setSummary }
+  const PRIVACY = privacyNote.textContent;
 
   function setBanner(msg) {
     if (!msg) { banner.hidden = true; banner.textContent = ''; return; }
@@ -993,6 +1268,8 @@ export const CALL_JS = `(function () {
     asksCount.textContent = '';
     callStatus.className = 'talk-status';
     callStatus.textContent = 'Signed out.';
+    renderAbout([]);
+    renderDrafts([]);
     callSeats.textContent = '';
     callSeatsCount.textContent = '';
     callLines.textContent = '';
@@ -1592,8 +1869,189 @@ export const CALL_JS = `(function () {
     }
   }
 
+  function renderAbout(ids) {
+    const sig = JSON.stringify(ids);
+    if (sig === lastAboutSig) return;
+    lastAboutSig = sig;
+    callAbout.textContent = '';
+    callAbout.hidden = !ids.length;
+    privacyNote.textContent = !ids.length ? PRIVACY
+      : 'Spoken words and typed chat approve nothing. When this call ends, its words wait here for up to a day, in memory only. Nothing goes on a ticket unless you pick it and tap Keep.';
+    if (!ids.length) return;
+    callAbout.appendChild(document.createTextNode('This call is about '));
+    ids.forEach((id, i) => {
+      if (i) callAbout.appendChild(document.createTextNode(', '));
+      const a = el('a', '', id);
+      a.href = '/advisors/' + encodeURIComponent(id);
+      callAbout.appendChild(a);
+    });
+  }
+
+  /* What was said on a call about a question, until he keeps a piece or drops it. Built once per draft, so ticks and
+   * trimming stay put while the page updates around them. */
+  function draftCard(d) {
+    const node = el('article', 'draft');
+    const when = (t) => new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+    node.appendChild(el('h3', '', 'Keep anything from this call?'));
+    const meta = el('p', 'draft-meta', 'Ended ' + when(d.at) + ', about ' + d.about.join(', ') + '. Nothing is kept unless you pick it. The rest is gone '
+      + when(d.until) + ', or when the board restarts.' + (d.cut ? ' Only the last things said are here; it was a long call.' : ''));
+    node.appendChild(meta);
+    const list = el('div', 'draft-lines');
+    const boxes = [];
+    const row = (who, text, id) => {
+      const lab = el('label', 'draft-line');
+      const box = el('input');
+      box.type = 'checkbox';
+      const span = el('span');
+      span.appendChild(el('b', '', who + ': '));
+      span.appendChild(document.createTextNode(text));
+      lab.appendChild(box);
+      lab.appendChild(span);
+      box.addEventListener('change', compose);
+      return { lab, box, id, text: who + ': ' + text };
+    };
+    let summary = null;
+    for (const l of d.lines) {
+      const b = row(l.who, l.text, l.id);
+      boxes.push(b);
+      list.appendChild(b.lab);
+    }
+    node.appendChild(list);
+    const row1 = el('div', 'draft-row');
+    const all = el('button', 'btn btn-quiet', 'Pick all');
+    const again = el('button', 'btn btn-quiet draft-again', 'Start over');
+    const dropBtn = el('button', 'btn btn-danger', 'Drop it all');
+    for (const b of [all, again, dropBtn]) { b.type = 'button'; row1.appendChild(b); }
+    again.hidden = true;
+    node.appendChild(row1);
+    const keep = el('div', 'draft-keep');
+    keep.hidden = true;
+    const area = el('textarea');
+    area.setAttribute('aria-label', 'What goes on the ticket, exactly');
+    keep.appendChild(area);
+    keep.appendChild(el('p', 'draft-warn', "This is exactly what goes on the ticket. The board's record can't be deleted, and every seat on the board can read it. Take out anything personal."));
+    const row2 = el('div', 'draft-row');
+    let about = null;
+    if (d.about.length > 1) {
+      about = el('select');
+      about.setAttribute('aria-label', 'Which question it goes with');
+      for (const id of d.about) { const o = el('option', '', 'With ' + id); o.value = id; about.appendChild(o); }
+      row2.appendChild(about);
+    }
+    const keepBtn = el('button', 'btn', 'Keep on the ticket');
+    keepBtn.type = 'button';
+    row2.appendChild(keepBtn);
+    keep.appendChild(row2);
+    node.appendChild(keep);
+    const msg = el('p', 'status-msg');
+    msg.setAttribute('role', 'status');
+    node.appendChild(msg);
+    let edited = false;
+    let armed = 0;
+    let sending = false;
+    let dropArmed = 0;
+    const calm = () => { armed = 0; keepBtn.textContent = 'Keep on the ticket'; };
+    function compose() {
+      calm();
+      const parts = [];
+      if (summary && summary.box.checked) parts.push('Summary by ' + summary.text);
+      const said = boxes.filter((b) => b.box.checked).map((b) => b.text);
+      if (said.length) parts.push(said.join('\\n'));
+      area.value = parts.join('\\n\\n');
+      keep.hidden = !parts.length;
+    }
+    const lock = (on) => {
+      edited = on;
+      again.hidden = !on;
+      all.disabled = on;
+      for (const b of boxes.concat(summary ? [summary] : [])) b.box.disabled = on;
+    };
+    // once he trims by hand the ticks stand still, or the next tick would undo his trimming
+    area.addEventListener('input', () => { calm(); if (!edited) lock(true); });
+    again.addEventListener('click', () => { lock(false); compose(); });
+    all.addEventListener('click', () => { for (const b of boxes) b.box.checked = true; compose(); });
+    dropBtn.addEventListener('click', async () => {
+      if (sending) return;
+      if (Date.now() - dropArmed > 6000) {
+        dropArmed = Date.now();
+        dropBtn.textContent = 'Drop it for good?';
+        setTimeout(() => { if (Date.now() - dropArmed >= 6000) dropBtn.textContent = 'Drop it all'; }, 6100);
+        return;
+      }
+      if (Date.now() - dropArmed < 450) return;
+      sending = true;
+      const r = await postJson('/api/call/drop', { draft: d.id });
+      sending = false;
+      if (!r.ok && r.status !== 404) { msg.className = 'status-msg err'; msg.textContent = (r.data && r.data.message) || 'Not dropped.'; }
+    });
+    keepBtn.addEventListener('click', async () => {
+      if (sending || !area.value.trim()) return;
+      if (!armed) {
+        armed = Date.now();
+        keepBtn.textContent = 'Keep it for good?';
+        return;
+      }
+      if (Date.now() - armed < 450) return;
+      sending = true;
+      keepBtn.disabled = true;
+      const body = { draft: d.id, about: about ? about.value : d.about[0], lines: boxes.filter((b) => b.box.checked).map((b) => b.id) };
+      if (summary && summary.box.checked) body.summary = true;
+      if (edited) body.text = area.value;
+      const r = await postJson('/api/call/keep', body);
+      sending = false;
+      keepBtn.disabled = false;
+      calm();
+      if (r.ok) setBanner('Kept on ' + r.data.ticket + ' as a record of the call. The rest of the call is gone.');
+      else {
+        msg.className = 'status-msg err';
+        msg.textContent = r.status === 0 ? 'The board did not answer. Look at the ticket before you try again.' : ((r.data && r.data.message) || 'Not kept.');
+      }
+    });
+    return {
+      node,
+      setSummary(s) {
+        if (!s || summary) return;
+        summary = row(s.who, s.text, null);
+        summary.lab.insertBefore(el('b', '', 'Summary'), summary.lab.lastChild);
+        summary.box.disabled = edited;
+        list.insertBefore(summary.lab, list.firstChild);
+      },
+    };
+  }
+
+  function renderDrafts(drafts) {
+    const list = Array.isArray(drafts) ? drafts : [];
+    const ids = new Set(list.map((d) => d.id));
+    for (const [id, n] of [...draftNodes]) if (!ids.has(id)) { n.node.remove(); draftNodes.delete(id); }
+    for (const d of list) {
+      let n = draftNodes.get(d.id);
+      if (!n) { n = draftCard(d); draftNodes.set(d.id, n); callDrafts.insertBefore(n.node, callDrafts.firstChild); }
+      n.setSummary(d.summary);
+    }
+    callDrafts.hidden = !list.length;
+  }
+
   function renderCall(c) {
+    onStation = Boolean(c && c.station);
+    sayForm.hidden = onStation;
+    if (onStation) {
+      // wipe whatever this page showed while it was one of his own screens, then say only this much
+      myTyped = [];
+      renderTyped();
+      sayInput.value = '';
+      renderCall(null);
+      onStation = true;
+      sayForm.hidden = true;
+      callStatus.textContent = c.active ? 'A call is on.' : 'No active call.';
+      callLines.textContent = '';
+      callLines.appendChild(el('p', 'empty', 'This is a shared station. What is said on a call shows only on your own screens.'));
+      lastLinesSig = 'station';
+      renderCanvas([]);
+      return;
+    }
     reconcileTyped(c);
+    renderDrafts(c && c.drafts);
+    renderAbout((c && c.active && c.about) || []);
 
     if (!c || !c.active) {
       wasCallActive = false;
@@ -1755,13 +2213,13 @@ export const CALL_JS = `(function () {
   /* Quarantined view-only canvas panels: plain text ONLY (textContent), zero links, zero buttons, zero HTML. */
   function renderCanvas(panels) {
     const list = Array.isArray(panels) ? panels : [];
-    const sig = JSON.stringify(list);
+    const sig = JSON.stringify([onStation, list]);
     if (sig === lastCanvasSig) return;
     lastCanvasSig = sig;
     canvasBody.textContent = '';
     canvasCount.textContent = list.length ? String(list.length) : '';
     if (!list.length) {
-      canvasBody.appendChild(el('p', 'empty', 'No room panels showing.'));
+      canvasBody.appendChild(el('p', 'empty', onStation ? 'Not shown on a shared station.' : 'No room panels showing.'));
       return;
     }
     for (const p of list) {

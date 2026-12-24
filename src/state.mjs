@@ -82,7 +82,7 @@ export const READY_FOR_LABELS = {
 };
 
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
-  claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+  claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about', 'call'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
@@ -848,6 +848,9 @@ export function decide(S, actor, req, now, ctx = {}) {
           }
           about = req.about;
         }
+        // a piece of a call the human kept: a record of what was said, and marked so that nobody reads it as his answer
+        if (req.call !== undefined && req.call !== null && req.call !== true) return refuse('bad_request', 'call is true or left out');
+        if (req.call === true && actor.role !== 'human') return refuse('role', 'only the human puts a piece of a call on a ticket');
         const reviewerRead = t.reviewer === actor.name && actor.role !== 'human';
         if (req.read === true && !readerNote && !reviewerRead) return refuse('role', 'only a second reader or the reviewer marks a note as its read');
         // blind reads: while the ticket is open and has readers, what a reader or the reviewer writes is sealed, so no
@@ -856,7 +859,7 @@ export function decide(S, actor, req, now, ctx = {}) {
         // from the readers only (app.mjs sealedFor): the worker keeps the reviewer's word
         const sealed = t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length > 0
           && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
-        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}) };
+        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}), ...(req.call === true ? { call: true } : {}) };
       } else {
         if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length && t.reviewer === actor.name && actor.role !== 'human') {
           return refuse('blind', `${t.id}'s reads are blind until they open: put your review in a note now, and links after they open`);

@@ -538,7 +538,7 @@ function shown(t) {
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
 function talk(t, now) {
-  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
+  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
 const followBtn = (t, about = null) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
@@ -1426,7 +1426,7 @@ export function ticket(t, events, now, who) {
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: `${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});

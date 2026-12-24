@@ -10,6 +10,8 @@
  *   wrote both sides, one figure carries both bubbles; when no against note exists, that side stays empty.
  * - Two-tap confirmation: tapping an option selects it and reveals a separate confirm bar; only the
  *   signed-in human session posts to /api/tickets/<id>/decide (same endpoint and checks as the short list).
+ * - "Talk about this" (only where the call screen is on) asks the call desk to call the seats he ticks. It opens no
+ *   microphone and answers nothing; the answer is still a tap here.
  */
 
 import { effectText } from './state.mjs';
@@ -410,6 +412,29 @@ html, body {
   .answer-dock.compact-phone.expanded .ans-opt { display: inline-flex; }
   .answer-dock.compact-phone .phone-all-toggle { display: inline-flex; width: 100%; }
 }
+.q-bar { position: relative; z-index: 12; }
+.talk-open { align-self: flex-start; }
+.talk-panel {
+  position: absolute; left: 0; top: calc(100% + 6px); z-index: 20; width: min(560px, 100%); max-height: 60vh; overflow-y: auto;
+  padding: 14px; display: flex; flex-direction: column; gap: 10px; background: rgba(11, 21, 38, 0.99);
+}
+.talk-panel[hidden], .talk-more[hidden], #talk-page[hidden] { display: none; }
+.talk-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; }
+.talk-line { font-size: 14px; color: var(--sb-text-secondary); }
+.talk-line.on { color: var(--sb-teal-light); font-weight: 700; }
+.talk-line.bad { color: #fca5a5; }
+.talk-picks { display: flex; flex-direction: column; gap: 6px; }
+.talk-pick { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 10px; cursor: pointer;
+  border: var(--sb-border-subtle); border-radius: var(--sb-radius-sm); }
+.talk-pick input { width: 20px; height: 20px; accent-color: var(--sb-gold-fill); }
+.talk-pick span { color: var(--sb-text-secondary); font-size: 13px; }
+.talk-pick.off { opacity: 0.6; cursor: default; }
+.talk-more summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--sb-gold-bright); }
+.talk-go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+@media (max-width: 900px) {
+  .talk-panel { position: static; width: 100%; max-height: none; margin-top: 8px; }
+  .talk-open { align-self: stretch; }
+}
 @media (max-height: 680px) and (min-width: 901px) {
   .council-shell { padding: 8px 14px 10px; gap: 6px; }
   .top-line { padding: 4px 12px; }
@@ -456,7 +481,7 @@ export function advisorsEmpty({ hasStyle = false, hasBackdrop = false } = {}) {
   return shell('Advisors · muster', body, { hasStyle, hasBackdrop });
 }
 
-export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
+export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, canTalk = false } = {}) {
   const tid = view.ticket.id;
   const tName = view.ticket.name || tid;
   const header = `<header class="sb-panel top-line"><div class="top-brand"><h1>Ask ${esc(view.id)} · ${esc(tName)}</h1></div>
@@ -562,7 +587,14 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     : `<div class="phone-tabs single-seat-row"><div class="sb-panel phone-seat-bar">${esc(singleHeaderLabel)}</div></div>`;
 
   const body = `${header}
-<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraMeta}</span></div><p class="q-text">${esc(a.what)}</p></section>
+<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraMeta}</span></div><p class="q-text">${esc(a.what)}</p>${canTalk ? '<button type="button" class="sb-btn talk-open" id="talk-open" aria-expanded="false" aria-controls="talk-panel">Talk about this</button>' : ''}
+${canTalk ? `<section class="sb-panel talk-panel" id="talk-panel" aria-label="Talk about this" hidden>
+  <div class="talk-head"><strong id="talk-title">Who should be on the call?</strong><button type="button" class="sb-btn" id="talk-close">Close</button></div>
+  <p class="talk-line" id="talk-line" role="status">Asking the desk...</p>
+  <div class="talk-picks" id="talk-picks"></div>
+  <details class="talk-more" id="talk-more" hidden><summary>Someone else</summary><div class="talk-picks" id="talk-others"></div></details>
+  <div class="talk-go"><button type="button" class="sb-btn sb-pri" id="talk-call" disabled>Call them</button><a class="back-link" id="talk-page" href="/call" hidden>Open the call page</a></div>
+</section>` : ''}</section>
 ${stageNote}${recNote}
 ${phoneTabs}
 <section class="${stageClasses}" id="council-stage" aria-label="Advisors">${stageInner}</section>
@@ -588,6 +620,7 @@ ${phoneTabs}
   const clientData = {
     decidePath: `/api/tickets/${enc(tid)}/decide`,
     approval: a.id,
+    crew: canTalk ? view.crew || [] : null,
     initialPic,
     options: order.map((opt) => ({
       text: opt,
@@ -650,6 +683,85 @@ function clearPick(){
   if(bar)bar.classList.remove('show');
   if(dock)dock.classList.remove('confirming');
 }
+var tOpen=document.getElementById('talk-open'),tPanel=document.getElementById('talk-panel');
+if(D.crew&&tOpen&&tPanel){(function(){
+  var line=document.getElementById('talk-line'),picks=document.getElementById('talk-picks'),others=document.getElementById('talk-others');
+  var more=document.getElementById('talk-more'),go=document.getElementById('talk-call'),pageLink=document.getElementById('talk-page'),title=document.getElementById('talk-title');
+  var ticked=null,desk=null,mine=null,open=false,lost=false,busy=false,timer=null,drawn='',said='';
+  var WHY={lapsed:"The desk didn't pick up, so nobody was called. Try again.",too_many:'That is more than one call holds. Nobody was called.',
+    nobody:'None of them is connected right now. Nobody was called.',busy:"You had words waiting at the desk, so nobody was called. Send them or drop them, then try again."};
+  function names(l){return l.length<2?(l[0]||''):l.slice(0,-1).join(', ')+' and '+l[l.length-1]}
+  function onIt(){return desk&&desk.call?desk.call.seats:[]}
+  function count(){return Object.keys(ticked||{}).filter(function(s){return ticked[s]&&onIt().indexOf(s)<0})}
+  function tell(text,cls){if(line.textContent!==text)line.textContent=text;line.className='talk-line'+(cls?' '+cls:'')}
+  function pick(seat,why,can){
+    var l=document.createElement('label'),i=document.createElement('input'),b=document.createElement('strong'),w=document.createElement('span');
+    var there=onIt().indexOf(seat)>=0;
+    i.type='checkbox';i.checked=there||(can&&!!ticked[seat]);i.disabled=!can||there;
+    b.textContent=seat;w.textContent=there?'on the call':(can?why:"can't be called from the desk");
+    l.className='talk-pick'+(can?'':' off');l.appendChild(i);l.appendChild(b);l.appendChild(w);
+    i.addEventListener('change',function(){
+      if(i.checked&&count().length>=desk.most){i.checked=false;said='At most '+desk.most+' at once.';show();return}
+      said='';ticked[seat]=i.checked;show();
+    });
+    return l;
+  }
+  function show(){
+    if(!desk)return;
+    var on=onIt(),about=desk.call&&desk.call.about.indexOf(D.approval)>=0,w=desk.want&&desk.want.id===mine?desk.want:null;
+    // the board forgot a request the desk had not picked up yet: it was restarted
+    if(w)open=w.state==='waiting';
+    else if(open){open=false;lost=true}
+    if(w||about)lost=false; // the desk had it after all
+    if(!ticked&&desk.here){
+      ticked={};var room=desk.most;
+      D.crew.forEach(function(c){if(c.first&&room>0&&desk.seats.indexOf(c.seat)>=0){ticked[c.seat]=true;room--}});
+    }
+    var sig=JSON.stringify([desk.here,desk.seats,on]);
+    if(sig!==drawn){
+      drawn=sig;picks.textContent='';others.textContent='';
+      if(desk.here){
+        var known={};
+        D.crew.forEach(function(c){known[c.seat]=1;picks.appendChild(pick(c.seat,c.why,desk.seats.indexOf(c.seat)>=0))});
+        on.forEach(function(s){if(!known[s]){known[s]=1;picks.appendChild(pick(s,'',true))}});
+        desk.seats.forEach(function(s){if(!known[s])others.appendChild(pick(s,'',true))});
+      }
+      more.hidden=!others.childNodes.length;
+    }
+    title.textContent=on.length?'Bring someone into the call?':'Who should be on the call?';
+    go.textContent=busy||(w&&w.state==='waiting')?'Calling...':(on.length?(count().length||about?'Bring them in':'Talk about this too'):'Call them');
+    go.disabled=!desk.here||busy||!!(w&&w.state==='waiting')||(!count().length&&(!on.length||about));
+    pageLink.hidden=!on.length;
+    if(said)tell(said,'bad');
+    else if(lost)tell('The board lost that request on the way. If nobody answers at your desk, try again.','bad');
+    else if(!desk.here)tell("The call program isn't running at your desk, so nobody can be called from here.",'bad');
+    else if(w&&w.state==='waiting')tell('Calling...');
+    else if(w&&w.state==='refused')tell(WHY[w.why]||'Nobody was called.','bad');
+    else if(about)tell("You're on with "+names(on)+' about this. Hold the talk key at your desk and speak. Your answer is still a tap here.','on');
+    else if(on.length)tell("You're on with "+names(on)+". They stay on, and the call is about this question too.");
+    else tell('This calls them at your desk. The microphone stays closed until you hold the talk key there.');
+  }
+  async function look(){
+    clearTimeout(timer);
+    if(tPanel.hidden)return;
+    try{var r=await fetch('/api/call/desk',{cache:'no-store'});var j=await r.json();if(!r.ok)throw new Error(j.message||'refused');desk=j;show();}
+    catch(e){desk=null;drawn='';go.disabled=true;tell(e&&e.message&&!(e instanceof TypeError)?e.message:'The board did not answer.','bad');}
+    if(!tPanel.hidden)timer=setTimeout(look,document.hidden?10000:2000);
+  }
+  tOpen.addEventListener('click',function(){tPanel.hidden=!tPanel.hidden;tOpen.setAttribute('aria-expanded',tPanel.hidden?'false':'true');said='';lost=false;if(!tPanel.hidden)look()});
+  document.getElementById('talk-close').addEventListener('click',function(){tPanel.hidden=true;tOpen.setAttribute('aria-expanded','false');tOpen.focus()});
+  go.addEventListener('click',async function(){
+    if(busy||!desk)return;
+    var seats=count();if(!seats.length)seats=onIt().slice(0,desk.most);
+    busy=true;said='';show();
+    try{
+      var r=await fetch('/api/call/talk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({about:D.approval,seats:seats})});
+      var j={};try{j=await r.json()}catch(_){}
+      if(r.ok&&j.want){mine=j.want.id;desk.want=j.want}else if(!r.ok)said=j.message||'Nobody was called.';
+    }catch(_){said='The board did not answer. Nobody was called.'}
+    busy=false;show();clearTimeout(timer);timer=setTimeout(look,700);
+  });
+})();}
 document.addEventListener('keydown',function(ev){
   if(ev.key!=='Escape')return;
   if(lb&&lb.classList.contains('show')){lb.classList.remove('show');return;}
