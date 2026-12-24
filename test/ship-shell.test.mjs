@@ -629,3 +629,54 @@ test('T512 round 3 bridge checks: call strip omitted when off, real wake queue, 
   }
 });
 
+test('T512 reports warning: logs once at start for unknown project or seat, ignores revoked historical reviewer, and Log Room explains no passed report', async () => {
+  let clock = 1798080000000;
+  const logs = [];
+  const srv = makeServer({
+    reports: { project: 'NoSuchProject', reviewers: ['ghostseat'] },
+  }, {
+    now: () => clock,
+    log: (m) => logs.push(String(m)),
+  });
+  srv._now = () => clock;
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const repWarns = logs.filter((l) => l.includes('reports: warning:'));
+    assert.equal(repWarns.length, 1, `expected 1 reports warning, got ${JSON.stringify(repWarns)}`);
+    assert.match(repWarns[0], /NoSuchProject/);
+    assert.match(repWarns[0], /ghostseat/);
+    const { cookie } = await signIn(port, srv, 'owner1');
+    const js = await req(port, 'GET', '/ship.js', { headers: { Cookie: cookie } });
+    assert.equal(js.status, 200);
+    assert.match(js.text, /No report has been passed by a reviewer yet\./);
+  } finally {
+    await srv.close();
+  }
+
+  // A reviewer whose token was later revoked (so old passes still count) must NOT trigger an unknown-seat warning.
+  const tmpDir = mkdtempSync(join(tmpdir(), 'muster-t539-revoked-'));
+  const dbPath = join(tmpDir, 'board.db');
+  try {
+    const s1 = makeServer({ db: dbPath }, { now: () => clock });
+    const h = { name: 'owner1', role: 'human' };
+    s1.app.api(h, 'POST', '/api/projects', { name: 'Room', lead: 'lead1' });
+    s1.app.store.tokens.mint('lead1', 'foreman', clock);
+    s1.app.store.tokens.mint('oldrev', 'seat', clock);
+    s1.app.store.tokens.revoke('oldrev', clock + 100);
+    await s1.close();
+
+    const logs2 = [];
+    const s2 = makeServer({ db: dbPath, reports: { project: 'Room', reviewers: ['oldrev'] } }, {
+      now: () => clock + 200,
+      log: (m) => logs2.push(String(m)),
+    });
+    try {
+      const warns2 = logs2.filter((l) => l.includes('reports: warning:'));
+      assert.equal(warns2.length, 0, `revoked historical reviewer must not warn, got ${JSON.stringify(warns2)}`);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

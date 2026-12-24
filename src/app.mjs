@@ -198,6 +198,25 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   const store = openStore(cfg.db || ':memory:', { filesDir: cfg.filesDir, leaseMs: num(cfg.leaseMinutes, 60) * MIN, triageMs: num(cfg.triageHours, 4) * HOUR, leadTriageMs: num(cfg.leadTriageHours, 1) * HOUR });
   const S = store.S;
+  if (reportsCfg.project || reportsCfg.reviewers) {
+    const missing = [];
+    if (reportsCfg.project && !S.projects.has(reportsCfg.project)) {
+      missing.push(`project "${reportsCfg.project}"`);
+    }
+    if (reportsCfg.reviewers) {
+      const knownSeats = new Set(store.tokens.list().filter((r) => r.role === 'seat' || r.role === 'foreman').map((r) => r.name));
+      for (const t of S.tickets.values()) {
+        if (t && t.lastCheck && t.lastCheck.pass && t.lastCheck.by) knownSeats.add(t.lastCheck.by);
+      }
+      const unknownSeats = reportsCfg.reviewers.filter((s) => !knownSeats.has(s));
+      if (unknownSeats.length) {
+        missing.push((unknownSeats.length === 1 ? 'seat ' : 'seats ') + unknownSeats.map((s) => `"${s}"`).join(', '));
+      }
+    }
+    if (missing.length) {
+      log(`reports: warning: config names ${missing.join(' and ')} not known to the board; reports matching only those will not appear`);
+    }
+  }
   const ntfy = makeNtfy(cfg.ntfy, deps);
   const dm = makeChillacks(cfg.chillacks, deps);
   const verify = makeVerifier(cfg.forge, deps);

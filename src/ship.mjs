@@ -1695,7 +1695,7 @@ export const SHIP_JS = `(() => {
       }));
     }
     if (!cards.length) {
-      box.appendChild(el('div', 'room-empty', 'No logs published yet.'));
+      box.appendChild(el('div', 'room-empty', 'No report has been passed by a reviewer yet.'));
       return;
     }
     const grid = el('div', 'log-preview-grid');
@@ -1732,7 +1732,7 @@ export const SHIP_JS = `(() => {
     const days = Array.isArray(logs && logs.days) ? logs.days : [];
 
     if (!eps.length && !today && !days.length) {
-      box.appendChild(el('div', 'room-empty', 'No crew logs or daily reports published yet.'));
+      box.appendChild(el('div', 'room-empty', 'No report has been passed by a reviewer yet.'));
       return;
     }
 
@@ -1845,6 +1845,13 @@ export const SHIP_JS = `(() => {
         stack.appendChild(row);
       }
       sec.appendChild(stack);
+      right.appendChild(sec);
+    } else if (!today) {
+      const sec = el('div', 'room-frame');
+      const hd = el('div', 'room-head');
+      hd.appendChild(el('h3', 'room-title', 'Daily reports'));
+      sec.appendChild(hd);
+      sec.appendChild(el('div', 'room-empty', 'No report has been passed by a reviewer yet.'));
       right.appendChild(sec);
     }
 
