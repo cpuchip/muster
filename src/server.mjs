@@ -34,6 +34,7 @@ import { ticketRef } from './state.mjs';
 import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFile, validateAuthorizeUrl } from './claude-auth.mjs';
 
 const MAX_BODY = 256 * 1024;
+const MAX_CREW_ROOM_BODY = 1024 * 1024; // 512 KB base64 picture + JSON item fields
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
 const COOKIE = 'muster_session';
 const DOOR_COOKIE = '__Host-muster_session'; // the HTTPS door's own: a browser shares cookies between the ports of one name
@@ -996,7 +997,9 @@ export function makeServer(cfg = {}, deps = {}) {
       const counts = path === '/api/usage' && actor && actor.role === 'collector';
       // live call feed carries full state up to 1 MB, from a call_feed token only
       const callFeed = path === '/api/call/feed' && actor && via === 'token' && actor.role === 'call_feed';
-      try { const raw = await readBody(req, big ? MAX_UPLOAD : counts ? MAX_POST : callFeed ? MAX_CALL_FEED_BYTES : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
+      // crew room items may carry a base64 picture up to 512 KB binary (~683 KB base64)
+      const crewRoomItem = /^\/api\/crew-rooms\/[^/]+\/items(?:\/[^/]+)?$/.test(path) && (req.method === 'POST' || req.method === 'PUT');
+      try { const raw = await readBody(req, big ? MAX_UPLOAD : counts ? MAX_POST : callFeed ? MAX_CALL_FEED_BYTES : crewRoomItem ? MAX_CREW_ROOM_BODY : MAX_BODY); body = raw ? JSON.parse(raw) : {}; } catch (err) {
         return send(res, err.status || 400, { ok: false, code: err.status === 413 ? 'too_large' : 'bad_json', message: err.status ? err.message : 'the body is not JSON' });
       }
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
@@ -1314,6 +1317,15 @@ export function makeServer(cfg = {}, deps = {}) {
         const choices = { his: aud.his, house_pending: aud.house_pending };
         const ser = (it) => serializeRoomItem(it, { humanName: boardHuman });
 
+        const pruneUnusedCrewMedia = (sha) => {
+          if (!sha) return;
+          if (app.store.crewRooms.listAll().some((it) => it.mediaSha === sha)) return;
+          for (const t of app.S.tickets.values()) {
+            if (Array.isArray(t.files) && t.files.some((f) => f && f.sha256 === sha)) return;
+          }
+          app.store.blobs.remove(sha);
+        };
+
         // GET /api/crew-rooms/:seat/media/:sha256
         if (parts.length === 3 && parts[1] === 'media') {
           if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
@@ -1388,6 +1400,7 @@ export function makeServer(cfg = {}, deps = {}) {
               return send(res, 403, { ok: false, code: 'forbidden', message: 'only the owning seat or the signed-in human may remove this item' });
             }
             app.store.crewRooms.remove(roomSeat, itemId);
+            if (existing.mediaSha) pruneUnusedCrewMedia(existing.mediaSha);
             sendShipUpdate();
             return send(res, 200, { ok: true, removed: itemId });
           }
@@ -1402,8 +1415,11 @@ export function makeServer(cfg = {}, deps = {}) {
               ...v.item,
               updatedAt: now(),
             });
+            if (existing.mediaSha && existing.mediaSha !== saved.mediaSha) {
+              pruneUnusedCrewMedia(existing.mediaSha);
+            }
             sendShipUpdate();
-            return send(res, 200, { ok: true, item: serializeRoomItem(saved) });
+            return send(res, 200, { ok: true, item: ser(saved) });
           }
           return send(res, 405, { ok: false, code: 'bad_method', message: 'PUT or DELETE required' }, { Allow: 'PUT, DELETE' });
         }
@@ -1824,13 +1840,26 @@ export function makeServer(cfg = {}, deps = {}) {
           });
         }
 
+        const duplicateScreenNameWarning = (name, { excludeHouseId = null, excludeSid = null, atNow, humanName }) => {
+          const needle = String(name || '').trim().toLowerCase();
+          if (!needle) return null;
+          const dupHouse = app.store.houseScreens.list(atNow, houseInactivityMs)
+            .some((s) => s.id !== excludeHouseId && s.name.trim().toLowerCase() === needle);
+          const dupHis = app.store.human.listSessions(humanName, atNow)
+            .some((s) => s.sid !== excludeSid && (s.screenName || s.label || ('Browser ' + s.sid.slice(0, 6))).trim().toLowerCase() === needle);
+          if (!dupHouse && !dupHis) return null;
+          return `Another screen is already named "${String(name).trim()}". Voice moves to that name will ask you to rename one first.`;
+        };
+
         const renameHisMatch = /^\/api\/screens\/([0-9a-f]{12})\/name$/.exec(path);
         if (renameHisMatch && req.method === 'POST') {
           if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
           if (!isHumanCookie) return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may name screens' });
           const resRen = app.store.human.renameSessionBySid(renameHisMatch[1], actor.name, body.name);
           if (!resRen) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid screen id' });
-          return send(res, resRen.ok ? 200 : (resRen.code === 'not_found' ? 404 : 400), resRen);
+          if (!resRen.ok) return send(res, resRen.code === 'not_found' ? 404 : 400, resRen);
+          const warning = duplicateScreenNameWarning(resRen.screenName, { excludeSid: renameHisMatch[1], atNow: at, humanName: actor.name });
+          return send(res, 200, warning ? { ...resRen, duplicateName: true, warning } : resRen);
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such screens endpoint' });
       }
@@ -1880,7 +1909,15 @@ export function makeServer(cfg = {}, deps = {}) {
             const renamed = app.store.houseScreens.rename(screenId, body.name);
             if (!renamed.ok) return send(res, renamed.code === 'not_found' ? 404 : 400, renamed);
             await pushHouseUpdate(screenId);
-            return send(res, 200, renamed);
+            const needle = renamed.screen.name.trim().toLowerCase();
+            const dupHouse = app.store.houseScreens.list(at, houseInactivityMs)
+              .some((s) => s.id !== screenId && s.name.trim().toLowerCase() === needle);
+            const dupHis = app.store.human.listSessions(actor.name, at)
+              .some((s) => (s.screenName || s.label || ('Browser ' + s.sid.slice(0, 6))).trim().toLowerCase() === needle);
+            const warning = (dupHouse || dupHis)
+              ? `Another screen is already named "${renamed.screen.name}". Voice moves to that name will ask you to rename one first.`
+              : null;
+            return send(res, 200, warning ? { ...renamed, duplicateName: true, warning } : renamed);
           }
           if (action === 'share' || action === 'unshare') {
             if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });

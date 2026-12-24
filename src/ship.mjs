@@ -680,7 +680,8 @@ export const SHIP_CSS = `
   --red-bg:#2c1419;
 }
 *{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100%;overflow-x:hidden}
+html{scroll-padding-top:68px}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100%;overflow-x:clip}
 a{color:var(--teal);text-decoration:none}
 a:hover{text-decoration:underline}
 button{font:inherit;color:inherit;cursor:pointer}
@@ -761,14 +762,23 @@ button{font:inherit;color:inherit;cursor:pointer}
 .decided-item-sub{font-size:12.5px;color:var(--muted)}
 .more-btn{margin-top:10px;background:none;border:none;color:var(--teal);font-weight:650;font-size:14px;padding:6px 4px;min-height:40px;text-align:left}
 .more-btn:hover{text-decoration:underline}
-.conn-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:80;max-width:min(680px,calc(100vw - 24px));width:max-content;padding:11px 16px;border-radius:12px;border:1px solid rgba(248,113,113,.85);background:#2a1218;color:#fecaca;font-size:14px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+.ship-status-bar{position:sticky;top:0;z-index:65;min-height:46px;margin:8px 0 10px;padding:5px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ship-status-bar.offline{border-color:rgba(248,113,113,.85);background:#2a1218}
+.ship-rail-ok{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:var(--muted)}
+.ship-rail-ok[hidden]{display:none}
+.rail-dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
+.conn-banner{color:#fecaca;font-size:13px;font-weight:700;line-height:1.25;min-width:0;flex:1 1 auto;overflow-wrap:anywhere}
 .conn-banner[hidden]{display:none}
+.ship-status-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-wrap:wrap}
 .room-pill.warn{border-color:rgba(248,113,113,.65);color:#fecaca;background:rgba(248,113,113,.14)}
 .call-strip.offline{border-color:rgba(248,113,113,.45);color:#fecaca}
-.asks-banner{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:75;max-width:min(420px,calc(100vw - 24px));width:max-content}
-.asks-banner[hidden]{display:none}
-.asks-pending-btn{min-height:44px;padding:10px 20px;border-radius:999px;border:1.5px solid var(--amber);background:#1d1a10;color:var(--amber);font-weight:750;font-size:14px;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+.asks-banner,.voice-hold-banner{display:inline-flex;align-items:center;gap:6px}
+.asks-banner[hidden],.voice-hold-banner[hidden]{display:none}
+.asks-pending-btn{min-height:34px;padding:5px 14px;border-radius:999px;border:1.5px solid var(--amber);background:#1d1a10;color:var(--amber);font-weight:750;font-size:13px;text-align:center}
 .asks-pending-btn:hover{background:#2d2614}
+.voice-hold-stay{min-height:34px;padding:5px 11px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);font-size:12.5px;font-weight:650}
+.voice-hold-stay:hover{color:var(--ink)}
+.station-hint{margin:8px 0 0;font-size:13px;color:var(--muted)}
 .ask-card.closed-placeholder{border-style:dashed;border-color:var(--line);background:var(--panel2);justify-content:center;gap:8px;opacity:.92}
 .closed-msg{margin:0;font-size:14px;font-weight:650;color:var(--amber)}
 .closed-sub{margin:0;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
@@ -888,7 +898,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 }
 @media (max-width: 760px){
   .ship-wrap{padding:10px 10px 84px}
-  .asks-banner{bottom:72px}
+  .ship-status-bar{padding:5px 10px;min-height:44px}
+  .conn-banner{font-size:12px}
   .ship-nav-desk{display:none}
   .ship-mobile-title{display:block}
   .ship-pill{font-size:12px;padding:6px 10px;min-height:34px}
@@ -993,7 +1004,15 @@ export const SHIP_JS = `(() => {
 
   const $ = (id) => document.getElementById(id);
   const mobileTitle = $('ship-mobile-title');
+  const statusBar = $('ship-status-bar');
+  const railOk = $('ship-rail-ok');
   const connBanner = $('ship-conn-banner');
+  const voiceHoldBox = $('ship-voice-hold');
+  let pendingVoiceRoom = null;
+  let lastCrewSig = null;
+  let lastCrewItemIds = new Set();
+  let pendingCrewSnap = null;
+  let crewSelTimer = null;
   const callStrip = $('call-strip');
   const callText = $('call-strip-text');
   const roomsBox = $('ship-rooms');
@@ -1060,6 +1079,8 @@ export const SHIP_JS = `(() => {
       connBanner.textContent = 'No connection since ' + fmtHHMM(disconnectedSince) + ', this may be out of date.';
       connBanner.hidden = false;
     }
+    if (railOk) railOk.hidden = true;
+    if (statusBar) statusBar.classList.add('offline');
     const pill = $('bridge-asks-pill');
     if (pill) {
       pill.textContent = 'No connection';
@@ -1094,6 +1115,8 @@ export const SHIP_JS = `(() => {
       connBanner.hidden = true;
       connBanner.textContent = '';
     }
+    if (railOk) railOk.hidden = false;
+    if (statusBar) statusBar.classList.remove('offline');
     if (callStrip) callStrip.classList.remove('offline');
   }
 
@@ -1401,8 +1424,21 @@ export const SHIP_JS = `(() => {
     } else {
       rec.noteBtn.textContent = 'Note';
     }
-    if (opts.clearNoteInput) rec.noteInput.value = '';
-    if (opts.clearConfirmNote) rec.confirmNote.value = '';
+    if (opts.clearNoteInput) {
+      rec.noteInput.value = '';
+      if (document.activeElement === rec.noteInput) rec.noteInput.blur();
+    } else if (document.activeElement !== rec.noteInput) {
+      const d = savedDrafts.get(rec.key);
+      const wantNote = d && typeof d.note === 'string' ? d.note : '';
+      if (rec.noteInput.value !== wantNote) rec.noteInput.value = wantNote;
+    }
+    if (opts.clearConfirmNote) {
+      rec.confirmNote.value = '';
+    } else if (document.activeElement !== rec.confirmNote) {
+      const d = savedDrafts.get(rec.key);
+      const wantConfirm = d && typeof d.confirmNote === 'string' ? d.confirmNote : '';
+      if (rec.confirmNote.value !== wantConfirm) rec.confirmNote.value = wantConfirm;
+    }
 
     rec.noteSaved.textContent = op.noteSaved || '';
     rec.noteSaved.hidden = !op.noteSaved;
@@ -1595,6 +1631,10 @@ export const SHIP_JS = `(() => {
       const op = getOp(key);
       if (op.decideSending) return;
       cardRec.selectedChoice = choice;
+      const d = savedDrafts.get(key);
+      if (d && typeof d.confirmNote === 'string' && confirmNote.value !== d.confirmNote) {
+        confirmNote.value = d.confirmNote;
+      }
       setConfirmLabel(choice);
       op.decideError = '';
       confirmBar.hidden = false;
@@ -1804,6 +1844,47 @@ export const SHIP_JS = `(() => {
     renderAskList(ctx, snap, { forceFlush: false });
   }
 
+  function hasActiveCardInCurrentRoom() {
+    const ctx = activeRoom === 'projects' ? projCtx : (activeRoom === 'bridge' ? bridgeCtx : null);
+    if (!ctx) return false;
+    const list = ctx.listEl();
+    if (!list) return false;
+    for (const n of list.children) {
+      const k = n.dataset && n.dataset.cardKey;
+      if (!k) continue;
+      const e = ctx.nodes.get(k);
+      if (e && isCardInUse(k, e)) return true;
+    }
+    return false;
+  }
+
+  function renderVoiceHoldBanner() {
+    if (!voiceHoldBox) return;
+    voiceHoldBox.textContent = '';
+    if (!pendingVoiceRoom || pendingVoiceRoom.room === activeRoom) {
+      pendingVoiceRoom = null;
+      voiceHoldBox.hidden = true;
+      return;
+    }
+    const target = pendingVoiceRoom;
+    const goBtn = el('button', 'asks-pending-btn', 'Voice: Switch to ' + target.roomLabel);
+    goBtn.type = 'button';
+    goBtn.addEventListener('click', () => {
+      pendingVoiceRoom = null;
+      voiceHoldBox.hidden = true;
+      setRoom(target.room, true);
+    });
+    const stayBtn = el('button', 'voice-hold-stay', 'Stay');
+    stayBtn.type = 'button';
+    stayBtn.addEventListener('click', () => {
+      pendingVoiceRoom = null;
+      voiceHoldBox.hidden = true;
+    });
+    voiceHoldBox.appendChild(goBtn);
+    voiceHoldBox.appendChild(stayBtn);
+    voiceHoldBox.hidden = false;
+  }
+
   function schedulePendingFlush(delayMs = 150) {
     if (flushTimer) clearTimeout(flushTimer);
     flushTimer = setTimeout(() => {
@@ -1811,6 +1892,12 @@ export const SHIP_JS = `(() => {
       if (locked) return;
       flushCtxIfFree(bridgeCtx);
       flushCtxIfFree(projCtx);
+      if (pendingVoiceRoom && !hasActiveCardInCurrentRoom()) {
+        const next = pendingVoiceRoom;
+        pendingVoiceRoom = null;
+        renderVoiceHoldBanner();
+        setRoom(next.room, true);
+      }
     }, delayMs);
   }
 
@@ -2681,6 +2768,8 @@ export const SHIP_JS = `(() => {
           else if (s.when) mBits.push(s.when);
           else mBits.push('Put off');
           info.appendChild(el('div', 'snooze-meta', mBits.join(' · ')));
+          const bringErr = el('div', 'status-msg');
+          info.appendChild(bringErr);
           row.appendChild(info);
 
           const bringBtn = el('button', 'btn', 'Bring back');
@@ -2692,6 +2781,9 @@ export const SHIP_JS = `(() => {
             unsnoozing.add(uKey);
             bringBtn.disabled = true;
             bringBtn.textContent = 'Bringing back';
+            bringErr.className = 'status-msg';
+            bringErr.removeAttribute('role');
+            bringErr.textContent = '';
             sendTouch();
             const r = await postJson('/api/tickets/' + encodeURIComponent(s.ticketId) + '/defer', {
               approval: s.id,
@@ -2706,6 +2798,9 @@ export const SHIP_JS = `(() => {
             } else {
               bringBtn.disabled = false;
               bringBtn.textContent = 'Try again';
+              bringErr.className = 'status-msg err';
+              bringErr.setAttribute('role', 'alert');
+              bringErr.textContent = 'Could not bring back: ' + formatFailReason(r);
             }
           });
           row.appendChild(bringBtn);
@@ -2830,8 +2925,18 @@ export const SHIP_JS = `(() => {
       if (isBad) {
         attentionCards.push(makeCard(m.name, bits.join(' · ') || 'Needs attention', ' bad', 'Needs attention'));
       } else if (isUntracked) {
-        const tag = m.authUnknownExpiry ? 'Unknown' : (m.authStatus === 'not checked yet' ? 'Not checked' : 'Quiet');
-        addUntracked(m.name, bits.join(' · ') || 'not checked yet', tag);
+        const isNothingHeard = m.status === 'quiet' && !m.authUnknownExpiry && m.authStatus !== 'not checked yet';
+        const tag = m.authUnknownExpiry ? 'Unknown' : (m.authStatus === 'not checked yet' ? 'Not checked' : 'Nothing heard');
+        if (isNothingHeard) {
+          const nhBits = [];
+          if (m.lastSeen) nhBits.push('Nothing heard since ' + fmtHHMM(m.lastSeen) + ' (' + fmtAgeWords(m.lastSeen, nowMs) + ')');
+          else nhBits.push('Nothing heard from this box yet');
+          if (m.totalSeats > 0) nhBits.push(m.liveSeats + ' of ' + m.totalSeats + ' crew online');
+          if (m.authStatus) nhBits.push('Sign-in: ' + m.authStatus);
+          addUntracked(m.name, nhBits.join(' · '), tag);
+        } else {
+          addUntracked(m.name, bits.join(' · ') || 'not checked yet', tag);
+        }
       } else {
         okCards.push(makeCard(m.name, bits.join(' · ') || 'OK', ' ok', 'OK'));
       }
@@ -3023,12 +3128,28 @@ export const SHIP_JS = `(() => {
     box.appendChild(sections);
   }
 
-  function renderCrewRoom(crew, nowMs) {
+  function hasSelectionIn(node) {
+    if (!node || !window.getSelection) return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    const a = sel.anchorNode;
+    const f = sel.focusNode;
+    return Boolean((a && node.contains(a)) || (f && node.contains(f)));
+  }
+
+  function renderCrewRoom(crew, nowMs, opts = {}) {
     const box = $('crew-room-body');
     if (!box) return;
-    box.textContent = '';
     const list = Array.isArray(crew) ? crew : [];
+    const houseView = Boolean(latestSnap && latestSnap.houseView);
+    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the signed-in human';
     if (!list.length) {
+      const emptySig = 'empty:' + houseView;
+      if (!opts.force && emptySig === lastCrewSig) return;
+      lastCrewSig = emptySig;
+      lastCrewItemIds = new Set();
+      pendingCrewSnap = null;
+      box.textContent = '';
       box.appendChild(el('div', 'room-empty', 'No crew registered yet.'));
       return;
     }
@@ -3039,8 +3160,28 @@ export const SHIP_JS = `(() => {
     }
     const seat = list.find((c) => c.name === selectedSeat) || list[0];
     const items = (seat.room && Array.isArray(seat.room.items)) ? seat.room.items : [];
-
-    const houseView = Boolean(latestSnap && latestSnap.houseView);
+    const nextItemIds = new Set(items.map((it) => it.id));
+    const itemRemoved = [...lastCrewItemIds].some((id) => !nextItemIds.has(id));
+    const seatAge = !houseView && !seat.live && seat.lastSeen ? fmtAge(seat.lastSeen, nowMs) : '';
+    const crewSig = JSON.stringify({
+      selected: seat.name,
+      houseView,
+      ownerName,
+      seatAge,
+      tabs: list.map((c) => [c.name, !!c.live, c.roomCount || 0]),
+      seatMeta: { live: !!seat.live, openCount: seat.openCount || 0, leads: seat.leads || [], latestMedia: seat.latestMedia || null, href: seat.href || '' },
+      items,
+    });
+    if (!opts.force && crewSig === lastCrewSig) return;
+    // Preserve active text selection across board updates, except on houseView / item removal (instant takedown).
+    if (!opts.force && !houseView && !itemRemoved && hasSelectionIn(box)) {
+      pendingCrewSnap = { crew, nowMs };
+      return;
+    }
+    lastCrewSig = crewSig;
+    lastCrewItemIds = nextItemIds;
+    pendingCrewSnap = null;
+    box.textContent = '';
 
     // 1. Crew room selector pills (furnished rooms first, then rest of crew).
     const tabs = el('div', 'proj-tabs');
@@ -3059,8 +3200,10 @@ export const SHIP_JS = `(() => {
       btn.addEventListener('click', () => {
         if (selectedSeat === c.name) return;
         selectedSeat = c.name;
+        lastCrewSig = null;
+        pendingCrewSnap = null;
         sendTouch();
-        if (latestSnap) renderCrewRoom(latestSnap.crew, latestSnap.at);
+        if (latestSnap) renderCrewRoom(latestSnap.crew, latestSnap.at, { force: true });
       });
       tabs.appendChild(btn);
     }
@@ -3077,7 +3220,6 @@ export const SHIP_JS = `(() => {
     const allSignedInOnly = !houseView && contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
     const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
 
-    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the signed-in human';
     const ownScreensLabel = 'Only ' + ownerName + ', on their own screens';
     const houseScreensLabel = 'Also on shared house screens, after another seat has read it';
 
@@ -3331,6 +3473,12 @@ export const SHIP_JS = `(() => {
     locked = true;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (crewSelTimer) { clearTimeout(crewSelTimer); crewSelTimer = null; }
+    pendingVoiceRoom = null;
+    renderVoiceHoldBanner();
+    lastCrewSig = null;
+    lastCrewItemIds = new Set();
+    pendingCrewSnap = null;
     if (es) { try { es.close(); } catch {} es = null; }
     document.querySelectorAll('audio').forEach((a) => { try { a.pause(); a.removeAttribute('src'); } catch {} });
     if (roomsBox) {
@@ -3365,6 +3513,8 @@ export const SHIP_JS = `(() => {
     const pill = $('bridge-asks-pill');
     if (pill) { pill.textContent = 'Locked'; pill.className = 'room-pill'; }
     if (connBanner) { connBanner.textContent = ''; connBanner.hidden = true; }
+    if (railOk) railOk.hidden = true;
+    if (statusBar) statusBar.classList.remove('offline');
     if (callText) callText.textContent = 'Locked';
     if (callStrip) { callStrip.classList.remove('live'); callStrip.classList.remove('offline'); }
     if (lockMsg && message) lockMsg.textContent = message;
@@ -3390,10 +3540,26 @@ export const SHIP_JS = `(() => {
     }).catch(() => {});
   }
 
+  document.addEventListener('selectionchange', () => {
+    if (!pendingCrewSnap || locked) return;
+    if (crewSelTimer) clearTimeout(crewSelTimer);
+    crewSelTimer = setTimeout(() => {
+      crewSelTimer = null;
+      if (!pendingCrewSnap || locked) return;
+      const box = $('crew-room-body');
+      if (hasSelectionIn(box)) return;
+      const next = pendingCrewSnap;
+      pendingCrewSnap = null;
+      renderCrewRoom(next.crew, next.nowMs);
+    }, 150);
+  });
+
   document.querySelectorAll('[data-room-link]').forEach((node) => {
     node.addEventListener('click', (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
       ev.preventDefault();
+      pendingVoiceRoom = null;
+      renderVoiceHoldBanner();
       setRoom(node.getAttribute('data-room-link'), true);
       sendTouch();
     });
@@ -3554,7 +3720,15 @@ export const SHIP_JS = `(() => {
       if (locked) return;
       try {
         const d = JSON.parse(ev.data);
-        if (d && VALID_ROOMS.includes(d.room)) setRoom(d.room, true);
+        if (!d || !VALID_ROOMS.includes(d.room)) return;
+        if (d.by === 'voice' && d.room !== activeRoom && hasActiveCardInCurrentRoom()) {
+          pendingVoiceRoom = { room: d.room, roomLabel: d.roomLabel || ROOM_TITLES[d.room] || d.room };
+          renderVoiceHoldBanner();
+          return;
+        }
+        pendingVoiceRoom = null;
+        renderVoiceHoldBanner();
+        setRoom(d.room, true);
       } catch {}
     });
     es.onerror = () => {
@@ -3682,8 +3856,15 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
       <button type="button" class="ship-signout" id="ship-signout">Sign out</button>
     </div>
   </header>
-  <div class="conn-banner" id="ship-conn-banner" role="alert" hidden></div>
-  <div class="asks-banner" id="bridge-asks-pending" hidden></div>
+  ${isStation ? '<p class="station-hint">A screen others walk past should be a paired House screen instead.</p>' : ''}
+  <div class="ship-status-bar" id="ship-status-bar">
+    <span class="ship-rail-ok" id="ship-rail-ok"><span class="rail-dot" aria-hidden="true"></span><span>Connected</span></span>
+    <div class="conn-banner" id="ship-conn-banner" role="alert" hidden></div>
+    <div class="ship-status-actions">
+      <div class="asks-banner" id="bridge-asks-pending" hidden></div>
+      <div class="voice-hold-banner" id="ship-voice-hold" hidden></div>
+    </div>
+  </div>
   ${callStripHtml}
   <div class="ship-rooms" id="ship-rooms">
     ${bridgeHtml}
@@ -3768,6 +3949,7 @@ p{margin:0 0 16px;color:#95a8c5;font-size:14px}
 <div class="lock-card" role="dialog" aria-modal="true" aria-labelledby="ship-lock-title">
   <h1 id="ship-lock-title">Station locked</h1>
   <p>This station screen locked after 30 minutes idle. Sign in again to unlock.</p>
+  <p class="station-hint">A screen others walk past should be a paired House screen instead.</p>
   <div class="actions">
     ${canPasskey ? '<button type="button" class="btn-primary" id="ship-unlock-passkey">Unlock with passkey</button>' : ''}
     <a class="btn-secondary" href="${esc(nextPath)}">Try again</a>

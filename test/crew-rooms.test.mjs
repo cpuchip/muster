@@ -229,6 +229,7 @@ test('T513 House view filters on the server (state + SSE stream), strips empty-r
   const srv = makeServer({ db: ':memory:' }, {});
   const { port } = await srv.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
+  const ac = new AbortController();
   try {
     const tCrew1 = srv.app.store.tokens.mint('crew1', 'seat', Date.now());
     const tCrew2 = srv.app.store.tokens.mint('crew2', 'seat', Date.now());
@@ -315,7 +316,6 @@ test('T513 House view filters on the server (state + SSE stream), strips empty-r
 
     // 4. /ship/events?view=house SSE stream: initial snapshot + live updates never leak private/pending markers,
     //    and taking a yes back removes the item immediately on the stream.
-    const ac = new AbortController();
     const sseRes = await fetch(`${base}/ship/events?view=house`, { headers: { Cookie: cookie }, signal: ac.signal });
     assert.equal(sseRes.status, 200);
     const reader = sseRes.body.getReader();
@@ -375,8 +375,8 @@ test('T513 House view filters on the server (state + SSE stream), strips empty-r
     assert.ok(!ev3.raw.includes('PUB_MARKER_GAMMA'), 'revoked item must disappear from House SSE immediately');
     assert.equal(ev3.data.crew.find((c) => c.name === 'crew1').roomCount, 0);
 
-    ac.abort();
   } finally {
+    ac.abort();
     srv.server?.closeAllConnections?.();
     await srv.close();
   }
@@ -386,6 +386,7 @@ test('T513 review-house requires matching contentHash (400 missing, 409 changed 
   const srv = makeServer({ db: ':memory:' }, {});
   const { port } = await srv.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
+  const ac = new AbortController();
   try {
     const tAnn = srv.app.store.tokens.mint('ann', 'seat', Date.now());
     const tBen = srv.app.store.tokens.mint('ben', 'seat', Date.now());
@@ -453,6 +454,7 @@ test('T513 shared station gets only house items and loses signed-in-only items l
   const srv = makeServer({ db: ':memory:' }, {});
   const { port } = await srv.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
+  const ac = new AbortController();
   try {
     const t1 = srv.app.store.tokens.mint('crew1', 'seat', Date.now());
     const t2 = srv.app.store.tokens.mint('crew2', 'seat', Date.now());
@@ -515,7 +517,6 @@ test('T513 shared station gets only house items and loses signed-in-only items l
 
     // 2. A non-station browser session sees signed-in-only items, then loses them AT ONCE on open SSE when marked station.
     const cookie = await signInHuman(base, srv);
-    const ac = new AbortController();
     const sseRes = await fetch(`${base}/ship/events`, { headers: { Cookie: cookie }, signal: ac.signal });
     assert.equal(sseRes.status, 200);
     const reader = sseRes.body.getReader();
@@ -563,9 +564,8 @@ test('T513 shared station gets only house items and loses signed-in-only items l
     const ev2 = await nextEvent();
     assert.equal(ev2.event, 'update');
     assert.ok(!ev2.raw.includes('LIVE_ST_PRIV_MARKER'), 'live private item must not reach newly-marked station SSE');
-
-    ac.abort();
   } finally {
+    ac.abort();
     srv.server?.closeAllConnections?.();
     await srv.close();
   }
