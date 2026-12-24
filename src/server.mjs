@@ -1864,6 +1864,7 @@ export function makeServer(cfg = {}, deps = {}) {
         'Cache-Control': 'private, no-store',
       });
     }
+    const pageNavLinks = stationState.isStation ? [] : navLinks;
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
@@ -1871,7 +1872,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks,
+        navLinks: pageNavLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
@@ -1883,7 +1884,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks,
+        navLinks: pageNavLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path.startsWith('/reports/')) {
@@ -1897,7 +1898,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks,
+        navLinks: pageNavLinks,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path === '/advisors' || path === '/advisors/') {
@@ -1920,30 +1921,31 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
+    const viewActor = stationState.isStation ? { ...actor, isStation: true } : actor;
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') {
       const rawBy = url.searchParams.get('by') || '';
       const by = rawBy === 'project' || rawBy === 'seat' ? rawBy : 'now';
-      return send(res, 200, views.home(x, actor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
+      return send(res, 200, views.home(x, viewActor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
     }
-    if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
-    if (path === '/crew') return send(res, 200, views.crew(x, actor, { seatMedia: app.seatLatestMedia() }));
-    if (path === '/p') return send(res, 200, views.projects(x, actor));
+    if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), viewActor));
+    if (path === '/crew') return send(res, 200, views.crew(x, viewActor, { seatMedia: app.seatLatestMedia() }));
+    if (path === '/p') return send(res, 200, views.projects(x, viewActor));
     if (path.startsWith('/p/') || path.startsWith('/s/')) {
       let name = '';
       try { name = decodeURIComponent(path.slice(3)); } catch { name = ''; }
       const v = path.startsWith('/p/') ? app.projectView(name) : app.seatView(name);
       if (!v) return send(res, 404, views.signedOut(path.startsWith('/p/') ? 'No such project.' : 'No such seat.'));
-      return send(res, 200, path.startsWith('/p/') ? views.project(v, actor) : views.seat(v, actor));
+      return send(res, 200, path.startsWith('/p/') ? views.project(v, viewActor) : views.seat(v, viewActor));
     }
-    if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), actor));
-    if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), actor));
-    if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), actor));
+    if (path === '/days') return send(res, 200, views.days(app.daysView(url.searchParams.get('d') || ''), viewActor));
+    if (path === '/holdings') return send(res, 200, views.holdings(app.holdingsView(now()), viewActor));
+    if (path === '/hub') return send(res, 200, views.hub(app.hubOf(url.searchParams.get('w') || '24h'), viewActor));
     if (path === '/canvas') {
       if (stationState.isStation) {
-        return send(res, 200, views.canvas({ stationBlocked: true }, actor));
+        return send(res, 200, views.canvas({ stationBlocked: true }, viewActor));
       }
       const canvas = resolveCanvasUrl(cfg, canvasUrlFile);
       const rawSurface = (url.searchParams.get('surface') || '').trim();
@@ -1963,9 +1965,9 @@ export function makeServer(cfg = {}, deps = {}) {
         mixedContent,
         surfaces: listed.surfaces,
         fetchError: canvas && !listed.ok ? listed.error : null,
-      }, actor), headers);
+      }, viewActor), headers);
     }
-    if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), actor));
+    if (path === '/usage') return send(res, 200, views.usage(app.usageOf(), viewActor));
     if (path === '/grants' || path === '/sessions') {
       const atNow = now();
       const pkDoor = doorFor(req);
@@ -1974,9 +1976,9 @@ export function makeServer(cfg = {}, deps = {}) {
       const freshLinkRequired = pkList.length === 0 && everCount > 0 && !isFreshLinkSession(app.store.human.sessionInfo(session), atNow);
       const sesList = app.store.human.listSessions(actor.name, atNow).map(({ hash: h, ...rest }) => ({ ...rest, current: h === sessionHash }));
       if (path === '/sessions') {
-        return send(res, 200, views.sessions({ passkeys: pkList, sessions: sesList, door: pkDoor, freshLinkRequired }, atNow, actor));
+        return send(res, 200, views.sessions({ passkeys: pkList, sessions: sesList, door: pkDoor, freshLinkRequired }, atNow, viewActor));
       }
-      return send(res, 200, views.grants([...app.S.grants.values()], atNow, actor, [...app.S.projects.values()], {
+      return send(res, 200, views.grants([...app.S.grants.values()], atNow, viewActor, [...app.S.projects.values()], {
         claudeAuth: app.claudeAuthOf(),
         transportOk,
         door: x.door,
@@ -1991,7 +1993,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const get = (k, max) => (url.searchParams.get(k) || '').trim().slice(0, max);
       const pick = { q: get('q', 80), s: get('s', 20), project: get('project', 64), seat: get('seat', 64) };
       const list = [...app.S.tickets.values()].map((t) => app.brief(t));
-      return send(res, 200, views.tickets(list, now(), pick, actor, [...app.S.projects.values()].map((p) => p.name)));
+      return send(res, 200, views.tickets(list, now(), pick, viewActor, [...app.S.projects.values()].map((p) => p.name)));
     }
     if (path.startsWith('/t/')) {
       let id = '';
@@ -2001,7 +2003,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (found.code === 'not_epic') return send(res, 404, views.signedOut(found.error.charAt(0).toUpperCase() + found.error.slice(1) + '.'));
       const t = found.t;
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
-      return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), actor));
+      return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), viewActor));
     }
     return send(res, 404, views.signedOut('No such page.'));
   }

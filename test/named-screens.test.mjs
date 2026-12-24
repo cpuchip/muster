@@ -660,3 +660,35 @@ test('T516 screens page delivered=0 wording: wall and his screens report honest 
     await srv.close();
   }
 });
+
+test('T516 shared station hides external nav_links (canvas address) on every board page; non-station keeps them', async () => {
+  let clock = 1798157000000;
+  const canvasUrl = 'http://canvas.example:8186';
+  const srv = makeServer({
+    stationIdleMs: 5000,
+    canvas_url: canvasUrl,
+    nav_links: [{ label: 'Bridge', url: `${canvasUrl}/s/bridge` }],
+  }, { now: () => clock });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const station = await signIn(port, srv, 'owner1', clock, { station: true });
+    const own = await signIn(port, srv, 'owner1', clock, { station: false });
+
+    // Shared station: no canvas URL or external nav_link on /, /p, /crew, /reports, /canvas.
+    for (const p of ['/', '/p', '/crew', '/reports', '/canvas']) {
+      const r = await req(port, 'GET', p, { headers: { Cookie: station.cookie } });
+      assert.equal(r.status, 200, `station GET ${p}`);
+      assert.equal(r.text.includes('canvas.example'), false, `station GET ${p} must not contain canvas host`);
+      assert.equal(r.text.includes('8186'), false, `station GET ${p} must not contain canvas port`);
+    }
+
+    // Owner's own unlocked non-station screen: keeps nav_links on / and /reports.
+    for (const p of ['/', '/reports']) {
+      const r = await req(port, 'GET', p, { headers: { Cookie: own.cookie } });
+      assert.equal(r.status, 200, `own GET ${p}`);
+      assert.ok(r.text.includes(`${canvasUrl}/s/bridge`), `own GET ${p} should keep configured nav_links`);
+    }
+  } finally {
+    await srv.close();
+  }
+});
