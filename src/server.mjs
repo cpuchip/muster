@@ -1864,7 +1864,7 @@ export function makeServer(cfg = {}, deps = {}) {
         'Cache-Control': 'private, no-store',
       });
     }
-    const pageNavLinks = stationState.isStation ? [] : navLinks;
+    const ownScreen = Boolean(via === 'cookie' && actor && actor.role === 'human' && !stationState.isStation && !stationState.locked);
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
@@ -1872,7 +1872,8 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks: pageNavLinks,
+        navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
@@ -1884,7 +1885,8 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks: pageNavLinks,
+        navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path.startsWith('/reports/')) {
@@ -1898,7 +1900,8 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-        navLinks: pageNavLinks,
+        navLinks,
+        ownScreen,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path === '/advisors' || path === '/advisors/') {
@@ -1921,7 +1924,7 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
-    const viewActor = stationState.isStation ? { ...actor, isStation: true } : actor;
+    const viewActor = ownScreen ? { ...actor, ownScreen: true } : actor;
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);

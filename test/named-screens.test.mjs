@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { makeServer } from '../src/server.mjs';
 import { RULES } from '../src/state.mjs';
+import * as views from '../src/views.mjs';
+import { reportsPage } from '../src/reports.mjs';
 
 function req(port, method, path, { headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
@@ -688,6 +690,75 @@ test('T516 shared station hides external nav_links (canvas address) on every boa
       assert.equal(r.status, 200, `own GET ${p}`);
       assert.ok(r.text.includes(`${canvasUrl}/s/bridge`), `own GET ${p} should keep configured nav_links`);
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T516 default-off external nav links: off on all page routes, 404s, and error pages for station and signed-out; on only for own unlocked screen', async () => {
+  let clock = 1798158000000;
+  const markerHost = 'marker-canvas.example';
+  const markerUrl = `http://${markerHost}:8186`;
+  const markerLink = `${markerUrl}/s/bridge`;
+  const srv = makeServer({
+    stationIdleMs: 5000,
+    callScreen: { enabled: true },
+    canvas_url: markerUrl,
+    nav_links: [{ label: 'Bridge', url: markerLink }],
+  }, {
+    now: () => clock,
+    fetch: async () => ({ ok: true, json: async () => ({ surfaces: { house: 1 } }) }),
+  });
+  const app = srv.app;
+  const H = { name: 'owner1', role: 'human' };
+  const F = { name: 'lead1', role: 'foreman' };
+  app.store.tokens.mint('lead1', 'foreman', clock);
+  app.store.tokens.mint('crew1', 'seat', clock);
+  app.api(H, 'POST', '/api/projects', { name: 'Atlas', lead: 'lead1' });
+  const t = app.api(F, 'POST', '/api/tickets', { title: 'Job 1', why: 'w', project: 'Atlas', worker: 'crew1' }).body.ticket;
+
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const station = await signIn(port, srv, 'owner1', clock, { station: true });
+    const own = await signIn(port, srv, 'owner1', clock, { station: false });
+
+    // Direct view default-off check: calling views.home or reportsPage without ownScreen:true draws no external nav links.
+    views.setNavLinks([{ label: 'Bridge', url: markerLink }]);
+    const directHome = views.home(app.exceptions(), { name: 'owner1', role: 'human' }, { transportOk: true });
+    assert.equal(directHome.includes(markerHost), false, 'views.home without ownScreen:true must not draw external nav links');
+    const directRep = reportsPage(app.reportsView(), { navLinks: [{ label: 'Bridge', url: markerLink }] });
+    assert.equal(directRep.includes(markerHost), false, 'reportsPage without ownScreen:true must not draw external nav links');
+
+    const allPageRoutes = [
+      '/', '/new', '/p', '/p/Atlas', '/p/NoSuchProject',
+      '/crew', '/s/crew1', '/s/NoSuchSeat',
+      '/reports', '/reports/2099-01-01', '/reports/log/T99999',
+      '/advisors', '/advisors/A99999',
+      '/days', '/holdings', '/hub',
+      '/canvas', '/canvas?surface=bad!surface',
+      '/usage', '/grants', '/sessions',
+      '/tickets', `/t/${t.id}`, '/t/T99999', `/t/E${t.id.slice(1)}`,
+      '/ship', '/ship/bridge', '/ship/logs', '/ship/projects', '/ship/engineering', '/ship/crew',
+      '/screens', '/house-screens', '/house', '/call',
+      '/signin?code=bad', '/no-such-page-at-all',
+    ];
+
+    // Station and signed-out: marker address appears in NONE of the routes (including 404s and error pages).
+    for (const [mode, hdrs] of [['station', { Cookie: station.cookie }], ['signed-out', {}]]) {
+      for (const p of allPageRoutes) {
+        const r = await req(port, 'GET', p, { headers: hdrs });
+        assert.equal(r.text.includes(markerHost), false, `${mode} GET ${p} (status ${r.status}) must not contain ${markerHost}`);
+        assert.equal(r.text.includes('8186'), false, `${mode} GET ${p} (status ${r.status}) must not contain 8186`);
+      }
+    }
+
+    // Owner's own unlocked non-station screen: marker address IS present on the home page (and /reports).
+    const ownHome = await req(port, 'GET', '/', { headers: { Cookie: own.cookie } });
+    assert.equal(ownHome.status, 200);
+    assert.ok(ownHome.text.includes(markerLink), 'own unlocked home page must show configured nav link');
+    const ownRep = await req(port, 'GET', '/reports', { headers: { Cookie: own.cookie } });
+    assert.equal(ownRep.status, 200);
+    assert.ok(ownRep.text.includes(markerLink), 'own unlocked reports page must show configured nav link');
   } finally {
     await srv.close();
   }

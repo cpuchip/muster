@@ -385,9 +385,9 @@ const BUILD = createHash('sha256').update(CSS + JS).digest('hex').slice(0, 12);
  * nothing. Added 2026-11-17 for pages open across that day's deploy; take it out a release later. */
 const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b)location.reload()">';
 
-function layout(title, active, body, who, { wide = false, head = '', hideExternalNav = false } = {}) {
-  const noExtNav = hideExternalNav || Boolean(who && who.isStation);
-  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...(noExtNav ? [] : extraNavLinks.map((l) => [l.url, l.label, true])), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
+function layout(title, active, body, who, { wide = false, head = '' } = {}) {
+  const showExternalNav = Boolean(who && who.role === 'human' && who.ownScreen === true);
+  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
   const nav = localNav
     .map(([h, l, ext]) => ext
       ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
@@ -1476,7 +1476,7 @@ export function canvas(v, who) {
   if (v.stationBlocked) {
     const body = `<div class="stack"><h1>Canvas</h1>
 <section class="card"><p>The canvas isn't shown on shared screens.</p></section></div>`;
-    return layout('Canvas · muster', '/canvas', body, who, { hideExternalNav: true });
+    return layout('Canvas · muster', '/canvas', body, who);
   }
   if (!v.canvas) {
     const body = `<div class="stack"><h1>Canvas</h1>

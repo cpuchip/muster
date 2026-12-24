@@ -1005,14 +1005,15 @@ function renderEpisodes(episodes, { showAll = false, basePath = '/reports', onTo
   return `<h2 class="section-label" id="logs">${esc(title)}</h2><ul class="older-list">${rows}</ul>${more}`;
 }
 
-function renderTopLinks(navLinks = []) {
+function renderTopLinks(navLinks = [], ownScreen = false) {
+  if (!ownScreen) return '';
   return (Array.isArray(navLinks) ? navLinks : [])
     .map((l) => `<a class="top-link" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label)}</a>`)
     .join('');
 }
 
-export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [] } = {}) {
-  const extra = renderTopLinks(navLinks);
+export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false } = {}) {
+  const extra = renderTopLinks(navLinks, ownScreen);
   const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${esc(l.text)}</div></li>`).join('');
   return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div>${extra}<a class="top-link" href="/">Board</a></header>
 <section class="sb-panel report-card">
@@ -1033,8 +1034,8 @@ function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
 <body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main></body></html>`;
 }
 
-export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [] } = {}) {
-  const extra = renderTopLinks(navLinks);
+export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false } = {}) {
+  const extra = renderTopLinks(navLinks, ownScreen);
   const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div>${extra}<a class="top-link" href="/advisors">Advisors</a></header>`;
 
   // The newest log comes before a report that is no newer: a long report would push it out of sight.
