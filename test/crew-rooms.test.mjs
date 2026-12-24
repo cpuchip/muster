@@ -457,15 +457,24 @@ test('T513 shared station gets only house items and loses signed-in-only items l
     const h1 = { 'Content-Type': 'application/json', Authorization: `Bearer ${t1}` };
     const h2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${t2}` };
 
+    const privJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x01, 0xff, 0xd9]);
+    const pubJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x02, 0xff, 0xd9]);
+
     const privRes = await (await fetch(`${base}/api/crew-rooms/crew1/items`, {
       method: 'POST', headers: h1,
-      body: JSON.stringify({ kind: 'log', title: 'STATION_PRIV_TITLE', body: 'STATION_PRIV_MARKER' }),
+      body: JSON.stringify({
+        kind: 'log', title: 'STATION_PRIV_TITLE', body: 'STATION_PRIV_MARKER',
+        media: { type: 'image/jpeg', data: privJpg.toString('base64'), alt: 'Private img' },
+      }),
     })).json();
     assert.equal(privRes.item.audience, 'Only the owner, on their own screens');
 
     const pubRes = await (await fetch(`${base}/api/crew-rooms/crew1/items`, {
       method: 'POST', headers: h1,
-      body: JSON.stringify({ kind: 'shelf', title: 'STATION_PUB_TITLE', body: 'STATION_PUB_MARKER', visibility: 'house_pending' }),
+      body: JSON.stringify({
+        kind: 'shelf', title: 'STATION_PUB_TITLE', body: 'STATION_PUB_MARKER', visibility: 'house_pending',
+        media: { type: 'image/jpeg', data: pubJpg.toString('base64'), alt: 'Public img' },
+      }),
     })).json();
     assert.equal((await fetch(`${base}/api/crew-rooms/crew1/items/${pubRes.item.id}/review-house`, {
       method: 'POST', headers: h2, body: JSON.stringify({ pass: true, contentHash: pubRes.item.contentHash }),
@@ -481,6 +490,20 @@ test('T513 shared station gets only house items and loses signed-in-only items l
     const stRoomRaw = await (await fetch(`${base}/api/crew-rooms/crew1`, { headers: { Cookie: stCookie } })).text();
     assert.ok(!stRoomRaw.includes('STATION_PRIV_MARKER'), 'station /api/crew-rooms/:seat must never include signed-in-only items');
     assert.ok(stRoomRaw.includes('STATION_PUB_MARKER'));
+
+    // Station media path: 404 on private item media, 200 on approved house item media
+    assert.equal((await fetch(`${base}${privRes.item.mediaSrc}`, { headers: { Cookie: stCookie } })).status, 404);
+    assert.equal((await fetch(`${base}${pubRes.item.mediaSrc}`, { headers: { Cookie: stCookie } })).status, 200);
+
+    // Station DELETE is refused (403) for both house and private items, and items remain intact
+    assert.equal((await fetch(`${base}/api/crew-rooms/crew1/items/${pubRes.item.id}`, {
+      method: 'DELETE', headers: { Cookie: stCookie, Origin: base, 'Content-Type': 'application/json' },
+    })).status, 403);
+    assert.equal((await fetch(`${base}/api/crew-rooms/crew1/items/${privRes.item.id}`, {
+      method: 'DELETE', headers: { Cookie: stCookie, Origin: base, 'Content-Type': 'application/json' },
+    })).status, 403);
+    const afterDelCheck = await (await fetch(`${base}/api/crew-rooms/crew1`, { headers: h1 })).json();
+    assert.equal(afterDelCheck.items.length, 2, 'station DELETE refused: both items still present');
 
     // 2. A non-station browser session sees signed-in-only items, then loses them AT ONCE on open SSE when marked station.
     const cookie = await signInHuman(base, srv);

@@ -1062,6 +1062,9 @@ export function makeServer(cfg = {}, deps = {}) {
           const existing = app.store.crewRooms.get(itemId);
           if (!existing || existing.seat !== roomSeat) return send(res, 404, { ok: false, code: 'not_found', message: 'no such item' });
           if (req.method === 'DELETE') {
+            if (isStationCookie) {
+              return send(res, 403, { ok: false, code: 'forbidden', message: 'a shared station screen cannot remove crew room items' });
+            }
             if (!isOwner && !isHumanCookie) {
               return send(res, 403, { ok: false, code: 'forbidden', message: 'only the owning seat or the signed-in human may remove this item' });
             }
