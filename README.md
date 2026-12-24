@@ -119,7 +119,14 @@ and Not doing this. What reached him in the last 24 hours, questions and to-dos 
 "New today", the titles first; in every other group the newest comes first too. A to-do that has waited longer than
 `foldTodosAfterDays` (14 unless set) is folded under "Older", and a link to a folded card (`/#D12`) opens the fold. One card can
 stand above all of that as "Next", with the name of who chose it: `POST /api/next {"approval": "D12"}` (null for none), from the
-foreman, the human, or a seat named in `nextSeats`. It decides nothing and goes when the ask is answered. It says `muster_done` and what it skipped. Its reviewer, the board or
+foreman, the human, or a seat named in `nextSeats`. It decides nothing and goes when the ask is answered. Every question and to-do
+card also has "Not now" (`POST /api/tickets/:id/defer`): one tap picks tonight, tomorrow (meaning this morning at 08:00 when
+tapped before 04:00 local), next week, after a date, or his own words (for example "a quiet hour"). It is not an answer,
+never pages, leaves leases and stale checks alone, and moves the card under "Put off for later" where he can bring it back at
+any time; a timed deferral stays silent and comes back by itself at the top under "New today" marked as back when its time
+arrives, and an own-words deferral tells the asking seat once (with no follow-up nudges) so it can bring the card back with
+`muster_resume` (`clear: true`) when the condition fits. The home page also switches between Now (`/`), By project
+(`/?by=project`), and By seat (`/?by=seat`), showing every open question and to-do grouped without hiding any. It says `muster_done` and what it skipped. Its reviewer, the board or
 the human then passes or fails the check.
 
 A crew without a wake path (below) is pull-only: seats see their inbox only when they look. That shape was tried

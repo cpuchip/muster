@@ -8,7 +8,7 @@
  * Every value from a ticket is escaped; the only script is the small one at the foot of the layout. */
 
 import { createHash } from 'node:crypto';
-import { LIMITS, READY_FOR_LABELS, effectText } from './state.mjs';
+import { LIMITS, READY_FOR_LABELS, effectText, isDeferred } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ } from './prices.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -170,6 +170,18 @@ body.wide main,body.wide header.top{max-width:1280px}
 .canvas-bar select{width:auto;min-width:12rem;flex:0 1 18rem}
 .canvas-frame{width:100%;height:calc(100dvh - 190px);min-height:480px;border:1px solid var(--line);border-radius:12px;background:var(--surface);display:block}
 .renew-step{display:flex;flex-direction:column;gap:10px}
+.view-tabs{display:flex;flex-wrap:wrap;gap:8px}
+.view-tabs a.tab{min-height:44px;padding:8px 14px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--muted);text-decoration:none;font-size:14px;font-weight:600}
+.view-tabs a.tab.on{border-color:var(--accent);background:var(--accent-soft);color:var(--ink)}
+.defer-bar{background:var(--wait-bg);border-radius:8px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between}
+.defer-bar .small{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
+.defer-bar button{min-height:44px;flex:0 0 auto}
+.defer-box{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px}
+.defer-presets{display:flex;flex-wrap:wrap;gap:8px}
+.defer-presets button{min-height:44px;flex:1 1 6.5rem;text-align:center}
+.defer-row{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
+.defer-row input[type=date],.defer-row input[type=text]{flex:1 1 10rem;min-width:0;min-height:44px;font:inherit;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);padding:8px 10px}
+.defer-row button{min-height:44px;flex:0 0 auto;text-align:center}
 `;
 
 const JS = `
@@ -243,12 +255,23 @@ b.textContent='Added '+fs.length+(fs.length===1?' file':' files')+'. Add another
 catch(e){line(b,e.message+(n>1?' ('+(n-1)+' sent before it)':''));b.disabled=false;b.textContent=label}};pickFile.click();return}
 if(b.dataset.pick!==undefined&&card){pick(card,b);return}
 if(b.dataset.undo!==undefined&&card){undo(card);return}
+if(b.dataset.deferOpen!==undefined&&card){const box=card.querySelector('.defer-box');if(box){say(card,'');box.hidden=false;b.hidden=true}return}
+if(b.dataset.deferClose!==undefined&&card){const box=card.querySelector('.defer-box');const trig=card.querySelector('[data-defer-open]');if(box){box.querySelectorAll('input').forEach((i)=>{i.value=''});box.hidden=true}if(trig)trig.hidden=false;say(card,'');return}
+if(b.dataset.deferClear&&card){say(card,'');b.disabled=true;
+try{await post(b.dataset.deferClear,{approval:card.dataset.approval,clear:true},false,card);again()}catch(e){b.disabled=false;say(card,e.message)}return}
+if((b.dataset.deferPreset||b.dataset.deferDate!==undefined||b.dataset.deferWhen!==undefined)&&card){const box=card.querySelector('.defer-box');say(card,'');
+const body={approval:card.dataset.approval};
+if(b.dataset.deferPreset){body.preset=b.dataset.deferPreset}
+else if(b.dataset.deferDate!==undefined){const di=box&&box.querySelector('input.defer-date');const v=((di&&di.value)||'').trim();if(!v){say(card,'Pick a date first.');if(di)di.focus();return}body.date=v}
+else{const wi=box&&box.querySelector('input.defer-when');const v=((wi&&wi.value)||'').trim();if(!v){say(card,'Say when to bring it back (for example "a quiet hour").');if(wi)wi.focus();return}body.when=v}
+const btns=box?[...box.querySelectorAll('button')]:[b];btns.forEach((x)=>{x.disabled=true});
+try{await post(box.dataset.deferPath,body,false,card);again()}catch(e){btns.forEach((x)=>{x.disabled=false});say(card,e.message)}return}
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
 if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
 const body={text:text};if(b.dataset.about)body.about=b.dataset.about;
 b.disabled=true;try{await post(b.dataset.follow,body,false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
-if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
+if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')&&!b.dataset.post&&!b.dataset.deferClear){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
 try{await post(card.dataset.path,body,false,card);again()}catch(e){say(card,e.message);b.disabled=false}return}
 if(b.dataset.pkRegister!==undefined){const box=b.closest('[data-pk-add]');if(!box)return;const errEl=box.querySelector('.pk-err'),stEl=box.querySelector('.pk-status'),inp=box.querySelector('#pk-new-name');
@@ -278,7 +301,7 @@ await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{c
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
 if(b.dataset.signout){b.disabled=true;try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
-if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'));again()}catch(e){line(b,e.message);b.disabled=false}}});
+if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'),false,card);again()}catch(e){if(card)say(card,e.message);else line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
@@ -294,17 +317,18 @@ catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 document.addEventListener('change',(ev)=>{const f=ev.target.tagName==='SELECT'&&ev.target.closest('form[data-auto]');if(f)f.submit()});
-/* a link to one card (/#D12) opens the folds the card sits in, then goes to it */
+/* a link to one card (/#D12) or fold (/#put-off) opens the folds it sits in, then goes to it */
 function toHash(){let e=null;try{e=document.getElementById(decodeURIComponent(location.hash.slice(1)))}catch(x){}if(!e||!location.hash)return;let shut=false;
+if(e.tagName==='DETAILS'&&!e.open){e.open=true;shut=true}
 for(let p=e.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS'&&!p.open){p.open=true;shut=true}if(shut)e.scrollIntoView()}
 addEventListener('hashchange',toHash);toHash();
 const main=document.querySelector('main');let stale=false,busy=false;
 function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/.test(a.tagName))return false;
-if([...document.querySelectorAll('textarea,input[type=text]')].some((e)=>e.value!==e.defaultValue))return false;
+if([...document.querySelectorAll('textarea,input[type=text],input[type=date]')].some((e)=>e.value!==e.defaultValue))return false;
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
 if([...document.querySelectorAll('video,audio')].some((m)=>m.currentTime>0&&!m.ended))return false;
-if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.renew-active,.pk-busy'))return false;
+if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.defer-box:not([hidden]),.renew-active,.pk-busy'))return false;
 return !document.fullscreenElement}
 function bar(on){let b=document.querySelector('.fresh');if(!on){if(b)b.remove();return}if(b)return;
 b=document.createElement('div');b.className='fresh';b.setAttribute('role','status');
@@ -499,6 +523,27 @@ function previewsBlock(t) {
 function askCard(t, now) {
   const a = t.approval;
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
+  const def = isDeferred(a, now) ? a.deferred : null;
+  const deferPath = `/api/tickets/${esc(t.id)}/defer`;
+  const todayIso = new Date(now).toISOString().slice(0, 10);
+  const deferBar = def
+    ? `<div class="defer-bar"><span class="small">${def.until !== null
+      ? `<b>Put off until ${esc(def.label ? `${def.label} (${utcShort(def.until)})` : utcShort(def.until))}.</b> Comes back by itself.`
+      : `<b>Put off:</b> &quot;${esc(def.when)}&quot;. ${esc(a.by || t.worker || 'The asking seat')} can bring it back when it fits.`}</span>`
+      + `<button type="button" class="go" data-defer-clear="${deferPath}">Bring back</button></div>`
+    : (a.deferred && a.deferred.until !== null && now >= a.deferred.until)
+      ? `<p class="small"><span class="pill wait">Back on your list</span>${a.deferred.label ? ` was put off until ${esc(a.deferred.label)}` : ''}, back ${ago(a.deferred.until, now)}</p>`
+      : Number.isFinite(a.returnedAt)
+        ? `<p class="small"><span class="pill wait">Back on your list</span> brought back by ${esc(a.returnedBy || 'a seat')}${a.returnedFrom ? ` (was put off: &quot;${esc(a.returnedFrom)}&quot;)` : ''}, ${ago(a.returnedAt, now)}</p>`
+        : '';
+  const deferControls = def
+    ? ''
+    : `<button type="button" class="quiet" data-defer-open>Not now</button>`
+      + `<div class="defer-box" data-defer-path="${deferPath}" hidden><p class="small muted">Not an answer. Leaves your list until then; nobody nudges.</p>`
+      + `<div class="defer-presets"><button type="button" data-defer-preset="tonight">Tonight</button><button type="button" data-defer-preset="tomorrow">Tomorrow</button><button type="button" data-defer-preset="next_week">Next week</button></div>`
+      + `<div class="defer-row"><input type="date" class="defer-date" aria-label="After date" min="${esc(todayIso)}"><button type="button" data-defer-date>After date</button></div>`
+      + `<div class="defer-row"><input type="text" class="defer-when" aria-label="Or in your own words" maxlength="${LIMITS.deferWhen}" placeholder="Or your own words (e.g. a quiet hour)"><button type="button" data-defer-when>Put off</button></div>`
+      + `<button type="button" class="quiet" data-defer-close>Cancel</button></div>`;
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => {
     const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
@@ -506,11 +551,11 @@ function askCard(t, now) {
   }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
-${where(t, a, now)}${route ? `<p class="small muted">${route}</p>` : ''}
+${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${deferBar}
 <h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
-${talk(t, now)}<div class="opts">${opts}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id)}</div>
+${talk(t, now)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc(a.id)}">Advisor view</a></p>${context(t)}</article>`;
 }
 
@@ -674,6 +719,7 @@ ${action}<p class="err" hidden role="alert"></p></article>`;
 
 export function home(x, who, opts = {}) {
   const now = x.at;
+  const by = opts.by === 'project' || opts.by === 'seat' ? opts.by : 'now';
   const ca = x.claudeAuth || { due: [], recentlyRenewed: [], boxes: [], meshUrl: null };
   const transportOk = opts.transportOk !== false;
   const renewCards = (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
@@ -681,16 +727,68 @@ export function home(x, who, opts = {}) {
   const n = x.waitingTotal + (ca.due || []).length;
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
   const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now) : checkCard(t, now));
+  const deferredList = Array.isArray(x.deferred) ? x.deferred : [];
+  const putOffBlock = deferredList.length
+    ? `<section class="stack" aria-label="Put off for later"><details class="more" id="put-off" data-k="put-off"><summary>Put off for later (${deferredList.length})</summary><p class="small muted">Not answered. Timed cards come back by themselves; cards with your own words wait for the asking seat or your tap on Bring back.</p><div class="stack">${deferredList.map(cardOf).join('')}</div></details></section>`
+    : '';
+  const tabs = `<div class="view-tabs" role="navigation" aria-label="List view"><a href="/" class="tab${by === 'now' ? ' on' : ''}"${by === 'now' ? ' aria-current="page"' : ''}>Now</a><a href="/?by=project" class="tab${by === 'project' ? ' on' : ''}"${by === 'project' ? ' aria-current="page"' : ''}>By project</a><a href="/?by=seat" class="tab${by === 'seat' ? ' on' : ''}"${by === 'seat' ? ' aria-current="page"' : ''}>By seat</a></div>`;
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · set ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
+  const restTodo = his.todo.length + his.older.length;
+  const subLinks = [
+    by === 'now' && x.todo && x.todo.length ? `<a class="tap" href="#${restTodo ? 'todo' : his.fresh.some((t) => t.ask && t.ask.action) ? 'new' : 'next'}">${x.todo.length} to do, when you can</a>` : '',
+    deferredList.length ? `<a class="tap" href="#put-off">${deferredList.length} put off</a>` : '',
+  ].filter(Boolean).join(' · ');
+
+  if (by === 'project' || by === 'seat') {
+    const allActive = Array.isArray(opts.activeCards) ? opts.activeCards : [];
+    const grouped = new Map();
+    for (const item of allActive) {
+      const k = by === 'project'
+        ? (item.project || '')
+        : (item.ask ? item.ask.by : (item.worker || ''));
+      if (!grouped.has(k)) grouped.set(k, []);
+      grouped.get(k).push(item);
+    }
+    const projIdx = new Map((x.projects || []).map((p, i) => [p.name, i]));
+    const keys = [...grouped.keys()].sort((a, b) => {
+      if (!a && b) return 1;
+      if (a && !b) return -1;
+      if (by === 'project') {
+        const ai = projIdx.has(a) ? projIdx.get(a) : projIdx.size;
+        const bi = projIdx.has(b) ? projIdx.get(b) : projIdx.size;
+        return ai - bi || a.localeCompare(b);
+      }
+      return grouped.get(b).length - grouped.get(a).length || a.localeCompare(b);
+    });
+    const groupsHtml = keys.map((k) => {
+      const items = grouped.get(k);
+      const head = by === 'project'
+        ? (k ? `${pLink(k)} (${items.length})` : `No project (${items.length})`)
+        : (k ? `${sLink(k)} (${items.length})` : `Unassigned (${items.length})`);
+      return `<section class="stack" data-group-${by}="${esc(k || 'none')}"><h2>${head}</h2>${items.map(cardOf).join('')}</section>`;
+    }).join('');
+    const totalCount = allActive.length + (ca.due || []).length;
+    const summaryLine = allActive.length
+      ? `<p class="small muted">${allActive.length} open item${allActive.length === 1 ? '' : 's'} across ${keys.length} ${by}${keys.length === 1 ? '' : 's'} (questions and to-dos together; newest first in each ${by}).</p>`
+      : (!renewCards ? '<p class="calm">Nothing waits on you right now.</p>' : '');
+    const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}${summaryLine}</div>
+${renewCards ? `<section class="stack" aria-label="Claude sign-ins"><h2>Claude sign-in (${(ca.due || []).length})</h2>${renewCards}</section>` : ''}
+${groupsHtml}
+${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
+${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
+${putOffBlock}
+<p class="small muted" data-active-total="${totalCount}"><a class="tap" href="/">Back to Now view</a> for the rest of the house.</p>`;
+    return layout(by === 'project' ? 'By project · muster' : 'By seat · muster', '/', body, who);
+  }
+
   const cards = renewCards + his.asks.map(cardOf).join('');
   // the first few cards of a group, and the rest of it behind one tap
   const few = (list, show, key, more) => list.slice(0, show).map(cardOf).join('')
     + (list.length > show ? `<details class="more" data-k="${key}"><summary>${list.length - show} ${more}</summary><div class="stack">${list.slice(show).map(cardOf).join('')}</div></details>` : '');
   const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now)}</section>` : '';
   const newBlock = his.fresh.length ? `<section class="stack" id="new" aria-label="New today"><h2>New today (${his.fresh.length})</h2>${his.fresh.length > 1 ? `<ul class="rows toc">${his.fresh.map((t) => `<li><a href="${t.ask ? '#' + esc(t.ask.id) : '/t/' + esc(t.id)}">${esc(t.ask ? t.ask.what : t.title)}</a><span class="small muted">${t.ask ? esc(t.ask.id) + (t.ask.action ? ' · to do' : ' · question') : esc(nm(t)) + ' · yours to check'}</span></li>`).join('')}</ul>` : ''}${few(his.fresh, 5, 'new-more', 'more from today')}</section>` : '';
-  const restTodo = his.todo.length + his.older.length;
   const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
-  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · set ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
-  const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
 <div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
@@ -698,14 +796,15 @@ ${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="but
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
   const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0);
   const rv = x.reviews;
-  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${x.todo && x.todo.length ? `<p class="small"><a class="tap" href="#${restTodo ? 'todo' : his.fresh.some((t) => t.ask && t.ask.action) ? 'new' : 'next'}">${x.todo.length} to do, when you can</a></p>` : ''}</div>
+  const body = `<div class="stack"><h1>${n ? (n === 1 ? '1 thing waits on you' : n + ' things wait on you') : 'Nothing waits on you'}</h1>${tally}${tabs}${subLinks ? `<p class="small">${subLinks}</p>` : ''}</div>
 ${nextBlock}
 ${newBlock}
-${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length || his.next ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || his.next || (x.todo && x.todo.length) ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
+${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length || his.next ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || his.next || (x.todo && x.todo.length) || deferredList.length ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
 ${section('After these', rows(his.after, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check'), (t) => (t.approval ? t.approval.id : '')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${todoBlock}
+${putOffBlock}
 ${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
 ${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
 ${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
@@ -1201,6 +1300,11 @@ export function ticket(t, events, now, who) {
       request_approval: `asked ${e.approval?.to === 'foreman' ? 'the router' : e.approval?.to === 'lead' ? 'its lead' : 'you'}${n ? ' (ask ' + n + ')' : ''}: ${e.approval?.what}`,
       promote: e.auto ? `nobody triaged ${n ? 'ask ' + n : 'it'} in time; it went up to ${e.to === 'human' ? 'you' : 'the router'}` : e.to === 'human' ? `took ${n ? 'ask ' + n : 'the ask'} to you${e.recommend ? ', recommending "' + e.recommend + '"' : ''}` : `passed ${n ? 'ask ' + n : 'the ask'} up to the router`,
       tag_approval: `tagged${n ? ' ask ' + n : ''} as ${READY_FOR_LABELS[e.to] || e.to} (was ${e.from ? (READY_FOR_LABELS[e.from] || e.from) : 'not tagged'})`,
+      defer_approval: e.clear
+        ? `brought${n ? ' ask ' + n : ' the ask'} back to his list`
+        : e.defer && e.defer.until !== null
+          ? `put${n ? ' ask ' + n : ' the ask'} off until ${e.defer.label ? e.defer.label + ' (' + utcShort(e.defer.until) + ')' : utcShort(e.defer.until)}`
+          : `put${n ? ' ask ' + n : ' the ask'} off: "${e.defer?.when || ''}"`,
       answer: `answered ${n ? 'ask ' + n : 'the ask'} as the seat's own to do · ${e.note}`,
       decide_approval: `decided${n ? ' ask ' + n : ''}: ${e.choice}${e.under ? ' (under ' + e.under + ')' : ''}${e.applied ? ' · set ' + effectText(e.applied) : ''}${e.note ? ' · ' + e.note : ''}`,
       withdraw_approval: `took back its ask${n ? ' ' + n : ''} (${e.what}): ${e.reason}`,

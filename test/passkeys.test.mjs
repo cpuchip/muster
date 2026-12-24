@@ -139,14 +139,20 @@ test('T502 crypto: verifies ES256 and RS256 passkeys and enforces UV, RP ID, ori
   assert.equal(overDoor.allowed, true);
   assert.equal(overDoor.origin, 'https://board.example');
   assert.equal(overDoor.rpId, 'board.example');
-  // Plain HTTP door refused even after publicUrl becomes https
-  assert.equal(passkeyDoor({ headers: { host: 'board.example' }, socket: {} }, { door: t501Door, viaDoor: false, publicUrl: 'https://board.example' }).allowed, false);
+  // Plain HTTP door refused even after publicUrl becomes https, and names the HTTPS door address
+  const plainWithHttpPub = passkeyDoor({ headers: { host: 'board.example:8150' }, socket: {} }, { door: t501Door, viaDoor: false, publicUrl: 'http://board.example:8150' });
+  assert.equal(plainWithHttpPub.allowed, false);
+  assert.match(plainWithHttpPub.reason, /https:\/\/board\.example/);
+  const plainSpoofHost = passkeyDoor({ headers: { host: 'board.example' }, socket: {} }, { door: t501Door, viaDoor: false, publicUrl: 'https://board.example' });
+  assert.equal(plainSpoofHost.allowed, false);
+  assert.match(plainSpoofHost.reason, /https:\/\/board\.example/);
+  assert.equal(passkeyDoor({ headers: { host: 'board.example' }, socket: { encrypted: true } }, { door: t501Door, viaDoor: false, publicUrl: 'https://board.example' }).allowed, false);
   assert.equal(passkeyDoor({ headers: { host: 'evil.example' }, socket: {} }, { door: t501Door, viaDoor: true, publicUrl: 'http://board.example:8150' }).allowed, false);
   assert.equal(browserLabel('Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/135.0.0.0 Mobile'), 'Chrome on Android');
 });
 
-test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discoverable login, role walls, revoke, session SSE drop, RULES=15', async () => {
-  assert.equal(RULES, 15, 'T502 must not bump RULES');
+test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discoverable login, role walls, revoke, session SSE drop', async () => {
+  assert.ok(RULES >= 15);
   const clock = { t: Date.UTC(2026, 6, 1, 15, 0, 0) };
   const pages = [];
   let fakeIp = '127.0.0.1';
@@ -327,7 +333,28 @@ test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discovera
     const bypass2 = await postJson('/api/passkeys/register/start', { name: 'Stale Link Key' }, { cookie: cookie1 });
     assert.equal(bypass2.status, 403);
     assert.equal((await bypass2.json()).code, 'fresh_link_required');
-    // A fresh one-time link (lost-phone recovery path) succeeds
+    // Fresh-link window checked at register/finish too: started at 14m (200), finished at 16m (> 15m, while 5m challenge is still valid) -> 403 fresh_link_required
+    const expCode = app.store.human.signinCode('owner', clock.t);
+    const expSign = await fetch(U + '/signin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Mozilla/5.0 (Linux; Android 15) Chrome/135.0' },
+      body: 'code=' + encodeURIComponent(expCode),
+      redirect: 'manual',
+    });
+    const expCookie = expSign.headers.get('set-cookie').split(';')[0];
+    clock.t += 14 * 60 * 1000;
+    const expStart = await postJson('/api/passkeys/register/start', { name: 'Late Finish Key' }, { cookie: expCookie });
+    assert.equal(expStart.status, 200);
+    const expStartJ = await expStart.json();
+    const expKey = makeFakeKey(-7);
+    const expReg = makeRegResponse(expKey, { challenge: expStartJ.options.challenge, origin, rpId: 'localhost' });
+    clock.t += 2 * 60 * 1000; // 16 min since sign-in (> 15m), only 2 min since start (< 5m challenge TTL)
+    const expFinish = await postJson('/api/passkeys/register/finish', { attemptId: expStartJ.attemptId, response: expReg.response }, { cookie: expCookie });
+    assert.equal(expFinish.status, 403);
+    assert.equal((await expFinish.json()).code, 'fresh_link_required');
+    assert.equal(app.store.passkeys.countActive('owner'), 0);
+
+    // A fresh one-time link (lost-phone recovery path) succeeds when finished within 15 minutes
     const recCode = app.store.human.signinCode('owner', clock.t);
     const recSign = await fetch(U + '/signin', {
       method: 'POST',
@@ -371,9 +398,9 @@ test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discovera
     });
     assert.equal(backRes.status, 303);
 
-    // 9. Backup never carries passkeys or sessions, stays rules:15, and verifies cleanly
+    // 9. Backup never carries passkeys or sessions, matches current RULES, and verifies cleanly
     const bak = exportBackup(app.store, clock.t);
-    assert.match(bak.text.split('\n')[0], /"rules":15/);
+    assert.match(bak.text.split('\n')[0], new RegExp('"rules":' + RULES + '\\b'));
     assert.ok(!bak.text.includes(reg1.credentialId), 'backup must never contain passkey credential IDs');
     assert.equal(verifyBackup(bak.text).ok, true);
   } finally {
@@ -429,9 +456,15 @@ test('T502 over T501 HTTPS door socket: add, step-up, discoverable sign-in, and 
     const rf1 = await ask('/api/passkeys/register/finish', { door: true, headers: { Cookie: doorCookie }, body: { attemptId: rs1.json.attemptId, response: reg1.response } });
     assert.equal(rf1.status, 200, rf1.text);
 
-    // Plain HTTP door refuses passkey login/start
+    // Plain HTTP door refuses passkey login/start, including when posing as the HTTPS host, and signed-out HTML hides the button
     const httpLogin = await ask('/api/passkeys/login/start', { door: false, body: {} });
     assert.equal(httpLogin.status, 400);
+    const spoofLogin = await ask('/api/passkeys/login/start', { door: false, headers: { Host: 'board.example', Origin: HTTPS }, body: {} });
+    assert.ok(spoofLogin.status === 400 || spoofLogin.status === 403, `expected 400/403 on spoofed plain door, got ${spoofLogin.status}`);
+    const plainPage = await ask('/', { door: false, method: 'GET', headers: { Accept: 'text/html' } });
+    assert.equal(plainPage.status, 401);
+    assert.doesNotMatch(plainPage.text, /Sign in with fingerprint/);
+    assert.match(plainPage.text, /https:\/\/board\.example/);
 
     // Step-up over HTTPS door + add second passkey
     const su1 = await ask('/api/passkeys/stepup/start', { door: true, headers: { Cookie: doorCookie }, body: {} });

@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 15; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+export const RULES = 16; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
 // 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
 //   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
 //     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
@@ -44,6 +44,11 @@ export const RULES = 15; // 3: a ticket keeps its files (attach). 4: an asker ta
 //   Optional effects map on request_approval ({ [option]: { check?, reviewer? } }), decided only by the human (never
 //   under a grant) and applied atomically in decide_approval (applied) setting check/checkBy and/or reviewer/reviewerBy.
 //   Omitted when unset so earlier rules 2..14 records fold identically.
+// 16, deferring an ask or to-do ("Not now", T498, 2026-12-23):
+//   defer_approval event ({ approval, defer: { until, when, label } } or { approval, clear: true }) puts a human-stage
+//   ask or to-do off until a UTC epoch ms time (comes back by itself) or until the asking seat/worker/lead/router/human
+//   brings back an own-words deferral (until: null, when: string). Deferred asks never expire while put off and omit
+//   a.deferred when unset so earlier rules 2..15 records fold identically.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -61,7 +66,8 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
 // phone-sized: none came close.
 export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100, previews: 4, previewLabel: 40,
-  what: 200, askWhy: 600, against: 600, option: 60, options: 4, openAsks: 5, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5 };
+  what: 200, askWhy: 600, against: 600, option: 60, options: 4, openAsks: 5, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5, deferWhen: 200, deferLabel: 60 };
+export const isDeferred = (a, at) => Boolean(a && a.deferred && (a.deferred.until === null || (Number.isFinite(a.deferred.until) && at < a.deferred.until)));
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
  * a word until 2026-11-26 (vllm sent note for evidence on a done, and the ticket closed with no account): done and
  * check_result refuse one, since what it carried is the account of the work; the rest succeed and name it as ignored */
@@ -78,7 +84,7 @@ export const READY_FOR_LABELS = {
 export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
-  promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
+  promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim', 'request', 'ticket', 'boxCheck'],
@@ -1052,6 +1058,40 @@ export function decide(S, actor, req, now, ctx = {}) {
       }
       return accept([ev('tag_approval', { approval: a.id, from: a.ready_for ?? null, to: req.ready_for })]);
     }
+    case 'defer_approval': {
+      // "Not now" on a question or to-do waiting on the human (T498): puts the card off until a time (comes back by
+      // itself) or in his own words (the asking seat brings it back when it fits). Not an answer; lease stays paused.
+      const a = WAITING.has(t.state) ? asksOf(t).find((x) => x.id === req.approval) : null;
+      if (!a) return refuse('no_approval', `no open ask ${short(req.approval)} on ${t.id}`);
+      if (a.to !== 'human') return refuse('wrong_state', `${a.id} is not waiting on the human`);
+      if (req.clear !== undefined && typeof req.clear !== 'boolean') return refuse('bad_request', 'clear must be true or false');
+      if (req.clear === true) {
+        if ((req.until !== undefined && req.until !== null) || (req.when !== undefined && req.when !== null) || (req.label !== undefined && req.label !== null)) {
+          return refuse('bad_request', 'clear cannot be combined with a time or words');
+        }
+        if (!isDeferred(a, now)) return refuse('wrong_state', `${a.id} is already on the human's list`);
+        if (a.deferred.until !== null) {
+          if (actor.role !== 'human') return refuse('role', 'only the human brings back a timed deferral before its time');
+        } else if (!(actor.role === 'human' || actor.role === 'foreman' || isLead || isWorker || a.by === actor.name)) {
+          return refuse('role', 'only the asking seat, the worker, the lead, the router or the human brings this card back');
+        }
+        return accept([ev('defer_approval', { approval: a.id, clear: true })]);
+      }
+      if (actor.role !== 'human') return refuse('role', 'only the human puts a card off');
+      const hasUntil = req.until !== undefined && req.until !== null;
+      const hasWhen = typeof req.when === 'string' && req.when.trim().length > 0;
+      if (hasUntil && hasWhen) return refuse('bad_request', 'give either a time (until) or your own words (when), not both');
+      if (hasUntil) {
+        if (typeof req.until !== 'number' || !Number.isFinite(req.until) || req.until <= now || req.until > now + 730 * 24 * HOUR_MS) {
+          return refuse('bad_request', 'until must be a future time within two years');
+        }
+        if (!optText(req.label, LIMITS.deferLabel)) return refuse('bad_request', `label is at most ${LIMITS.deferLabel} characters`);
+        const label = typeof req.label === 'string' && req.label.trim() ? req.label.trim() : null;
+        return accept([ev('defer_approval', { approval: a.id, defer: { until: Math.round(req.until), when: null, label } })]);
+      }
+      if (!text(req.when, LIMITS.deferWhen, true)) return refuse('bad_request', `say when to bring it back (1 to ${LIMITS.deferWhen} characters) or pick a time`);
+      return accept([ev('defer_approval', { approval: a.id, defer: { until: null, when: req.when.trim(), label: null } })]);
+    }
     case 'answer': {
       // "this one is yours to do": execution with a check behind it is act and report, not an ask. Only an ask at the
       // answerer's own stage, named by its id: the lead's at the lead, the router's at the router (T245)
@@ -1123,7 +1163,7 @@ export function decide(S, actor, req, now, ctx = {}) {
     }
     case 'approval_expire': {
       if (actor.role !== 'service') return refuse('role', 'only the board expires an ask');
-      const due = WAITING.has(t.state) ? asksOf(t).filter((x) => x.expires !== null && x.expires !== undefined && now >= x.expires) : [];
+      const due = WAITING.has(t.state) ? asksOf(t).filter((x) => x.expires !== null && x.expires !== undefined && now >= x.expires && !isDeferred(x, now)) : [];
       const a = req.approval === undefined || req.approval === null ? due[0] : due.find((x) => x.id === req.approval);
       if (!a) return refuse('not_expired', 'nothing to expire');
       // silence is never leave to go on: the ticket is held until the ask is made again, or the human lifts it. With
@@ -1698,6 +1738,27 @@ export function apply(S, e) {
     }
     case 'tag_approval': {
       t.asks = asksOf(t).map((x) => (x.id === e.approval ? { ...x, ready_for: e.to } : x));
+      t.approval = t.asks[0];
+      break;
+    }
+    case 'defer_approval': {
+      t.asks = asksOf(t).map((x) => {
+        if (x.id !== e.approval) return x;
+        const nextAsk = { ...x };
+        if (e.clear) {
+          nextAsk.returnedAt = e.at;
+          nextAsk.returnedBy = e.by;
+          nextAsk.returnedFrom = (x.deferred && (x.deferred.when || x.deferred.label)) || null;
+          delete nextAsk.deferred;
+        } else {
+          delete nextAsk.returnedAt;
+          delete nextAsk.returnedBy;
+          delete nextAsk.returnedFrom;
+          nextAsk.deferred = { ...e.defer, by: e.by, at: e.at };
+          if (nextAsk.expires !== null && nextAsk.expires !== undefined) nextAsk.expires = null;
+        }
+        return nextAsk;
+      });
       t.approval = t.asks[0];
       break;
     }

@@ -1088,7 +1088,11 @@ export function makeServer(cfg = {}, deps = {}) {
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
-    if (path === '/') return send(res, 200, views.home(x, actor, { transportOk }));
+    if (path === '/') {
+      const rawBy = url.searchParams.get('by') || '';
+      const by = rawBy === 'project' || rawBy === 'seat' ? rawBy : 'now';
+      return send(res, 200, views.home(x, actor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards() }));
+    }
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), actor));
     if (path === '/crew') return send(res, 200, views.crew(x, actor));
     if (path === '/p') return send(res, 200, views.projects(x, actor));

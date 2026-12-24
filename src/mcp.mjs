@@ -36,6 +36,7 @@ export const TOOLS = [
   tool('muster_answer', 'Lead or router: answer an ask that is the seat\'s own to do ("yours, go on"), with the reason. Name the ask by its id. The human sees every answer for a week and can overturn it.', { id: str, approval: str, note: str }, ['id', 'approval', 'note']),
   tool('muster_promote', 'Asker, project lead, router or human: promote an open ask from the lead or foreman stage up to the human. Name the ask by its id. To the human an ordinary ask needs a recommendation (one of its options) and the strongest reason against it; to-dos need neither. Optional ready_for sets or changes what it needs from the human (decision | phone | office | quiet | setup | time).', { id: str, approval: str, recommend: str, against: str, ready_for: str }, ['id', 'approval']),
   tool('muster_tag', 'Asker, project lead, router or human: set or change ready_for (decision | phone | office | quiet | setup | time) on any open ask or to-do at any stage without altering any other field.', { id: str, approval: str, ready_for: str, quiet }, ['id', 'approval', 'ready_for']),
+  tool('muster_resume', 'Asker, worker, project lead, router or human: bring back an ask or to-do that the human put off with his own words (e.g. "a quiet hour") when the condition fits. Timed deferrals come back by themselves; only the human cancels a timed deferral early.', { id: str, approval: str }, ['id', 'approval']),
   tool('muster_project', 'Router: create a project, or name its lead (a seat that triages its asks and assigns and reviews its work). Every ticket belongs to a project.', { name: str, lead: str }, ['name']),
   tool('muster_decide', 'Router: decide an ask, only under a live grant of its kind, and never your own ask. The human sees every such call.', { id: str, approval: str, choice: str, grant: str, note: str }, ['id', 'approval', 'choice', 'grant']),
   tool('muster_cancel', 'Router: cancel a ticket, with the reason. Its open asks close with it: each is recorded on the ticket with your reason and its asker is told. On an epic with open children, they are named on it and in the reply.', { id: str, reason: str, quiet }, ['id', 'reason']),
@@ -81,6 +82,7 @@ function call(app, actor, name, a) {
     case 'muster_answer': return P('answer', { approval: a.approval, note: a.note });
     case 'muster_promote': return P('promote', { approval: a.approval, recommend: a.recommend, against: a.against, ...(a.ready_for !== undefined ? { ready_for: a.ready_for } : {}) });
     case 'muster_tag': return P('tag', { approval: a.approval, ready_for: a.ready_for });
+    case 'muster_resume': return P('defer', { approval: a.approval, clear: true });
     case 'muster_project': return app.api(actor, 'POST', '/api/projects', { name: a.name, lead: a.lead });
     case 'muster_decide': return P('decide', { approval: a.approval, choice: a.choice, grant: a.grant, note: a.note });
     case 'muster_cancel': return P('cancel', { reason: a.reason });

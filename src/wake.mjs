@@ -188,6 +188,17 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
       if (t.worker !== e.by) tell(t.worker, 'withdrawn', `${label(t)}: ${e.by} took back the ask "${e.what}": "${e.reason}".${rest}`);
       break;
     }
+    case 'defer_approval': {
+      // Timed deferrals come back by themselves and stay silent. Own-words deferrals wait for the asking seat to
+      // bring the card back when it fits, so tell the asker once with his words and how to bring it back.
+      if (!e.clear && e.defer && e.defer.until === null && e.defer.when) {
+        const ask = askIn(t, e.approval);
+        const asker = (ask && ask.by) || (typeof askerOf === 'function' ? askerOf(t.id, e.approval) : null) || t.worker || lead;
+        const what = ask ? ask.what : e.approval;
+        tell(asker, 'deferred', `${label(t)}: ${e.by} put ${e.approval} ("${what}") off with his own words: "${e.defer.when}". It is not an answer and pages nobody. Bring it back when it fits with muster_resume (POST /api/tickets/${t.id}/defer {"approval": "${e.approval}", "clear": true}).`);
+      }
+      break;
+    }
     case 'approval_expire':
       // with other asks still open, the hold waits for them (T245); the one that expired is named
       tell(t.worker, 'expired', WAITING.has(t.state) ? `${label(t)}: your ask ${e.approval} expired with no decision. The ticket is held once the other asks close (${asksOf(t).map((x) => x.id).join(', ')}); ask again. Silence is not a yes.`

@@ -13,7 +13,7 @@
  *   zero links, zero buttons, zero HTML).
  * - /call serves CALL_CSP with script-src 'self' and style-src 'self' (zero inline scripts or inline styles).
  */
-import { asksOf, WAITING } from './state.mjs';
+import { asksOf, isDeferred, WAITING } from './state.mjs';
 
 export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -506,12 +506,13 @@ function askCardShape(t, a, pinned) {
 
 export function buildAsksSnapshot(app, cardIds = []) {
   const x = app.exceptions();
+  const at = x.at || Date.now();
   const openHumanById = new Map();
   if (app.S && app.S.tickets) {
     for (const t of app.S.tickets.values()) {
       if (!WAITING.has(t.state)) continue;
       for (const a of asksOf(t)) {
-        if (a && a.to === 'human' && a.id) {
+        if (a && a.to === 'human' && a.id && !isDeferred(a, at)) {
           openHumanById.set(a.id, askCardShape(t, a, true));
         }
       }

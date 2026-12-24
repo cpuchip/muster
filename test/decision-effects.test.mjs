@@ -119,10 +119,10 @@ test('T447 T225 shape: human decision with effects sets check and reviewer atomi
   assert.equal(pass.status, 200);
   assert.equal(pass.body.ticket.state, 'checked_done');
 
-  // RULES bumped to 15; backup verifies and restores applied check/reviewer identically
-  assert.equal(RULES, 15);
+  // RULES bumped to >= 15; backup verifies and restores applied check/reviewer identically
+  assert.ok(RULES >= 15);
   const bak = exportBackup(app.store, clock.t);
-  assert.match(bak.text.split('\n')[0], /"rules":15/);
+  assert.match(bak.text.split('\n')[0], new RegExp('"rules":' + RULES));
   const ver = verifyBackup(bak.text);
   assert.equal(ver.ok, true, ver.reason);
   const fresh = openStore();

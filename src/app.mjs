@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, isDeferred, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -29,7 +29,7 @@ const MIN = 60 * 1000;
 
 const VERBS = {
   claim: 'claim', heartbeat: 'heartbeat', note: 'note', link: 'link', set: 'set', reassign: 'reassign',
-  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', tag: 'tag_approval', answer: 'answer', withdraw: 'withdraw_approval',
+  ask: 'request_approval', 'request-approval': 'request_approval', promote: 'promote', tag: 'tag_approval', defer: 'defer_approval', answer: 'answer', withdraw: 'withdraw_approval',
   decide: 'decide_approval', overturn: 'overturn', reopen: 'reopen', block: 'block', unblock: 'unblock', done: 'done',
   'check-result': 'check_result', fail: 'fail', cancel: 'cancel', 'open-reads': 'reads_open',
 };
@@ -97,6 +97,104 @@ export function makeApp(cfg = {}, deps = {}) {
   const quietHours = quietWindow(cfg.quietHours);
   const pagesQuiet = (at = now()) => !!quietHours && quietHours(at);
   if (quietHours) log('pages keep quiet ' + quietHours.text + ': nothing goes to the phone inside it, and what is owed goes out when it ends');
+  // local wall clock for "Not now" presets (tonight, tomorrow, next week, after a date)
+  const deferTz = typeof cfg.tz === 'string' && cfg.tz.trim()
+    ? cfg.tz.trim()
+    : (cfg.quietHours && typeof cfg.quietHours.tz === 'string' && cfg.quietHours.tz.trim())
+      || (libertyCfg && typeof libertyCfg.tz === 'string' && libertyCfg.tz.trim())
+      || 'UTC';
+  let deferClock;
+  try {
+    deferClock = new Intl.DateTimeFormat('en-GB', {
+      timeZone: deferTz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    });
+  } catch {
+    throw new Error('tz "' + deferTz + '" is not a time zone this machine knows');
+  }
+  const localParts = (at) => {
+    const p = {};
+    for (const part of deferClock.formatToParts(new Date(at))) if (part.type !== 'literal') p[part.type] = Number(part.value);
+    return { y: p.year, m: p.month, d: p.day, hh: p.hour === 24 ? 0 : p.hour, mm: p.minute, ss: p.second };
+  };
+  const addCalendarDays = (y, m, d, delta) => {
+    const dt = new Date(Date.UTC(y, m - 1, d + delta));
+    return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+  };
+  const localWallMs = (y, m, d, hh, mm) => {
+    const target = Date.UTC(y, m - 1, d, hh, mm, 0, 0);
+    let guess = target;
+    for (let i = 0; i < 3; i++) {
+      const p = localParts(guess);
+      const got = Date.UTC(p.y, p.m - 1, p.d, p.hh, p.mm, p.ss, 0);
+      const diff = got - target;
+      if (diff === 0) break;
+      guess -= diff;
+    }
+    return guess;
+  };
+  const resolveDefer = (body, at) => {
+    if (body.clear !== undefined && typeof body.clear !== 'boolean') {
+      return { ok: false, message: 'clear must be true or false' };
+    }
+    const hasPreset = body.preset !== undefined && body.preset !== null && body.preset !== '';
+    const hasDate = body.date !== undefined && body.date !== null && body.date !== '';
+    const hasUntil = body.until !== undefined && body.until !== null;
+    const hasWhen = body.when !== undefined && body.when !== null && body.when !== '';
+    if (body.clear === true) {
+      if (hasPreset || hasDate || hasUntil || hasWhen || (body.label !== undefined && body.label !== null && body.label !== '')) {
+        return { ok: false, message: 'clear cannot be combined with a time or words' };
+      }
+      return { ok: true, fields: { clear: true } };
+    }
+    const count = [hasPreset, hasDate, hasUntil, hasWhen].filter(Boolean).length;
+    if (count > 1) return { ok: false, message: 'pick one of: preset, date, until, or when' };
+    if (hasPreset) {
+      const p = typeof body.preset === 'string' ? body.preset.trim().toLowerCase() : '';
+      const cur = localParts(at);
+      if (p === 'tonight') {
+        const mins = cur.hh * 60 + cur.mm;
+        let until; let label;
+        if (mins < 18 * 60 + 30) {
+          until = localWallMs(cur.y, cur.m, cur.d, 19, 0);
+          label = 'tonight';
+        } else if (mins < 20 * 60 + 30) {
+          until = localWallMs(cur.y, cur.m, cur.d, 21, 0);
+          label = 'later tonight';
+        } else {
+          const next = addCalendarDays(cur.y, cur.m, cur.d, 1);
+          until = localWallMs(next.y, next.m, next.d, 8, 0);
+          label = 'tomorrow morning';
+        }
+        return { ok: true, fields: { until, label } };
+      }
+      if (p === 'tomorrow') {
+        if (cur.hh < 4) {
+          return { ok: true, fields: { until: localWallMs(cur.y, cur.m, cur.d, 8, 0), label: 'this morning' } };
+        }
+        const next = addCalendarDays(cur.y, cur.m, cur.d, 1);
+        return { ok: true, fields: { until: localWallMs(next.y, next.m, next.d, 8, 0), label: 'tomorrow' } };
+      }
+      if (p === 'next_week' || p === 'next week') {
+        const next = addCalendarDays(cur.y, cur.m, cur.d, 7);
+        return { ok: true, fields: { until: localWallMs(next.y, next.m, next.d, 8, 0), label: 'next week' } };
+      }
+      return { ok: false, message: 'preset must be tonight, tomorrow, or next_week' };
+    }
+    if (hasDate) {
+      if (!isRealCalendarDate(body.date)) return { ok: false, message: 'date must be a real calendar date like 2026-12-31' };
+      const [y, m, d] = body.date.split('-').map(Number);
+      const next = addCalendarDays(y, m, d, 1);
+      const until = localWallMs(next.y, next.m, next.d, 8, 0);
+      if (until <= at) return { ok: false, message: 'pick a date that has not already passed' };
+      return { ok: true, fields: { until, label: 'after ' + body.date } };
+    }
+    const fields = {};
+    if (hasUntil) fields.until = body.until;
+    if (hasWhen) fields.when = body.when;
+    if (body.label !== undefined && body.label !== null) fields.label = body.label;
+    return { ok: true, fields };
+  };
   const store = openStore(cfg.db || ':memory:', { filesDir: cfg.filesDir, leaseMs: num(cfg.leaseMinutes, 60) * MIN, triageMs: num(cfg.triageHours, 4) * HOUR, leadTriageMs: num(cfg.leadTriageHours, 1) * HOUR });
   const S = store.S;
   const ntfy = makeNtfy(cfg.ntfy, deps);
@@ -214,10 +312,26 @@ export function makeApp(cfg = {}, deps = {}) {
     if (x.a.ready_for && Object.hasOwn(READY_RANK, x.a.ready_for)) return READY_RANK[x.a.ready_for];
     return x.a.action ? 5 : READY_RANK.decision;
   };
-  const cameAt = (x) => (x.a ? x.a.stageAt : x.t.doneNote ? x.t.doneNote.at : x.t.updated);
-  const byPlace = (x, y) => readyRank(x) - readyRank(y) || cameAt(y) - cameAt(x) || rank(x.t) - rank(y.t);
-  const todos = () => asksWhere((a) => a.to === 'human' && a.action === true).sort(byPlace);
-  const waiting = () => asksWhere((a) => a.to === 'human' && a.action !== true, true).sort((x, y) => fyi(x) - fyi(y) || byPlace(x, y));
+  const returnedAtOf = (a, at) => {
+    if (!a) return null;
+    if (a.deferred && a.deferred.until !== null && at >= a.deferred.until) return a.deferred.until;
+    if (Number.isFinite(a.returnedAt)) return a.returnedAt;
+    return null;
+  };
+  const cameAt = (x, at = now()) => {
+    if (x.a) return Math.max(x.a.stageAt, returnedAtOf(x.a, at) || 0);
+    return x.t.doneNote ? x.t.doneNote.at : x.t.updated;
+  };
+  const byPlaceAt = (at) => (x, y) => readyRank(x) - readyRank(y) || cameAt(y, at) - cameAt(x, at) || rank(x.t) - rank(y.t);
+  const todos = (at = now()) => asksWhere((a) => a.to === 'human' && a.action === true && !isDeferred(a, at)).sort(byPlaceAt(at));
+  const waiting = (at = now()) => asksWhere((a) => a.to === 'human' && a.action !== true && !isDeferred(a, at), true).sort((x, y) => fyi(x) - fyi(y) || byPlaceAt(at)(x, y));
+  const deferred = (at = now()) => asksWhere((a) => a.to === 'human' && isDeferred(a, at)).sort((x, y) => {
+    const xu = x.a.deferred.until; const yu = y.a.deferred.until;
+    if (xu !== null && yu !== null) return xu - yu || askNo(x) - askNo(y);
+    if (xu !== null) return -1;
+    if (yu !== null) return 1;
+    return (y.a.deferred.at || 0) - (x.a.deferred.at || 0) || askNo(y) - askNo(x);
+  });
   /* his page, top to bottom (T497): what reached him in the last day, questions and to-dos together, newest first;
    * then the other questions; then the other to-dos; then the to-dos that have waited longer than foldAfter, folded.
    * Each item is in exactly one group. The groups place things and nothing else: every count and every list of the
@@ -229,9 +343,9 @@ export function makeApp(cfg = {}, deps = {}) {
    * pointer and not an event: it decides nothing, pages nobody, and is gone once the ask is answered or taken back */
   const nextSeats = new Set(Array.isArray(cfg.nextSeats) ? cfg.nextSeats.filter((n) => typeof n === 'string' && n) : []);
   const mayNext = (actor) => actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && nextSeats.has(actor.name));
-  const nextChoice = () => {
+  const nextChoice = (at = now()) => {
     let c = null; try { c = JSON.parse(store.meta.get('next_up') || 'null'); } catch { /* none */ }
-    const item = c && [...waiting(), ...todos()].find((x) => x.a && x.a.id === c.approval);
+    const item = c && [...waiting(at), ...todos(at)].find((x) => x.a && x.a.id === c.approval);
     return item ? { item, approval: c.approval, by: c.by, at: c.at } : null;
   };
   const setNext = (actor, approval) => {
@@ -239,20 +353,33 @@ export function makeApp(cfg = {}, deps = {}) {
     store.meta.set('next_n', String(Number(store.meta.get('next_n') || 0) + 1));
     for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
   };
-  // what an open page compares to know it is behind: every event counts, and every change of the card on top
-  const pageMark = () => store.eventCount() + Number(store.meta.get('next_n') || 0);
+  // strictly monotonic mark an open page compares to know it is behind (never goes down)
+  const pageMark = () => store.eventCount() + Number(store.meta.get('next_n') || 0) + Number(store.meta.get('defer_n') || 0);
   const hisPage = (at) => {
-    const next = nextChoice(); const rest = (x) => !next || !x.a || x.a.id !== next.approval;
-    const w = waiting().filter(rest); const td = todos().filter(rest);
-    const isNew = (x) => at - cameAt(x) < DAY;
-    const isOld = (x) => at - cameAt(x) > foldAfter;
+    const next = nextChoice(at); const rest = (x) => !next || !x.a || x.a.id !== next.approval;
+    const w = waiting(at).filter(rest); const td = todos(at).filter(rest);
+    const byPlace = byPlaceAt(at);
+    const isNew = (x) => at - cameAt(x, at) < DAY;
+    const isOld = (x) => at - cameAt(x, at) > foldAfter;
     return {
       next,
-      fresh: [...w, ...td].filter(isNew).sort((x, y) => cameAt(y) - cameAt(x) || askNo(y) - askNo(x) || byPlace(x, y)),
+      fresh: [...w, ...td].filter(isNew).sort((x, y) => cameAt(y, at) - cameAt(x, at) || askNo(y) - askNo(x) || byPlace(x, y)),
       asks: w.filter((x) => !isNew(x)),
       todo: td.filter((x) => !isNew(x) && !isOld(x)),
       older: td.filter((x) => !isNew(x) && isOld(x)),
     };
+  };
+  const activeCards = (at = now()) => {
+    const was = linkIx; linkIx = buildLinkIx();
+    try {
+      const next = nextChoice(at);
+      const byPlace = byPlaceAt(at);
+      const list = [...waiting(at), ...todos(at)].sort((x, y) => cameAt(y, at) - cameAt(x, at) || askNo(y) - askNo(x) || byPlace(x, y));
+      return list.map((x) => {
+        const isNext = !!(next && x.a && x.a.id === next.approval);
+        return { ...card(x.t, x.a), ...(isNext ? { isNext: true, chosenBy: next.by, chosenAt: next.at } : {}) };
+      });
+    } finally { linkIx = was; }
   };
   const triaging = (stage) => asksWhere((a) => a.to === stage);
   // a lead's or the router's tickets to triage, each once, carrying the first ask at that stage as its approval
@@ -326,9 +453,17 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role === 'seat' || actor.role === 'foreman') store.meta.set('last_seat_write', t);
       if (actor.role === 'human') store.meta.set('last_human_act', t);
       for (const e of r.events) {
-        // an ask taken back from his page: if nothing that pages is left waiting, the page that was owed is not sent
+        // an ask taken back or put off from his page: if nothing that pages is left waiting, the page that was owed is not sent
         if (e.kind === 'request_approval' && e.approval) askAt.set(e.approval.id, e.ticket);
-        if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting().some((x) => !fyi(x))) wantPage(false);
+        if (e.kind === 'withdraw_approval' && e.to === 'human' && pageWanted() && !waiting(t).some((x) => !fyi(x))) wantPage(false);
+        if (e.kind === 'defer_approval' && !e.clear) {
+          if (pageWanted() && !waiting(t).some((x) => !fyi(x))) wantPage(false);
+          let curNext = null; try { curNext = JSON.parse(store.meta.get('next_up') || 'null'); } catch { /* none */ }
+          if (curNext && curNext.approval === e.approval) {
+            store.meta.set('next_up', 'null');
+            store.meta.set('next_n', String(Number(store.meta.get('next_n') || 0) + 1));
+          }
+        }
         if (e.quiet) continue;
         for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen(), askerOf })) {
           store.inbox.push(w.seat, w, t);
@@ -813,13 +948,13 @@ export function makeApp(cfg = {}, deps = {}) {
       if (!p) continue;
       p.total += 1;
       if (OPEN.has(t.state)) p.open += 1;
-      if (t.state === 'needs_human') p.waiting += 1;
+      if (t.state === 'needs_human' && asksOf(t).some((a) => a.to === 'human' && !isDeferred(a, at))) p.waiting += 1;
       if (t.state === 'checked_done') p.done += 1;
     }
     const seen = new Map(store.seats.list().map((s) => [s.name, s]));
     const holders = seatNames();
     const woken = store.inbox.countsSince(at - 7 * DAY);
-    const w = waiting(); const pg = hisPage(at);
+    const w = waiting(at); const pg = hisPage(at); const tdAll = todos(at); const defAll = deferred(at);
     const lastSeat = Number(store.meta.get('last_seat_write') || 0) || null;
     const lastHuman = Number(store.meta.get('last_human_act') || 0) || null;
     /* the whole house, under what waits on him (T69: "short list needs to have everything else on it after the
@@ -848,6 +983,7 @@ export function makeApp(cfg = {}, deps = {}) {
         if (PASSED_OVER.has(e.kind)) continue;
         if (e.kind === 'note') { const l = e.role === 'human' || !ok(e) ? '' : firstLine(e.text); if (l) last = { by: e.by, you: false, text: l, at: e.at }; continue; }
         const [lead, bare, field] = e.kind === 'check_result' ? (e.pass ? ['passed its check: ', 'passed its check', 'evidence'] : ['sent back: ', 'sent it back', 'evidence'])
+          : e.kind === 'defer_approval' ? (e.clear ? [null, 'brought an ask back'] : [null, e.defer && e.defer.when ? 'put an ask off: ' + e.defer.when : 'put an ask off'])
           : SAID[e.kind] || [null, e.kind.replace(/_/g, ' ')];
         const l = lead && field ? firstLine(e[field]) : '';
         last = { by: e.by, you: e.role === 'human', text: l ? lead + l : bare, at: e.at };
@@ -880,7 +1016,8 @@ export function makeApp(cfg = {}, deps = {}) {
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
       waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
       afterThese: w.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
-      todo: todos().map((x) => card(x.t, x.a)),
+      todo: tdAll.map((x) => card(x.t, x.a)),
+      deferred: defAll.map((x) => card(x.t, x.a)),
       his: { next: pg.next ? { ...card(pg.next.item.t, pg.next.item.a), chosenBy: pg.next.by, chosenAt: pg.next.at } : null, fresh: pg.fresh.map((x) => card(x.t, x.a)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
         after: pg.asks.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
         todo: pg.todo.map((x) => card(x.t, x.a)), older: pg.older.map((x) => card(x.t, x.a)) },
@@ -1280,6 +1417,22 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
         const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
+        if (req.kind === 'defer_approval') {
+          if (body.clear === true || actor.role === 'human') {
+            const res = resolveDefer(body, now());
+            if (!res.ok) return bad(400, 'bad_request', res.message);
+            delete req.preset;
+            delete req.date;
+            delete req.until;
+            delete req.when;
+            delete req.label;
+            delete req.clear;
+            Object.assign(req, res.fields);
+          } else {
+            delete req.preset;
+            delete req.date;
+          }
+        }
         if (req.kind === 'request_approval' && body.expiresInMinutes !== undefined && body.expiresInMinutes !== null) {
           const m = body.expiresInMinutes;
           if (!Number.isFinite(m) || m < 5 || m > 60 * 24 * 30) return bad(400, 'bad_request', 'expiresInMinutes is a number from 5 to 43200, or left out for an ask that never expires');
@@ -1342,7 +1495,17 @@ export function makeApp(cfg = {}, deps = {}) {
       return { status: 200, body: { ok: true, ticket: full(S.tickets.get(r.ticket.id)), to } };
     }
 
-    if (seg[1] === 'approvals' && method === 'GET') return { status: 200, body: { ok: true, waiting: waiting().concat(todos()).filter((x) => !own || mine(x.t)).map((x) => ({ ...full(x.t), ...(x.a ? { approval: x.a } : {}) })) } };
+    if (seg[1] === 'approvals' && method === 'GET') {
+      const at = now();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          waiting: waiting(at).concat(todos(at)).filter((x) => !own || mine(x.t)).map((x) => ({ ...full(x.t), ...(x.a ? { approval: x.a } : {}) })),
+          deferred: deferred(at).filter((x) => !own || mine(x.t)).map((x) => ({ ...full(x.t), approval: x.a })),
+        },
+      };
+    }
 
     if (seg[1] === 'grants') {
       const out = (r, okBody) => (r.ok ? { status: 200, body: okBody(r) } : { status: status(r), body: r });
@@ -1777,9 +1940,18 @@ export function makeApp(cfg = {}, deps = {}) {
         }
         // blind reads open for good the first time a condition holds, so nothing shown is ever sealed again
         if (t.blind === true && !t.readsOpened) { const why = opensNow(t, store.eventsOf(t.id), at); if (why) act(BOARD, { kind: 'reads_open', ticket: t.id, why }); }
-        // each open ask expires, or climbs a step, on its own clock (T245)
+        // each open ask expires, or climbs a step, on its own clock (T245); deferred asks never expire while deferred,
+        // and timed deferrals notify open pages when their hour arrives (T498)
         if (WAITING.has(t.state)) for (const a of [...asksOf(t)]) {
-          if (a.expires !== null && a.expires !== undefined && at >= a.expires) {
+          if (a.deferred && a.deferred.until !== null && at >= a.deferred.until) {
+            const dk = 'defer_woke_' + a.id;
+            if (store.meta.get(dk) !== String(a.deferred.at)) {
+              store.meta.set(dk, String(a.deferred.at));
+              store.meta.set('defer_n', String(Number(store.meta.get('defer_n') || 0) + 1));
+              for (const fn of listeners) { try { fn(); } catch (err) { log('a listener failed: ' + err.message); } }
+            }
+          }
+          if (a.expires !== null && a.expires !== undefined && at >= a.expires && !isDeferred(a, at)) {
             act(BOARD, { kind: 'approval_expire', ticket: t.id, approval: a.id });
           } else if ((a.to === 'lead' && at - a.stageAt >= S.leadTriageMs) || (a.to === 'foreman' && at - a.stageAt >= S.triageMs)) {
             act(BOARD, { kind: 'promote', ticket: t.id, approval: a.id });
@@ -2061,5 +2233,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, advisorView, firstAdvisorAsk, pageMark, reportsView, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }
