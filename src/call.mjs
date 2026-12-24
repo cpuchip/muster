@@ -587,7 +587,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
   return { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
 }
 
-export function callPageHtml({ hasThemeStyle = false } = {}) {
+export function callPageHtml({ hasThemeStyle = false, isStation = false } = {}) {
   const themeLink = hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : '';
   return `<!doctype html>
 <html lang="en">
@@ -599,7 +599,7 @@ export function callPageHtml({ hasThemeStyle = false } = {}) {
 ${themeLink}
 <script src="/call.js" defer></script>
 </head>
-<body class="call-page">
+<body class="call-page" data-station="${isStation ? '1' : '0'}">
 <header class="call-top">
   <div class="call-brand">
     <a class="call-home" href="/">muster</a>
@@ -610,7 +610,7 @@ ${themeLink}
   <div class="call-actions">
     <a class="btn btn-quiet" href="/">Board</a>
     <button type="button" class="btn btn-quiet" id="btn-signout">Sign out</button>
-    <button type="button" class="btn btn-danger" id="btn-signout-all">Sign out everywhere</button>
+    ${isStation ? '' : '<button type="button" class="btn btn-danger" id="btn-signout-all">Sign out everywhere</button>'}
   </div>
 </header>
 <div class="signout-confirm" id="signout-all-bar" hidden>
@@ -851,6 +851,7 @@ export const CALL_JS = `(function () {
   const sayForm = document.getElementById('say-form');
   const sayInput = document.getElementById('say-input');
   const saySend = document.getElementById('say-send');
+  const isStation = document.body && document.body.dataset && document.body.dataset.station === '1';
   const btnSignout = document.getElementById('btn-signout');
   const btnSignoutAll = document.getElementById('btn-signout-all');
   const signoutBar = document.getElementById('signout-all-bar');
@@ -1284,11 +1285,13 @@ export const CALL_JS = `(function () {
       const eff = effectFor(opt);
       const isRec = Boolean(a.recommend === opt && !a.action);
       const recTag = isRec ? (recByOther ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
+      const stationBlocked = Boolean(isStation && eff);
       const b = el('button', 'btn btn-quiet' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
+      b.disabled = stationBlocked;
       b.appendChild(el('span', 'opt-text', opt + recTag));
-      if (eff) b.appendChild(el('span', 'opt-eff', eff));
-      b.addEventListener('click', () => showConfirm(opt));
+      if (eff) b.appendChild(el('span', 'opt-eff', eff + (stationBlocked ? ' · Do this on your own screen' : '')));
+      if (!stationBlocked) b.addEventListener('click', () => showConfirm(opt));
       optButtons.push(b);
       opts.appendChild(b);
     }
@@ -1871,21 +1874,27 @@ export const CALL_JS = `(function () {
     handleSignedOut();
   });
 
-  btnSignoutAll.addEventListener('click', () => {
-    signoutBar.hidden = false;
-  });
-  btnSignoutAllNo.addEventListener('click', () => {
-    signoutBar.hidden = true;
-  });
-  btnSignoutAllYes.addEventListener('click', async () => {
-    btnSignoutAllYes.disabled = true;
-    signedOut = true;
-    if (es) { try { es.close(); } catch {} es = null; }
-    await postJson('/api/signout-all', {});
-    signoutBar.hidden = true;
-    signedOut = false;
-    handleSignedOut();
-  });
+  if (btnSignoutAll) {
+    btnSignoutAll.addEventListener('click', () => {
+      signoutBar.hidden = false;
+    });
+  }
+  if (btnSignoutAllNo) {
+    btnSignoutAllNo.addEventListener('click', () => {
+      signoutBar.hidden = true;
+    });
+  }
+  if (btnSignoutAllYes) {
+    btnSignoutAllYes.addEventListener('click', async () => {
+      btnSignoutAllYes.disabled = true;
+      signedOut = true;
+      if (es) { try { es.close(); } catch {} es = null; }
+      await postJson('/api/signout-all', {});
+      signoutBar.hidden = true;
+      signedOut = false;
+      handleSignedOut();
+    });
+  }
 
   window.addEventListener('pagehide', () => {
     if (es) { try { es.close(); } catch {} es = null; }

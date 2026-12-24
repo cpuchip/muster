@@ -456,7 +456,7 @@ export function advisorsEmpty({ hasStyle = false, hasBackdrop = false } = {}) {
   return shell('Advisors · muster', body, { hasStyle, hasBackdrop });
 }
 
-export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false } = {}) {
+export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, isStation = false } = {}) {
   const tid = view.ticket.id;
   const tName = view.ticket.name || tid;
   const header = `<header class="sb-panel top-line"><div class="top-brand"><h1>Ask ${esc(view.id)} · ${esc(tName)}</h1></div>
@@ -537,7 +537,9 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     const isRec = Boolean(a.recommend === opt && !a.action);
     const isFeatured = opt === featuredOpt;
     const eff = a.effects && Object.hasOwn(a.effects, opt) ? effectText(a.effects[opt]) : '';
-    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"><span>${esc(opt)}</span>${eff ? `<span class="ans-eff">${esc(eff)}</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
+    const stationBlocked = Boolean(isStation && eff);
+    const effLine = eff ? `${esc(eff)}${stationBlocked ? ' · Do this on your own screen' : ''}` : '';
+    return `<button type="button" class="ans-opt${isRec ? ' is-rec' : ''}${isFeatured ? ' is-featured' : ''}" data-opt-idx="${idx}"${stationBlocked ? ' disabled' : ''}><span>${esc(opt)}</span>${effLine ? `<span class="ans-eff">${effLine}</span>` : ''}${isRec ? `<span class="rec-tag"><span class="sb-berry lit" aria-hidden="true"></span><span>${esc(recLabel)}</span></span>` : ''}</button>`;
   }).join('');
 
   const stageNote = view.stage && view.stage !== 'human'

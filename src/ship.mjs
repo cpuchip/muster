@@ -1621,12 +1621,14 @@ export const SHIP_JS = `(() => {
     for (const opt of a.options || []) {
       const isRec = a.recommend === opt;
       const eff = effectFor(opt);
+      const stationBlocked = Boolean(isStation && eff);
       const b = el('button', 'btn' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
+      b.disabled = stationBlocked;
       const recTag = isRec ? (recChanged ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
       b.appendChild(el('span', 'opt-text', opt + recTag));
-      if (eff) b.appendChild(el('span', 'opt-eff', eff));
-      b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
+      if (eff) b.appendChild(el('span', 'opt-eff', eff + (stationBlocked ? ' · Do this on your own screen' : '')));
+      if (!stationBlocked) b.addEventListener('click', () => { sendTouch(); showConfirm(opt); });
       optButtons.push(b);
       optsBox.appendChild(b);
     }
@@ -2688,32 +2690,36 @@ export const SHIP_JS = `(() => {
           info.appendChild(el('div', 'snooze-meta', mBits.join(' · ')));
           row.appendChild(info);
 
-          const bringBtn = el('button', 'btn', 'Bring back');
-          bringBtn.type = 'button';
-          const uKey = s.ticketId + ':' + s.id;
-          bringBtn.disabled = unsnoozing.has(uKey);
-          bringBtn.addEventListener('click', async () => {
-            if (unsnoozing.has(uKey)) return;
-            unsnoozing.add(uKey);
-            bringBtn.disabled = true;
-            bringBtn.textContent = 'Bringing back';
-            sendTouch();
-            const r = await postJson('/api/tickets/' + encodeURIComponent(s.ticketId) + '/defer', {
-              approval: s.id,
-              clear: true,
+          if (isStation) {
+            row.appendChild(el('span', 'snooze-meta', 'Do this on your own screen'));
+          } else {
+            const bringBtn = el('button', 'btn', 'Bring back');
+            bringBtn.type = 'button';
+            const uKey = s.ticketId + ':' + s.id;
+            bringBtn.disabled = unsnoozing.has(uKey);
+            bringBtn.addEventListener('click', async () => {
+              if (unsnoozing.has(uKey)) return;
+              unsnoozing.add(uKey);
+              bringBtn.disabled = true;
+              bringBtn.textContent = 'Bringing back';
+              sendTouch();
+              const r = await postJson('/api/tickets/' + encodeURIComponent(s.ticketId) + '/defer', {
+                approval: s.id,
+                clear: true,
+              });
+              unsnoozing.delete(uKey);
+              if (r.ok) {
+                lastProjSnoozeSig = null;
+                projCtx.lastSig = null;
+                lastAsksSig = null;
+                fetchState(true);
+              } else {
+                bringBtn.disabled = false;
+                bringBtn.textContent = 'Try again';
+              }
             });
-            unsnoozing.delete(uKey);
-            if (r.ok) {
-              lastProjSnoozeSig = null;
-              projCtx.lastSig = null;
-              lastAsksSig = null;
-              fetchState(true);
-            } else {
-              bringBtn.disabled = false;
-              bringBtn.textContent = 'Try again';
-            }
-          });
-          row.appendChild(bringBtn);
+            row.appendChild(bringBtn);
+          }
           sList.appendChild(row);
         }
         ui.snoozeBody.appendChild(sList);
@@ -3068,6 +3074,9 @@ export const SHIP_JS = `(() => {
 
   function applySnapshot(snap) {
     if (!snap || locked) return;
+    if (snap.isStation) {
+      document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
+    }
     everConnected = true;
     markConnected();
     latestSnap = snap;
@@ -3438,7 +3447,7 @@ ${hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}
     <div class="ship-mobile-title" id="ship-mobile-title">${esc(activeMeta.label)}</div>
     <div class="ship-meta">
       <span class="ship-pill" id="ship-pill">${esc(pillLabel)}</span>
-      <a class="ship-signout" href="/screens">Screens</a>
+      ${isStation ? '' : '<a class="ship-signout" href="/screens">Screens</a>'}
       <button type="button" class="ship-signout" id="ship-signout">Sign out</button>
     </div>
   </header>

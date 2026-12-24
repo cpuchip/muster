@@ -26,7 +26,7 @@ import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verif
 import { makeTheme } from './theme.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
-import { ticketRef } from './state.mjs';
+import { asksOf, ticketRef, WAITING } from './state.mjs';
 import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFile, validateAuthorizeUrl } from './claude-auth.mjs';
 
 const MAX_BODY = 256 * 1024;
@@ -260,7 +260,7 @@ export function makeServer(cfg = {}, deps = {}) {
   };
   const pkRpIdOverride = cfg.passkeys && typeof cfg.passkeys.rpId === 'string' ? cfg.passkeys.rpId : '';
   const doorFor = (req) => passkeyDoor(req, { door, viaDoor: viaDoor(req), publicUrl: cfg.publicUrl || '', rpIdOverride: pkRpIdOverride });
-  const isFreshLinkSession = (sesInfo, at) => !!(sesInfo && sesInfo.addedFrom === 'one-time link' && at - sesInfo.created <= PK_FRESH_LINK_MS);
+  const isFreshLinkSession = (sesInfo, at) => !!(sesInfo && !sesInfo.isStation && sesInfo.addedFrom === 'one-time link' && at - sesInfo.created <= PK_FRESH_LINK_MS);
   const userHandleFor = (humanName) => toB64u(createHash('sha256').update('muster-human:' + String(humanName), 'utf8').digest());
   const readHelperToken = (tokenFile) => {
     try {
@@ -837,11 +837,17 @@ export function makeServer(cfg = {}, deps = {}) {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET or POST' });
       let code = '';
       try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
-      const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link' });
+      const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
+      const existingInfo = existingCookie ? app.store.human.sessionInfo(existingCookie) : null;
+      const keepStation = !!(existingInfo && existingInfo.isStation);
+      const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link', station: keepStation });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
-      if (got.isStation) {
-        const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
-        if (existingCookie) pushSessionStation(sha256Hex(existingCookie));
+      if (got.isStation && existingCookie) {
+        pushSessionStation(sha256Hex(existingCookie));
+        if (keepStation) {
+          app.store.human.signOutOne(existingCookie);
+          closeStreamsForSession(existingInfo.hash);
+        }
       }
       const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
       return send(res, 303, '', { Location: got.isStation ? '/ship' : '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
@@ -946,17 +952,56 @@ export function makeServer(cfg = {}, deps = {}) {
     }
 
     const { actor, via, session, sessionHash } = whoIs(req);
-    const isLockExempt = path === '/api/signout' || path === '/api/signout-all' || path === '/api/passkeys/login/start' || path === '/api/passkeys/login/finish';
+    const isLockExempt = path === '/api/signout' || path === '/api/passkeys/login/start' || path === '/api/passkeys/login/finish';
     let stationState = { isStation: false, locked: false, lastActive: null, lockedAt: null, remainingMs: null };
-    if (via === 'cookie' && actor && actor.role === 'human' && !isLockExempt) {
+    if (via === 'cookie' && actor && actor.role === 'human') {
       stationState = stationLockFor(session, now());
-      if (stationState.locked) {
+      if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
         if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
         return send(res, 401, shipLockedHtml({ passkeyDoor: doorFor(req), hasPasskeys: app.store.passkeys.countActive() > 0, nextPath }));
+      }
+      // One rule in one place for every shared station: only listed routes are allowed; everything else answers 403 station.
+      if (stationState.isStation) {
+        const stationAllowed = (() => {
+          if (req.method === 'GET' || req.method === 'HEAD') {
+            if (path === '/' || path === '/events') return true;
+            if (path === '/ship' || path === '/ship/' || parseShipRoom(path) !== null) return true;
+            if (path === '/ship.js' || path === '/ship.css' || path === '/ship/events' || path === '/api/ship/state') return true;
+            if (path === '/call' || path === '/call/' || path === '/call.js' || path === '/call.css' || path === '/call/events' || path === '/api/call/state') return true;
+            if (path === '/reports' || path === '/reports/' || path.startsWith('/reports/')) return true;
+            if (path === '/advisors' || path === '/advisors/' || path.startsWith('/advisors/')) return true;
+            if (path === '/tickets' || /^\/t\/[^/]+$/.test(path)) return true;
+            if (path === '/p' || path.startsWith('/p/')) return true;
+            if (path === '/crew' || path.startsWith('/s/')) return true;
+            if (path === '/days' || path === '/holdings' || path === '/hub') return true;
+            if (path === '/canvas') return true;
+            if (path.startsWith('/theme/')) return true;
+            if (path === '/api/tickets' || /^\/api\/tickets\/[^/]+$/.test(path) || /^\/api\/tickets\/[^/]+\/files\/[^/]+$/.test(path)) return true;
+            return false;
+          }
+          if (req.method === 'POST') {
+            if (/^\/api\/tickets\/[^/]+\/decide$/.test(path)) return true;
+            if (/^\/api\/tickets\/[^/]+\/note$/.test(path)) return true;
+            if (path === '/api/ship/touch' || path === '/api/ship/station') return true;
+            if (path === '/api/reports/opened') return true;
+            if (path === '/api/signout') return true;
+            if (path === '/api/passkeys/login/start' || path === '/api/passkeys/login/finish') return true;
+            return false;
+          }
+          return false;
+        })();
+        if (!stationAllowed) {
+          if (path.startsWith('/api/') || path === '/house-screens.js' || path === '/house-screens.css' || req.method !== 'GET') {
+            return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
+          }
+          views.setCallEnabled(callCfg.enabled);
+          views.setNavLinks(navLinks);
+          return send(res, 403, views.stationOnly({ ...actor, isStation: true }), { 'Cache-Control': 'private, no-store' });
+        }
       }
     }
     if (path.startsWith('/api/') && via === 'cookie' && !isHumanTransportAllowed(req)) {
@@ -982,6 +1027,23 @@ export function makeServer(cfg = {}, deps = {}) {
       if (body === null || typeof body !== 'object') return send(res, 400, { ok: false, code: 'bad_json', message: 'the body must be a JSON object' });
       if (via === 'cookie' && actor && actor.role === 'human' && stationState.isStation && !stationState.locked && !isLockExempt) {
         app.store.human.touchStation(session, now());
+      }
+      // On a shared station, plain decisions count; an option that carries a board effect or ends the ticket belongs on the owner's own screen.
+      if (via === 'cookie' && actor && actor.role === 'human' && stationState.isStation && req.method === 'POST') {
+        const decMatch = /^\/api\/tickets\/([^/]+)\/decide$/.exec(path);
+        if (decMatch) {
+          if (body.ends === true) {
+            return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
+          }
+          let decRef = '';
+          try { decRef = decodeURIComponent(decMatch[1]); } catch { decRef = ''; }
+          const found = decRef ? ticketRef(app.S, decRef) : null;
+          const tk = found && found.t ? found.t : null;
+          const openAsk = tk && WAITING.has(tk.state) ? asksOf(tk).find((x) => x.id === body.approval) : null;
+          if (openAsk && openAsk.effects && typeof body.choice === 'string' && Object.hasOwn(openAsk.effects, body.choice)) {
+            return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
+          }
+        }
       }
     }
 
@@ -1843,7 +1905,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (clean) return send(res, 303, '', { Location: clean });
     if (path === '/call' || path === '/call/') {
       if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
-      return send(res, 200, callPageHtml({ hasThemeStyle: theme.hasStyle() }), {
+      return send(res, 200, callPageHtml({ hasThemeStyle: theme.hasStyle(), isStation: stationState.isStation }), {
         'Content-Security-Policy': CALL_CSP,
         'Cache-Control': 'private, no-store',
       });
@@ -1918,13 +1980,14 @@ export function makeServer(cfg = {}, deps = {}) {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
+        isStation: stationState.isStation,
       }), { 'Content-Security-Policy': ADVISORS_CSP });
     }
     views.setRefs(app.refHref); // this board's tickets and asks are what a "T47" or an "A21" in a note may link to
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
-    const viewActor = ownScreen ? { ...actor, ownScreen: true } : actor;
+    const viewActor = ownScreen ? { ...actor, ownScreen: true } : { ...actor, isStation: stationState.isStation };
     const x = app.exceptions();
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
