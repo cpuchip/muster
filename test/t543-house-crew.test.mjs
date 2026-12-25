@@ -404,6 +404,119 @@ test('T543 slow canvas (2.5 s) does not delay crew approve, edit, or delete push
   }
 });
 
+test('T543 cached panels are scoped to the room fetched for, and a late slow-canvas room move is dropped after room changes', async () => {
+  let clock = 1798173000000;
+  let releaseCrewFetch = null;
+  let crewFetchGate = null;
+  const bridgePanel = {
+    surface: 'house',
+    panel: 'bridge_only',
+    by: 'crew1',
+    title: 'BRIDGE_ONLY_PANEL',
+    audience: 'house',
+    ts: Math.floor(clock / 1000),
+    widgets: [{ type: 'text', text: 'Only on Bridge' }],
+  };
+  const crewPanel = {
+    surface: 'crew',
+    panel: 'crew_only',
+    by: 'crew1',
+    title: 'CREW_ONLY_PANEL',
+    audience: 'house',
+    ts: Math.floor(clock / 1000),
+    widgets: [{ type: 'text', text: 'Only on Crew' }],
+  };
+
+  const srv = makeServer({
+    houseScreenInactivityMs: 60_000,
+    houseHeartbeatMs: 250,
+    houseCanvasPollMs: 60_000,
+  }, {
+    now: () => clock,
+    fetchHousePanels: async (room) => {
+      if (room === 'crew' && crewFetchGate) await crewFetchGate;
+      if (room === 'bridge') return [bridgePanel];
+      if (room === 'crew') return [crewPanel];
+      return [];
+    },
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const humanCookie = await signInHuman(port, srv, 'owner1', clock);
+    const crew1Tok = srv.app.store.tokens.mint('crew1', 'seat', clock);
+    const crew2Tok = srv.app.store.tokens.mint('crew2', 'seat', clock);
+    const feedTok = srv.app.store.tokens.mint('desk1', 'call_feed', clock);
+    const h1 = { Authorization: `Bearer ${crew1Tok}` };
+    const h2 = { Authorization: `Bearer ${crew2Tok}` };
+
+    // 1. Start on bridge (caches BRIDGE_ONLY_PANEL).
+    const house = await pairHouseScreen(port, origin, humanCookie, { name: 'Wall', room: 'bridge' });
+    const sse = await openSse(port, '/house/events', house.cookie);
+    assert.equal(sse.status, 200);
+    assert.ok(await waitFor(() => sse.events.some((e) => e.event === 'snapshot' && e.data.includes('BRIDGE_ONLY_PANEL'))));
+
+    // Gate crew canvas fetch so moving bridge -> crew stays in flight while a crew room item is approved.
+    crewFetchGate = new Promise((r) => { releaseCrewFetch = r; });
+    const add = await req(port, 'POST', '/api/crew-rooms/crew1/items', {
+      headers: h1,
+      body: { kind: 'log', title: 'CREW_DURING_MOVE', body: 'Hello crew', visibility: 'house_pending' },
+    });
+    assert.equal(add.status, 200);
+
+    // Move bridge -> crew (in flight, waiting on crewFetchGate).
+    const moveToCrewPromise = req(port, 'POST', `/api/house-screens/${house.id}/room`, {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'crew' },
+    });
+    // Wait a tick for the DB room update and slow canvas fetch to start.
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Approve crew item while crew canvas fetch is still pending:
+    // pushHouseRoomUpdates('crew') MUST NOT reuse bridge's cached BRIDGE_ONLY_PANEL under room === 'crew'!
+    const beforeApCount = sse.events.length;
+    const ap = await req(port, 'POST', `/api/crew-rooms/crew1/items/${add.json.item.id}/review-house`, {
+      headers: h2,
+      body: { pass: true, contentHash: add.json.item.contentHash },
+    });
+    assert.equal(ap.status, 200);
+    assert.ok(await waitFor(() => sse.events.slice(beforeApCount).some((e) => e.event === 'update')));
+    const midMoveSnap = JSON.parse(sse.events.slice(beforeApCount).find((e) => e.event === 'update').data);
+    assert.equal(midMoveSnap.screen.room, 'crew');
+    assert.equal(midMoveSnap.panels.length, 0, 'old bridge panels must never be sent under crew');
+    assert.equal(JSON.stringify(midMoveSnap).includes('BRIDGE_ONLY_PANEL'), false);
+    assert.equal(midMoveSnap.crew.length, 1);
+
+    // 2. While the first move (-> crew) is STILL awaiting the slow canvas, move away to logs (fast)!
+    const beforeLogsCount = sse.events.length;
+    const moveToLogs = await req(port, 'POST', `/api/house-screens/${house.id}/room`, {
+      headers: { Authorization: `Bearer ${feedTok}` },
+      body: { room: 'logs' },
+    });
+    assert.equal(moveToLogs.status, 200);
+    assert.ok(await waitFor(() => sse.events.slice(beforeLogsCount).some((e) => e.event === 'update')));
+    const logsSnap = JSON.parse(sse.events.slice(beforeLogsCount).find((e) => e.event === 'update').data);
+    assert.equal(logsSnap.screen.room, 'logs');
+    assert.deepEqual(logsSnap.crew, []);
+
+    // Now release the late slow crew canvas fetch from the first move!
+    const countAfterLogs = sse.events.length;
+    releaseCrewFetch();
+    const moveToCrewRes = await moveToCrewPromise;
+    assert.equal(moveToCrewRes.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // The late crew answer MUST be dropped: no update event reverting the screen to crew!
+    const lateEvents = sse.events.slice(countAfterLogs).filter((e) => e.event === 'update');
+    assert.equal(lateEvents.length, 0, `late slow-canvas move must be dropped, got: ${JSON.stringify(lateEvents)}`);
+
+    sse.close();
+  } finally {
+    if (releaseCrewFetch) releaseCrewFetch();
+    await srv.close();
+  }
+});
+
 test('T543 live SSE updates: approve appears, edit anti-swap/delete removes immediately, room switch clears crew and media', async () => {
   let clock = 1798171000000;
   const srv = makeServer({
