@@ -693,7 +693,7 @@ function shown(t) {
 function talk(t, now, isStation = false, scope = t.id) {
   const seenAt = new Map();
   const lines = (t.talk || []).map((n) => {
-    const who = `<span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span>`;
+    const who = `<span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span>`;
     if (isStation) {
       return `<p>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
     }
@@ -1646,7 +1646,7 @@ export function ticket(t, events, now, who) {
       ? `<form class="inline" data-post="/api/tickets/${esc(t.id)}/note/${e.seq}/house"><button type="submit" class="quiet">Keep in house</button></form>`
       : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${noteTag}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: `${noteTag}${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});

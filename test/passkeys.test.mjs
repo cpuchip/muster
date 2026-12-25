@@ -291,6 +291,18 @@ test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discovera
     assert.match(sesHtml, /My Laptop/);
     assert.match(sesHtml, /via passkey: My Laptop/);
 
+    // 6b. The same browser signs in once more, as a shared station: a page still open under its old sign-in is cut, and comes back as one
+    const page = await fetch(U + '/ship/events', { headers: { Cookie: cookie2 } });
+    assert.equal(page.status, 200);
+    const cut = (async () => { for await (const _ of page.body); return 'cut'; })();
+    const lsS = await (await postJson('/api/passkeys/login/start', {})).json();
+    const stAssert = makeAssertResponse(key2, { challenge: lsS.options.challenge, origin, rpId: 'localhost', signCount: 0 });
+    const lfS = await postJson('/api/passkeys/login/finish', { attemptId: lsS.attemptId, credentialId: stAssert.credentialId, response: stAssert.response, station: true }, { cookie: cookie2 });
+    assert.equal((await lfS.json()).isStation, true);
+    let late;
+    assert.equal(await Promise.race([cut, new Promise((r) => { late = setTimeout(r, 3000, 'still open'); })]), 'cut');
+    clearTimeout(late);
+
     // 7. Rename and revoke passkey; removal fires ntfy alert, and revoked passkey cannot log in
     const pkId2 = (await rf2.json()).passkey.id;
     assert.equal((await postJson(`/api/passkeys/${pkId2}/rename`, { name: 'Work Laptop' }, { cookie: cookie2 })).status, 200);

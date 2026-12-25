@@ -685,7 +685,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const came = (e) => (a ? e.kind === 'request_approval' && !!e.approval && e.approval.id === a.id : e.kind === 'request_approval' || e.kind === 'done');
     for (let i = ev.length - 1; i >= 0; i--) if (came(ev[i])) { from = i; break; }
     const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
-    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at, ...(e.about ? { about: e.about } : {}) }));
+    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at, ...(e.about ? { about: e.about } : {}), ...(e.call ? { call: true } : {}) }));
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
   /* the ask the work went on, for a card: the latest decided or answered since the ticket was last reopened, and not
@@ -1289,6 +1289,20 @@ export function makeApp(cfg = {}, deps = {}) {
     return { forSeat, againstSeat, recommendSeat, askedRecommend };
   }
 
+  /* who has a hand in an ask: those who wrote it and the ticket's worker first (`wrote`), then who checks and reads it */
+  function crewOf(t, wrote) {
+    const out = new Map();
+    const add = (seat, why, first) => { if (seat && !out.has(seat)) out.set(seat, { seat, why, first }); };
+    for (const [seat, why] of wrote) add(seat, why, true);
+    add(t.worker, 'works on it', true);
+    add(t.reviewer, 'checks it', false);
+    for (const r of t.readers || []) add(r, 'reads it', false);
+    const p = S.projects.get(t.project);
+    add(p && p.lead, 'leads the project', false);
+    const humans = new Set(store.human.names());
+    return [...out.values()].filter((c) => !humans.has(c.seat));
+  }
+
   function nextHumanAskId(excludeId = null) {
     // in the order his page shows them
     const pg = hisPage(now());
@@ -1528,6 +1542,7 @@ export function makeApp(cfg = {}, deps = {}) {
           otherFilesCount: allFiles.length - images.length,
           previewCount: (t.preview || []).length,
           notesSinceAskCount,
+          crew: crewOf(t, [[forSeat, 'asked'], [againstSeat, 'wrote the other side'], [recommendSeat, 'recommends']]),
           nextAskId: nextHumanAskId(openAsk.id),
         };
       }
@@ -1612,8 +1627,8 @@ export function makeApp(cfg = {}, deps = {}) {
     const seg = path.split('?')[0].split('/').filter(Boolean);
     const q = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '');
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
-    // a call_feed token only feeds, clears and reads typed call messages (handled in server.mjs) and touches nothing else
-    if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only feeds, clears and reads typed call messages');
+    // a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary (handled in server.mjs) and touches nothing else
+    if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary');
     // outward shared lines (GET /api/outward): read-only endpoint, accessible only by an outward token or a lead/foreman/human for preview
     if (seg[1] === 'outward') {
       if (seg.length === 2) {
