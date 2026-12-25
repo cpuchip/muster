@@ -85,7 +85,11 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
       break;
     case 'note':
       // skip-level: a note from the human is said to the seat that holds the work (and the ask's asker), in his words
-      if (e.role === 'human') {
+      if (e.role === 'human' && e.call === true) {
+        // a record of a call, not something he says to the seat: the worker hears that it is there, once, without its words
+        const text = `${label(t)}: ${e.by} kept a piece of a call on this ticket as a record${e.about ? ` (about ${e.about})` : ''}. It is not an answer and not an approval, and nothing on the ticket changed. No reply needed; read it on ${t.id} when you work on it.`;
+        if (t.worker) tell(t.worker, 'call_record', text);
+      } else if (e.role === 'human') {
         const where = e.about ? `on ${e.about}` : 'on the ticket';
         const text = `${label(t)}: ${e.by} says, ${where} (not a decision; nothing on it changed): "${e.text}". If he asked something, answer with a note on ${t.id}.`;
         const isAskRef = typeof e.about === 'string' && /^[AD][1-9]\d*$/.test(e.about);

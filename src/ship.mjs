@@ -209,7 +209,7 @@ function buildShipLogs(app) {
 }
 
 export function buildShipSnapshot(app, callHub, opts = {}) {
-  const callSnap = opts.callEnabled && callHub ? callHub.snapshot() : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
+  const callSnap = opts.callEnabled && callHub ? (opts.isStation ? callHub.stationSnapshot() : callHub.snapshot()) : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
   const ex = app.exceptions();
   const asks = buildShipAsks(app, callSnap);
   const statuses = buildShipStatuses(ex);
@@ -1209,6 +1209,10 @@ export const SHIP_JS = `(() => {
       return;
     }
     callStrip.classList.add('live');
+    if (call.station) {
+      callText.textContent = 'A call is on';
+      return;
+    }
     const seats = Array.isArray(call.seats) && call.seats.length
       ? call.seats.map((s) => (typeof s === 'string' ? s : (s && s.name) || '')).filter(Boolean).join(', ')
       : 'active';
