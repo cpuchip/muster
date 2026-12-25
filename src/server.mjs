@@ -9,7 +9,7 @@ import { createReadStream, createWriteStream, readFileSync, unlink } from 'node:
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { makeApp } from './app.mjs';
+import { makeApp, sanitizeForStation } from './app.mjs';
 import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
@@ -314,7 +314,10 @@ export function makeServer(cfg = {}, deps = {}) {
   /* Who gets what of a call. His own screens get it; a shared station is told only that one is on. What waits to be kept
    * goes to /call alone. Everything that sends a call's state to a browser goes through these. */
   const callScreenView = (isStation) => (isStation ? callHub.stationSnapshot() : { ...callHub.snapshot(), drafts: callHub.waitingDrafts() });
-  const callAsks = (isStation) => buildAsksSnapshot(app, isStation ? [] : callHub.snapshot().cards);
+  const callAsks = (isStation) => {
+    const out = buildAsksSnapshot(app, isStation ? [] : callHub.snapshot().cards, { forStation: isStation });
+    return isStation ? sanitizeForStation(out) : out;
+  };
   const sendByStation = (set, entries, event, make) => {
     const chunks = {};
     for (const entry of entries) {
@@ -2466,7 +2469,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path.startsWith('/advisors/')) {
       let askId = '';
       try { askId = decodeURIComponent(path.slice('/advisors/'.length)); } catch { askId = ''; }
-      const view = app.advisorView(askId);
+      const view = app.advisorView(askId, { forStation: stationState.isStation });
       if (!view) return send(res, 404, views.signedOut('No such ask.'));
       return send(res, 200, advisorsPage(view, {
         hasStyle: theme.hasStyle(),
@@ -2482,13 +2485,13 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setNavLinks(navLinks);
     views.setCollectionNav(ownScreen ? app.store.collection.nav() : null);
     const viewActor = ownScreen ? { ...actor, ownScreen: true } : { ...actor, isStation: stationState.isStation };
-    const x = app.exceptions();
+    const x = app.exceptions({ forStation: stationState.isStation });
     x.door = doorView();
     const transportOk = !app.claudeAuthCfg.requireMeshOrHttps || isTransportEncrypted(req);
     if (path === '/') {
       const rawBy = url.searchParams.get('by') || '';
       const by = rawBy === 'project' || rawBy === 'seat' ? rawBy : 'now';
-      return send(res, 200, views.home(x, viewActor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(), unopenedMedia: app.unopenedMedia(actor.name) }));
+      return send(res, 200, views.home(x, viewActor, { transportOk, by, activeCards: by === 'now' ? null : app.activeCards(now(), { forStation: stationState.isStation }), unopenedMedia: app.unopenedMedia(actor.name) }));
     }
     if (path === '/new') return send(res, 200, views.intake(app.intakeNames(), viewActor));
     if (path === '/crew') return send(res, 200, views.crew(x, viewActor, { seatMedia: app.seatLatestMedia() }));
@@ -2563,7 +2566,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (found.code === 'not_epic') return send(res, 404, views.signedOut(found.error.charAt(0).toUpperCase() + found.error.slice(1) + '.'));
       const t = found.t;
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
-      return send(res, 200, views.ticket({ ...app.card(t), told: app.toldOf(t.id) }, app.store.eventsOf(t.id), now(), viewActor));
+      return send(res, 200, views.ticket({ ...app.card(t, null, { forStation: stationState.isStation }), told: app.toldOf(t.id) }, app.eventsFor(viewActor, t), now(), viewActor));
     }
     return send(res, 404, views.signedOut('No such page.'));
   }

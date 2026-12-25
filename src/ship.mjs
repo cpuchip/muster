@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
+import { sanitizeForStation } from './app.mjs';
 import { filterHouseRoomItems, isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
@@ -79,8 +80,8 @@ function cleanLine(s, max = 180) {
   return String(s ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-function buildShipAsks(app, callSnap) {
-  const base = buildAsksSnapshot(app, callSnap.cards || []);
+function buildShipAsks(app, callSnap, opts = {}) {
+  const base = buildAsksSnapshot(app, callSnap.cards || [], opts);
   const seen = new Set();
   const items = [];
   const pushCard = (c) => {
@@ -215,10 +216,11 @@ function buildShipLogs(app) {
 }
 
 export function buildShipSnapshot(app, callHub, opts = {}) {
-  const houseView = Boolean(opts.houseView || opts.isStation);
-  const callSnap = opts.callEnabled && callHub ? (opts.isStation ? callHub.stationSnapshot() : callHub.snapshot()) : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
-  const ex = app.exceptions();
-  const asks = buildShipAsks(app, callSnap);
+  const isStation = Boolean(opts.isStation);
+  const houseView = Boolean(opts.houseView || isStation);
+  const callSnap = opts.callEnabled && callHub ? (isStation ? callHub.stationSnapshot() : callHub.snapshot()) : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
+  const ex = app.exceptions({ forStation: isStation });
+  const asks = buildShipAsks(app, callSnap, { forStation: isStation });
   const statuses = buildShipStatuses(ex);
   const logs = buildShipLogs(app);
   const seatMedia = app.seatLatestMedia ? app.seatLatestMedia() : new Map();
@@ -268,11 +270,11 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
   const engineering = buildShipEngineering(app, ex);
   const engIssues = engineering.issueCount;
 
-  return {
+  const out = {
     ok: true,
     at: ex.at || Date.now(),
     human: opts.humanName || '',
-    isStation: !!opts.isStation,
+    isStation,
     houseView,
     locked: false,
     idleMs: opts.idleMs ?? STATION_IDLE_MS,
@@ -294,6 +296,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     },
     rooms: SHIP_ROOMS.map((r) => ({ id: r.id, label: r.label, path: r.path })),
   };
+  return isStation ? sanitizeForStation(out) : out;
 }
 
 function buildShipProjects(app, ex, callSnap) {

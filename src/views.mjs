@@ -485,7 +485,7 @@ dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he 
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}};
-const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
@@ -690,21 +690,27 @@ function shown(t) {
   return `<div class="files shown" aria-label="Files on this card"><span class="lab">${filesLabel(fs)}</span>${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
+const utcDay = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '');
 function talk(t, now, isStation = false, scope = t.id) {
   const seenAt = new Map();
   const lines = (t.talk || []).map((n) => {
+    if (n.callRedacted) {
+      return `<p data-call-note="1"><span class="small muted">${esc(n.day || utcDay(n.at))}${n.about ? ' · on ' + esc(n.about) : ''}:</span> ${esc(n.text)}</p>`;
+    }
+    // the mark sits on what holds the whole note, the folded part too: a page that turns out to be a station blanks it
+    const callAttr = n.call ? ` data-call-note="1" data-call-day="${esc(utcDay(n.at))}"` : '';
     const who = `<span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span>`;
     if (isStation) {
-      return `<p>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
+      return `<p${callAttr}>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
     }
     const parts = splitPreview(n.text, 400);
-    if (!parts.rest) return `<p>${who} ${rich(n.text, t.repo)}</p>`;
+    if (!parts.rest) return `<p${callAttr}>${who} ${rich(n.text, t.repo)}</p>`;
     const atKey = String(n.at ?? '');
     const dup = seenAt.get(atKey) || 0;
     seenAt.set(atKey, dup + 1);
     const dk = dup ? `talk-${scope}-${atKey}-${dup}` : `talk-${scope}-${atKey}`;
     const dots = parts.head.endsWith('.') ? ' ...' : '...';
-    return `<div class="said"><p class="talk-preview">${who} ${rich(parts.head, t.repo)}${dots}</p>`
+    return `<div class="said"${callAttr}><p class="talk-preview">${who} ${rich(parts.head, t.repo)}${dots}</p>`
       + `<details class="note-more" data-k="${esc(dk)}"><summary><span class="more-open">Show all</span><span class="more-close">Show less</span></summary><p class="talk-full">${who} ${rich(n.text, t.repo)}</p></details></div>`;
   }).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
@@ -1646,7 +1652,9 @@ export function ticket(t, events, now, who) {
       ? `<form class="inline" data-post="/api/tickets/${esc(t.id)}/note/${e.seq}/house"><button type="submit" class="quiet">Keep in house</button></form>`
       : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${noteTag}${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: e.callRedacted
+        ? `${e.about ? `on ${e.about} · ` : ''}${e.text}`
+        : `${noteTag}${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});
@@ -1674,7 +1682,8 @@ export function ticket(t, events, now, who) {
       gate_close: 'gate opened at its scheduled time',
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
-    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d, t.repo)}${retractForm}</li>`;
+    const callLiAttr = e.kind === 'note' && e.call ? ` data-call-note="1" data-call-day="${esc(e.day || utcDay(e.at))}"` : '';
+    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}${callLiAttr}>${stamp}<br>${rich(d, t.repo)}${retractForm}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
