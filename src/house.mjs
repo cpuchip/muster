@@ -1409,7 +1409,9 @@ export const HOUSE_ADMIN_JS = `(() => {
         saveBtn.type = 'button';
         saveBtn.addEventListener('click', async () => {
           const res = await postJson('/api/house-screens/' + encodeURIComponent(sc.id) + '/name', { name: nIn.value });
-          showMsg(res.ok ? ('Renamed screen to "' + (res.j.screen && res.j.screen.name) + '".') : (res.j.message || 'Could not rename.'), !res.ok);
+          if (!res.ok) showMsg(res.j.message || 'Could not rename.', true);
+          else if (res.j.warning) showMsg('Renamed screen to "' + (res.j.screen && res.j.screen.name) + '". ' + res.j.warning, true);
+          else showMsg('Renamed screen to "' + (res.j.screen && res.j.screen.name) + '".', false);
           await refresh();
         });
         nameRow.appendChild(nIn);
@@ -1467,7 +1469,9 @@ export const HOUSE_ADMIN_JS = `(() => {
           saveBtn.type = 'button';
           saveBtn.addEventListener('click', async () => {
             const res = await postJson('/api/screens/' + encodeURIComponent(hs.sid) + '/name', { name: nIn.value });
-            showMsg(res.ok ? ('Named screen "' + res.j.screenName + '".') : (res.j.message || 'Could not save name.'), !res.ok);
+            if (!res.ok) showMsg(res.j.message || 'Could not save name.', true);
+            else if (res.j.warning) showMsg('Named screen "' + res.j.screenName + '". ' + res.j.warning, true);
+            else showMsg('Named screen "' + res.j.screenName + '".', false);
             await refresh();
           });
           nameRow.appendChild(nIn);
@@ -1547,6 +1551,7 @@ export function houseAdminPageHtml({ humanName = '' } = {}) {
   </section>
   <section class="sec">
     <h2>Your signed-in screens</h2>
+    <p class="muted">A screen others walk past should be a paired House screen instead.</p>
     <div id="hs-his"><p class="muted">Loading...</p></div>
   </section>
 </div>

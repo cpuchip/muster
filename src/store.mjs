@@ -492,6 +492,16 @@ export function openStore(path = ':memory:', opts = {}) {
     },
     /* copyIn(path, sha): keep a copy of a file that lives elsewhere (a restore) */
     copyIn(from, sha) { const t = blobs.tmp(); copyFileSync(from, t); return blobs.adopt(t, sha); },
+    remove(sha) {
+      if (!SHA.test(String(sha))) return false;
+      let removed = false;
+      if (filesDir) {
+        const p = join(filesDir, sha);
+        try { unlinkSync(p); removed = true; } catch { /* not on disk */ }
+      }
+      const ch = db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(sha).changes;
+      return removed || ch > 0;
+    },
     usage() {
       const inDb = db.prepare('SELECT count(*) c, coalesce(sum(length(bytes)), 0) n FROM blobs').get();
       let count = inDb.c; let bytes = inDb.n;
