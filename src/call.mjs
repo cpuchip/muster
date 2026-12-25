@@ -1483,7 +1483,7 @@ export const CALL_JS = `(function () {
       const key = a.id || ('check:' + a.ticketId);
       nextKeys.add(key);
       localDecided.delete(key);
-      const cardSig = JSON.stringify(a);
+      const cardSig = (isStation ? 'S:' : 'O:') + JSON.stringify(a);
       const existing = askNodes.get(key);
       if (existing && !existing.closed && !existing.decided && existing.sig === cardSig) {
         openNodes.push(existing.node);
@@ -1843,6 +1843,8 @@ export const CALL_JS = `(function () {
       if (sayForm) sayForm.remove();
       if (btnSignoutAll) btnSignoutAll.remove();
       if (signoutBar) signoutBar.remove();
+      askNodes.clear();
+      asksList.textContent = '';
       lastAsksSig = null;
       fetchState();
     });

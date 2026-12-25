@@ -701,7 +701,7 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
-if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events');aes.addEventListener('station',function(){document.body.dataset.station='1';location.reload()})}
+if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
 })();`;
 
   return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script, isStation });

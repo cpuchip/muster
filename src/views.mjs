@@ -363,7 +363,9 @@ dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he 
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove())};
-let es=null;
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+let es=null,stWait=false;
+const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
 stripStationNav();cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
 const sec=document.createElement('section');sec.className='card';
@@ -379,7 +381,7 @@ es=new EventSource('/events');
 if(main&&main.dataset.n!==undefined){
 es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
 setInterval(()=>{if(stale)fresh(false)},4000)}
-es.addEventListener('station',()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}stripStationNav();if(document.body.dataset.station!=='1'){document.body.dataset.station='1';location.reload()}});
+es.addEventListener('station',()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}if(document.body.dataset.station!=='1')waitStationReload()});
 if(cg||og){es.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
 if(r.status===401){if(cg)wipeCanvas();else wipeOwn();return}
 if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}}
