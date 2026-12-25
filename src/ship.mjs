@@ -3,9 +3,11 @@
  * Bridge and Log Room are live first; Projects, Engineering, and Crew Quarters carry read-only summaries
  * ready for follow-on room work. The existing board at / and /call remain untouched.
  */
+import { createHash } from 'node:crypto';
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
+import { isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -22,7 +24,18 @@ export const SHIP_ROOMS = [
 
 export const SHIP_ROOM_IDS = new Set(SHIP_ROOMS.map((r) => r.id));
 
-export const SHIP_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const SEAT_FRAME_CSS = `
+body{margin:0;padding:12px 14px;background:#0f1828;color:#e6edf7;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
+p{margin:0 0 8px}p:last-child{margin-bottom:0}
+h1,h2,h3,h4{margin:0 0 8px;color:#f3c86b;font-weight:700}
+pre,code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;background:#08101d;border-radius:6px}
+code{padding:1px 5px}pre{padding:8px 10px;overflow-x:auto}
+ul,ol{margin:0 0 8px;padding-left:20px}
+`;
+
+const SEAT_FRAME_STYLE_HASH = 'sha256-' + createHash('sha256').update(SEAT_FRAME_CSS, 'utf8').digest('base64');
+
+export const SHIP_CSP = `default-src 'none'; script-src 'self'; style-src 'self' '${SEAT_FRAME_STYLE_HASH}'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
 const FRAME_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; base-uri 'none'; form-action 'none'";
 
@@ -56,14 +69,7 @@ export function seatFrameSrcdoc(rawHtml, title = 'Seat note') {
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">
 <title>${esc(title)}</title>
-<style>
-body{margin:0;padding:12px 14px;background:#0f1828;color:#e6edf7;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;word-wrap:break-word;overflow-wrap:anywhere}
-p{margin:0 0 8px}p:last-child{margin-bottom:0}
-h1,h2,h3,h4{margin:0 0 8px;color:#f3c86b;font-weight:700}
-pre,code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;background:#08101d;border-radius:6px}
-code{padding:1px 5px}pre{padding:8px 10px;overflow-x:auto}
-ul,ol{margin:0 0 8px;padding-left:20px}
-</style>
+<style>${SEAT_FRAME_CSS}</style>
 </head>
 <body>${clean}</body>
 </html>`;
@@ -209,6 +215,7 @@ function buildShipLogs(app) {
 }
 
 export function buildShipSnapshot(app, callHub, opts = {}) {
+  const houseView = Boolean(opts.houseView || opts.isStation);
   const callSnap = opts.callEnabled && callHub ? (opts.isStation ? callHub.stationSnapshot() : callHub.snapshot()) : { active: false, callId: null, updatedAt: null, seats: [], talking: false, speaking: null, lastMinute: false, endsAt: null, pending: null, lines: [], show: null, cards: [] };
   const ex = app.exceptions();
   const asks = buildShipAsks(app, callSnap);
@@ -216,19 +223,46 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
   const logs = buildShipLogs(app);
   const seatMedia = app.seatLatestMedia ? app.seatLatestMedia() : new Map();
 
+  const allRoomItems = app.store && app.store.crewRooms ? app.store.crewRooms.listAll() : [];
+  const snapHumanName = opts.humanName || (app.store && app.store.human && app.store.human.names ? app.store.human.names()[0] : '');
+  const roomItemsBySeat = new Map();
+  for (const rawItem of allRoomItems) {
+    if (houseView && !isEffectiveHouse(rawItem)) continue;
+    const it = serializeRoomItem(rawItem, { humanName: snapHumanName });
+    const enriched = {
+      ...it,
+      srcdoc: it.html ? seatFrameSrcdoc(it.html, it.title) : null,
+    };
+    let arr = roomItemsBySeat.get(it.seat);
+    if (!arr) { arr = []; roomItemsBySeat.set(it.seat, arr); }
+    arr.push(enriched);
+  }
+
   const crew = (ex.seats || [])
-    .filter((s) => s.holdsToken || s.live || (s.open && s.open.length > 0))
-    .map((s) => ({
-      name: s.name,
-      box: s.box || null,
-      live: Boolean(s.live),
-      lastSeen: s.lastSeen || null,
-      openCount: Array.isArray(s.open) ? s.open.length : 0,
-      leads: Array.isArray(s.leads) ? s.leads : [],
-      href: '/s/' + encodeURIComponent(s.name),
-      latestMedia: seatMedia.get(s.name) || null,
-    }))
-    .sort((a, b) => (b.live ? 1 : 0) - (a.live ? 1 : 0) || b.openCount - a.openCount || a.name.localeCompare(b.name));
+    .filter((s) => s.holdsToken || s.live || (s.open && s.open.length > 0) || roomItemsBySeat.has(s.name))
+    .map((s) => {
+      const items = roomItemsBySeat.get(s.name) || [];
+      if (houseView) {
+        return {
+          name: s.name,
+          roomCount: items.length,
+          room: { items },
+        };
+      }
+      return {
+        name: s.name,
+        box: s.box || null,
+        live: Boolean(s.live),
+        lastSeen: s.lastSeen || null,
+        openCount: Array.isArray(s.open) ? s.open.length : 0,
+        leads: Array.isArray(s.leads) ? s.leads : [],
+        href: '/s/' + encodeURIComponent(s.name),
+        latestMedia: seatMedia.get(s.name) || null,
+        roomCount: items.length,
+        room: { items },
+      };
+    })
+    .sort((a, b) => (b.roomCount > 0 ? 1 : 0) - (a.roomCount > 0 ? 1 : 0) || (b.live ? 1 : 0) - (a.live ? 1 : 0) || (b.openCount || 0) - (a.openCount || 0) || a.name.localeCompare(b.name));
 
   const projects = buildShipProjects(app, ex, callSnap);
   const engineering = buildShipEngineering(app, ex);
@@ -239,6 +273,7 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
     at: ex.at || Date.now(),
     human: opts.humanName || '',
     isStation: !!opts.isStation,
+    houseView,
     locked: false,
     idleMs: opts.idleMs ?? STATION_IDLE_MS,
     idleRemainingMs: opts.idleRemainingMs ?? null,
@@ -878,6 +913,29 @@ button{font:inherit;color:inherit;cursor:pointer}
 .eng-info-row strong{color:var(--ink)}
 .note-toggle-btn{align-self:flex-start;background:none;border:none;color:var(--teal);font-size:13px;font-weight:650;padding:4px 0;min-height:34px}
 .note-toggle-btn:hover{text-decoration:underline}
+.room-caption{margin:0 0 12px;font-size:13.5px;color:var(--muted);font-style:italic}
+.crew-room-shell{position:relative;border-radius:14px}
+.crew-room-shell.touch-lamp-glow .proj-head-bar{background:radial-gradient(ellipse 60% 130% at 24% -20%,rgba(235,164,74,.26),transparent 65%),radial-gradient(ellipse 50% 120% at 78% -20%,rgba(79,165,214,.2),transparent 65%),var(--panel);border-color:rgba(232,189,99,.42)}
+.crew-room-shell.touch-amber-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(232,189,99,.24),transparent 70%),var(--panel);border-color:rgba(232,189,99,.42)}
+.crew-room-shell.touch-teal-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(79,209,197,.22),transparent 70%),var(--panel);border-color:rgba(79,209,197,.4)}
+.crew-room-shell.touch-rose-glow .proj-head-bar{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(244,114,142,.22),transparent 70%),var(--panel);border-color:rgba(244,114,142,.4)}
+.feature-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.feature-img{width:100%;height:auto;max-height:480px;object-fit:cover;display:block;background:#09111f;border-bottom:1px solid var(--line)}
+.feature-img[hidden]{display:none}
+.feature-pairs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;padding:14px 16px}
+.feature-pair{display:flex;flex-direction:column;gap:3px;min-width:0}
+.feature-pair-head{margin:0;font-size:14px;font-weight:700;color:var(--amber);overflow-wrap:anywhere}
+.feature-pair-text{margin:0;font-size:13.5px;color:#d4e0f2;line-height:1.45;overflow-wrap:anywhere}
+.feature-prose{padding:14px 16px;font-size:14px;color:#d4e0f2;white-space:pre-line;line-height:1.5}
+.shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;align-items:stretch}
+.shelf-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-width:0;height:100%}
+.shelf-img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#09111f;border-bottom:1px solid var(--line)}
+.shelf-img[hidden]{display:none}
+.shelf-body{padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
+.shelf-title-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.shelf-title{margin:0;font-size:15px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+.shelf-text{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
+.room-footnote{margin-top:12px;font-size:12.5px;color:var(--muted)}
 .seat-frame{width:100%;min-height:140px;border:1px solid var(--line);border-radius:10px;background:#0f1828;display:block}
 .ship-nav-phone{display:none}
 .lock-cover{position:fixed;inset:0;z-index:9999;background:rgba(9,17,31,.98);display:flex;align-items:center;justify-content:center;padding:20px}
@@ -889,7 +947,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .lock-err{margin:10px 0 0;color:var(--red);font-size:13px}
 .lock-err:empty{display:none}
 @media (max-width: 900px){
-  .bridge-grid,.logs-grid,.log-preview-grid{grid-template-columns:1fr}
+  .bridge-grid,.logs-grid,.log-preview-grid,.feature-pairs{grid-template-columns:1fr}
 }
 @media (max-width: 760px){
   .ship-wrap{padding:10px 10px 84px}
@@ -950,6 +1008,7 @@ export const SHIP_JS = `(() => {
   let lastAsksSig = null;
   let lastDecidedSig = null;
   let selectedProject = null;
+  let selectedSeat = null;
   const projAskNodes = new Map();
   const projKnownAskKeys = new Set();
   const projClosedNotices = new Map();
@@ -1141,10 +1200,12 @@ export const SHIP_JS = `(() => {
     return { status: res.status, ok: res.ok, data };
   }
 
+  const houseViewQuery = (typeof location !== 'undefined' && new URLSearchParams(location.search).get('view') === 'house') ? '?view=house' : '';
+
   async function fetchState(apply = true) {
     if (locked) return null;
     try {
-      const r = await fetch('/api/ship/state', { credentials: 'same-origin', cache: 'no-store' });
+      const r = await fetch('/api/ship/state' + houseViewQuery, { credentials: 'same-origin', cache: 'no-store' });
       const j = await r.json().catch(() => ({}));
       if (r.status === 401 && j && j.code === 'station_locked') {
         engageLock(j.message);
@@ -2298,11 +2359,17 @@ export const SHIP_JS = `(() => {
     }
     const wrap = el('div', 'crew-pills');
     for (const c of list.slice(0, 12)) {
-      const a = el('a', 'crew-pill');
-      a.href = c.href;
-      a.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
-      a.appendChild(document.createTextNode(c.name));
-      wrap.appendChild(a);
+      const btn = el('button', 'crew-pill');
+      btn.type = 'button';
+      btn.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
+      btn.appendChild(document.createTextNode(c.name));
+      btn.addEventListener('click', () => {
+        selectedSeat = c.name;
+        setRoom('crew', true);
+        sendTouch();
+        if (latestSnap) renderCrewRoom(latestSnap.crew, latestSnap.at);
+      });
+      wrap.appendChild(btn);
     }
     box.appendChild(wrap);
   }
@@ -3056,31 +3123,281 @@ export const SHIP_JS = `(() => {
       box.appendChild(el('div', 'room-empty', 'No crew registered yet.'));
       return;
     }
-    const grid = el('div', 'summary-grid');
-    for (const c of list) {
-      const card = el('div', 'summary-card');
-      const h = el('h3', '');
-      h.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
-      h.appendChild(document.createTextNode(' '));
-      const a = el('a', '', c.name);
-      a.href = c.href;
-      h.appendChild(a);
-      card.appendChild(h);
-      const bits = [c.live ? 'on watch' : (c.lastSeen ? 'seen ' + fmtAge(c.lastSeen, nowMs) : 'quiet')];
-      if (c.box) bits.push(c.box);
-      if (c.openCount > 0) bits.push(c.openCount + ' open');
-      if (c.leads && c.leads.length) bits.push('leads ' + c.leads.join(', '));
-      card.appendChild(el('div', 'summary-meta', bits.join(' · ')));
-      if (c.latestMedia && c.latestMedia.href) {
-        const m = el('div', 'summary-meta');
-        const ma = el('a', '', (c.latestMedia.kind === 'episode' ? 'Latest episode: ' : 'Latest log: ') + c.latestMedia.title);
-        ma.href = c.latestMedia.href;
-        m.appendChild(ma);
-        card.appendChild(m);
-      }
-      grid.appendChild(card);
+
+    if (!selectedSeat || !list.some((c) => c.name === selectedSeat)) {
+      const firstFurnished = list.find((c) => c.roomCount > 0);
+      selectedSeat = (firstFurnished || list[0]).name;
     }
-    box.appendChild(grid);
+    const seat = list.find((c) => c.name === selectedSeat) || list[0];
+    const items = (seat.room && Array.isArray(seat.room.items)) ? seat.room.items : [];
+
+    const houseView = Boolean(latestSnap && latestSnap.houseView);
+
+    // 1. Crew room selector pills (furnished rooms first, then rest of crew).
+    const tabs = el('div', 'proj-tabs');
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', 'Crew rooms');
+    for (const c of list) {
+      const on = c.name === seat.name;
+      const btn = el('button', 'proj-tab' + (on ? ' active' : ''));
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      btn.dataset.crewTab = c.name;
+      if (!houseView) btn.appendChild(el('span', 'crew-dot' + (c.live ? ' live' : '')));
+      btn.appendChild(el('span', '', c.name));
+      if (c.roomCount > 0) btn.appendChild(el('span', 'badge', String(c.roomCount)));
+      btn.addEventListener('click', () => {
+        if (selectedSeat === c.name) return;
+        selectedSeat = c.name;
+        sendTouch();
+        if (latestSnap) renderCrewRoom(latestSnap.crew, latestSnap.at);
+      });
+      tabs.appendChild(btn);
+    }
+    box.appendChild(tabs);
+
+    // 2. Selected seat header (with optional room-level warm touch and single room visibility badge).
+    const visibleItems = items;
+    const ALLOWED_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
+    const touchItem = visibleItems.find((it) => it.kind === 'touch');
+    const touchCode = touchItem ? String(touchItem.body || touchItem.title || '').trim().toLowerCase() : '';
+    const shell = el('div', 'crew-room-shell' + (ALLOWED_TOUCHES.has(touchCode) ? ' touch-' + touchCode : ''));
+
+    const contentItems = visibleItems.filter((it) => it.kind !== 'touch');
+    const allSignedInOnly = !houseView && contentItems.length > 0 && contentItems.every((it) => it.visibility !== 'house' && it.visibility !== 'house_pending');
+    const allHouse = contentItems.length > 0 && contentItems.every((it) => it.visibility === 'house');
+
+    const ownerName = (latestSnap && latestSnap.human) ? latestSnap.human : 'the signed-in human';
+    const ownScreensLabel = 'Only ' + ownerName + ', on their own screens';
+    const houseScreensLabel = 'Also on shared house screens, after another seat has read it';
+
+    const headBar = el('div', 'proj-head-bar');
+    const headMain = el('div', 'proj-head-main');
+    headMain.appendChild(el('h2', 'proj-name', seat.name));
+    if (!houseView) {
+      const metaBits = [seat.live ? 'on watch' : (seat.lastSeen ? 'seen ' + fmtAge(seat.lastSeen, nowMs) : 'quiet')];
+      if (seat.openCount > 0) metaBits.push(seat.openCount + ' open');
+      if (seat.leads && seat.leads.length) metaBits.push('leads ' + seat.leads.join(', '));
+      headMain.appendChild(el('div', 'proj-stats', metaBits.join(' · ')));
+    }
+    headBar.appendChild(headMain);
+    if (!houseView || contentItems.length > 0) {
+      const linksWrap = el('div', 'ship-meta');
+      if (houseView) linksWrap.appendChild(el('span', 'state-tag ok', 'House view'));
+      else if (allSignedInOnly) linksWrap.appendChild(el('span', 'state-tag', ownScreensLabel));
+      else if (allHouse) linksWrap.appendChild(el('span', 'state-tag ok', houseScreensLabel));
+      if (!houseView) {
+        if (seat.latestMedia && seat.latestMedia.href) {
+          const ma = el('a', 'call-strip-link', seat.latestMedia.kind === 'episode' ? 'Latest episode' : 'Latest log');
+          ma.href = seat.latestMedia.href;
+          linksWrap.appendChild(ma);
+        }
+        const pageLink = el('a', 'call-strip-link', 'Seat page');
+        pageLink.href = seat.href;
+        linksWrap.appendChild(pageLink);
+      }
+      headBar.appendChild(linksWrap);
+    }
+    shell.appendChild(headBar);
+
+    // 3. Empty room: calm, asks for nothing.
+    if (!contentItems.length) {
+      const emptyFrame = el('div', 'room-frame');
+      emptyFrame.appendChild(el('div', 'room-empty', houseView ? 'Nothing marked for House screens yet.' : 'This room is empty.'));
+      shell.appendChild(emptyFrame);
+      box.appendChild(shell);
+      return;
+    }
+
+    // Show per-card visibility pill only when items in the room have mixed visibility.
+    const visTag = (it) => {
+      if (houseView || allSignedInOnly || allHouse) return null;
+      if (it.visibility === 'house') {
+        const lbl = it.reviewedBy ? houseScreensLabel + ' · read by ' + it.reviewedBy : houseScreensLabel;
+        return el('span', 'state-tag ok', lbl);
+      }
+      if (it.visibility === 'house_pending') return el('span', 'state-tag warn', 'Waiting for another seat to read');
+      return el('span', 'state-tag', ownScreensLabel);
+    };
+
+    const features = contentItems.filter((it) => it.kind === 'feature');
+    const captions = contentItems.filter((it) => it.kind === 'caption');
+    const shelf = contentItems.filter((it) => it.kind === 'shelf');
+    const logs = contentItems.filter((it) => it.kind === 'log');
+    const freetime = contentItems.filter((it) => it.kind === 'freetime');
+    const notes = contentItems.filter((it) => it.kind === 'note');
+
+    const sections = el('div', 'eng-sections');
+
+    // Full-width featured showcase card(s) on top (e.g. "The shelf").
+    for (const feat of features) {
+      const sec = el('div', 'room-frame');
+      const hd = el('div', 'room-head');
+      hd.appendChild(el('h3', 'room-title', feat.title));
+      const fTag = visTag(feat);
+      if (fTag) hd.appendChild(fTag);
+      sec.appendChild(hd);
+      const card = el('article', 'feature-card');
+      if (feat.mediaSrc) {
+        const img = document.createElement('img');
+        img.className = 'feature-img';
+        img.alt = feat.mediaAlt || feat.title;
+        img.src = feat.mediaSrc;
+        img.addEventListener('error', () => { img.hidden = true; });
+        card.appendChild(img);
+      }
+      if (feat.body) {
+        const rawLines = feat.body.split('\\n').map((l) => l.trim()).filter(Boolean);
+        const pairLines = rawLines.filter((l) => l.includes(' :: '));
+        if (pairLines.length === rawLines.length && pairLines.length > 0) {
+          const grid = el('div', 'feature-pairs');
+          for (const line of pairLines) {
+            const idx = line.indexOf(' :: ');
+            const head = line.slice(0, idx).trim();
+            const text = line.slice(idx + 4).trim();
+            const pair = el('div', 'feature-pair');
+            pair.appendChild(el('p', 'feature-pair-head', head));
+            if (text) pair.appendChild(el('p', 'feature-pair-text', text));
+            grid.appendChild(pair);
+          }
+          card.appendChild(grid);
+        } else {
+          card.appendChild(el('div', 'feature-prose', feat.body));
+        }
+      }
+      sec.appendChild(card);
+      sections.appendChild(sec);
+    }
+
+    if (shelf.length || captions.length) {
+      const sec = el('div', 'room-frame');
+      const hd = el('div', 'room-head');
+      hd.appendChild(el('h3', 'room-title', features.length ? 'Releases' : 'Completed projects and shelf'));
+      hd.appendChild(el('span', 'room-pill', String(shelf.length)));
+      sec.appendChild(hd);
+      for (const cap of captions) {
+        sec.appendChild(el('p', 'room-caption', cap.body || cap.title));
+      }
+      if (shelf.length) {
+        const grid = el('div', 'shelf-grid');
+        for (const it of shelf) {
+          const card = el('article', 'shelf-card');
+          if (it.mediaSrc) {
+            const img = document.createElement('img');
+            img.className = 'shelf-img';
+            img.loading = 'lazy';
+            img.alt = it.mediaAlt || it.title;
+            img.src = it.mediaSrc;
+            img.addEventListener('error', () => { img.hidden = true; });
+            card.appendChild(img);
+          }
+          const body = el('div', 'shelf-body');
+          const trow = el('div', 'shelf-title-row');
+          trow.appendChild(el('h4', 'shelf-title', it.title));
+          const vt = visTag(it);
+          if (vt) trow.appendChild(vt);
+          body.appendChild(trow);
+          if (it.body) body.appendChild(el('p', 'shelf-text', it.body));
+          if (it.linkUrl) {
+            const a = el('a', '', it.linkLabel || 'Open link');
+            a.href = it.linkUrl;
+            a.rel = 'noreferrer noopener';
+            a.target = '_blank';
+            body.appendChild(a);
+          }
+          card.appendChild(body);
+          grid.appendChild(card);
+        }
+        sec.appendChild(grid);
+      }
+      sections.appendChild(sec);
+    }
+
+    if (logs.length || freetime.length) {
+      const twoCol = el('div', logs.length && freetime.length ? 'bridge-grid' : 'eng-sections');
+      if (logs.length) {
+        const sec = el('div', 'room-frame');
+        const hd = el('div', 'room-head');
+        hd.appendChild(el('h3', 'room-title', 'Personal log'));
+        hd.appendChild(el('span', 'room-pill', String(logs.length)));
+        sec.appendChild(hd);
+        const stack = el('div', 'asks-stack');
+        for (const it of logs) {
+          const row = el('div', 'note-item');
+          const top = el('div', 'note-item-top');
+          top.appendChild(el('div', 'note-item-title', it.title));
+          const vt = visTag(it);
+          if (vt) top.appendChild(vt);
+          row.appendChild(top);
+          if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+          stack.appendChild(row);
+        }
+        sec.appendChild(stack);
+        twoCol.appendChild(sec);
+      }
+      if (freetime.length) {
+        const sec = el('div', 'room-frame');
+        const hd = el('div', 'room-head');
+        hd.appendChild(el('h3', 'room-title', 'Free time'));
+        hd.appendChild(el('span', 'room-pill', String(freetime.length)));
+        sec.appendChild(hd);
+        const stack = el('div', 'asks-stack');
+        for (const it of freetime) {
+          const row = el('div', 'note-item');
+          const top = el('div', 'note-item-top');
+          top.appendChild(el('div', 'note-item-title', it.title));
+          const vt = visTag(it);
+          if (vt) top.appendChild(vt);
+          row.appendChild(top);
+          if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+          if (it.linkUrl) {
+            const a = el('a', '', it.linkLabel || 'Open link');
+            a.href = it.linkUrl;
+            a.rel = 'noreferrer noopener';
+            a.target = '_blank';
+            row.appendChild(a);
+          }
+          stack.appendChild(row);
+        }
+        sec.appendChild(stack);
+        twoCol.appendChild(sec);
+      }
+      sections.appendChild(twoCol);
+    }
+
+    if (notes.length) {
+      const sec = el('div', 'room-frame');
+      const hd = el('div', 'room-head');
+      hd.appendChild(el('h3', 'room-title', 'Room notes'));
+      hd.appendChild(el('span', 'room-pill', String(notes.length)));
+      sec.appendChild(hd);
+      const stack = el('div', 'asks-stack');
+      for (const it of notes) {
+        const row = el('div', 'note-item');
+        const top = el('div', 'note-item-top');
+        top.appendChild(el('div', 'note-item-title', it.title));
+        const vt = visTag(it);
+        if (vt) top.appendChild(vt);
+        row.appendChild(top);
+        if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+        if (it.srcdoc) {
+          const fr = document.createElement('iframe');
+          fr.className = 'seat-frame';
+          fr.setAttribute('sandbox', '');
+          fr.title = it.title;
+          fr.srcdoc = it.srcdoc;
+          row.appendChild(fr);
+        }
+        stack.appendChild(row);
+      }
+      sec.appendChild(stack);
+      sections.appendChild(sec);
+    }
+
+    shell.appendChild(sections);
+    if (!houseView) shell.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
+    box.appendChild(shell);
   }
 
   function applyStationMode() {
@@ -3317,7 +3634,7 @@ export const SHIP_JS = `(() => {
   function connect() {
     if (locked) return;
     try {
-      es = new EventSource('/ship/events?room=' + encodeURIComponent(activeRoom));
+      es = new EventSource('/ship/events?room=' + encodeURIComponent(activeRoom) + houseViewQuery.replace('?', '&'));
     } catch {
       markDisconnected();
       return;
@@ -3447,10 +3764,7 @@ export function shipPageHtml({ room = 'bridge', humanName = '', isStation = fals
   </section>`;
 
   const crewHtml = `<section class="ship-room${active === 'crew' ? ' active' : ''}" id="room-crew" data-room="crew" aria-label="Crew Quarters">
-    <div class="room-frame">
-      <div class="room-head"><h2 class="room-title">Crew Quarters</h2></div>
-      <div id="crew-room-body" data-room-body="crew"><div class="room-empty">Loading crew...</div></div>
-    </div>
+    <div id="crew-room-body" data-room-body="crew"><div class="room-empty">Loading crew...</div></div>
   </section>`;
 
   const pillLabel = isStation
