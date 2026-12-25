@@ -521,6 +521,9 @@ function askCardShape(t, a, pinned) {
     preview,
     previewChanged,
     recommend: ap.recommend || null,
+    forSeat: ap.forSeat || ap.by || t.worker || t.lead || '',
+    recommendSeat: ap.recommendSeat || null,
+    askedRecommend: ap.askedRecommend || null,
     action: Boolean(ap.action),
     worker: t.worker || t.lead || '',
     pinned: Boolean(pinned),
@@ -537,7 +540,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
       for (const a of asksOf(t)) {
         if (a && a.to === 'human' && a.id && !isDeferred(a, at)) {
           const fullCard = typeof app.card === 'function' ? app.card(t, a) : t;
-          openHumanById.set(a.id, askCardShape(fullCard, a, true));
+          openHumanById.set(a.id, askCardShape(fullCard, fullCard.approval || a, true));
         }
       }
     }
@@ -584,7 +587,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
   return { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
 }
 
-export function callPageHtml({ hasThemeStyle = false } = {}) {
+export function callPageHtml({ hasThemeStyle = false, isStation = false } = {}) {
   const themeLink = hasThemeStyle ? '<link rel="stylesheet" href="/theme/style.css">' : '';
   return `<!doctype html>
 <html lang="en">
@@ -596,7 +599,7 @@ export function callPageHtml({ hasThemeStyle = false } = {}) {
 ${themeLink}
 <script src="/call.js" defer></script>
 </head>
-<body class="call-page">
+<body class="call-page" data-station="${isStation ? '1' : '0'}">
 <header class="call-top">
   <div class="call-brand">
     <a class="call-home" href="/">muster</a>
@@ -607,7 +610,7 @@ ${themeLink}
   <div class="call-actions">
     <a class="btn btn-quiet" href="/">Board</a>
     <button type="button" class="btn btn-quiet" id="btn-signout">Sign out</button>
-    <button type="button" class="btn btn-danger" id="btn-signout-all">Sign out everywhere</button>
+    ${isStation ? '' : '<button type="button" class="btn btn-danger" id="btn-signout-all">Sign out everywhere</button>'}
   </div>
 </header>
 <div class="signout-confirm" id="signout-all-bar" hidden>
@@ -643,11 +646,11 @@ ${themeLink}
       <p class="empty">Spoken words appear here while a call is running.</p>
     </div>
     <div class="typed-list" id="call-typed" hidden></div>
-    <form class="say-form" id="say-form">
+    ${isStation ? '' : `<form class="say-form" id="say-form">
       <label class="sr-only" for="say-input">Type a note to the call</label>
       <textarea id="say-input" rows="2" autocomplete="off" placeholder="Type to the call (decides nothing)..."></textarea>
       <button type="submit" class="btn" id="say-send">Send</button>
-    </form>
+    </form>`}
     <p class="privacy-note">Spoken words and typed chat approve nothing. Kept in memory only, gone when the call ends.</p>
   </section>
 
@@ -848,6 +851,7 @@ export const CALL_JS = `(function () {
   const sayForm = document.getElementById('say-form');
   const sayInput = document.getElementById('say-input');
   const saySend = document.getElementById('say-send');
+  let isStation = document.body && document.body.dataset && document.body.dataset.station === '1';
   const btnSignout = document.getElementById('btn-signout');
   const btnSignoutAll = document.getElementById('btn-signout-all');
   const signoutBar = document.getElementById('signout-all-bar');
@@ -1274,11 +1278,24 @@ export const CALL_JS = `(function () {
       setConfirmLabel(openConfirm.choice);
     }
 
+    const askerSeat = a.forSeat || a.worker || '';
+    const recSeat = a.recommend && !a.action ? (a.recommendSeat || askerSeat) : '';
+    const recByOther = Boolean(recSeat && askerSeat && recSeat !== askerSeat);
     for (const opt of a.options) {
       const eff = effectFor(opt);
-      const b = el('button', 'btn btn-quiet' + (a.recommend === opt ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
+      const isRec = Boolean(a.recommend === opt && !a.action);
+      const recTag = isRec ? (recByOther ? ' (recommended by ' + recSeat + ')' : ' (recommended)') : '';
+      if (isStation && eff) {
+        const box = el('div', 'btn btn-quiet btn-has-eff');
+        box.setAttribute('aria-disabled', 'true');
+        box.appendChild(el('span', 'opt-text', opt + recTag));
+        box.appendChild(el('span', 'opt-eff', eff + ' · Do this on your own screen'));
+        opts.appendChild(box);
+        continue;
+      }
+      const b = el('button', 'btn btn-quiet' + (isRec ? ' btn-rec' : '') + (eff ? ' btn-has-eff' : ''));
       b.type = 'button';
-      b.appendChild(el('span', 'opt-text', opt + (a.recommend === opt ? ' (recommended)' : '')));
+      b.appendChild(el('span', 'opt-text', opt + recTag));
       if (eff) b.appendChild(el('span', 'opt-eff', eff));
       b.addEventListener('click', () => showConfirm(opt));
       optButtons.push(b);
@@ -1466,7 +1483,7 @@ export const CALL_JS = `(function () {
       const key = a.id || ('check:' + a.ticketId);
       nextKeys.add(key);
       localDecided.delete(key);
-      const cardSig = JSON.stringify(a);
+      const cardSig = (isStation ? 'S:' : 'O:') + JSON.stringify(a);
       const existing = askNodes.get(key);
       if (existing && !existing.closed && !existing.decided && existing.sig === cardSig) {
         openNodes.push(existing.node);
@@ -1820,6 +1837,17 @@ export const CALL_JS = `(function () {
     s.addEventListener('canvas', (ev) => {
       try { renderCanvas(JSON.parse(ev.data)); } catch {}
     });
+    s.addEventListener('station', () => {
+      isStation = true;
+      if (document.body) document.body.dataset.station = '1';
+      if (sayForm) sayForm.remove();
+      if (btnSignoutAll) btnSignoutAll.remove();
+      if (signoutBar) signoutBar.remove();
+      askNodes.clear();
+      asksList.textContent = '';
+      lastAsksSig = null;
+      fetchState();
+    });
     s.onerror = () => {
       if (signedOut) return;
       dot.className = 'call-dot';
@@ -1828,31 +1856,33 @@ export const CALL_JS = `(function () {
     };
   }
 
-  sayForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const text = sayInput.value.trim();
-    if (!text) return;
-    saySend.disabled = true;
-    const r = await postJson('/api/call/say', { text });
-    saySend.disabled = false;
-    if (r.ok && r.data && r.data.item) {
-      sayInput.value = '';
-      myTyped.push({ id: r.data.item.id, callId: r.data.item.callId, text: r.data.item.text, status: 'sending' });
-      renderTyped();
-      setBanner('Sent to call (typed chat decides nothing).');
-      setTimeout(() => setBanner(''), 3000);
-    } else {
-      // Keep text in box on failure (e.g. 409 no call is on, 429 queue full, 413 too large).
-      setBanner(r.status === 0 ? 'The board did not answer. Your text is still here; try again.' : ((r.data && r.data.message) || 'Could not send.'));
-    }
-  });
-
-  sayInput.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' && !ev.shiftKey) {
+  if (sayForm && sayInput && saySend) {
+    sayForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      sayForm.requestSubmit();
-    }
-  });
+      const text = sayInput.value.trim();
+      if (!text) return;
+      saySend.disabled = true;
+      const r = await postJson('/api/call/say', { text });
+      saySend.disabled = false;
+      if (r.ok && r.data && r.data.item) {
+        sayInput.value = '';
+        myTyped.push({ id: r.data.item.id, callId: r.data.item.callId, text: r.data.item.text, status: 'sending' });
+        renderTyped();
+        setBanner('Sent to call (typed chat decides nothing).');
+        setTimeout(() => setBanner(''), 3000);
+      } else {
+        // Keep text in box on failure (e.g. 409 no call is on, 429 queue full, 413 too large).
+        setBanner(r.status === 0 ? 'The board did not answer. Your text is still here; try again.' : ((r.data && r.data.message) || 'Could not send.'));
+      }
+    });
+
+    sayInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        sayForm.requestSubmit();
+      }
+    });
+  }
 
   btnSignout.addEventListener('click', async () => {
     btnSignout.disabled = true;
@@ -1863,21 +1893,27 @@ export const CALL_JS = `(function () {
     handleSignedOut();
   });
 
-  btnSignoutAll.addEventListener('click', () => {
-    signoutBar.hidden = false;
-  });
-  btnSignoutAllNo.addEventListener('click', () => {
-    signoutBar.hidden = true;
-  });
-  btnSignoutAllYes.addEventListener('click', async () => {
-    btnSignoutAllYes.disabled = true;
-    signedOut = true;
-    if (es) { try { es.close(); } catch {} es = null; }
-    await postJson('/api/signout-all', {});
-    signoutBar.hidden = true;
-    signedOut = false;
-    handleSignedOut();
-  });
+  if (btnSignoutAll) {
+    btnSignoutAll.addEventListener('click', () => {
+      signoutBar.hidden = false;
+    });
+  }
+  if (btnSignoutAllNo) {
+    btnSignoutAllNo.addEventListener('click', () => {
+      signoutBar.hidden = true;
+    });
+  }
+  if (btnSignoutAllYes) {
+    btnSignoutAllYes.addEventListener('click', async () => {
+      btnSignoutAllYes.disabled = true;
+      signedOut = true;
+      if (es) { try { es.close(); } catch {} es = null; }
+      await postJson('/api/signout-all', {});
+      signoutBar.hidden = true;
+      signedOut = false;
+      handleSignedOut();
+    });
+  }
 
   window.addEventListener('pagehide', () => {
     if (es) { try { es.close(); } catch {} es = null; }

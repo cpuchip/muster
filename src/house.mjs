@@ -1260,6 +1260,34 @@ export const HOUSE_ADMIN_JS = `(() => {
     return Math.floor(m / 60) + 'h ago';
   }
 
+  let lockedToStation = false;
+  let pollTimer = null;
+  let es = null;
+
+  function wipeScreens() {
+    if (lockedToStation) return;
+    lockedToStation = true;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (es) { try { es.close(); } catch (_) {} es = null; }
+    const wrap = document.querySelector('.wrap');
+    if (!wrap) return;
+    wrap.textContent = '';
+    const top = el('header', 'top');
+    top.appendChild(el('h1', '', 'Screens'));
+    const nav = el('nav', 'nav');
+    const a1 = el('a', '', 'Ship');
+    a1.href = '/ship';
+    const a2 = el('a', '', 'Short list');
+    a2.href = '/';
+    nav.appendChild(a1);
+    nav.appendChild(a2);
+    top.appendChild(nav);
+    wrap.appendChild(top);
+    const sec = el('section', 'sec');
+    sec.appendChild(el('p', 'muted', 'Do this on your own screen.'));
+    wrap.appendChild(sec);
+  }
+
   async function postJson(url, body) {
     const r = await fetch(url, {
       method: 'POST',
@@ -1268,6 +1296,7 @@ export const HOUSE_ADMIN_JS = `(() => {
       body: JSON.stringify(body || {}),
     });
     const j = await r.json().catch(() => ({}));
+    if (r.status === 403 && j && j.code === 'station') wipeScreens();
     return { ok: r.ok && j.ok, status: r.status, j };
   }
 
@@ -1295,7 +1324,9 @@ export const HOUSE_ADMIN_JS = `(() => {
   }
 
   async function refresh() {
+    if (lockedToStation) return;
     const r = await fetch('/api/screens', { credentials: 'same-origin' });
+    if (r.status === 403 || r.status === 401) { wipeScreens(); return; }
     if (!r.ok) { showMsg('Could not load screens.', true); return; }
     const data = await r.json();
     const nowMs = Date.now();
@@ -1461,12 +1492,27 @@ export const HOUSE_ADMIN_JS = `(() => {
   }
 
   refresh();
-  setInterval(() => {
+  pollTimer = setInterval(() => {
+    if (lockedToStation) return;
     const active = document.activeElement;
     if (active && (pendingBox.contains(active) || activeBox.contains(active) || (hisBox && hisBox.contains(active)))) return;
     if ([...pendingBox.querySelectorAll('.code-inp')].some((i) => i.value.trim())) return;
     refresh();
   }, 5000);
+  if (window.EventSource) {
+    es = new EventSource('/events');
+    es.addEventListener('station', wipeScreens);
+    es.onerror = () => {
+      if (lockedToStation) return;
+      fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
+        if (r.status === 401) { wipeScreens(); return; }
+        if (r.ok) {
+          const j = await r.json().catch(() => null);
+          if (j && j.isStation) wipeScreens();
+        }
+      }).catch(() => {});
+    };
+  }
 })();
 `;
 

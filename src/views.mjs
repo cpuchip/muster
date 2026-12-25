@@ -360,19 +360,31 @@ try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
 else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
-if(main&&main.dataset.n!==undefined&&window.EventSource){const es=new EventSource('/events');es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
-es.addEventListener('station',()=>{document.querySelectorAll('header.top nav a[rel]').forEach((a)=>a.remove())});
-setInterval(()=>{if(stale)fresh(false)},4000)}
 const cg=document.querySelector('[data-canvas-guard]');
-if(cg&&window.EventSource){let ces=null;const wipeCanvas=()=>{cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
-document.querySelectorAll('header.top nav a[rel]').forEach((a)=>a.remove());
-cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
+const og=document.querySelector('[data-own-screen-guard]');
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove())};
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+let es=null,stWait=false;
+const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
+const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
+stripStationNav();cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent="The canvas isn't shown on shared screens.";
-sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(ces){ces.close();ces=null}};
-ces=new EventSource('/events');ces.addEventListener('station',wipeCanvas);
-ces.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
-if(r.status===401){wipeCanvas();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation)wipeCanvas()}}).catch(()=>{})}}
+sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(es){es.close();es=null}};
+const wipeOwn=()=>{if(!og)return;stripStationNav();og.textContent='';
+const h=document.createElement('h1');h.textContent='Your own screen';
+const sec=document.createElement('section');sec.className='card';
+const p=document.createElement('p');p.textContent='Do this on your own screen.';
+sec.appendChild(p);og.appendChild(h);og.appendChild(sec);if(es){es.close();es=null}};
+if(window.EventSource&&(cg||og||(main&&main.dataset.n!==undefined)||document.querySelector('header.top nav'))){
+es=new EventSource('/events');
+if(main&&main.dataset.n!==undefined){
+es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
+setInterval(()=>{if(stale)fresh(false)},4000)}
+es.addEventListener('station',()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}if(document.body.dataset.station!=='1')waitStationReload()});
+if(cg||og){es.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
+if(r.status===401){if(cg)wipeCanvas();else wipeOwn();return}
+if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}}
 if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
 `;
 
@@ -387,7 +399,21 @@ const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b
 
 function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const showExternalNav = Boolean(who && who.role === 'human' && who.ownScreen === true);
-  const localNav = [['/', 'Short list'], ['/new', 'New'], ['/p', 'Projects'], ['/crew', 'Crew'], ['/reports', 'Reports'], ...(callNavEnabled ? [['/call', 'Call']] : []), ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []), ['/tickets', 'Tickets'], ['/holdings', 'Holdings'], ['/hub', 'Hub'], ['/canvas', 'Canvas'], ['/usage', 'Tokens'], ['/grants', 'Setup']];
+  const isStation = Boolean(who && who.isStation === true);
+  const localNav = [
+    ['/', 'Short list'],
+    ...(!isStation ? [['/new', 'New']] : []),
+    ['/p', 'Projects'],
+    ['/crew', 'Crew'],
+    ['/reports', 'Reports'],
+    ...(callNavEnabled ? [['/call', 'Call']] : []),
+    ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
+    ['/tickets', 'Tickets'],
+    ['/holdings', 'Holdings'],
+    ['/hub', 'Hub'],
+    ['/canvas', 'Canvas'],
+    ...(!isStation ? [['/usage', 'Tokens'], ['/grants', 'Setup']] : []),
+  ];
   const nav = localNav
     .map(([h, l, ext]) => ext
       ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
@@ -397,7 +423,7 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
     ? '<label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>' : '';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${head}
-<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}"${wide ? ' class="wide"' : ''}>
+<title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}" data-station="${isStation ? '1' : '0'}"${wide ? ' class="wide"' : ''}>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
 <main${wide ? ' class="wide"' : ''}>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
 }
@@ -541,8 +567,8 @@ function talk(t, now) {
   const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
-const followBtn = (t, about = null) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
-  + `<button type="button" class="quiet follow" data-attach="/api/tickets/${esc(t.id)}/upload">Add a picture or file</button>`
+const followBtn = (t, about = null, isStation = false) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
+  + (isStation ? '' : `<button type="button" class="quiet follow" data-attach="/api/tickets/${esc(t.id)}/upload">Add a picture or file</button>`)
   + `<label class="hush"><input type="checkbox" class="hushbox"> No wake-up: do not wake ${esc(t.worker || 'the seat')} for this</label>`;
 const sendBar = '<div class="sending" hidden><span class="what" aria-live="polite"></span><button type="button" class="quiet" data-undo>Undo</button></div><p class="err" hidden role="alert"></p>';
 
@@ -561,7 +587,7 @@ function previewsBlock(t) {
 }
 
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
-function askCard(t, now) {
+function askCard(t, now, isStation = false) {
   const a = t.approval;
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const def = isDeferred(a, now) ? a.deferred : null;
@@ -571,13 +597,13 @@ function askCard(t, now) {
     ? `<div class="defer-bar"><span class="small">${def.until !== null
       ? `<b>Put off until ${esc(def.label ? `${def.label} (${utcShort(def.until)})` : utcShort(def.until))}.</b> Comes back by itself.`
       : `<b>Put off:</b> &quot;${esc(def.when)}&quot;. ${esc(a.by || t.worker || 'The asking seat')} can bring it back when it fits.`}</span>`
-      + `<button type="button" class="go" data-defer-clear="${deferPath}">Bring back</button></div>`
+      + (isStation ? '<span class="small muted">Do this on your own screen.</span>' : `<button type="button" class="go" data-defer-clear="${deferPath}">Bring back</button>`) + '</div>'
     : (a.deferred && a.deferred.until !== null && now >= a.deferred.until)
       ? `<p class="small"><span class="pill wait">Back on your list</span>${a.deferred.label ? ` was put off until ${esc(a.deferred.label)}` : ''}, back ${ago(a.deferred.until, now)}</p>`
       : Number.isFinite(a.returnedAt)
         ? `<p class="small"><span class="pill wait">Back on your list</span> brought back by ${esc(a.returnedBy || 'a seat')}${a.returnedFrom ? ` (was put off: &quot;${esc(a.returnedFrom)}&quot;)` : ''}, ${ago(a.returnedAt, now)}</p>`
         : '';
-  const deferControls = def
+  const deferControls = (def || isStation)
     ? ''
     : `<button type="button" class="quiet" data-defer-open>Not now</button>`
       + `<div class="defer-box" data-defer-path="${deferPath}" hidden><p class="small muted">Not an answer. Leaves your list until then; nobody nudges.</p>`
@@ -585,18 +611,28 @@ function askCard(t, now) {
       + `<div class="defer-row"><input type="date" class="defer-date" aria-label="After date" min="${esc(todayIso)}"><button type="button" data-defer-date>After date</button></div>`
       + `<div class="defer-row"><input type="text" class="defer-when" aria-label="Or in your own words" maxlength="${LIMITS.deferWhen}" placeholder="Or your own words (e.g. a quiet hour)"><button type="button" data-defer-when>Put off</button></div>`
       + `<button type="button" class="quiet" data-defer-close>Cancel</button></div>`;
+  const asker = a.forSeat || a.by || t.worker || '';
+  const recSeat = a.recommendSeat || asker;
+  const recChanged = Boolean(a.recommend && recSeat && asker && recSeat !== asker);
+  const recNote = recChanged
+    ? `<p class="small muted">${esc(recSeat)} recommends "${esc(a.recommend)}"${a.askedRecommend && a.askedRecommend !== a.recommend ? ` (${esc(asker)} originally recommended "${esc(a.askedRecommend)}")` : ''}.</p>`
+    : '';
   const order = a.recommend ? [a.recommend, ...a.options.filter((o) => o !== a.recommend)] : a.options;
   const opts = order.map((o) => {
     const eff = a.effects && Object.hasOwn(a.effects, o) ? effectText(a.effects[o]) : '';
-    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? '<span class="tag">RECOMMENDED</span>' : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
+    const recLabel = recChanged ? `RECOMMENDED BY ${esc(recSeat)}` : 'RECOMMENDED';
+    if (isStation && eff) {
+      return `<div class="small muted" aria-disabled="true">${esc(o)} · ${esc(eff)} · Do this on your own screen</div>`;
+    }
+    return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
   const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
-${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${deferBar}
+${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${recNote}${deferBar}
 <h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
-${talk(t, now)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id)}</div>
+${talk(t, now)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id, isStation)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc(a.id)}">Advisor view</a></p>${context(t)}</article>`;
 }
 
@@ -619,19 +655,22 @@ ${g.out ? `<p class="small muted">Out of scope: ${rich(g.out)}</p>` : ''}${spend
 }
 
 /* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
-function checkCard(t, now) {
+function checkCard(t, now, isStation = false) {
   const d = t.doneNote;
   const ack = t.check && t.check.mode === 'ack';
   const yes = (t.check && t.check.yes) || (ack ? 'Got it' : 'Looks right');
   const no = (t.check && t.check.no) || (ack ? 'Not what I asked' : 'Send it back');
+  const controls = isStation
+    ? `<p class="small muted">Do this on your own screen.</p>`
+    : `<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
+<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t, nm(t))}</div>`;
   return `<article class="card yours" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
 ${where(t, null, now)}<h3>${esc(t.title)}</h3>${previewsBlock(t)}
 ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence, t.repo)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo)}</div>` : ''}
 ${t.goal ? goalBlock(t) : ''}
-${shown(t)}${talk(t, now)}<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
-<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t, nm(t))}</div>
+${shown(t)}${talk(t, now)}${controls}
 ${sendBar}${context(t)}</article>`;
 }
 
@@ -680,6 +719,10 @@ export function meshOnly(publicUrl = '') {
   const safe = typeof publicUrl === 'string' && /^https?:\/\/[^\s"'<>]+$/i.test(publicUrl.trim()) ? publicUrl.trim() : '';
   const link = safe ? `<p>Open the board at <a href="${esc(safe)}">${esc(safe)}</a>.</p>` : '';
   return layout('muster', '', `<h1>Mesh or HTTPS required</h1><p>Open the board over the NetBird mesh or HTTPS to sign in or use browser pages. Plain LAN HTTP is refused for human sessions.</p>${link}<p class="muted">Seat tokens on the LAN are unchanged.</p>`, null);
+}
+
+export function stationOnly(who) {
+  return layout('Your own screen', '', '<div class="stack"><h1>Your own screen</h1><section class="card"><p>Do this on your own screen.</p><p class="small"><a class="tap" href="/ship">Back to Ship</a></p></section></div>', who);
 }
 
 /* a list that shows its first few rows and folds the rest, so a long section never pushes the next one off a phone.
@@ -769,15 +812,16 @@ function listenStrip(m) {
 
 export function home(x, who, opts = {}) {
   const now = x.at;
+  const isStation = Boolean(who && who.isStation === true);
   const by = opts.by === 'project' || opts.by === 'seat' ? opts.by : 'now';
   const listenHtml = listenStrip(opts.unopenedMedia);
   const ca = x.claudeAuth || { due: [], recentlyRenewed: [], boxes: [], meshUrl: null };
   const transportOk = opts.transportOk !== false;
-  const renewCards = (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
+  const renewCards = isStation ? '' : (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
   const renewedStrips = (ca.recentlyRenewed || []).map((b) => `<div class="strip">Renewed Claude sign-in on <b>${esc(b.box)}</b> · expires ${esc(utcShort(b.expiresAt))}</div>`).join('');
-  const n = x.waitingTotal + (ca.due || []).length;
+  const n = x.waitingTotal + (isStation ? 0 : (ca.due || []).length);
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
-  const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now) : checkCard(t, now));
+  const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now, isStation) : checkCard(t, now, isStation));
   const deferredList = Array.isArray(x.deferred) ? x.deferred : [];
   const putOffBlock = deferredList.length
     ? `<section class="stack" aria-label="Put off for later"><details class="more" id="put-off" data-k="put-off"><summary>Put off for later (${deferredList.length})</summary><p class="small muted">Not answered. Timed cards come back by themselves; cards with your own words wait for the asking seat or your tap on Bring back.</p><div class="stack">${deferredList.map(cardOf).join('')}</div></details></section>`
@@ -837,14 +881,14 @@ ${putOffBlock}
   // the first few cards of a group, and the rest of it behind one tap
   const few = (list, show, key, more) => list.slice(0, show).map(cardOf).join('')
     + (list.length > show ? `<details class="more" data-k="${key}"><summary>${list.length - show} ${more}</summary><div class="stack">${list.slice(show).map(cardOf).join('')}</div></details>` : '');
-  const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now)}</section>` : '';
+  const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now, isStation)}</section>` : '';
   const newBlock = his.fresh.length ? `<section class="stack" id="new" aria-label="New today"><h2>New today (${his.fresh.length})</h2>${his.fresh.length > 1 ? `<ul class="rows toc">${his.fresh.map((t) => `<li><a href="${t.ask ? '#' + esc(t.ask.id) : '/t/' + esc(t.id)}">${esc(t.ask ? t.ask.what : t.title)}</a><span class="small muted">${t.ask ? esc(t.ask.id) + (t.ask.action ? ' · to do' : ' · question') : esc(nm(t)) + ' · yours to check'}</span></li>`).join('')}</ul>` : ''}${few(his.fresh, 5, 'new-more', 'more from today')}</section>` : '';
   const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
 <div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
 <div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
-${c.overturned ? '<span class="pill bad">overturned</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
-<div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`}</li>`).join('');
+${c.overturned ? '<span class="pill bad">overturned</span>' : (isStation ? '<span class="small muted">Do this on your own screen.</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
+<div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`)}</li>`).join('');
   const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0) + (x.forge && x.forge.unseen ? x.forge.unseen.length : 0);
   const forgeWarn = (() => {
     if (!x.forge) return '';
@@ -911,20 +955,22 @@ ${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<labe
 
 export function project(v, who) {
   const now = v.at;
+  const isStation = Boolean(who && who.isStation === true);
   const isOpen = (t) => !['checked_done', 'failed', 'canceled'].includes(t.state);
   const yours = v.tickets.filter((t) => t.state === 'needs_human' || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'));
   // a ticket with an ask still with its lead or the router, whatever stage its other asks are at (T245)
   const asks = v.tickets.filter((t) => asksAt(t, ['lead', 'foreman']).length);
   const open = v.tickets.filter((t) => isOpen(t) && !yours.includes(t) && !asks.includes(t));
   const closed = v.tickets.filter((t) => !isOpen(t)).slice(0, 10);
+  const actSec = isStation ? '' : `<section class="stack"><h2>Act on this project</h2>${openForm(v.name, '')}
+<form class="card" data-post="/api/projects"><input type="hidden" name="name" value="${esc(v.name)}"><label for="p-lead">Lead (a seat's name; empty for none)</label>
+<input id="p-lead" type="text" name="lead" maxlength="64" value="${esc(v.lead || '')}"><button type="submit" class="go">Set the lead</button></form></section>`;
   const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span>Lead: ${v.lead ? sLink(v.lead) : 'none; asks go to the router'}</span></p></div>
 ${section('Yours', rows(yours, now, (t) => (asksAt(t, ['human']).map((a) => esc(a.what)).join('; ') || 'done: yours to check')))}
 ${section('Asks with its lead or the router', rows(asks, now, (t) => asksAt(t, ['lead', 'foreman']).map((a) => `${esc(a.by)} asks: ${esc(a.what)}`).join('; ')))}
 ${section('Open', rows(open, now, (t) => (t.state === 'blocked' ? esc(holdWords(t)) + (t.blocked ? ': ' + esc(t.blocked) : '') : '')) || '<p class="muted">Nothing open.</p>')}
 ${section('Closed (latest 10)', rows(closed, now))}
-<section class="stack"><h2>Act on this project</h2>${openForm(v.name, '')}
-<form class="card" data-post="/api/projects"><input type="hidden" name="name" value="${esc(v.name)}"><label for="p-lead">Lead (a seat's name; empty for none)</label>
-<input id="p-lead" type="text" name="lead" maxlength="64" value="${esc(v.lead || '')}"><button type="submit" class="go">Set the lead</button></form></section>`;
+${actSec}`;
   return layout(v.name, '/p', body, who);
 }
 
@@ -937,6 +983,8 @@ function mediaLinkLine(m) {
 
 export function seat(v, who) {
   const now = v.at;
+  const isStation = Boolean(who && who.isStation === true);
+  const giveWork = isStation ? '' : `<section class="stack"><h2>Give it work</h2>${v.leads.length ? openForm(v.leads[0], v.name) : `<p class="small muted">Open a ticket for ${esc(v.name)} from a project's page.</p>`}</section>`;
   const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span class="pill ${v.live ? 'ok' : ''}">${v.live ? 'live' : 'quiet'}</span>
 <span>${[v.vendor, v.box].filter(Boolean).map(esc).join(' on ')}</span><span>seen ${ago(v.lastSeen, now)}</span><span>woken ${v.wakes} time${v.wakes === 1 ? '' : 's'} this week</span>
 ${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p>${mediaLinkLine(v.latestMedia)}</div>
@@ -946,7 +994,7 @@ ${section('Reviews it owes', rows(v.reviews, now))}
 ${section('Closed lately', rows(v.closed, now))}
 ${section('What the board told it lately', wakeList(v.wakeLog, now, 'seat'))}
 <p class="small muted">To say something to ${esc(v.name)}, open one of its tickets: what you say there reaches it in your words.</p>
-<section class="stack"><h2>Give it work</h2>${v.leads.length ? openForm(v.leads[0], v.name) : `<p class="small muted">Open a ticket for ${esc(v.name)} from a project's page.</p>`}</section>`;
+${giveWork}`;
   return layout(v.name, '/crew', body, who);
 }
 
@@ -964,7 +1012,7 @@ export function intake(names, who) {
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake the seat for this</label>
 <button type="submit" class="go">Send</button></form>
 <p class="small muted">It becomes a ticket you can follow. When the seat has dealt with it, it is listed on your short list as finished, with what was done, and asks nothing more of you. If the work changed hands part way, it comes to you as a card to see instead. Reopen it if it is not right.</p>`;
-  return layout('Hand something in', '/new', body, who);
+  return layout('Hand something in', '/new', `<div data-own-screen-guard="1">${body}</div>`, who);
 }
 
 const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
@@ -1266,7 +1314,7 @@ ${seats.length ? `<h3>Seats</h3>${costTable(['seat', ...cols], seats)}` : ''}</s
 }
 export function usage(x, who) {
   const head = `<div class="stack" style="gap:8px"><h1>Tokens</h1><p class="muted small">Tokens each seat used per day, read from its Claude Code, Codex or agy logs on each box, and what the Claude tokens would cost at API prices (Codex and agy run on flat plans: their tokens are counted, and what agy's would cost is an estimate of its own). Only names, model names, days and numbers leave a box. Output is what the model wrote; cache reads are the context it read again on each turn, by far the largest count and the cheapest.</p></div>`;
-  if (!x.at) return layout('Tokens', '/usage', `${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p>`, who);
+  if (!x.at) return layout('Tokens', '/usage', `<div data-own-screen-guard="1">${head}<p class="calm">${x.boxes.length ? 'No box has been read in the last three days.' : 'No box has sent its numbers yet.'}</p></div>`, who);
   const now = x.at;
   const boxes = x.boxes.map((b) => `${esc(b.box)} ${stampOf(b.at)}`).join(' · ');
   const stale = x.boxes.filter((b) => b.staleMs && !b.leftOut);
@@ -1311,7 +1359,7 @@ ${x.others.length ? `<section><h2>Other names</h2><details class="more"><summary
 ${x.notCounted.length ? `<section><h2>Not counted</h2><ul class="rows">${x.notCounted.map((n) => `<li><span class="t"><b>${esc(n.name)}</b></span><span class="small muted">${esc(notWhy[n.why] || n.why)}</span></li>`).join('')}</ul></section>` : ''}
 <section><h2>How each box was read</h2><details class="more"><summary>${nOf(x.boxes.length, 'box', 'boxes')}</summary><ul class="rows">${x.boxes.map(readOf).join('')}</ul></details></section>
 <p class="small muted">Days are UTC days. A message logged more than once is counted once. A subagent counts toward the seat that started it. A session is named by the session ids the lanes record, or else by the lane its start says it claimed, or else by the name it sends as on the hub.</p>`;
-  return layout('Tokens', '/usage', body, who);
+  return layout('Tokens', '/usage', `<div data-own-screen-guard="1">${body}</div>`, who);
 }
 
 function passkeysBlock({ passkeys = [], sessions = [], door = null, freshLinkRequired = false }, now) {
@@ -1344,7 +1392,7 @@ ${passkeys.length ? '<p class="small muted">Adding another passkey asks for your
 
 export function sessions(data, now, who) {
   const body = `<h1>Devices and passkeys</h1>${passkeysBlock(data, now)}<p class="small muted"><a class="tap" href="/grants">Back to Setup</a></p>`;
-  return layout('Devices and passkeys', '/grants', body, who);
+  return layout('Devices and passkeys', '/grants', `<div data-own-screen-guard="1">${body}</div>`, who);
 }
 
 export function grants(list, now, who, projects = [], opts = {}) {
@@ -1382,7 +1430,7 @@ ${g.ended ? '<span class="pill bad">ended</span>' : `<button type="button" class
 <form data-post="/api/projects" class="card" style="margin-top:12px"><label for="p-name">Project name (new, or an existing one to change its lead)</label><input id="p-name" type="text" name="name" required maxlength="60">
 <label for="p-lead">Lead (a seat's name; leave empty for none)</label><input id="p-lead" type="text" name="lead" maxlength="64">
 <button type="submit" class="go">Save project</button></form></section>`;
-  return layout('Setup', '/grants', body, who);
+  return layout('Setup', '/grants', `<div data-own-screen-guard="1">${body}</div>`, who);
 }
 
 /* the tickets under this one, each with where it stands, and how many of them are closed: an epic's progress (T243).
@@ -1458,9 +1506,10 @@ export function ticket(t, events, now, who) {
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
+  const isStation = Boolean(who && who.isStation === true);
   const path = `/api/tickets/${esc(t.id)}`;
   const act = (label, form) => `<details class="more"><summary>${label}</summary>${form}</details>`;
-  const more = closed ? '' : `<section class="stack"><h2>More you can do</h2>
+  const more = (closed || isStation) ? '' : `<section class="stack"><h2>More you can do</h2>
 ${t.state === 'claimed' ? act('Put it on hold', `<form class="card" data-post="${path}/block"><label for="a-hold">Why (the worker is told; only you can lift it)</label><input id="a-hold" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Hold it</button></form>`) : ''}
 ${['queued', 'claimed', 'blocked'].includes(t.state) ? act('Give it to another seat', `<form class="card" data-post="${path}/reassign"><label for="a-to">To (a seat's name; both seats are told)</label><input id="a-to" type="text" name="to" required maxlength="64"><button type="submit" class="go">Reassign</button></form>`) : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take the check into your own hands', `<div class="card"><p class="small muted">It will be done when you say so, not when ${t.check.kind === 'review' ? esc(t.reviewer || 'a reviewer') + ' passes it' : 'the forge sees the commit'}.</p><button type="button" class="go" data-post="${path}/set" data-body='{"fields":{"check":{"kind":"human"}}}'>Make it mine to check</button></div>`) : ''}
@@ -1470,9 +1519,9 @@ ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-
   const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${previewsBlock(t)}${t.why ? `<p>${rich(t.why, t.repo)}</p>` : ''}</div>
 ${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t) : ''}
 ${t.goalLiftedBy && t.goalLiftedBy.length ? `<p class="small muted">A goal was taken off this ticket by ${esc(t.goalLiftedBy.join(' and '))}, and ${t.goalLiftedBy.length === 1 ? 'it does' : 'they do'} not work it until someone who did not take it off sets one.</p>` : ''}
-${his.length ? `<section class="stack" aria-label="${his.length === 1 ? 'The ask' : 'The asks'}">${his.map((a) => askCard({ ...t, approval: a }, now)).join('')}</section>` : ''}
-${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now)}</section>` : ''}
-${early.map((a) => `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(a.to === 'lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard({ ...t, approval: a }, now)}</details></section>`).join('')}
+${his.length ? `<section class="stack" aria-label="${his.length === 1 ? 'The ask' : 'The asks'}">${his.map((a) => askCard({ ...t, approval: a }, now, isStation)).join('')}</section>` : ''}
+${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now, isStation)}</section>` : ''}
+${early.map((a) => `<section><details class="more"><summary>Step in: decide this now (it is with ${esc(a.to === 'lead' ? (t.lead || 'its lead') : 'the router')}, who will be told)</summary>${askCard({ ...t, approval: a }, now, isStation)}</details></section>`).join('')}
 ${childrenBlock(t, now)}${filesBlock(t)}
 <section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.checkProblem ? `<dt>Check status</dt><dd><span class="pill bad">${esc(t.checkProblem)}</span></dd>` : ''}${t.gate ? `<dt>Gate</dt><dd>dated gate · closes itself at ${esc(utcShort(t.notBefore))}</dd>` : ''}${t.notBefore ? `<dt>Wakes at</dt><dd>${esc(utcShort(t.notBefore))}${t.waitingTime ? ` (in ${span(t.notBefore - now)})` : ''}</dd>` : ''}${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
@@ -1480,10 +1529,10 @@ ${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : '
 ${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
-${closed ? '' : `<div class="opts"><button type="button" class="quiet follow" data-attach="${path}/upload">Add a picture or file</button></div>`}
-${t.state === 'blocked' ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
+${(closed || isStation) ? '' : `<div class="opts"><button type="button" class="quiet follow" data-attach="${path}/upload">Add a picture or file</button></div>`}
+${(t.state === 'blocked' && !isStation) ? `<section class="card" data-card data-kind="unblock" data-path="/api/tickets/${esc(t.id)}/unblock"><button type="button" class="quiet" data-reveal="1">Let it go on</button>
 <div class="confirm" hidden><button type="button" class="go">Lift the hold</button></div><p class="err" hidden role="alert"></p></section>` : ''}
-${closed ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
+${(closed && !isStation) ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the router are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>
 ${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
