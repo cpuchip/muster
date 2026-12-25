@@ -713,6 +713,21 @@ export function makeServer(cfg = {}, deps = {}) {
     return { actor: null, via: null, session: null, sessionHash: null };
   }
 
+  /* Live (including idle-locked) station cookies on EITHER door cookie name, so re-signing in over HTTP or HTTPS stays a station. */
+  function liveStationCookies(req, at) {
+    const jar = cookies(req);
+    const seen = new Set();
+    const out = [];
+    for (const name of [DOOR_COOKIE, COOKIE]) {
+      const raw = jar[name];
+      if (!raw || seen.has(raw)) continue;
+      seen.add(raw);
+      const info = app.store.human.sessionInfo(raw);
+      if (info && info.isStation && at <= info.expires) out.push({ raw, info });
+    }
+    return out;
+  }
+
   /* a browser's Origin must be the board's own, by the door it came through: on the HTTPS door that door's address
    * and no other; on http the configured public address when there is one
    * (or the configured claudeAuth.meshUrl when the request arrived directly on that host), and
@@ -839,19 +854,22 @@ export function makeServer(cfg = {}, deps = {}) {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET or POST' });
       let code = '';
       try { code = new URLSearchParams(await readBody(req)).get('code') || ''; } catch (err) { return send(res, err.status || 400, views.signedOut('That did not arrive whole. Open the link again.')); }
-      const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
-      const existingInfo = existingCookie ? app.store.human.sessionInfo(existingCookie) : null;
-      const keepStation = !!(existingInfo && existingInfo.isStation);
-      const got = app.store.human.redeem(code, now(), undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link', station: keepStation });
+      const at = now();
+      const jar = cookies(req);
+      const existingCookie = jar[viaDoor(req) ? DOOR_COOKIE : COOKIE];
+      const liveStations = liveStationCookies(req, at);
+      const keepStation = liveStations.length > 0;
+      const got = app.store.human.redeem(code, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'one-time link', station: keepStation });
       if (!got) return send(res, 403, views.signedOut('That link was already used or has expired. Ask for a new one.'));
-      if (got.isStation && existingCookie) {
-        pushSessionStation(sha256Hex(existingCookie));
-        if (keepStation) {
-          app.store.human.signOutOne(existingCookie);
-          closeStreamsForSession(existingInfo.hash);
+      if (got.isStation) {
+        if (existingCookie) pushSessionStation(sha256Hex(existingCookie));
+        for (const st of liveStations) {
+          pushSessionStation(st.info.hash);
+          app.store.human.signOutOne(st.raw);
+          closeStreamsForSession(st.info.hash);
         }
       }
-      const maxAge = Math.max(0, Math.floor((got.expires - now()) / 1000));
+      const maxAge = Math.max(0, Math.floor((got.expires - at) / 1000));
       return send(res, 303, '', { Location: got.isStation ? '/ship' : '/', 'Set-Cookie': setCookie(req, got.session, maxAge) });
     }
 
@@ -1134,16 +1152,17 @@ export function makeServer(cfg = {}, deps = {}) {
           if (!v.ok) return send(res, 403, { ok: false, code: v.code, message: v.message });
           app.store.passkeys.recordUse(cred.id, v.signCount, v.backupState, at);
           const existingCookie = cookies(req)[viaDoor(req) ? DOOR_COOKIE : COOKIE];
-          const existingInfo = existingCookie ? app.store.human.sessionInfo(existingCookie) : null;
-          const keepStation = !!(body.station === true || (existingInfo && existingInfo.isStation));
+          const liveStations = liveStationCookies(req, at);
+          const keepStation = !!(body.station === true || liveStations.length > 0);
           const ses = app.store.human.createSession(cred.human, at, undefined, { label: browserLabel(req.headers['user-agent']), addedFrom: 'passkey: ' + cred.name, station: keepStation });
           if (!ses) return send(res, 403, { ok: false, code: 'no_human', message: 'cannot create session for this passkey' });
-          if (ses.isStation && existingInfo) {
-            pushSessionStation(existingInfo.hash);
-          }
-          if (existingCookie && existingInfo && existingInfo.isStation) {
-            app.store.human.signOutOne(existingCookie);
-            closeStreamsForSession(existingInfo.hash);
+          if (ses.isStation) {
+            if (existingCookie) pushSessionStation(sha256Hex(existingCookie));
+            for (const st of liveStations) {
+              pushSessionStation(st.info.hash);
+              app.store.human.signOutOne(st.raw);
+              closeStreamsForSession(st.info.hash);
+            }
           }
           const maxAge = Math.max(0, Math.floor((ses.expires - at) / 1000));
           return send(res, 200, { ok: true, human: cred.human, passkey: cred.name, isStation: !!ses.isStation }, { 'Set-Cookie': setCookie(req, ses.session, maxAge) });
