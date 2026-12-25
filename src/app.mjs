@@ -23,6 +23,34 @@ import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
 import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, parseReportsConfig, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
+export const STATION_CALL_NOTE = 'A note from a call. Read it on your own screen.';
+const callNoteDay = (at) => (Number.isFinite(at) ? new Date(at).toISOString().slice(0, 10) : '');
+
+/* One shared station gate where tickets, events, and talk leave the server:
+ * every note kept from a call (call: true) keeps its existence and day, never its words. */
+export function redactCallNoteForStation(item) {
+  if (!item || typeof item !== 'object') return item;
+  if (item.call === true && (item.kind === 'note' || (item.kind === undefined && typeof item.text === 'string'))) {
+    return { ...item, text: STATION_CALL_NOTE, callRedacted: true, day: callNoteDay(item.at) };
+  }
+  return item;
+}
+
+export function sanitizeForStation(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(sanitizeForStation);
+  if (value.call === true && (value.kind === 'note' || (value.kind === undefined && typeof value.text === 'string'))) {
+    return redactCallNoteForStation(value);
+  }
+  let changed = false;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    const sv = sanitizeForStation(v);
+    if (sv !== v) changed = true;
+    out[k] = sv;
+  }
+  return changed ? out : value;
+}
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 const MIN = 60 * 1000;
@@ -446,16 +474,19 @@ export function makeApp(cfg = {}, deps = {}) {
       older: td.filter((x) => !isNew(x) && isOld(x)),
     };
   };
-  const activeCards = (at = now()) => {
+  const activeCards = (at = now(), opts = {}) => {
+    const useAt = typeof at === 'number' ? at : now();
+    const useOpts = (at && typeof at === 'object') ? at : (opts || {});
     const was = linkIx; linkIx = buildLinkIx();
     try {
-      const next = nextChoice(at);
-      const byPlace = byPlaceAt(at);
-      const list = [...waiting(at), ...todos(at)].sort((x, y) => cameAt(y, at) - cameAt(x, at) || askNo(y) - askNo(x) || byPlace(x, y));
-      return list.map((x) => {
+      const next = nextChoice(useAt);
+      const byPlace = byPlaceAt(useAt);
+      const list = [...waiting(useAt), ...todos(useAt)].sort((x, y) => cameAt(y, useAt) - cameAt(x, useAt) || askNo(y) - askNo(x) || byPlace(x, y));
+      const out = list.map((x) => {
         const isNext = !!(next && x.a && x.a.id === next.approval);
-        return { ...card(x.t, x.a), ...(isNext ? { isNext: true, chosenBy: next.by, chosenAt: next.at } : {}) };
+        return { ...card(x.t, x.a, useOpts), ...(isNext ? { isNext: true, chosenBy: next.by, chosenAt: next.at } : {}) };
       });
+      return useOpts.forStation ? sanitizeForStation(out) : out;
     } finally { linkIx = was; }
   };
   const triaging = (stage) => asksWhere((a) => a.to === stage);
@@ -656,6 +687,10 @@ export function makeApp(cfg = {}, deps = {}) {
       return e;
     });
   };
+  const eventsFor = (actor, t) => {
+    const evs = sealedFor(actor, t, store.eventsOf(t.id));
+    return actor && actor.isStation === true ? sanitizeForStation(evs) : evs;
+  };
   const shown = (t, evs) => {
     if (readsOpen(t, evs)) return () => true;
     const hide = new Set(evs.slice(roundStart(evs)).filter((e) => e.sealed));
@@ -663,14 +698,15 @@ export function makeApp(cfg = {}, deps = {}) {
   };
   /* a card on his page: the ticket whole, how much has happened on it, and what was said on it since it came
    * to him (the ask, or the worker saying it was done), so a follow-up and its reply are read where he decides */
-  const talkOf = (t, a = null) => {
+  const talkOf = (t, a = null, opts = {}) => {
     const ev = store.eventsOf(t.id);
     let from = 0;
     // a card for one ask of several is talked on from that ask (T245)
     const came = (e) => (a ? e.kind === 'request_approval' && !!e.approval && e.approval.id === a.id : e.kind === 'request_approval' || e.kind === 'done');
     for (let i = ev.length - 1; i >= 0; i--) if (came(ev[i])) { from = i; break; }
     const ok = shown(t, ev); // a sealed read stays off the cards until the reads open; it is on the ticket's own page
-    return ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at, ...(e.about ? { about: e.about } : {}), ...(e.call ? { call: true } : {}) }));
+    const items = ev.slice(from + 1).filter((e) => e.kind === 'note' && ok(e)).slice(-6).map((e) => ({ by: e.by, human: e.role === 'human', text: e.text, at: e.at, ...(e.about ? { about: e.about } : {}), ...(e.call ? { call: true } : {}) }));
+    return opts && opts.forStation ? sanitizeForStation(items) : items;
   };
   // what waits on this ticket: open tickets that name it as a blocker, so his card shows what his answer frees
   /* the ask the work went on, for a card: the latest decided or answered since the ticket was last reopened, and not
@@ -765,12 +801,13 @@ export function makeApp(cfg = {}, deps = {}) {
     return lastSet ? { at: lastSet.at, by: lastSet.by } : null;
   };
   // a card for one ask of several carries that ask as its approval (T245)
-  const card = (t, a = null) => {
+  const card = (t, a = null, opts = {}) => {
     const L = linksFrom(); const ev = store.eventsOf(t.id);
     const previewChanged = a ? previewChangedSinceAsk(ev, a) : null;
     const attr = a ? askAttribution(t.id, a) : null;
     const enriched = a && attr ? { ...a, forSeat: attr.forSeat, recommendSeat: attr.recommendSeat, askedRecommend: attr.askedRecommend } : a;
-    return { ...full(t), ...(enriched ? { approval: enriched, ask: enriched } : {}), ...(previewChanged ? { previewChanged } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) };
+    const out = { ...full(t), ...(enriched ? { approval: enriched, ask: enriched } : {}), ...(previewChanged ? { previewChanged } : {}), eventCount: ev.length, onAsk: onAskOf(t, ev), talk: talkOf(t, a, opts), waitingOnThis: waitingOn(t, L), ...linksOf(t, L) };
+    return opts && opts.forStation ? sanitizeForStation(out) : out;
   };
 
   /* one wake as a page shows it: who the board told, about what, and when. sent is when the room took the
@@ -1001,11 +1038,14 @@ export function makeApp(cfg = {}, deps = {}) {
 
   // his page: the links read from the other side are indexed once for all its cards (the board does not change while
   // it is built: this runs start to end with no wait in it)
-  function exceptions() {
+  function exceptions(opts = {}) {
     const was = linkIx; linkIx = buildLinkIx();
-    try { return exceptionsNow(); } finally { linkIx = was; }
+    try {
+      const out = exceptionsNow(opts);
+      return opts && opts.forStation ? sanitizeForStation(out) : out;
+    } finally { linkIx = was; }
   }
-  function exceptionsNow() {
+  function exceptionsNow(opts = {}) {
     const at = now();
     clearExpiredRateLimit(at);
     const all = [...S.tickets.values()];
@@ -1089,7 +1129,7 @@ export function makeApp(cfg = {}, deps = {}) {
         if (touched === null) touched = e.at;
         if (PASSED_OVER.has(e.kind)) continue;
         if (e.kind === 'note') {
-          if (e.role === 'human' || !ok(e) || emptyNotes >= MAX_EMPTY_NOTES) continue;
+          if (e.role === 'human' || e.call === true || !ok(e) || emptyNotes >= MAX_EMPTY_NOTES) continue;
           const l = firstLine(e.text);
           if (l) last = { by: e.by, you: false, text: l, at: e.at };
           else emptyNotes += 1;
@@ -1146,13 +1186,13 @@ export function makeApp(cfg = {}, deps = {}) {
         .map((t) => ({ ...brief(t, at), closedAt: closedAt(t), result: t.doneNote ? firstLine(t.doneNote.evidence) : '', skipped: t.doneNote && t.doneNote.skipped ? firstLine(t.doneNote.skipped) : '' })),
       // a board nobody writes to looks the same as a healthy one unless it says when it was last used
       pulse: { lastSeatWrite: lastSeat, lastHumanAct: lastHuman, quiet: all.length > 0 && (!lastSeat || at - lastSeat > 3 * DAY) },
-      waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
+      waiting: w.slice(0, showAtOnce).map((x) => card(x.t, x.a, opts)),
       afterThese: w.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
-      todo: tdAll.map((x) => card(x.t, x.a)),
-      deferred: defAll.map((x) => card(x.t, x.a)),
-      his: { next: pg.next ? { ...card(pg.next.item.t, pg.next.item.a), chosenBy: pg.next.by, chosenAt: pg.next.at } : null, fresh: pg.fresh.map((x) => card(x.t, x.a)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a)),
+      todo: tdAll.map((x) => card(x.t, x.a, opts)),
+      deferred: defAll.map((x) => card(x.t, x.a, opts)),
+      his: { next: pg.next ? { ...card(pg.next.item.t, pg.next.item.a, opts), chosenBy: pg.next.by, chosenAt: pg.next.at } : null, fresh: pg.fresh.map((x) => card(x.t, x.a, opts)), asks: pg.asks.slice(0, showAtOnce).map((x) => card(x.t, x.a, opts)),
         after: pg.asks.slice(showAtOnce).map((x) => ({ ...brief(x.t, at), ...(x.a ? { approval: x.a } : {}) })),
-        todo: pg.todo.map((x) => card(x.t, x.a)), older: pg.older.map((x) => card(x.t, x.a)) },
+        todo: pg.todo.map((x) => card(x.t, x.a, opts)), older: pg.older.map((x) => card(x.t, x.a, opts)) },
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d,
         // the wakes this very decision queued (same instant, kind decided): never a later note's or a new worker's
@@ -1486,7 +1526,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return { day: entry.day, ...entry._freeAudioBlob };
   }
 
-  function advisorView(rawId) {
+  function advisorView(rawId, opts = {}) {
     const id = String(rawId || '').trim().toUpperCase();
     if (!/^[AD]\d+$/.test(id)) return null;
     const at = now();
@@ -1498,11 +1538,11 @@ export function makeApp(cfg = {}, deps = {}) {
         const images = allFiles.filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
         const askedAt = Number(openAsk.askedAt || 0);
         const notesSinceAskCount = store.eventsOf(t.id).filter((e) => e.kind === 'note' && e.at >= askedAt).length;
-        return {
+        const out = {
           kind: 'open',
           id: openAsk.id,
           stage: openAsk.to,
-          ticket: card(t, openAsk),
+          ticket: card(t, openAsk, opts),
           ask: openAsk,
           forSeat,
           againstSeat,
@@ -1515,6 +1555,7 @@ export function makeApp(cfg = {}, deps = {}) {
           crew: crewOf(t, [[forSeat, 'asked'], [againstSeat, 'wrote the other side'], [recommendSeat, 'recommends']]),
           nextAskId: nextHumanAskId(openAsk.id),
         };
+        return opts && opts.forStation ? sanitizeForStation(out) : out;
       }
       const decided = (t.decisions || []).find((d) => d.approval === id);
       if (decided) {
@@ -1588,7 +1629,13 @@ export function makeApp(cfg = {}, deps = {}) {
    * itself carries quiet: true, so the record says no one was told. */
   function api(actor, method, path, body = {}) {
     quietNow = method === 'POST' && !!body && typeof body === 'object' && body.quiet === true;
-    try { return apiInner(actor, method, path, body); } finally { quietNow = false; }
+    try {
+      const out = apiInner(actor, method, path, body);
+      if (actor && actor.isStation === true && out && out.body && typeof out.body === 'object') {
+        return { ...out, body: sanitizeForStation(out.body) };
+      }
+      return out;
+    } finally { quietNow = false; }
   }
   function apiInner(actor, method, path, body = {}) {
     const bad = (status, code, message) => ({ status, body: { ok: false, code, message } });
@@ -1686,7 +1733,7 @@ export function makeApp(cfg = {}, deps = {}) {
       if (found.code === 'not_epic') return bad(404, 'not_epic', found.error);
       if (seg.length === 3 && method === 'GET') {
         const evs = store.eventsOf(t.id);
-        return { status: 200, body: { ok: true, ticket: full(t), events: sealedFor(actor, t, evs), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
+        return { status: 200, body: { ok: true, ticket: full(t), events: eventsFor(actor, t), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
         // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
         told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
       }
@@ -1703,6 +1750,9 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
         const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
+        if (actor && actor.isStation === true && req.kind === 'note' && req.call === true) {
+          return bad(403, 'station', 'Do this on your own screen.');
+        }
         if (req.kind === 'defer_approval') {
           if (body.clear === true || actor.role === 'human') {
             const res = resolveDefer(body, now());
@@ -2609,5 +2659,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, eventsFor, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

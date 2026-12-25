@@ -363,7 +363,7 @@ dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he 
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove())};
-const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
@@ -563,8 +563,15 @@ function shown(t) {
   return `<div class="files shown" aria-label="Files on this card"><span class="lab">${filesLabel(fs)}</span>${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
+const utcDay = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : '');
 function talk(t, now) {
-  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
+  const lines = (t.talk || []).map((n) => {
+    if (n.callRedacted) {
+      return `<p data-call-note="1"><span class="small muted">${esc(n.day || utcDay(n.at))}${n.about ? ' · on ' + esc(n.about) : ''}:</span> ${esc(n.text)}</p>`;
+    }
+    const callAttr = n.call ? ` data-call-note="1" data-call-day="${esc(utcDay(n.at))}"` : '';
+    return `<p${callAttr}><span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
+  }).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
 const followBtn = (t, about = null, isStation = false) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
@@ -1474,7 +1481,9 @@ export function ticket(t, events, now, who) {
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: e.callRedacted
+        ? `${e.about ? `on ${e.about} · ` : ''}${e.text}`
+        : `${e.call ? 'from a call · ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});
@@ -1502,7 +1511,8 @@ export function ticket(t, events, now, who) {
       gate_close: 'gate opened at its scheduled time',
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
-    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d, t.repo)}</li>`;
+    const callLiAttr = e.kind === 'note' && e.call ? ` data-call-note="1" data-call-day="${esc(e.day || utcDay(e.at))}"` : '';
+    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}${callLiAttr}>${stamp}<br>${rich(d, t.repo)}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);

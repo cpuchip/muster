@@ -19,6 +19,7 @@
  * - /call serves CALL_CSP with script-src 'self' and style-src 'self' (zero inline scripts or inline styles).
  */
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
+import { sanitizeForStation } from './app.mjs';
 
 export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -776,8 +777,9 @@ function askCardShape(t, a, pinned) {
   };
 }
 
-export function buildAsksSnapshot(app, cardIds = []) {
-  const x = app.exceptions();
+export function buildAsksSnapshot(app, cardIds = [], opts = {}) {
+  const forStation = Boolean(opts && opts.forStation);
+  const x = app.exceptions({ forStation });
   const at = x.at || Date.now();
   const openHumanById = new Map();
   if (app.S && app.S.tickets) {
@@ -785,7 +787,7 @@ export function buildAsksSnapshot(app, cardIds = []) {
       if (!WAITING.has(t.state)) continue;
       for (const a of asksOf(t)) {
         if (a && a.to === 'human' && a.id && !isDeferred(a, at)) {
-          const fullCard = typeof app.card === 'function' ? app.card(t, a) : t;
+          const fullCard = typeof app.card === 'function' ? app.card(t, a, { forStation }) : t;
           openHumanById.set(a.id, askCardShape(fullCard, fullCard.approval || a, true));
         }
       }
@@ -830,7 +832,8 @@ export function buildAsksSnapshot(app, cardIds = []) {
       room: Boolean(w.room),
     })),
   }));
-  return { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
+  const out = { pinned, waiting, waitingBehind, justDecided, openIds: [...openHumanById.keys()] };
+  return forStation ? sanitizeForStation(out) : out;
 }
 
 export function callPageHtml({ hasThemeStyle = false, isStation = false } = {}) {
