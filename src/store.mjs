@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, human TEXT NOT NULL, n
 CREATE INDEX IF NOT EXISTS passkeys_human ON passkeys(human, revoked_at, added_at);
 CREATE TABLE IF NOT EXISTS house_screens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, room TEXT NOT NULL DEFAULT 'bridge', client_ip TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, created_by TEXT NOT NULL, last_seen INTEGER NOT NULL, revoked_at INTEGER);
 CREATE INDEX IF NOT EXISTS house_screens_active ON house_screens(revoked_at, created_at);
+CREATE TABLE IF NOT EXISTS crew_room_items (id TEXT PRIMARY KEY, seat TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', html TEXT NOT NULL DEFAULT '', link_url TEXT NOT NULL DEFAULT '', link_label TEXT NOT NULL DEFAULT '', media_sha TEXT NOT NULL DEFAULT '', media_type TEXT NOT NULL DEFAULT '', media_alt TEXT NOT NULL DEFAULT '', visibility TEXT NOT NULL DEFAULT 'his', content_hash TEXT NOT NULL, reviewed_by TEXT, reviewed_at INTEGER, reviewed_hash TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS crew_room_items_seat ON crew_room_items(seat, kind, sort_order, updated_at);
 `;
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
@@ -649,7 +651,58 @@ export function openStore(path = ':memory:', opts = {}) {
     },
   };
 
+  /* per-seat Crew Quarters items (T513): operational table, never in events or event backups (RULES stays 16) */
+  const mapRoomRow = (r) => (!r ? null : {
+    id: r.id,
+    seat: r.seat,
+    kind: r.kind,
+    title: r.title,
+    body: r.body,
+    html: r.html,
+    linkUrl: r.link_url,
+    linkLabel: r.link_label,
+    mediaSha: r.media_sha,
+    mediaType: r.media_type,
+    mediaAlt: r.media_alt,
+    visibility: r.visibility,
+    contentHash: r.content_hash,
+    reviewedBy: r.reviewed_by || null,
+    reviewedAt: Number.isFinite(r.reviewed_at) ? r.reviewed_at : null,
+    reviewedHash: r.reviewed_hash || null,
+    sortOrder: r.sort_order,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  });
+  const crewRooms = {
+    listBySeat: (seat) => db.prepare('SELECT * FROM crew_room_items WHERE seat = ? ORDER BY sort_order ASC, updated_at DESC, id ASC').all(seat).map(mapRoomRow),
+    listAll: () => db.prepare('SELECT * FROM crew_room_items ORDER BY seat ASC, sort_order ASC, updated_at DESC, id ASC').all().map(mapRoomRow),
+    get: (id) => mapRoomRow(db.prepare('SELECT * FROM crew_room_items WHERE id = ?').get(id)),
+    countBySeat: (seat) => db.prepare('SELECT COUNT(*) c FROM crew_room_items WHERE seat = ?').get(seat).c,
+    put(item) {
+      db.prepare(`INSERT INTO crew_room_items
+        (id, seat, kind, title, body, html, link_url, link_label, media_sha, media_type, media_alt, visibility, content_hash, reviewed_by, reviewed_at, reviewed_hash, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          kind = excluded.kind, title = excluded.title, body = excluded.body, html = excluded.html,
+          link_url = excluded.link_url, link_label = excluded.link_label,
+          media_sha = excluded.media_sha, media_type = excluded.media_type, media_alt = excluded.media_alt,
+          visibility = excluded.visibility, content_hash = excluded.content_hash,
+          reviewed_by = excluded.reviewed_by, reviewed_at = excluded.reviewed_at, reviewed_hash = excluded.reviewed_hash,
+          sort_order = excluded.sort_order, updated_at = excluded.updated_at`)
+        .run(
+          item.id, item.seat, item.kind, item.title, item.body || '', item.html || '',
+          item.linkUrl || '', item.linkLabel || '',
+          item.mediaSha || '', item.mediaType || '', item.mediaAlt || '',
+          item.visibility || 'his', item.contentHash,
+          item.reviewedBy || null, item.reviewedAt ?? null, item.reviewedHash || null,
+          item.sortOrder || 0, item.createdAt, item.updatedAt,
+        );
+      return crewRooms.get(item.id);
+    },
+    remove: (seat, id) => db.prepare('DELETE FROM crew_room_items WHERE seat = ? AND id = ?').run(seat, id).changes > 0,
+  };
+
   const collection = initCollectionStore(db, { tokens });
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, houseScreens, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, collection, close: () => db.close() };
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, houseScreens, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, crewRooms, collection, close: () => db.close() };
 }
