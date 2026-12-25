@@ -2,12 +2,13 @@
  *
  * Security invariants enforced on the server:
  * - A House screen is NEVER signed in as the human and holds a scoped display token (hst_...)
- *   valid ONLY on /house, /house/state, and /house/events.
+ *   valid ONLY on /house, /house/state, /house/events, and /house/crew-media/.
  * - Pairing uses a short-lived 6-digit code with global & per-IP open caps, start rate limiting,
  *   and a 3-wrong-tries kill. The pending list sent to the human's phone shows the device address
  *   and name, NEVER the 6-digit code, so the human reads it off the spare monitor and types it in.
- * - Default is HIS-only: only canvas panels explicitly marked audience === "house" ever render
- *   (choice widgets are stripped/refused); otherwise the screen shows "Nothing for this screen here."
+ * - Default is HIS-only: only canvas panels explicitly marked audience === "house" (choice widgets
+ *   stripped/refused) and Crew Quarters items passed by a second seat through filterHouseRoomItems
+ *   ever render; otherwise the screen shows "Nothing for this screen here."
  *   Zero asks, ticket text, private notes, call chat, or human names ever enter a House snapshot.
  * - Putting a private/call drawing on a House screen requires an explicit tap on a signed-in
  *   human browser session (never a bearer token or voice command).
@@ -17,7 +18,8 @@
  *   completely after several minutes without reaching the board.
  */
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { SHIP_ROOMS, SHIP_ROOM_IDS, sanitizeSeatHtml, seatFrameSrcdoc } from './ship.mjs';
+import { SEAT_FRAME_STYLE_HASH, SHIP_ROOMS, SHIP_ROOM_IDS, sanitizeSeatHtml, seatFrameSrcdoc } from './ship.mjs';
+import { filterHouseRoomItems } from './crew-rooms.mjs';
 
 export const HOUSE_PAIR_TTL_MS = 5 * 60 * 1000;
 export const HOUSE_PAIR_CLAIM_GRACE_MS = 60 * 1000;
@@ -33,7 +35,7 @@ export const HOUSE_OFFLINE_NOTICE_MS = 15 * 1000;
 export const HOUSE_OFFLINE_BLANK_MS = 5 * 60 * 1000;
 export const HOUSE_DEFAULT_STALE_AFTER_S = 180;
 
-export const HOUSE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+export const HOUSE_CSP = `default-src 'none'; script-src 'self'; style-src 'self' '${SEAT_FRAME_STYLE_HASH}'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 export const HOUSE_ADMIN_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 export const HOUSE_ROOM_SURFACES = {
@@ -542,9 +544,49 @@ export function buildSharedDrawing(input, sharedBy, at = Date.now()) {
   };
 }
 
+export function buildHouseCrewRooms(crewRoomItems = []) {
+  const passed = filterHouseRoomItems(crewRoomItems);
+  const bySeat = new Map();
+  for (const raw of passed) {
+    const seat = cleanStr(raw.seat, 64);
+    if (!seat) continue;
+    const item = {
+      id: raw.id,
+      seat,
+      kind: raw.kind,
+      title: raw.title,
+      body: raw.body || '',
+      linkLabel: raw.linkLabel || '',
+      mediaSrc: raw.mediaSha
+        ? `/house/crew-media/${encodeURIComponent(seat)}/${encodeURIComponent(raw.mediaSha)}`
+        : null,
+      mediaAlt: raw.mediaAlt || '',
+      srcdoc: raw.html ? seatFrameSrcdoc(raw.html, raw.title) : null,
+      sortOrder: Number.isFinite(Number(raw.sortOrder)) ? Number(raw.sortOrder) : 0,
+      updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
+    };
+    let arr = bySeat.get(seat);
+    if (!arr) { arr = []; bySeat.set(seat, arr); }
+    arr.push(item);
+  }
+  const rooms = [];
+  for (const [name, items] of bySeat.entries()) {
+    const contentCount = items.filter((it) => it.kind !== 'touch').length;
+    if (contentCount === 0) continue;
+    rooms.push({
+      name,
+      roomCount: contentCount,
+      room: { items },
+    });
+  }
+  rooms.sort((a, b) => a.name.localeCompare(b.name));
+  return rooms;
+}
+
 export function buildHouseSnapshot({
   screen,
   canvasPanels = [],
+  crewRoomItems = [],
   sharedDrawing = null,
   at = Date.now(),
   offlineNoticeMs = HOUSE_OFFLINE_NOTICE_MS,
@@ -563,6 +605,7 @@ export function buildHouseSnapshot({
     panels.push(p);
   }
   panels.sort((a, b) => (a.order - b.order) || a.panel.localeCompare(b.panel));
+  const crew = roomId === 'crew' ? buildHouseCrewRooms(crewRoomItems) : [];
 
   return {
     ok: true,
@@ -576,6 +619,7 @@ export function buildHouseSnapshot({
       roomLabel: roomMeta.label,
     },
     panels,
+    crew,
     sharedDrawing: sharedDrawing || null,
     emptyMessage: 'Nothing for this screen here.',
     timers: {
@@ -669,6 +713,36 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:16px/1.4
 .w-stage-seats{display:flex;flex-wrap:wrap;gap:6px}
 .w-stage-seat{padding:4px 9px;border-radius:999px;background:#081224;border:1px solid var(--line);font-size:13px}
 .w-stage-seat.here,.w-stage-seat.working,.w-stage-seat.done{border-color:#266d53;color:var(--green)}
+.house-crew-list{display:flex;flex-direction:column;gap:20px}
+.house-crew-list.after-panels{margin-top:20px}
+.house-crew-room{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 20px;display:flex;flex-direction:column;gap:14px;transition:opacity .25s ease}
+.house-crew-room.stale{opacity:.52;border-style:dashed}
+.house-crew-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+.house-crew-room.touch-lamp-glow .house-crew-head{background:radial-gradient(ellipse 60% 130% at 24% -20%,rgba(235,164,74,.26),transparent 65%),radial-gradient(ellipse 50% 120% at 78% -20%,rgba(79,165,214,.2),transparent 65%),var(--panel2);border-color:rgba(232,189,99,.42)}
+.house-crew-room.touch-amber-glow .house-crew-head{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(232,189,99,.24),transparent 70%),var(--panel2);border-color:rgba(232,189,99,.42)}
+.house-crew-room.touch-teal-glow .house-crew-head{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(79,209,197,.22),transparent 70%),var(--panel2);border-color:rgba(79,209,197,.4)}
+.house-crew-room.touch-rose-glow .house-crew-head{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(244,114,142,.22),transparent 70%),var(--panel2);border-color:rgba(244,114,142,.4)}
+.house-crew-name{margin:0;font-size:20px;font-weight:750;color:var(--ink)}
+.house-crew-badge{padding:3px 10px;border-radius:999px;background:#0d2922;border:1px solid #1f6f51;color:var(--green);font-size:12.5px;font-weight:700}
+.house-crew-sec{display:flex;flex-direction:column;gap:10px}
+.house-crew-sec-title{margin:0;font-size:14px;font-weight:750;letter-spacing:.04em;text-transform:uppercase;color:var(--amber)}
+.house-crew-caption{margin:0;font-size:14.5px;color:var(--muted)}
+.house-crew-feature{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.house-crew-feature-img{width:100%;height:auto;max-height:480px;object-fit:cover;display:block;background:#081121;border-bottom:1px solid var(--line)}
+.house-crew-feature-img[hidden],.house-crew-shelf-img[hidden]{display:none}
+.house-crew-pairs{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px 20px;padding:14px 16px}
+.house-crew-pair-head{margin:0;font-size:14px;font-weight:700;color:var(--amber);overflow-wrap:anywhere}
+.house-crew-pair-text{margin:3px 0 0;font-size:13.5px;color:#d4e0f2;line-height:1.45;overflow-wrap:anywhere}
+.house-crew-prose{padding:14px 16px;font-size:14.5px;color:#d4e0f2;white-space:pre-line;line-height:1.5;overflow-wrap:anywhere}
+.house-crew-shelf{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;align-items:stretch}
+.house-crew-card{background:var(--panel2);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+.house-crew-shelf-img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#081121;border-bottom:1px solid var(--line)}
+.house-crew-card-body{padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
+.house-crew-card-title{margin:0;font-size:15.5px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+.house-crew-card-text{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
+.house-crew-link-label{font-size:12.5px;color:var(--teal);overflow-wrap:anywhere}
+.house-crew-stack{display:flex;flex-direction:column;gap:10px}
+.house-crew-note{padding:12px 14px;border-radius:12px;background:var(--panel2);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
 `;
 
 export const HOUSE_JS = `(() => {
@@ -879,6 +953,134 @@ export const HOUSE_JS = `(() => {
     return null;
   }
 
+  const ALLOWED_TOUCHES = new Set(['lamp-glow', 'amber-glow', 'teal-glow', 'rose-glow']);
+
+  function renderCrewRoomSection(seat) {
+    const items = (seat && seat.room && Array.isArray(seat.room.items)) ? seat.room.items : [];
+    const touchItem = items.find((it) => it.kind === 'touch');
+    const touchCode = touchItem ? String(touchItem.body || touchItem.title || '').trim().toLowerCase() : '';
+    const contentItems = items.filter((it) => it.kind !== 'touch');
+    if (!contentItems.length) return null;
+
+    const roomElNode = el('section', 'house-crew-room' + (ALLOWED_TOUCHES.has(touchCode) ? ' touch-' + touchCode : ''));
+    const head = el('div', 'house-crew-head');
+    head.appendChild(el('h2', 'house-crew-name', seat.name));
+    head.appendChild(el('span', 'house-crew-badge', 'House view'));
+    roomElNode.appendChild(head);
+
+    const features = contentItems.filter((it) => it.kind === 'feature');
+    const captions = contentItems.filter((it) => it.kind === 'caption');
+    const shelf = contentItems.filter((it) => it.kind === 'shelf');
+    const logs = contentItems.filter((it) => it.kind === 'log');
+    const freetime = contentItems.filter((it) => it.kind === 'freetime');
+    const notes = contentItems.filter((it) => it.kind === 'note');
+
+    for (const feat of features) {
+      const sec = el('div', 'house-crew-sec');
+      sec.appendChild(el('h3', 'house-crew-sec-title', feat.title));
+      const card = el('article', 'house-crew-feature');
+      if (feat.mediaSrc) {
+        const img = document.createElement('img');
+        img.className = 'house-crew-feature-img';
+        img.alt = feat.mediaAlt || feat.title;
+        img.src = feat.mediaSrc;
+        img.addEventListener('error', () => { img.hidden = true; });
+        card.appendChild(img);
+      }
+      if (feat.body) {
+        const rawLines = feat.body.split('\\n').map((l) => l.trim()).filter(Boolean);
+        const pairLines = rawLines.filter((l) => l.includes(' :: '));
+        if (pairLines.length === rawLines.length && pairLines.length > 0) {
+          const grid = el('div', 'house-crew-pairs');
+          for (const line of pairLines) {
+            const idx = line.indexOf(' :: ');
+            const pHead = line.slice(0, idx).trim();
+            const pText = line.slice(idx + 4).trim();
+            const pair = el('div');
+            pair.appendChild(el('p', 'house-crew-pair-head', pHead));
+            if (pText) pair.appendChild(el('p', 'house-crew-pair-text', pText));
+            grid.appendChild(pair);
+          }
+          card.appendChild(grid);
+        } else {
+          card.appendChild(el('div', 'house-crew-prose', feat.body));
+        }
+      }
+      sec.appendChild(card);
+      roomElNode.appendChild(sec);
+    }
+
+    if (shelf.length || captions.length) {
+      const sec = el('div', 'house-crew-sec');
+      sec.appendChild(el('h3', 'house-crew-sec-title', features.length ? 'Releases' : 'Completed projects and shelf'));
+      for (const cap of captions) {
+        sec.appendChild(el('p', 'house-crew-caption', cap.body || cap.title));
+      }
+      if (shelf.length) {
+        const grid = el('div', 'house-crew-shelf');
+        for (const it of shelf) {
+          const card = el('article', 'house-crew-card');
+          if (it.mediaSrc) {
+            const img = document.createElement('img');
+            img.className = 'house-crew-shelf-img';
+            img.alt = it.mediaAlt || it.title;
+            img.src = it.mediaSrc;
+            img.addEventListener('error', () => { img.hidden = true; });
+            card.appendChild(img);
+          }
+          const body = el('div', 'house-crew-card-body');
+          body.appendChild(el('h4', 'house-crew-card-title', it.title));
+          if (it.body) body.appendChild(el('p', 'house-crew-card-text', it.body));
+          if (it.linkLabel) body.appendChild(el('div', 'house-crew-link-label', it.linkLabel));
+          card.appendChild(body);
+          grid.appendChild(card);
+        }
+        sec.appendChild(grid);
+      }
+      roomElNode.appendChild(sec);
+    }
+
+    for (const [heading, list] of [['Personal log', logs], ['Free time', freetime]]) {
+      if (!list.length) continue;
+      const sec = el('div', 'house-crew-sec');
+      sec.appendChild(el('h3', 'house-crew-sec-title', heading));
+      const stack = el('div', 'house-crew-stack');
+      for (const it of list) {
+        const row = el('div', 'house-crew-note');
+        row.appendChild(el('h4', 'house-crew-card-title', it.title));
+        if (it.body) row.appendChild(el('p', 'house-crew-card-text', it.body));
+        if (it.linkLabel) row.appendChild(el('div', 'house-crew-link-label', it.linkLabel));
+        stack.appendChild(row);
+      }
+      sec.appendChild(stack);
+      roomElNode.appendChild(sec);
+    }
+
+    if (notes.length) {
+      const sec = el('div', 'house-crew-sec');
+      sec.appendChild(el('h3', 'house-crew-sec-title', 'Room notes'));
+      const stack = el('div', 'house-crew-stack');
+      for (const it of notes) {
+        const row = el('div', 'house-crew-note');
+        row.appendChild(el('h4', 'house-crew-card-title', it.title));
+        if (it.body) row.appendChild(el('p', 'house-crew-card-text', it.body));
+        if (it.srcdoc) {
+          const ifr = el('iframe', 'w-frame');
+          ifr.setAttribute('sandbox', '');
+          ifr.setAttribute('title', it.title || 'Room note');
+          ifr.style.height = '180px';
+          ifr.srcdoc = it.srcdoc;
+          row.appendChild(ifr);
+        }
+        stack.appendChild(row);
+      }
+      sec.appendChild(stack);
+      roomElNode.appendChild(sec);
+    }
+
+    return roomElNode;
+  }
+
   function renderSnapshot(snap) {
     lastSnap = snap;
     if (snap.timers) {
@@ -910,33 +1112,46 @@ export const HOUSE_JS = `(() => {
     }
     for (const p of snap.panels || []) items.push(p);
 
-    if (!items.length) {
+    const crewNodes = [];
+    for (const seat of snap.crew || []) {
+      const node = renderCrewRoomSection(seat);
+      if (node) crewNodes.push(node);
+    }
+
+    if (!items.length && !crewNodes.length) {
       mainEl.appendChild(el('div', 'house-empty', snap.emptyMessage || 'Nothing for this screen here.'));
       return;
     }
-    const grid = el('div', 'house-grid');
-    const nowMs = Date.now();
-    for (const p of items) {
-      const stale = !p.shared && p.updatedAt > 0 && (nowMs - p.updatedAt > (p.staleAfterMs || 180000));
-      const card = el('section', 'house-panel' + (p.shared ? ' shared' : '') + (stale ? ' stale' : ''));
-      card.dataset.updatedAt = String(p.updatedAt || 0);
-      card.dataset.staleAfterMs = String(p.staleAfterMs || 180000);
-      card.dataset.shared = p.shared ? '1' : '0';
-      const hd = el('div', 'panel-head');
-      hd.appendChild(el('h2', 'panel-title', p.title));
-      const ageLabel = p.shared
-        ? 'Shared from your screen'
-        : (p.updatedAt > 0 ? ('Updated ' + fmtAge(nowMs - p.updatedAt)) : '');
-      const ageNode = el('span', 'panel-age' + (stale ? ' stale' : ''), ageLabel);
-      hd.appendChild(ageNode);
-      card.appendChild(hd);
-      for (const w of p.widgets || []) {
-        const node = renderWidget(w);
-        if (node) card.appendChild(node);
+    if (items.length) {
+      const grid = el('div', 'house-grid');
+      const nowMs = Date.now();
+      for (const p of items) {
+        const stale = !p.shared && p.updatedAt > 0 && (nowMs - p.updatedAt > (p.staleAfterMs || 180000));
+        const card = el('section', 'house-panel' + (p.shared ? ' shared' : '') + (stale ? ' stale' : ''));
+        card.dataset.updatedAt = String(p.updatedAt || 0);
+        card.dataset.staleAfterMs = String(p.staleAfterMs || 180000);
+        card.dataset.shared = p.shared ? '1' : '0';
+        const hd = el('div', 'panel-head');
+        hd.appendChild(el('h2', 'panel-title', p.title));
+        const ageLabel = p.shared
+          ? 'Shared from your screen'
+          : (p.updatedAt > 0 ? ('Updated ' + fmtAge(nowMs - p.updatedAt)) : '');
+        const ageNode = el('span', 'panel-age' + (stale ? ' stale' : ''), ageLabel);
+        hd.appendChild(ageNode);
+        card.appendChild(hd);
+        for (const w of p.widgets || []) {
+          const node = renderWidget(w);
+          if (node) card.appendChild(node);
+        }
+        grid.appendChild(card);
       }
-      grid.appendChild(card);
+      mainEl.appendChild(grid);
     }
-    mainEl.appendChild(grid);
+    if (crewNodes.length) {
+      const wrap = el('div', 'house-crew-list' + (items.length ? ' after-panels' : ''));
+      for (const node of crewNodes) wrap.appendChild(node);
+      mainEl.appendChild(wrap);
+    }
   }
 
   function updateFreshnessAndOffline() {
@@ -968,7 +1183,7 @@ export const HOUSE_JS = `(() => {
         offlineEl.hidden = false;
       }
       if (mainEl) {
-        mainEl.querySelectorAll('.house-panel').forEach((card) => {
+        mainEl.querySelectorAll('.house-panel, .house-crew-room').forEach((card) => {
           card.classList.add('stale');
           const age = card.querySelector('.panel-age');
           const u = Number(card.dataset.updatedAt || 0);
@@ -982,6 +1197,7 @@ export const HOUSE_JS = `(() => {
     }
     // Online: still check per-panel staleness individually.
     if (mainEl) {
+      mainEl.querySelectorAll('.house-crew-room.stale').forEach((card) => card.classList.remove('stale'));
       mainEl.querySelectorAll('.house-panel').forEach((card) => {
         if (card.dataset.shared === '1') return;
         const u = Number(card.dataset.updatedAt || 0);

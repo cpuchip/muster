@@ -22,8 +22,8 @@ import {
   makeHousePairing, makeHouseShares, parseSpokenRoom,
 } from './house.mjs';
 import {
-  MAX_ITEMS_PER_ROOM, isEffectiveHouse, isValidItemId, isValidMediaSha, isValidSeatRoomName,
-  newItemId, roomAudience, serializeRoomItem, validateRoomItemInput,
+  ALLOWED_MEDIA_TYPES, MAX_ITEMS_PER_ROOM, filterHouseRoomItems, isEffectiveHouse, isValidItemId,
+  isValidMediaSha, isValidSeatRoomName, newItemId, roomAudience, serializeRoomItem, validateRoomItemInput,
 } from './crew-rooms.mjs';
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
@@ -525,11 +525,22 @@ export function makeServer(cfg = {}, deps = {}) {
     }
   };
 
+  const houseSnapSig = (snap) => JSON.stringify({
+    screen: snap.screen,
+    panels: snap.panels,
+    crew: snap.crew,
+    sharedDrawing: snap.sharedDrawing,
+  });
+
   async function buildHouseSnapForScreen(screen, at = now()) {
     const panels = await fetchHousePanelsForRoom(screen.room);
+    const crewRoomItems = screen.room === 'crew'
+      ? filterHouseRoomItems(app.store.crewRooms.listAll())
+      : [];
     return buildHouseSnapshot({
       screen,
       canvasPanels: panels,
+      crewRoomItems,
       sharedDrawing: houseShares.get(screen.id),
       at,
       offlineNoticeMs: houseOfflineNoticeMs,
@@ -552,8 +563,8 @@ export function makeServer(cfg = {}, deps = {}) {
         continue;
       }
       const snap = await buildHouseSnapForScreen(check.screen, at);
-      const sig = JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing });
-      entry.lastSig = sig;
+      entry.room = snap.screen.room;
+      entry.lastSig = houseSnapSig(snap);
       try {
         if (!entry.res.writableEnded) {
           entry.res.write(`event: update\ndata: ${JSON.stringify(snap)}\n\n`);
@@ -566,6 +577,16 @@ export function makeServer(cfg = {}, deps = {}) {
       }
     }
     return delivered;
+  }
+
+  async function pushHouseRoomUpdates(room) {
+    const ids = new Set();
+    for (const entry of houseStreams) {
+      if (entry.room === room) ids.add(entry.screenId);
+    }
+    for (const id of ids) {
+      await pushHouseUpdate(id);
+    }
   }
 
   function ensureHouseCanvasPoll() {
@@ -583,7 +604,8 @@ export function makeServer(cfg = {}, deps = {}) {
           continue;
         }
         const snap = await buildHouseSnapForScreen(check.screen, at);
-        const sig = JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing });
+        entry.room = snap.screen.room;
+        const sig = houseSnapSig(snap);
         if (sig !== entry.lastSig) {
           entry.lastSig = sig;
           try {
@@ -957,9 +979,10 @@ export function makeServer(cfg = {}, deps = {}) {
         const entry = {
           res,
           screenId: hs.screen.id,
+          room: snap.screen.room,
           token: hs.token,
           lastTouch: at,
-          lastSig: JSON.stringify({ screen: snap.screen, panels: snap.panels, sharedDrawing: snap.sharedDrawing }),
+          lastSig: houseSnapSig(snap),
           beat: null,
         };
         houseStreams.add(entry);
@@ -988,6 +1011,40 @@ export function makeServer(cfg = {}, deps = {}) {
         res.on('close', () => dropHouseStream(entry));
         ensureHouseCanvasPoll();
         return undefined;
+      }
+      if (path.startsWith('/house/crew-media/')) {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'GET only' }, { Allow: 'GET' });
+        const at = now();
+        const hs = whoIsHouse(req, at);
+        if (!hs.ok) {
+          const clearHdr = (hs.code === 'screen_revoked' || hs.code === 'screen_expired') ? { 'Set-Cookie': setHouseCookie(req, '', 0) } : {};
+          return send(res, 401, { ok: false, code: hs.code, message: 'Pair this House screen first.' }, clearHdr);
+        }
+        if (hs.screen.room !== 'crew') {
+          return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+        }
+        const parts = path.slice('/house/crew-media/'.length).split('/');
+        if (parts.length !== 2) return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+        let roomSeat = '';
+        try { roomSeat = decodeURIComponent(parts[0] || ''); } catch { roomSeat = ''; }
+        const sha = String(parts[1] || '').toLowerCase();
+        if (!isValidSeatRoomName(roomSeat) || !isValidMediaSha(sha)) {
+          return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+        }
+        const matching = filterHouseRoomItems(app.store.crewRooms.listBySeat(roomSeat)).find((it) => it.mediaSha === sha);
+        if (!matching) return send(res, 404, { ok: false, code: 'not_found', message: 'no such media' });
+        const loc = app.store.blobs.where(sha);
+        if (!loc) return send(res, 404, { ok: false, code: 'not_found', message: 'media missing' });
+        const bytes = loc.bytes !== undefined ? loc.bytes : readFileSync(loc.path);
+        res.writeHead(200, {
+          'Content-Type': ALLOWED_MEDIA_TYPES.has(matching.mediaType) ? matching.mediaType : 'application/octet-stream',
+          'Content-Length': bytes.length,
+          'Content-Security-Policy': "default-src 'none'",
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'private, no-store',
+        });
+        return res.end(bytes);
       }
       return send(res, 404, { ok: false, code: 'not_found', message: 'no such house route' });
     }
@@ -1435,7 +1492,7 @@ export function makeServer(cfg = {}, deps = {}) {
           if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
           const allItems = app.store.crewRooms.listBySeat(roomSeat);
           if (isStationCookie) {
-            return send(res, 200, { ok: true, seat: roomSeat, choices, items: allItems.filter(isEffectiveHouse).map(ser) }, { 'Cache-Control': 'private, no-store' });
+            return send(res, 200, { ok: true, seat: roomSeat, choices, items: filterHouseRoomItems(allItems).map(ser) }, { 'Cache-Control': 'private, no-store' });
           }
           if (!isHumanCookie && !isOwner) {
             const visible = allItems.filter((it) => it.visibility === 'house_pending' || isEffectiveHouse(it));
@@ -1486,6 +1543,7 @@ export function makeServer(cfg = {}, deps = {}) {
             app.store.crewRooms.remove(roomSeat, itemId);
             if (existing.mediaSha) pruneUnusedCrewMedia(existing.mediaSha);
             sendShipUpdate();
+            if (isEffectiveHouse(existing)) await pushHouseRoomUpdates('crew');
             return send(res, 200, { ok: true, removed: itemId });
           }
           if (req.method === 'PUT') {
@@ -1503,6 +1561,7 @@ export function makeServer(cfg = {}, deps = {}) {
               pruneUnusedCrewMedia(existing.mediaSha);
             }
             sendShipUpdate();
+            if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) await pushHouseRoomUpdates('crew');
             return send(res, 200, { ok: true, item: ser(saved) });
           }
           return send(res, 405, { ok: false, code: 'bad_method', message: 'PUT or DELETE required' }, { Allow: 'PUT, DELETE' });
@@ -1542,6 +1601,7 @@ export function makeServer(cfg = {}, deps = {}) {
             updatedAt: at,
           });
           sendShipUpdate();
+          if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) await pushHouseRoomUpdates('crew');
           return send(res, 200, { ok: true, item: ser(saved) });
         }
 

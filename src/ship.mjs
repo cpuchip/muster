@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { buildAsksSnapshot } from './call.mjs';
 import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
-import { isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
+import { filterHouseRoomItems, isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -33,7 +33,7 @@ code{padding:1px 5px}pre{padding:8px 10px;overflow-x:auto}
 ul,ol{margin:0 0 8px;padding-left:20px}
 `;
 
-const SEAT_FRAME_STYLE_HASH = 'sha256-' + createHash('sha256').update(SEAT_FRAME_CSS, 'utf8').digest('base64');
+export const SEAT_FRAME_STYLE_HASH = 'sha256-' + createHash('sha256').update(SEAT_FRAME_CSS, 'utf8').digest('base64');
 
 export const SHIP_CSP = `default-src 'none'; script-src 'self'; style-src 'self' '${SEAT_FRAME_STYLE_HASH}'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
@@ -224,10 +224,10 @@ export function buildShipSnapshot(app, callHub, opts = {}) {
   const seatMedia = app.seatLatestMedia ? app.seatLatestMedia() : new Map();
 
   const allRoomItems = app.store && app.store.crewRooms ? app.store.crewRooms.listAll() : [];
+  const visibleRoomItems = houseView ? filterHouseRoomItems(allRoomItems) : allRoomItems;
   const snapHumanName = opts.humanName || (app.store && app.store.human && app.store.human.names ? app.store.human.names()[0] : '');
   const roomItemsBySeat = new Map();
-  for (const rawItem of allRoomItems) {
-    if (houseView && !isEffectiveHouse(rawItem)) continue;
+  for (const rawItem of visibleRoomItems) {
     const it = serializeRoomItem(rawItem, { humanName: snapHumanName });
     const enriched = {
       ...it,

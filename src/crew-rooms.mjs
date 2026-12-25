@@ -76,6 +76,12 @@ export function isEffectiveHouse(item) {
   );
 }
 
+/* Single server-side filter shared by shared stations and paired House screens:
+ * only items marked for house screens and passed by another seat with an unchanged contentHash. */
+export function filterHouseRoomItems(items) {
+  return (Array.isArray(items) ? items : []).filter(isEffectiveHouse);
+}
+
 function cleanText(raw, max) {
   if (raw === undefined || raw === null) return '';
   if (typeof raw !== 'string') return null;
