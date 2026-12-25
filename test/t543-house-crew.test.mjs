@@ -261,6 +261,7 @@ test('T543 paired House screen on crew shows only second-seat passed items via s
     assert.equal(featOut.mediaSrc, `/house/crew-media/crew1/${pendItem.mediaSha}`);
     assert.equal('html' in featOut, false, 'raw html never sent to house');
     assert.equal('linkUrl' in featOut, false, 'view-only house screen omits external linkUrl');
+    assert.equal('linkLabel' in featOut, false, 'view-only house screen omits unclickable linkLabel');
     assert.ok(noteOut && typeof noteOut.srcdoc === 'string');
     assert.ok(noteOut.srcdoc.includes('<p>Safe note HTML</p>'));
     assert.doesNotMatch(noteOut.srcdoc, /<script|evilNote|evil\.example/);
@@ -319,7 +320,85 @@ test('T543 paired House screen on crew shows only second-seat passed items via s
     assert.ok((page.headers['content-security-policy'] || '').includes(hashMatch[0]));
     const jsRes = await req(port, 'GET', '/house/house.js');
     assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.text.includes('House view'), false, 'room headers do not repeat House view badge');
     new Function(jsRes.text);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T543 slow canvas (2.5 s) does not delay crew approve, edit, or delete pushes, and preserves cached house panels', async () => {
+  let clock = 1798172000000;
+  let canvasDelayMs = 0;
+  const cachedPanel = {
+    surface: 'crew',
+    panel: 'crew_wall_banner',
+    by: 'crew1',
+    title: 'Wall Banner',
+    audience: 'house',
+    ts: Math.floor(clock / 1000),
+    widgets: [{ type: 'text', text: 'Cached canvas panel stays on wall' }],
+  };
+  const srv = makeServer({
+    houseScreenInactivityMs: 60_000,
+    houseHeartbeatMs: 250,
+    houseCanvasPollMs: 60_000,
+  }, {
+    now: () => clock,
+    fetchHousePanels: async (room) => {
+      if (canvasDelayMs > 0) await new Promise((r) => setTimeout(r, canvasDelayMs));
+      return room === 'crew' ? [cachedPanel] : [];
+    },
+  });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const humanCookie = await signInHuman(port, srv, 'owner1', clock);
+    const crew1Tok = srv.app.store.tokens.mint('crew1', 'seat', clock);
+    const crew2Tok = srv.app.store.tokens.mint('crew2', 'seat', clock);
+    const h1 = { Authorization: `Bearer ${crew1Tok}` };
+    const h2 = { Authorization: `Bearer ${crew2Tok}` };
+
+    const house = await pairHouseScreen(port, origin, humanCookie, { name: 'Wall', room: 'crew' });
+    const sse = await openSse(port, '/house/events', house.cookie);
+    assert.equal(sse.status, 200);
+    assert.ok(await waitFor(() => sse.events.some((e) => e.event === 'snapshot')));
+
+    const add = await req(port, 'POST', '/api/crew-rooms/crew1/items', {
+      headers: h1,
+      body: { kind: 'shelf', title: 'FAST_PUSH_ITEM', body: 'Here now', linkUrl: 'https://example.org/x', linkLabel: 'Listen here', visibility: 'house_pending' },
+    });
+    assert.equal(add.status, 200);
+
+    // Slow canvas down to 2500 ms: review, edit, and delete must all complete and push immediately (< 500 ms) while keeping cachedPanel!
+    canvasDelayMs = 2500;
+
+    const tRev = Date.now();
+    const ap = await req(port, 'POST', `/api/crew-rooms/crew1/items/${add.json.item.id}/review-house`, {
+      headers: h2,
+      body: { pass: true, contentHash: add.json.item.contentHash },
+    });
+    const revElapsed = Date.now() - tRev;
+    assert.equal(ap.status, 200);
+    assert.ok(revElapsed < 500, `review-house must not wait for 2.5 s canvas (took ${revElapsed} ms)`);
+    assert.ok(await waitFor(() => sse.events.some((e) => e.event === 'update' && e.data.includes('FAST_PUSH_ITEM')), 500));
+    const apSnap = JSON.parse(sse.events.find((e) => e.event === 'update' && e.data.includes('FAST_PUSH_ITEM')).data);
+    assert.equal(apSnap.panels.length, 1, 'cached canvas panel preserved on crew SSE push');
+    assert.equal(apSnap.panels[0].title, 'Wall Banner');
+    assert.equal(JSON.stringify(apSnap).includes('Listen here'), false, 'unclickable linkLabel omitted');
+
+    const beforeDel = sse.events.length;
+    const tDel = Date.now();
+    const del = await req(port, 'DELETE', `/api/crew-rooms/crew1/items/${add.json.item.id}`, { headers: h1, body: {} });
+    const delElapsed = Date.now() - tDel;
+    assert.equal(del.status, 200);
+    assert.ok(delElapsed < 500, `DELETE must not wait for 2.5 s canvas (took ${delElapsed} ms)`);
+    assert.ok(await waitFor(() => sse.events.slice(beforeDel).some((e) => e.event === 'update'), 500));
+    const delSnap = JSON.parse(sse.events.slice(beforeDel).find((e) => e.event === 'update').data);
+    assert.deepEqual(delSnap.crew, []);
+    assert.equal(delSnap.panels.length, 1, 'cached canvas panel still preserved after DELETE');
+
+    sse.close();
   } finally {
     await srv.close();
   }

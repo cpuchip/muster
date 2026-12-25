@@ -533,19 +533,20 @@ export function makeServer(cfg = {}, deps = {}) {
   });
 
   async function buildHouseSnapForScreen(screen, at = now()) {
-    const panels = await fetchHousePanelsForRoom(screen.room);
+    const rawPanels = await fetchHousePanelsForRoom(screen.room);
     const crewRoomItems = screen.room === 'crew'
       ? filterHouseRoomItems(app.store.crewRooms.listAll())
       : [];
-    return buildHouseSnapshot({
+    const snap = buildHouseSnapshot({
       screen,
-      canvasPanels: panels,
+      canvasPanels: rawPanels,
       crewRoomItems,
       sharedDrawing: houseShares.get(screen.id),
       at,
       offlineNoticeMs: houseOfflineNoticeMs,
       offlineBlankMs: houseOfflineBlankMs,
     });
+    return { snap, rawPanels };
   }
 
   async function pushHouseUpdate(screenId) {
@@ -562,8 +563,9 @@ export function makeServer(cfg = {}, deps = {}) {
         dropHouseStream(entry);
         continue;
       }
-      const snap = await buildHouseSnapForScreen(check.screen, at);
+      const { snap, rawPanels } = await buildHouseSnapForScreen(check.screen, at);
       entry.room = snap.screen.room;
+      entry.lastRawPanels = rawPanels;
       entry.lastSig = houseSnapSig(snap);
       try {
         if (!entry.res.writableEnded) {
@@ -579,13 +581,46 @@ export function makeServer(cfg = {}, deps = {}) {
     return delivered;
   }
 
-  async function pushHouseRoomUpdates(room) {
-    const ids = new Set();
-    for (const entry of houseStreams) {
-      if (entry.room === room) ids.add(entry.screenId);
-    }
-    for (const id of ids) {
-      await pushHouseUpdate(id);
+  function pushHouseRoomUpdates(room) {
+    const at = now();
+    const crewRoomItems = room === 'crew'
+      ? filterHouseRoomItems(app.store.crewRooms.listAll())
+      : [];
+    for (const entry of [...houseStreams]) {
+      if (entry.room !== room) continue;
+      const check = app.store.houseScreens.verify(entry.token, at, houseInactivityMs);
+      if (!check.ok) {
+        try {
+          if (!entry.res.writableEnded) entry.res.write(`event: revoked\ndata: ${JSON.stringify({ revoked: true, code: check.code })}\n\n`);
+        } catch {}
+        dropHouseStream(entry);
+        continue;
+      }
+      if (check.screen.room !== room) {
+        entry.room = check.screen.room;
+        continue;
+      }
+      const snap = buildHouseSnapshot({
+        screen: check.screen,
+        canvasPanels: entry.lastRawPanels || [],
+        crewRoomItems,
+        sharedDrawing: houseShares.get(check.screen.id),
+        at,
+        offlineNoticeMs: houseOfflineNoticeMs,
+        offlineBlankMs: houseOfflineBlankMs,
+      });
+      const sig = houseSnapSig(snap);
+      if (sig === entry.lastSig) continue;
+      entry.lastSig = sig;
+      try {
+        if (!entry.res.writableEnded) {
+          entry.res.write(`event: update\ndata: ${JSON.stringify(snap)}\n\n`);
+        } else {
+          dropHouseStream(entry);
+        }
+      } catch {
+        dropHouseStream(entry);
+      }
     }
   }
 
@@ -603,8 +638,9 @@ export function makeServer(cfg = {}, deps = {}) {
           dropHouseStream(entry);
           continue;
         }
-        const snap = await buildHouseSnapForScreen(check.screen, at);
+        const { snap, rawPanels } = await buildHouseSnapForScreen(check.screen, at);
         entry.room = snap.screen.room;
+        entry.lastRawPanels = rawPanels;
         const sig = houseSnapSig(snap);
         if (sig !== entry.lastSig) {
           entry.lastSig = sig;
@@ -972,7 +1008,7 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 401, { ok: false, code: hs.code, message: 'Pair this House screen first.' }, clearHdr);
         }
         app.store.houseScreens.touch(hs.screen.id, at);
-        const snap = await buildHouseSnapForScreen(hs.screen, at);
+        const { snap, rawPanels } = await buildHouseSnapForScreen(hs.screen, at);
         if (path === '/house/state') return send(res, 200, snap);
         if (houseStreams.size >= 32) { res.writeHead(503, { 'Retry-After': '30' }); return res.end(); }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
@@ -980,6 +1016,7 @@ export function makeServer(cfg = {}, deps = {}) {
           res,
           screenId: hs.screen.id,
           room: snap.screen.room,
+          lastRawPanels: rawPanels,
           token: hs.token,
           lastTouch: at,
           lastSig: houseSnapSig(snap),
@@ -1543,7 +1580,7 @@ export function makeServer(cfg = {}, deps = {}) {
             app.store.crewRooms.remove(roomSeat, itemId);
             if (existing.mediaSha) pruneUnusedCrewMedia(existing.mediaSha);
             sendShipUpdate();
-            if (isEffectiveHouse(existing)) await pushHouseRoomUpdates('crew');
+            if (isEffectiveHouse(existing)) pushHouseRoomUpdates('crew');
             return send(res, 200, { ok: true, removed: itemId });
           }
           if (req.method === 'PUT') {
@@ -1561,7 +1598,7 @@ export function makeServer(cfg = {}, deps = {}) {
               pruneUnusedCrewMedia(existing.mediaSha);
             }
             sendShipUpdate();
-            if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) await pushHouseRoomUpdates('crew');
+            if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) pushHouseRoomUpdates('crew');
             return send(res, 200, { ok: true, item: ser(saved) });
           }
           return send(res, 405, { ok: false, code: 'bad_method', message: 'PUT or DELETE required' }, { Allow: 'PUT, DELETE' });
@@ -1601,7 +1638,7 @@ export function makeServer(cfg = {}, deps = {}) {
             updatedAt: at,
           });
           sendShipUpdate();
-          if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) await pushHouseRoomUpdates('crew');
+          if (isEffectiveHouse(existing) || isEffectiveHouse(saved)) pushHouseRoomUpdates('crew');
           return send(res, 200, { ok: true, item: ser(saved) });
         }
 

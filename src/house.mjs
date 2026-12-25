@@ -556,7 +556,6 @@ export function buildHouseCrewRooms(crewRoomItems = []) {
       kind: raw.kind,
       title: raw.title,
       body: raw.body || '',
-      linkLabel: raw.linkLabel || '',
       mediaSrc: raw.mediaSha
         ? `/house/crew-media/${encodeURIComponent(seat)}/${encodeURIComponent(raw.mediaSha)}`
         : null,
@@ -723,7 +722,6 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:16px/1.4
 .house-crew-room.touch-teal-glow .house-crew-head{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(79,209,197,.22),transparent 70%),var(--panel2);border-color:rgba(79,209,197,.4)}
 .house-crew-room.touch-rose-glow .house-crew-head{background:radial-gradient(ellipse 70% 130% at 50% -25%,rgba(244,114,142,.22),transparent 70%),var(--panel2);border-color:rgba(244,114,142,.4)}
 .house-crew-name{margin:0;font-size:20px;font-weight:750;color:var(--ink)}
-.house-crew-badge{padding:3px 10px;border-radius:999px;background:#0d2922;border:1px solid #1f6f51;color:var(--green);font-size:12.5px;font-weight:700}
 .house-crew-sec{display:flex;flex-direction:column;gap:10px}
 .house-crew-sec-title{margin:0;font-size:14px;font-weight:750;letter-spacing:.04em;text-transform:uppercase;color:var(--amber)}
 .house-crew-caption{margin:0;font-size:14.5px;color:var(--muted)}
@@ -740,7 +738,6 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:16px/1.4
 .house-crew-card-body{padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0;flex:1}
 .house-crew-card-title{margin:0;font-size:15.5px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
 .house-crew-card-text{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
-.house-crew-link-label{font-size:12.5px;color:var(--teal);overflow-wrap:anywhere}
 .house-crew-stack{display:flex;flex-direction:column;gap:10px}
 .house-crew-note{padding:12px 14px;border-radius:12px;background:var(--panel2);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
 `;
@@ -965,7 +962,6 @@ export const HOUSE_JS = `(() => {
     const roomElNode = el('section', 'house-crew-room' + (ALLOWED_TOUCHES.has(touchCode) ? ' touch-' + touchCode : ''));
     const head = el('div', 'house-crew-head');
     head.appendChild(el('h2', 'house-crew-name', seat.name));
-    head.appendChild(el('span', 'house-crew-badge', 'House view'));
     roomElNode.appendChild(head);
 
     const features = contentItems.filter((it) => it.kind === 'feature');
@@ -1031,7 +1027,6 @@ export const HOUSE_JS = `(() => {
           const body = el('div', 'house-crew-card-body');
           body.appendChild(el('h4', 'house-crew-card-title', it.title));
           if (it.body) body.appendChild(el('p', 'house-crew-card-text', it.body));
-          if (it.linkLabel) body.appendChild(el('div', 'house-crew-link-label', it.linkLabel));
           card.appendChild(body);
           grid.appendChild(card);
         }
@@ -1049,7 +1044,6 @@ export const HOUSE_JS = `(() => {
         const row = el('div', 'house-crew-note');
         row.appendChild(el('h4', 'house-crew-card-title', it.title));
         if (it.body) row.appendChild(el('p', 'house-crew-card-text', it.body));
-        if (it.linkLabel) row.appendChild(el('div', 'house-crew-link-label', it.linkLabel));
         stack.appendChild(row);
       }
       sec.appendChild(stack);
