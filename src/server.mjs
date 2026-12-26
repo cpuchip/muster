@@ -2499,7 +2499,7 @@ export function makeServer(cfg = {}, deps = {}) {
     if (path.startsWith('/p/') || path.startsWith('/s/')) {
       let name = '';
       try { name = decodeURIComponent(path.slice(3)); } catch { name = ''; }
-      const v = path.startsWith('/p/') ? app.projectView(name) : app.seatView(name);
+      const v = path.startsWith('/p/') ? app.projectView(name) : app.seatView(name, { forStation: stationState.isStation });
       if (!v) return send(res, 404, views.signedOut(path.startsWith('/p/') ? 'No such project.' : 'No such seat.'));
       return send(res, 200, path.startsWith('/p/') ? views.project(v, viewActor) : views.seat(v, viewActor));
     }
@@ -2566,7 +2566,7 @@ export function makeServer(cfg = {}, deps = {}) {
       if (found.code === 'not_epic') return send(res, 404, views.signedOut(found.error.charAt(0).toUpperCase() + found.error.slice(1) + '.'));
       const t = found.t;
       if (!t) return send(res, 404, views.signedOut('No such ticket.'));
-      return send(res, 200, views.ticket({ ...app.card(t, null, { forStation: stationState.isStation }), told: app.toldOf(t.id) }, app.eventsFor(viewActor, t), now(), viewActor));
+      return send(res, 200, views.ticket({ ...app.card(t, null, { forStation: stationState.isStation }), told: app.toldOf(t.id, { forStation: stationState.isStation }) }, app.eventsFor(viewActor, t), now(), viewActor));
     }
     return send(res, 404, views.signedOut('No such page.'));
   }

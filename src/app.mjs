@@ -832,15 +832,17 @@ export function makeApp(cfg = {}, deps = {}) {
    * heartbeat is not an act: a seat's keepalive renews every ticket it holds. room is whether this board has a
    * room to send through at all; old marks a line from before the board kept a give-up apart from a send */
   const gaveUpFrom = Number(store.meta.get('gave_up_from') || 0);
-  const wakeRow = (r, evs) => {
+  /* A shared station sees that a seat was told, about which ticket and when, never the words: whatever a later feature
+   * puts into the inbox stays off it by itself. */
+  const wakeRow = (r, evs, forStation = false) => {
     const t = r.ticket ? S.tickets.get(r.ticket) : null;
-    return { id: r.id, seat: r.seat, ticket: r.ticket || null, kind: r.kind, text: r.text, at: r.at,
+    return { id: r.id, seat: r.seat, ticket: r.ticket || null, kind: r.kind, text: forStation ? '' : r.text, ...(forStation ? { hidden: true } : {}), at: r.at,
       sent: r.gave_up ? null : r.delivered || null, gaveUp: r.gave_up || null, acked: r.acked || null,
       room: !!dm, old: !r.gave_up && !!r.delivered && r.delivered <= gaveUpFrom, open: !!t && OPEN.has(t.state),
       routerTold: r.nudged > 0 ? r.nudged : null,
       next: evs ? (evs.find((e) => e.by === r.seat && e.at >= r.at && e.kind !== 'heartbeat')?.at ?? null) : null };
   };
-  const toldOf = (id) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs)); };
+  const toldOf = (id, { forStation = false } = {}) => { const evs = store.eventsOf(id); return store.inbox.ofTicket(id).map((r) => wakeRow(r, evs, forStation)); };
 
   /* --- views of the state ------------------------------------------------------------------------- */
   const brief = (t, at = now()) => ({ id: t.id, name: epicName(t), epic: t.epic === true, gate: t.gate === true, notBefore: Number.isFinite(t.notBefore) ? t.notBefore : null, waitingTime: isWaitingTime(t, at),
@@ -1221,7 +1223,7 @@ export function makeApp(cfg = {}, deps = {}) {
       // what he decided in the last hour stays in sight, so a decision is never a card that just vanished
       justDecided: all.flatMap((t) => t.decisions.filter((d) => d.byHuman && at - d.at < HOUR).map((d) => ({ ticket: brief(t, at), ...d,
         // the wakes this very decision queued (same instant, kind decided): never a later note's or a new worker's
-        told: toldOf(t.id).filter((w) => w.kind === 'decided' && w.at === d.at) }))).sort((a, b) => b.at - a.at),
+        told: toldOf(t.id, opts).filter((w) => w.kind === 'decided' && w.at === d.at) }))).sort((a, b) => b.at - a.at),
       // each ask still with a lead or the router, on its own clock (T245)
       inFlight: asksWhere((a) => a.to === 'lead' || a.to === 'foreman').map(({ t, a }) => ({ ...brief(t, at), approval: a,
         holder: a.to === 'lead' ? leadOf(S, t.project) : 'the router', climbsAt: a.stageAt + (a.to === 'lead' ? S.leadTriageMs : S.triageMs) })),
@@ -1273,7 +1275,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const at = now();
     return { at, name: p.name, lead: p.lead, tickets: [...S.tickets.values()].filter((t) => t.project === name).sort((a, b) => b.updated - a.updated).map((t) => brief(t, at)) };
   }
-  function seatView(name) {
+  function seatView(name, { forStation = false } = {}) {
     const at = now();
     const all = [...S.tickets.values()];
     const s = exceptions().seats.find((x) => x.name === name);
@@ -1287,7 +1289,7 @@ export function makeApp(cfg = {}, deps = {}) {
       closed: all.filter((t) => t.worker === name && !OPEN.has(t.state)).sort((a, b) => b.updated - a.updated).slice(0, 10).map((t) => brief(t, at)),
       days: [...S.days.values()].filter((d) => d.seat === name).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7),
       latestMedia: seatLatestMedia().get(name) || null,
-      wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null)) };
+      wakeLog: store.inbox.ofSeat(name, 10).map((r) => wakeRow(r, r.ticket && S.tickets.has(r.ticket) ? store.eventsOf(r.ticket) : null, forStation)) };
   }
 
   /* honest attribution for an ask: trace who actually wrote the against text and who set the
@@ -1786,7 +1788,7 @@ export function makeApp(cfg = {}, deps = {}) {
         const evs = store.eventsOf(t.id);
         return { status: 200, body: { ok: true, ticket: full(t), events: eventsFor(actor, t), readsOpen: t.blind === true ? readsOpen(t, evs) : null,
         // a token limited to its own tickets sees only what it was told itself: a wake filed here can name another ticket
-        told: toldOf(t.id).filter((w) => !own || w.seat === actor.name) } };
+        told: toldOf(t.id, { forStation: actor.isStation === true }).filter((w) => !own || w.seat === actor.name) } };
       }
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
         const f = (t.files || []).find((x) => x.sha256 === seg[4]);
