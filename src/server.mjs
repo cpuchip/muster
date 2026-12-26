@@ -24,6 +24,7 @@ import {
 import { makeCertView, openDoor, parseHttpsDoor } from './door.mjs';
 import { ALLOWED_ALGS, browserLabel, passkeyDoor, toB64u, verifyAssertion, verifyRegistration } from './passkeys.mjs';
 import { makeTheme } from './theme.mjs';
+import { handleCollectionRequest } from './collection.mjs';
 import { handle as mcpHandle } from './mcp.mjs';
 import { MAX_POST } from './usage.mjs';
 import { asksOf, ticketRef, WAITING } from './state.mjs';
@@ -127,7 +128,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -978,7 +979,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -1015,11 +1016,12 @@ export function makeServer(cfg = {}, deps = {}) {
           return false;
         })();
         if (!stationAllowed) {
-          if (path.startsWith('/api/') || path === '/house-screens.js' || path === '/house-screens.css' || req.method !== 'GET') {
+          if (path.startsWith('/api/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || req.method !== 'GET') {
             return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
           }
           views.setCallEnabled(callCfg.enabled);
           views.setNavLinks(navLinks);
+          views.setCollectionNav(null);
           return send(res, 403, views.stationOnly({ ...actor, isStation: true }), { 'Cache-Control': 'private, no-store' });
         }
       }
@@ -1066,6 +1068,12 @@ export function makeServer(cfg = {}, deps = {}) {
         }
       }
     }
+
+    if (handleCollectionRequest({
+      req, res, path, url, actor, via, stationState, body, app, theme, views, send, now,
+      isHumanTransportAllowed, sameBoardRetry, doorFor, isSafeLocalPage, stripRetryParam,
+      callEnabled: callCfg.enabled, navLinks,
+    })) return undefined;
 
     if (path === '/mcp') {
       if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON-RPC here' }, { Allow: 'POST' });
@@ -2008,6 +2016,7 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setForge(app.forgeWeb); // and its forge, where a commit or a pull request named on a ticket with a repo links
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
+    views.setCollectionNav(ownScreen ? app.store.collection.nav() : null);
     const viewActor = ownScreen ? { ...actor, ownScreen: true } : { ...actor, isStation: stationState.isStation };
     const x = app.exceptions();
     x.door = doorView();

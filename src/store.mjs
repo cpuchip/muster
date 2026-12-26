@@ -14,6 +14,7 @@ import { mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, readFileSync
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { newStore, decide, apply, validName, ticketRef } from './state.mjs';
+import { initCollectionStore } from './collection.mjs';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
@@ -437,8 +438,8 @@ export function openStore(path = ':memory:', opts = {}) {
   };
 
   /* restoreAll: used only by restore, to load a verified backup into an empty database as one unit: tokens,
-   * events and drills all land, or none do. */
-  function restoreAll({ events, tokens: tokenRows, drills: drillRows }) {
+   * events, drills and collection marks/notes/picks all land, or none do. */
+  function restoreAll({ events, tokens: tokenRows, drills: drillRows, collection_marks = [], collection_notes = [], collection_picks = [] }) {
     if (eventCount() !== 0) throw new Error('restore needs an empty database');
     for (const e of events) {
       if (!e || typeof e.kind !== 'string' || !Number.isFinite(e.at)) throw new Error('the backup holds an event with no kind or time');
@@ -448,6 +449,7 @@ export function openStore(path = ':memory:', opts = {}) {
       tokens.load(tokenRows);
       for (const e of events) insertEvent.run(typeof e.ticket === 'string' ? e.ticket : null, e.kind, e.at, JSON.stringify(e));
       drills.load(drillRows);
+      collection.loadBackup({ marks: collection_marks, notes: collection_notes, picks: collection_picks });
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -646,5 +648,7 @@ export function openStore(path = ':memory:', opts = {}) {
     },
   };
 
-  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, houseScreens, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, close: () => db.close() };
+  const collection = initCollectionStore(db, { tokens });
+
+  return { db, S, submit, eventsOf, allEvents, eventCount, restoreAll, tokens, human, passkeys, houseScreens, seats, inbox, drills, meta, blobs, hub, usage, boxChecks, claudeAuth, watchers, collection, close: () => db.close() };
 }

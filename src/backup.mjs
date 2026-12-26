@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import { sha256OfFile } from './store.mjs';
 import { replay, RULES, OLDEST_RULES } from './state.mjs';
+import { collectionBackupHash } from './collection.mjs';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const MAX_BACKUP = 512 * 1024 * 1024;
@@ -48,17 +49,30 @@ export function exportBackup(store, now = Date.now()) {
   const events = store.allEvents();
   const tokens = store.tokens.dump();
   const drills = store.drills.dump();
+  const col = store.collection ? store.collection.dumpBackup() : { marks: [], notes: [], picks: [] };
   const lines = [JSON.stringify({ muster_backup: 3, rules: RULES, at: now })];
   for (const e of events) lines.push(JSON.stringify({ e }));
   for (const t of tokens) lines.push(JSON.stringify({ token: t }));
   for (const d of drills) lines.push(JSON.stringify({ drill: d }));
-  const trailer = { events: events.length, log_sha256: logHash(events), state_sha256: stateHash(store.S), side_sha256: sideHash(tokens, drills) };
+  for (const m of col.marks) lines.push(JSON.stringify({ collection_mark: m }));
+  for (const n of col.notes) lines.push(JSON.stringify({ collection_note: n }));
+  for (const p of col.picks) lines.push(JSON.stringify({ collection_picks: p }));
+  const trailer = {
+    events: events.length,
+    log_sha256: logHash(events),
+    state_sha256: stateHash(store.S),
+    side_sha256: sideHash(tokens, drills),
+    collection_marks: col.marks.length,
+    collection_notes: col.notes.length,
+    collection_picks: col.picks.length,
+    collection_sha256: collectionBackupHash(col.marks, col.notes, col.picks),
+  };
   lines.push(JSON.stringify({ trailer }));
   return { text: lines.join('\n') + '\n', trailer };
 }
 
 export function parseBackup(text) {
-  const out = { header: null, events: [], tokens: [], drills: [], trailer: null };
+  const out = { header: null, events: [], tokens: [], drills: [], collection_marks: [], collection_notes: [], collection_picks: [], trailer: null };
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const o = JSON.parse(line);
@@ -67,6 +81,9 @@ export function parseBackup(text) {
     else if (o.e) out.events.push(o.e);
     else if (o.token) out.tokens.push(o.token);
     else if (o.drill) out.drills.push(o.drill);
+    else if (o.collection_mark) out.collection_marks.push(o.collection_mark);
+    else if (o.collection_note) out.collection_notes.push(o.collection_note);
+    else if (o.collection_picks) out.collection_picks.push(o.collection_picks);
     else if (o.trailer) out.trailer = o.trailer;
   }
   return out;
@@ -115,17 +132,26 @@ export function verifyBackup(text, opts = {}) {
     const lh = logHash(b.events);
     if (lh !== b.trailer.log_sha256) return { ok: false, reason: 'the event log does not match its hash' };
     if (sideHash(b.tokens, b.drills) !== b.trailer.side_sha256) return { ok: false, reason: 'the token and drill lines do not match their hash' };
+    const hasCol = b.trailer.collection_sha256 !== undefined || b.trailer.collection_marks !== undefined || b.trailer.collection_notes !== undefined || b.trailer.collection_picks !== undefined
+      || b.collection_marks.length > 0 || b.collection_notes.length > 0 || b.collection_picks.length > 0;
+    if (hasCol) {
+      if (b.collection_marks.length !== b.trailer.collection_marks || b.collection_notes.length !== b.trailer.collection_notes || b.collection_picks.length !== b.trailer.collection_picks
+        || collectionBackupHash(b.collection_marks, b.collection_notes, b.collection_picks) !== b.trailer.collection_sha256) {
+        return { ok: false, reason: 'the collection marks, notes or picks do not match their hash or count' };
+      }
+    }
     let S;
     try { S = replay(b.events); } catch (err) { return { ok: false, reason: 'the log does not replay: ' + err.message }; }
     const sh = stateHash(S, b.header.rules);
     if (sh !== b.trailer.state_sha256) return { ok: false, reason: 'the replayed state does not match its hash' };
+    const colCounts = { collection_marks: b.collection_marks.length, collection_notes: b.collection_notes.length, collection_picks: b.collection_picks.length };
     const named = filesOf(b.events).length;
-    if (typeof opts.files !== 'function') return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: named, checked: false }, parsed: b };
+    if (typeof opts.files !== 'function') return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, ...colCounts, files: { referenced: named, checked: false }, parsed: b };
     const fc = checkFiles(b.events, opts.files);
     if (fc.missing.length || fc.bad.length) {
       return { ok: false, reason: `the log is whole, but ${fc.missing.length} of its ${fc.referenced} attached files are missing and ${fc.bad.length} do not match their hash: ${[...fc.missing, ...fc.bad].slice(0, 5).join(', ')}`, files: { ...fc, checked: true } };
     }
-    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, files: { referenced: fc.referenced, bytes: fc.bytes, checked: true }, parsed: b };
+    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, ...colCounts, files: { referenced: fc.referenced, bytes: fc.bytes, checked: true }, parsed: b };
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
 }
 

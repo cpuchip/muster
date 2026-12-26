@@ -36,6 +36,10 @@ export const setNavLinks = (links) => {
     ? links.filter((l) => l && typeof l.label === 'string' && l.label && typeof l.url === 'string' && /^https?:\/\//i.test(l.url))
     : [];
 };
+let collectionNav = null;
+export const setCollectionNav = (c) => {
+  collectionNav = c && typeof c.label === 'string' && c.label ? { label: c.label } : null;
+};
 // a word that names a ticket or an ask the board knows (D123456 is also hex) is that, not a commit: the two passes
 // never both link one word, so no link sits inside another
 const REF_WORD = /^[TADE][1-9]\d{0,5}$/;
@@ -322,7 +326,7 @@ showSt('Saving passkey...');
 await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),attestationObject:bufToB64(cred.response.attestationObject),transports:transports}});
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
-if(b.dataset.signout){b.disabled=true;try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
+if(b.dataset.signout){b.disabled=true;try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
 if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'),false,card);again()}catch(e){if(card)say(card,e.message);else line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
@@ -362,7 +366,7 @@ else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
-const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove())};
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}};
 const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
@@ -371,7 +375,7 @@ stripStationNav();cg.textContent='';const h=document.createElement('h1');h.textC
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent="The canvas isn't shown on shared screens.";
 sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(es){es.close();es=null}};
-const wipeOwn=()=>{if(!og)return;stripStationNav();og.textContent='';
+const wipeOwn=()=>{if(!og)return;og.dataset.wiped='1';try{window.dispatchEvent(new CustomEvent('muster:station-wipe'))}catch(e){}stripStationNav();og.textContent='';
 const h=document.createElement('h1');h.textContent='Your own screen';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent='Do this on your own screen.';
@@ -406,6 +410,7 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
     ['/p', 'Projects'],
     ['/crew', 'Crew'],
     ['/reports', 'Reports'],
+    ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
     ...(callNavEnabled ? [['/call', 'Call']] : []),
     ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
     ['/tickets', 'Tickets'],
@@ -426,6 +431,10 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
 <title>${esc(title)}</title><style>${CSS}</style></head><body data-b="${BUILD}" data-station="${isStation ? '1' : '0'}"${wide ? ' class="wide"' : ''}>
 <header class="top"><a class="name" href="/">muster</a>${who ? `<nav aria-label="Pages">${nav}</nav>` : ''}</header>
 <main${wide ? ' class="wide"' : ''}>${hush}${body}${who ? BRIDGE : ''}</main>${who ? `<script>${JS}</script>` : ''}</body></html>`;
+}
+
+export function collectionLayout(title, body, who, opts = {}) {
+  return layout(title, '/collection', body, who, opts);
 }
 
 /* every project, seat and ticket is a link to its own page */
