@@ -2651,7 +2651,7 @@ test('the house: it sits under what he decided and what is stuck, a to-do of his
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'what is new, then decided, then what only he can lift, then the house');
   assert.ok(page.indexOf('<a class="tap" href="#new">1 to do, when you can</a>') > 0 && page.indexOf('href="#new"') < order[0], 'his chores are named at the top, with a way down');
   assert.match(page, /<section class="stack" id="new" aria-label="New today">/);
-  assert.match(page, /<details data-k="why-D1"><summary>the rest<\/summary>/);      // every fold on his page has a name
+  assert.match(page, /<details class="note-more" data-k="why-D1"><summary><span class="more-open">Show all<\/span><span class="more-close">Show less<\/span><\/summary>/);      // every fold on his page has a name
   assert.match(page, /<details data-k="links-T1"><summary>1 link<\/summary>/);
   assert.deepEqual(x.working.find((t) => t.id === 'T5').last, { by: 'boss', you: true, text: 'decided: Yes', at: clock.t });   // his decision is where T5 stands
   assert.match(houseSection(page, 'In work now \\(\\d\\)'), /<span class="sub">you: decided: Yes<\/span>/);   // and the page calls him "you", as everywhere else

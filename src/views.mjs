@@ -54,6 +54,103 @@ export const rich = (s, repo = null) => esc(String(s ?? '').replace(/\r\n?/g, '\
   .replace(/^[ \t]*[-*][ \t]+(?=\S)/gm, '\u2022 ')
   .replace(/\n/g, '<br>');
 
+/* Split long written text for an inline preview without cutting mid-word, mid-link, mid-bold, mid-code or mid-grapheme.
+ * Returns { head, rest, sep } where rich(head, repo) + sep.replace(/\n/g, '<br>') + rich(rest, repo) === rich(raw, repo). */
+let previewSeg = null;
+export function splitPreview(raw, max = 400) {
+  const norm = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (norm.length <= max) return { head: norm, rest: '', sep: '' };
+  const nlAfter = norm.indexOf('\n', max);
+  const scan = nlAfter === -1 ? norm : norm.slice(0, nlAfter);
+  const spans = [];
+  const codeRanges = [];
+  for (const m of scan.matchAll(/`[^`\n]+`/g)) {
+    if (m.index >= max) break;
+    const r = [m.index, m.index + m[0].length];
+    codeRanges.push(r);
+    spans.push(r);
+  }
+  const inCode = (pos) => codeRanges.some(([s, e]) => pos >= s && pos < e);
+  for (const re of [/\*\*[^*\n]+\*\*/g, /\[[^\[\]\n]+\]\([^)\n]+\)/g, /https?:\/\/\S+/g, /\bPR\s+#?\d{1,6}\b/gi]) {
+    for (const m of scan.matchAll(re)) {
+      if (m.index >= max) break;
+      if (!inCode(m.index)) spans.push([m.index, m.index + m[0].length]);
+    }
+  }
+  const spanAt = (pos) => spans.find(([s, e]) => s < pos && pos < e) || null;
+  const trimRight = (pos) => {
+    let i = pos;
+    while (i > 0 && /[ \t\n]/.test(norm[i - 1])) i -= 1;
+    return i;
+  };
+  const trimLeft = (pos) => {
+    let i = pos;
+    while (i < norm.length && /[ \t\n]/.test(norm[i])) i += 1;
+    return i;
+  };
+  // Cutting mid-line right before "- x" or "* x" (e.g. "a - b") would make rich(rest) render a bogus bullet.
+  const makesFalseBullet = (pos) => {
+    const hEnd = trimRight(pos);
+    const rStart = trimLeft(pos);
+    if (hEnd <= 0 || rStart >= norm.length) return false;
+    if (norm.slice(hEnd, rStart).includes('\n')) return false;
+    return /^[-*][ \t]+(?=\S)/.test(norm.slice(rStart, rStart + 32));
+  };
+  // Avoid leaving a bare list marker ("- " or "* ") stranded at the end of head.
+  const leavesDanglingBullet = (pos) => {
+    const hEnd = trimRight(pos);
+    return /(?:^|\n)[ \t]*[-*]$/.test(norm.slice(0, hEnd));
+  };
+  // Prefer a line end (or paragraph break) reasonably close to max, else back up from max to a space.
+  let cut = max;
+  const paraCut = norm.lastIndexOf('\n\n', max);
+  if (paraCut >= Math.floor(max * 0.65) && !spanAt(paraCut)) {
+    cut = paraCut;
+  } else {
+    const lineCut = norm.lastIndexOf('\n', max);
+    if (lineCut >= Math.floor(max * 0.75) && !spanAt(lineCut)) {
+      cut = lineCut;
+    }
+  }
+  while (cut > 0) {
+    const sp = spanAt(cut);
+    if (sp) { cut = sp[0]; continue; }
+    if (cut < norm.length && !/\s/.test(norm[cut - 1]) && !/\s/.test(norm[cut])) {
+      cut -= 1;
+      continue;
+    }
+    if (makesFalseBullet(cut) || leavesDanglingBullet(cut)) {
+      const hEnd = trimRight(cut);
+      cut = hEnd > 0 ? hEnd - 1 : 0;
+      continue;
+    }
+    break;
+  }
+  if (cut <= 0) {
+    const sp0 = spanAt(max);
+    if (sp0 && sp0[1] < norm.length && sp0[1] <= max * 2) {
+      cut = sp0[1];
+    } else {
+      // Single unbroken token longer than max (e.g. a 5000-char word or emoji run): cut on a grapheme boundary <= max.
+      previewSeg ||= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+      let gCut = 0;
+      for (const g of previewSeg.segment(norm.slice(0, max + 64))) {
+        const next = g.index + g.segment.length;
+        if (next > max) break;
+        gCut = next;
+      }
+      cut = gCut > 0 ? gCut : max;
+    }
+  }
+  const hEnd = trimRight(cut);
+  const rStart = trimLeft(cut);
+  const head = norm.slice(0, hEnd);
+  const sep = norm.slice(hEnd, rStart);
+  const rest = norm.slice(rStart);
+  if (!head || !rest) return { head: norm, rest: '', sep: '' };
+  return { head, rest, sep };
+}
+
 export function ago(at, now) {
   if (!at) return 'never';
   const s = Math.max(0, Math.round((now - at) / 1000));
@@ -145,7 +242,15 @@ ul.rows .sub{flex-basis:100%;font-size:14px;color:var(--muted);padding-bottom:8p
 .warn{background:var(--bad-bg);color:var(--bad);border-radius:12px;padding:12px 16px}
 figure.media{margin:0;display:grid;gap:4px}figure.media img,figure.media video{max-width:100%;max-height:70vh;border-radius:8px;border:1px solid var(--line);background:#000;display:block}
 figure.media img{background:none}figure.media audio{width:100%}figure.media p{margin:0}
-.talk{border-left:3px solid var(--line);padding-left:12px;display:grid;gap:4px;overflow-wrap:anywhere}.talk p{margin:0}
+.talk{border-left:3px solid var(--line);padding-left:12px;display:grid;gap:6px;overflow-wrap:anywhere}.talk p{margin:0}
+.said{display:flex;flex-direction:column;gap:2px;min-width:0}
+.said:has(>details.note-more[open])>.talk-preview{display:none}
+details.note-more>summary{min-height:44px;display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600;width:fit-content;list-style:none}
+details.note-more>summary::-webkit-details-marker{display:none}
+details.note-more>summary::before{content:'\\25B8';font-size:12px}
+details.note-more[open]>summary::before{content:'\\25BE'}
+details.note-more[open]>summary .more-open,details.note-more:not([open])>summary .more-close{display:none}
+.talk-full{margin-top:2px;overflow-wrap:anywhere}
 .opts button.follow{border:0;background:none;padding:8px 0;text-align:left;text-decoration:underline}
 .strip{background:var(--ok-bg);border-radius:12px;padding:8px 16px;overflow-wrap:anywhere}
 .strip a{display:inline-flex;min-height:44px;align-items:center}
@@ -572,8 +677,23 @@ function shown(t) {
   return `<div class="files shown" aria-label="Files on this card"><span class="lab">${filesLabel(fs)}</span>${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
-function talk(t, now) {
-  const lines = (t.talk || []).map((n) => `<p><span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span> ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`).join('');
+function talk(t, now, isStation = false, scope = t.id) {
+  const seenAt = new Map();
+  const lines = (t.talk || []).map((n) => {
+    const who = `<span class="small muted">${n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span>`;
+    if (isStation) {
+      return `<p>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
+    }
+    const parts = splitPreview(n.text, 400);
+    if (!parts.rest) return `<p>${who} ${rich(n.text, t.repo)}</p>`;
+    const atKey = String(n.at ?? '');
+    const dup = seenAt.get(atKey) || 0;
+    seenAt.set(atKey, dup + 1);
+    const dk = dup ? `talk-${scope}-${atKey}-${dup}` : `talk-${scope}-${atKey}`;
+    const dots = parts.head.endsWith('.') ? ' ...' : '...';
+    return `<div class="said"><p class="talk-preview">${who} ${rich(parts.head, t.repo)}${dots}</p>`
+      + `<details class="note-more" data-k="${esc(dk)}"><summary><span class="more-open">Show all</span><span class="more-close">Show less</span></summary><p class="talk-full">${who} ${rich(n.text, t.repo)}</p></details></div>`;
+  }).join('');
   return lines ? `<div class="talk" aria-label="Said on this card">${lines}</div>` : '';
 }
 const followBtn = (t, about = null, isStation = false) => `<button type="button" class="quiet follow"${about ? ` data-about="${esc(about)}"` : ''} data-follow="/api/tickets/${esc(t.id)}/note">Send this as a follow-up, without answering</button>`
@@ -635,13 +755,20 @@ function askCard(t, now, isStation = false) {
     }
     return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
-  const why = a.why && a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : a.why ? `<p>${rich(a.why, t.repo)}</p>` : '';
+  const why = !a.why ? '' : isStation
+    ? (a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : `<p>${rich(a.why, t.repo)}</p>`)
+    : (() => {
+      const wp = splitPreview(a.why, 300);
+      if (!wp.rest) return `<p>${rich(a.why, t.repo)}</p>`;
+      const dots = wp.head.endsWith('.') ? ' ...' : '...';
+      return `<div class="said"><p class="talk-preview">${rich(wp.head, t.repo)}${dots}</p><details class="note-more" data-k="why-${esc(a.id)}"><summary><span class="more-open">Show all</span><span class="more-close">Show less</span></summary><p class="talk-full">${rich(a.why, t.repo)}</p></details></div>`;
+    })();
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${recNote}${deferBar}
 <h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
-${talk(t, now)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id, isStation)}</div>
+${talk(t, now, isStation, a.id)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id, isStation)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc(a.id)}">Advisor view</a></p>${context(t)}</article>`;
 }
 
@@ -679,7 +806,7 @@ ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${ri
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo)}</div>` : ''}
 ${t.goal ? goalBlock(t) : ''}
-${shown(t)}${talk(t, now)}${controls}
+${shown(t)}${talk(t, now, isStation, t.id)}${controls}
 ${sendBar}${context(t)}</article>`;
 }
 
