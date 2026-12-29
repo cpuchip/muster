@@ -451,7 +451,7 @@ document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button[type="submit"]')||f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
+try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');if(d){d.textContent=f.dataset.done;d.hidden=false}btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
 document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
@@ -1643,7 +1643,7 @@ export function ticket(t, events, now, who) {
     const n = typeof ask === 'string' ? ask : '';
     const noteTag = e.audience === 'shared' ? (retractedNotes.has(e.seq) ? '[taken back · only us] ' : '[both teams] ') : '';
     const retractForm = !isStationView && e.kind === 'note' && e.audience === 'shared' && !retractedNotes.has(e.seq)
-      ? `<form class="inline" data-post="/api/tickets/${esc(t.id)}/note/${e.seq}/house" data-done="Taken back to house only."><button type="submit" class="btn-s">Keep in house</button></form>`
+      ? `<form class="inline" data-post="/api/tickets/${esc(t.id)}/note/${e.seq}/house"><button type="submit" class="quiet">Keep in house</button></form>`
       : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
       note: `${noteTag}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,

@@ -86,7 +86,7 @@ export const READY_FOR_LABELS = {
   time: 'A block of time',
 };
 
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_ask', 'shared_question', 'shared_choices', 'shared_against'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_against'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about', 'audience'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -783,7 +783,10 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview, shared, shared_title, shared_wait, shared_with, shared_ask, shared_question, shared_choices, shared_against } = req;
+    if (req.shared_ask !== undefined || req.shared_question !== undefined || req.shared_choices !== undefined) {
+      return refuse('bad_request', 'shared_ask, shared_question, and shared_choices may only be set after a human decision ask is open');
+    }
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview, shared, shared_title, shared_wait, shared_with, shared_against } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
@@ -798,16 +801,13 @@ export function decide(S, actor, req, now, ctx = {}) {
       ...(shared_title !== undefined && shared_title !== null ? { shared_title } : {}),
       ...(shared_wait !== undefined && shared_wait !== null ? { shared_wait } : {}),
       ...(shared_with !== undefined && shared_with !== null ? { shared_with } : {}),
-      ...(shared_ask !== undefined && shared_ask !== null ? { shared_ask } : {}),
-      ...(shared_question !== undefined && shared_question !== null ? { shared_question } : {}),
-      ...(shared_choices !== undefined && shared_choices !== null ? { shared_choices } : {}),
       ...(shared_against !== undefined && shared_against !== null ? { shared_against } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
     const f = c.fields;
     const steers = steersAll || leadOf(S, f.project) === actor.name;
-    const touchesShared = 'shared' in f || 'shared_title' in f || 'shared_wait' in f || 'shared_with' in f || 'shared_ask' in f || 'shared_question' in f || 'shared_choices' in f || 'shared_against' in f;
+    const touchesShared = 'shared' in f || 'shared_title' in f || 'shared_wait' in f || 'shared_with' in f || 'shared_against' in f;
     if (touchesShared && !steers) return refuse('role', 'only the project lead, the router or the human sets shared ticket fields');
     if (f.shared === true) {
       const allowed = ctx.sharedProjects instanceof Set ? ctx.sharedProjects.has(f.project) : Array.isArray(ctx.sharedProjects) && ctx.sharedProjects.includes(f.project);

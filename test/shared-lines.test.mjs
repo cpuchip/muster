@@ -316,6 +316,19 @@ test('shared question tied to ONE ask by id with lead-written fields; second ask
     const hCookie = `muster_session=${s.app.store.human.redeem(hCode, clock).session}`;
 
     await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+    // Opening a ticket with shared_ask / shared_question / shared_choices before any ask exists is refused with 400
+    const badOpen = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Premature shared ask',
+      project: 'alpha',
+      shared: true,
+      shared_title: 'Should fail on open',
+      shared_ask: 'A1',
+      shared_question: 'Stale?',
+      shared_choices: ['A', 'B'],
+      shared_against: 'Risk',
+    });
+    assert.equal(badOpen.status, 400, 'open with shared_ask before an ask exists must be refused with 400');
+
     const o = await apiJson(base, leadTok, 'POST', '/api/tickets', {
       title: 'Pick color palette',
       project: 'alpha',
@@ -839,6 +852,14 @@ test('ticket page renders "Only us" (first, default) and "Both teams" buttons un
 
     const htmlPriv = (await rawGet(base, `/t/${priv.body.ticket.id}`, { Cookie: cookie })).text;
     assert.ok(!htmlPriv.includes('data-aud="shared"'), 'unshared ticket must not show Both teams button');
+
+    // Shared note renders "Keep in house" form without data-done so submit reloads cleanly to [taken back · only us]
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${sh.body.ticket.id}/note`, { text: 'Public note', audience: 'shared' })).status, 200);
+    const htmlWithNote = (await rawGet(base, `/t/${sh.body.ticket.id}`, { Cookie: cookie })).text;
+    assert.ok(htmlWithNote.includes('Keep in house</button></form>'), 'Keep in house button must appear on shared note');
+    const keepMatch = htmlWithNote.match(/<form class="inline"[^>]*\/house"[^>]*>/);
+    assert.ok(keepMatch && !keepMatch[0].includes('data-done'), 'Keep in house form must not set data-done');
+    assert.ok(htmlWithNote.includes('class="quiet">Keep in house'), 'Keep in house button uses existing quiet class');
   } finally {
     await s.close();
   }
