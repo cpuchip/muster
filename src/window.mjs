@@ -482,11 +482,11 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
   const T = [];
   const preWeekCounts = {};
   for (const t of allTickets) {
-    if (t.state === 'canceled') continue;
     const proj = t.project || 'General';
     if (Number.isFinite(t.opened) && t.opened < wc.weekStart) {
       preWeekCounts[proj] = (preWeekCounts[proj] || 0) + 1;
     }
+    if (t.state === 'canceled') continue;
     let k = 4;
     if (t.state === 'checked_done') k = 0;
     else if (t.state === 'claimed' || t.state === 'claimed_done') k = 1;
@@ -524,6 +524,7 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
   const discovered = new Set();
   for (const p of app.S.projects.keys()) discovered.add(p);
   for (const row of T) discovered.add(row[0]);
+  for (const p of Object.keys(preWeekCounts)) discovered.add(p);
   for (const p of Object.keys(loaded.D)) discovered.add(p);
 
   const order = [];
@@ -554,7 +555,9 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
 
   const labels = {};
   const hues = {};
-  order.forEach((p, idx) => {
+  const estSet = new Set(armEstablished);
+  const hueOrder = [...armEstablished, ...order.filter((p) => !estSet.has(p))];
+  hueOrder.forEach((p, idx) => {
     labels[p] = loaded.labels[p] || p;
     hues[p] = loaded.hues[p] || DEFAULT_PALETTE[idx % DEFAULT_PALETTE.length];
   });

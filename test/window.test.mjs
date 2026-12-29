@@ -1084,3 +1084,51 @@ test('stars stay within 1 px across finish, add to 1-job project, 3 days, and ne
   assert.ok(maxMove(posMonMorning, posTueMorning, [...finishedIds, earlyActive.id]) <= 1, 'Tuesday must not shift again after Monday');
   assert.doesNotMatch(cli.elements.get('say-meta').textContent, /new week/i, 'Monday text must disappear on Tuesday');
 });
+
+test('canceling a pre-week ticket at a bucket boundary does not turn arms, and a new midweek project preserves established hues', async (t) => {
+  const b = await startBoard({ tz: 'America/Chicago' });
+  t.after(() => b.close());
+  b.clock.t = Date.parse('2026-12-14T15:00:00Z');
+  const established = ['Beta', 'Delta', 'Gamma', 'Zeta'];
+  for (const p of established) seedProject(b, p, 'Alice');
+
+  // Seed 17 pre-week tickets in Beta (just above the 16-ticket bucket boundary) and 14 finished in each project.
+  let cancelTarget = null;
+  for (const [pi, p] of established.entries()) {
+    const total = pi === 0 ? 17 : 20;
+    for (let k = 0; k < total; k++) {
+      const tk = openTicket(b, { title: `${p}-${k}`, project: p, worker: 'Alice', reviewer: 'Bob' });
+      if (k < 10) {
+        assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tk.id }).ok, true);
+        assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: tk.id, evidence: 'ok' }).ok, true);
+        assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, evidence: 'ok' }).ok, true);
+      } else if (pi === 0 && !cancelTarget) {
+        cancelTarget = tk.id;
+      }
+      b.clock.t += 6e5;
+    }
+  }
+
+  // Move to Tuesday of the following week
+  b.clock.t = Date.parse('2026-12-22T15:00:00Z');
+  const cli = await runRealWindowClient(b);
+  const starMap = () => new Map(cli.sandbox.__musterWindow().stars.map((s) => [s.id, s]));
+  const snapBefore = (await b.req('/api/bridge/galaxy', { cookie: b.humanCookie })).json;
+  const posBefore = starMap();
+  const ids = [...posBefore.keys()].filter((id) => id !== cancelTarget);
+
+  // 1. Cancel 1 of Beta's 17 pre-week jobs midweek -> must NOT drop Beta's bucket or move any other star
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, { kind: 'cancel', ticket: cancelTarget, reason: 'No longer needed' }).ok, true);
+  await cli.triggerPoll();
+  const posAfterCancel = starMap();
+  const maxCancelMove = Math.max(...ids.map((id) => Math.hypot(posBefore.get(id).X - posAfterCancel.get(id).X, posBefore.get(id).Y - posAfterCancel.get(id).Y)));
+  assert.ok(maxCancelMove <= 1, `canceling 1 of 17 pre-week jobs moved other stars by ${maxCancelMove.toFixed(1)} px`);
+
+  // 2. Add a brand-new midweek project alphabetically FIRST ("Alpha") -> established hues must not change
+  seedProject(b, 'Alpha', 'Alice');
+  openTicket(b, { title: 'Alpha first job', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  const snapAfterNew = (await b.req('/api/bridge/galaxy', { cookie: b.humanCookie })).json;
+  for (const p of established) {
+    assert.equal(snapAfterNew.hues[p], snapBefore.hues[p], `established arm ${p} hue changed when midweek project Alpha arrived`);
+  }
+});
