@@ -21,7 +21,7 @@ import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
 import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, parseReportsConfig, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
-import { parseSharedProjects, generateSharedRef, buildOutwardPayload, OUTWARD_REF_RE, GATE_FAILED_NOTE } from './outward.mjs';
+import { parseSharedProjects, generateSharedRef, buildOutwardPayload } from './outward.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -1597,7 +1597,7 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
     // a call_feed token only feeds, clears and reads typed call messages (handled in server.mjs) and touches nothing else
     if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only feeds, clears and reads typed call messages');
-    // outward shared lines (GET /api/outward): readable only by an outward token, or by a lead/foreman/human for preview
+    // outward shared lines (GET /api/outward): read-only endpoint, accessible only by an outward token or a lead/foreman/human for preview
     if (seg[1] === 'outward') {
       if (seg.length === 2) {
         if (method !== 'GET') return actor.role === 'outward' ? bad(403, 'role', 'an outward token only reads GET /api/outward') : bad(405, 'bad_method', 'GET required');
@@ -1607,23 +1607,6 @@ export function makeApp(cfg = {}, deps = {}) {
           return bad(403, 'role', 'only an outward token or a lead may read /api/outward');
         }
         return { status: 200, outward: true, body: buildOutwardPayload(S, store.eventsOf, sharedProjects, now()) };
-      }
-      if (seg.length === 3 && seg[2] === 'gate-failed' && method === 'POST') {
-        if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
-        const ref = typeof body.ref === 'string' ? body.ref.trim() : '';
-        if (!OUTWARD_REF_RE.test(ref)) return bad(400, 'bad_request', 'ref must be a 16-character shared line reference');
-        const tk = [...S.tickets.values()].find((x) => x && x.shared_ref === ref) || null;
-        if (!tk) return bad(404, 'no_ticket', 'no shared ticket for that ref');
-        const steersTk = actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && leadOf(S, tk.project) === actor.name);
-        if (!steersTk) return bad(403, 'role', 'only the project lead, the router or the human records a gate failure');
-        const prevQuiet = quietNow;
-        quietNow = true;
-        try {
-          const r = act(actor, { kind: 'note', ticket: tk.id, text: GATE_FAILED_NOTE, audience: 'house' });
-          return r.ok ? { status: 200, body: { ok: true } } : bad(r.code === 'role' ? 403 : 400, r.code || 'bad_request', r.message);
-        } finally {
-          quietNow = prevQuiet;
-        }
       }
       if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
       return bad(404, 'not_found', 'no such path');

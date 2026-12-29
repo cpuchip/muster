@@ -56,7 +56,18 @@ export function generateSharedRef(existingRefs = new Set()) {
   throw new Error('could not generate a unique shared ref');
 }
 
-function outwardStateOf(t, sharedActive, now) {
+function closedEventAt(t, eventsOf) {
+  const evs = eventsOf(t.id);
+  for (let i = evs.length - 1; i >= 0; i--) {
+    const e = evs[i];
+    if (e && (e.kind === 'fail' || e.kind === 'cancel') && Number.isFinite(e.at)) {
+      return e.at;
+    }
+  }
+  return null;
+}
+
+function outwardStateOf(t, sharedActive, now, eventsOf) {
   if (!sharedActive) {
     if (Number.isFinite(t.sharedEndedAt) && now - t.sharedEndedAt < NO_LONGER_SHARED_MS) {
       return 'no_longer_shared';
@@ -72,8 +83,9 @@ function outwardStateOf(t, sharedActive, now) {
     return 'waiting';
   }
   if (t.state === 'checked_done') return 'done';
-  // Failed or canceled shared tickets show no_longer_shared for one day after closing.
-  const endedAt = Number.isFinite(t.closedAt) ? t.closedAt : t.updated;
+  // Failed or canceled shared tickets show no_longer_shared for one day after the fail/cancel event
+  // (never t.updated, so later house notes/attachments/links cannot resurrect a closed ticket).
+  const endedAt = closedEventAt(t, eventsOf);
   if (Number.isFinite(endedAt) && now - endedAt < NO_LONGER_SHARED_MS) {
     return 'no_longer_shared';
   }
@@ -128,7 +140,7 @@ export function buildOutwardPayload(S, eventsOf, sharedProjects, now) {
     if (typeof t.shared_title !== 'string' || !t.shared_title.trim() || t.shared_title.length > OUTWARD_TITLE_MAX) continue;
     const projectAllowed = sharedProjects instanceof Set && sharedProjects.has(t.project);
     const sharedActive = t.shared === true && projectAllowed;
-    const state = outwardStateOf(t, sharedActive, now);
+    const state = outwardStateOf(t, sharedActive, now, eventsOf);
     if (!state) continue;
     const teamWith = typeof t.shared_with === 'string' && WITH_SET.has(t.shared_with) ? t.shared_with : 'us';
     const waits = outwardWaitsOf(t, state);

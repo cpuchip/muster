@@ -6,12 +6,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeServer } from '../src/server.mjs';
 import { TOKEN_ROLES } from '../src/store.mjs';
 import { RULES, LIMITS } from '../src/state.mjs';
-import { OUTWARD_REF_RE, GATE_FAILED_NOTE, parseSharedProjects } from '../src/outward.mjs';
+import { OUTWARD_REF_RE, parseSharedProjects } from '../src/outward.mjs';
 import { loadSenderConfig, runOnce, nextBeatDelayMs } from '../scripts/shared-lines.mjs';
 
 function listen(srv) {
@@ -157,9 +158,10 @@ test('outward token isolation: works ONLY on GET /api/outward; 403 everywhere el
       assert.equal(r.status, 403, `expected 403 for ${label} on GET /api/outward, got ${r.status}`);
     }
 
-    // Lead and foreman can preview GET /api/outward
+    // Lead and foreman can preview GET /api/outward; POST /api/outward/gate-failed does not exist (404)
     assert.equal((await apiJson(base, leadTok, 'GET', '/api/outward')).status, 200);
     assert.equal((await apiJson(base, foremanTok, 'GET', '/api/outward')).status, 200);
+    assert.equal((await apiJson(base, foremanTok, 'POST', '/api/outward/gate-failed', { ref: '0123456789abcdef' })).status, 404);
 
     // Outward token is not backed up (operational token, like viewer/collector/call_feed)
     const dumpedRoles = s.app.store.tokens.dump().map((r) => r.role);
@@ -369,25 +371,55 @@ test('shared question requires shared_against; unsharing emits no_longer_shared 
     assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared: true } })).status, 200);
     const reshared = await apiJson(base, outwardTok, 'GET', '/api/outward');
     assert.equal(reshared.body.lines[0].ref, origRef);
+
+    // Must 2: canceling a shared ticket shows no_longer_shared for 24h, then disappears,
+    // and a later house note on the canceled ticket MUST NOT resurrect it (stays byte-for-byte identical)
+    const o2 = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Shared ticket to cancel',
+      project: 'alpha',
+      worker: 'worker-a',
+      shared: true,
+      shared_title: 'Cancelable shared task',
+    });
+    assert.equal(o2.status, 200);
+    const tid2 = o2.body.ticket.id;
+    const ref2 = o2.body.ticket.shared_ref;
+    assert.equal((await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid2}/cancel`, { reason: 'superseded' })).status, 200);
+    const canceledNow = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    const line2Now = canceledNow.body.lines.find((l) => l.ref === ref2);
+    assert.ok(line2Now, 'canceled shared ticket must show for 24h');
+    assert.equal(line2Now.state, 'no_longer_shared');
+
+    clock += 24 * 60 * 60 * 1000 + 1000;
+    const canceledGone1 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(!JSON.parse(canceledGone1.text).lines.some((l) => l.ref === ref2), 'canceled shared ticket must disappear after 24h');
+
+    clock += 60_000;
+    assert.equal((await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid2}/note`, { text: 'Post-cancel house note' })).status, 200);
+    const canceledGone2 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(canceledGone1.raw.equals(canceledGone2.raw), 'house note on canceled shared ticket past 24h must not resurrect it');
+    assert.deepEqual(canceledGone2.headers, canceledGone1.headers);
   } finally {
     await s.close();
   }
 });
 
-test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house note without word, dry-run sends nothing, live PUTs fixed target even unchanged', async () => {
+test('scripts/shared-lines.mjs: fail-closed gate config, read-only log on gate fail, --check, --dry-run, live daemon beats, error resilience, and 409 trial-end stop', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'muster-shared-lines-'));
   let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
   const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
   const base = await listen(s.server);
 
   const received = [];
+  let targetPlan = [];
   const targetSrv = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
+      received.push({ at: Date.now(), method: req.method, url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') });
+      const next = targetPlan.length ? targetPlan.shift() : { status: 200, body: { ok: true } };
+      res.writeHead(next.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(next.body));
     });
   });
   const targetBase = await listen(targetSrv);
@@ -421,10 +453,27 @@ test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house
     `);
     const boardTokFile = join(dir, 'board.tok');
     const targetTokFile = join(dir, 'target.tok');
-    const failTokFile = join(dir, 'fail.tok');
     writeFileSync(boardTokFile, outwardTok + '\n');
     writeFileSync(targetTokFile, 'tgt_secret_123\n');
-    writeFileSync(failTokFile, foremanTok + '\n');
+
+    // Must 3: fail-closed when gateCommands is missing or empty
+    const noGateCfg = join(dir, 'nogate.json');
+    writeFileSync(noGateCfg, JSON.stringify({
+      boardUrl: base,
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+    }));
+    assert.throws(() => loadSenderConfig(noGateCfg), /gateCommands/);
+    const emptyGateCfg = join(dir, 'emptygate.json');
+    writeFileSync(emptyGateCfg, JSON.stringify({
+      boardUrl: base,
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [],
+    }));
+    assert.throws(() => loadSenderConfig(emptyGateCfg), /gateCommands/);
 
     const cfgFile = join(dir, 'sender.json');
     writeFileSync(cfgFile, JSON.stringify({
@@ -432,7 +481,6 @@ test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house
       targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
       boardTokenFile: boardTokFile,
       targetTokenFile: targetTokFile,
-      gateFailTokenFile: failTokFile,
       gateCommands: [[process.execPath, gateScript]],
       intervalHours: 3,
       minute: 15,
@@ -441,15 +489,17 @@ test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house
     const cfg = loadSenderConfig(cfgFile);
     // Dry run prints/returns what WOULD go out and sends NOTHING
     const logs = [];
-    const dry = await runOnce(cfg, { dryRun: true, log: (e) => logs.push(e) });
+    const dry = await runOnce(cfg, { dryRun: true, now: () => clock, log: (l) => logs.push(l) });
     assert.equal(dry.sent, false);
     assert.equal(received.length, 0);
     assert.equal(dry.payload.lines.length, 1);
     assert.equal(dry.payload.lines[0].ref, tGood.shared_ref);
     assert.deepEqual(dry.rejectedRefs, [tBad.shared_ref]);
 
-    // Live run sends PUT to fixed target with only passing line, and posts house note "a line didn't pass" without the word
-    const live1 = await runOnce(cfg, { dryRun: false, log: (e) => logs.push(e) });
+    // Live run sends PUT to fixed target with only passing line, writes ZERO notes on the board (read-only helper),
+    // and logs time + ref + "a line didn't pass" (never the word) + "sent 1, held back 1"
+    logs.length = 0;
+    const live1 = await runOnce(cfg, { dryRun: false, now: () => clock, log: (l) => logs.push(l) });
     assert.equal(live1.sent, true);
     assert.equal(received.length, 1);
     assert.equal(received[0].method, 'PUT');
@@ -457,20 +507,89 @@ test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house
     assert.equal(received[0].auth, 'Bearer tgt_secret_123');
     assert.equal(JSON.parse(received[0].body).lines.length, 1);
     assert.equal(JSON.parse(received[0].body).lines[0].ref, tGood.shared_ref);
-
-    // Check house note on tBad has exact text "a line didn't pass" and NEVER the forbidden word
-    const evsBad = s.app.store.eventsOf(tBad.id).filter((e) => e.kind === 'note');
-    assert.equal(evsBad.length, 1);
-    assert.equal(evsBad[0].text, GATE_FAILED_NOTE);
-    assert.equal(evsBad[0].audience, undefined);
-    assert.ok(!evsBad[0].text.includes('FORBIDDENWORD'));
-    assert.ok(!JSON.stringify(logs).includes('FORBIDDENWORD'));
+    assert.equal(s.app.store.eventsOf(tBad.id).filter((e) => e.kind === 'note').length, 0, 'helper is strictly read-only on the board');
+    assert.ok(logs.some((l) => l.includes(tBad.shared_ref) && l.includes("a line didn't pass") && !l.includes('FORBIDDENWORD')));
+    assert.ok(logs.some((l) => l.endsWith('sent 1, held back 1')));
+    assert.ok(!logs.join('\n').includes('FORBIDDENWORD'));
 
     // Second live run with NO changes still sends the exact same PUT request (fixed beat)
-    const live2 = await runOnce(cfg, { dryRun: false, log: (e) => logs.push(e) });
+    const live2 = await runOnce(cfg, { dryRun: false, now: () => clock, log: (l) => logs.push(l) });
     assert.equal(live2.sent, true);
     assert.equal(received.length, 2);
     assert.equal(received[1].body, received[0].body);
+
+    // --check mode: pass on clean draft file, fail (exit 1, zero words printed) on offending against/notes/title
+    const goodDraft = join(dir, 'good-draft.json');
+    const badDraft = join(dir, 'bad-draft.json');
+    writeFileSync(goodDraft, JSON.stringify({
+      title: 'Clean title',
+      question: { text: 'Which option?', choices: ['A', 'B'], against: 'Clean tradeoff' },
+      notes: [{ text: 'Clean note' }],
+    }));
+    writeFileSync(badDraft, JSON.stringify({
+      title: 'Clean title',
+      against: 'Mentions FORBIDDENWORD here',
+      notes: ['Clean note'],
+    }));
+    const chkGood = spawnSync(process.execPath, ['scripts/shared-lines.mjs', '--config', cfgFile, '--check', goodDraft], { encoding: 'utf8' });
+    assert.equal(chkGood.status, 0);
+    const chkBad = spawnSync(process.execPath, ['scripts/shared-lines.mjs', '--config', cfgFile, '--check', badDraft], { encoding: 'utf8' });
+    assert.equal(chkBad.status, 1);
+    assert.ok(!chkBad.stdout.includes('FORBIDDENWORD') && !chkBad.stderr.includes('FORBIDDENWORD'));
+
+    // Must 1 + Basecamp #5: real standalone daemon process with short beat (120ms):
+    // receives 3 beats (including 500 and 401 errors without crashing or speeding up), stays alive after beat 3,
+    // and stops for good cleanly on beat 4 when target returns 409 "This trial has ended".
+    received.length = 0;
+    targetPlan = [
+      { status: 500, body: { error: 'boom' } },
+      { status: 401, body: { error: 'bad key' } },
+      { status: 200, body: { ok: true } },
+      { status: 409, body: { code: 'trial_ended', message: 'This trial has ended' } },
+    ];
+    const daemonCfg = join(dir, 'daemon.json');
+    writeFileSync(daemonCfg, JSON.stringify({
+      boardUrl: base,
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+      intervalMs: 120,
+    }));
+    const child = spawn(process.execPath, ['scripts/shared-lines.mjs', '--config', daemonCfg], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    const waitFor = async (cond, maxMs = 5000) => {
+      const end = Date.now() + maxMs;
+      while (Date.now() < end) {
+        if (cond()) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+    let exitCode = null;
+    child.on('exit', (code) => { exitCode = code; });
+    try {
+      assert.ok(await waitFor(() => received.length >= 3), 'daemon must deliver 3 beats across errors');
+      assert.equal(exitCode, null, 'daemon must still be alive after 3 beats (no premature exit)');
+      // Errors must not speed up the beat: gap between beat 1 (500) and beat 2 (401), and beat 2 and beat 3, >= 80ms
+      assert.ok(received[1].at - received[0].at >= 80, '500 error must not speed up next beat');
+      assert.ok(received[2].at - received[1].at >= 80, '401 error must not speed up next beat');
+
+      // Beat 4 returns 409 "This trial has ended" -> daemon stops for good with exit 0
+      assert.ok(await waitFor(() => exitCode !== null), 'daemon must stop for good on 409 trial ended');
+      assert.equal(exitCode, 0);
+      assert.equal(received.length, 4);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(received.length, 4, 'no beat 5 after trial ended');
+      assert.match(stderr, /failed: 500/);
+      assert.match(stderr, /failed: 401/);
+      assert.match(stderr, /sent 1, held back 1/);
+      assert.match(stderr, /stopped: this trial has ended/);
+      assert.ok(!stderr.includes('FORBIDDENWORD'));
+    } finally {
+      if (exitCode === null) child.kill('SIGTERM');
+    }
 
     // Fixed 3-hour beat math: at 01:00:00Z with interval 3h, minute 15 -> next is 03:15:00Z (2h15m)
     const d1 = nextBeatDelayMs(Date.UTC(2026, 5, 1, 1, 0, 0), 3, 15);
