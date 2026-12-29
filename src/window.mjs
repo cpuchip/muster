@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { asksOf, isDeferred, OPEN } from './state.mjs';
+import { apply, asksOf, isDeferred, newStore, OPEN } from './state.mjs';
 import { isInside } from './theme.mjs';
 
 export const WINDOW_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -38,10 +38,10 @@ export function redRingRadius(holdsCount, u = 1) {
   return (n > 0 ? 5 + 1.3 * n : 4.3) * u;
 }
 
-/* Honest notice in the status subline for blocked jobs not plotted as stars; empty string at 0. */
+/* Honest notice in the status subline for open jobs not plotted as stars; empty string at 0. */
 export function formatHoldNotice(count) {
   const n = Number.isInteger(count) && count > 0 ? count : 0;
-  return n > 0 ? `${n} more on hold, not shown as stars` : '';
+  return n > 0 ? `${n} more not shown as stars` : '';
 }
 
 /* Desktop popover placement: keeps #tip inside the viewport and strictly left of an open #drawer. */
@@ -52,6 +52,161 @@ export function placeTipRect({ starX, starY, cx, W, H, tipW, tipH, drawerLeft = 
   return {
     left: Math.max(28, Math.min(maxRight - tipW, lx)),
     top: Math.max(82, Math.min(H - tipH - 96, ly)),
+  };
+}
+
+/* Pure deterministic galaxy layout shared directly with WINDOW_JS (no duplicate client copy).
+ * - Each star draws random offsets strictly from its own ticket id, never from list order.
+ * - Arm angles use coarse power-of-two buckets on pre-week project counts so mid-week arrivals
+ *   do not turn existing arms; brand-new projects added mid-week stand at the rim until Monday.
+ * - Radial progress scales against weekStart (Monday 00:00 in the board's local zone), leaving
+ *   a rim band for the running week so the sky stays still all week and steps once on Monday. */
+export function computeGalaxyLayout(snap) {
+  const hashStr = (str) => {
+    let h = 2166136261;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+  const makeRng = (seed) => {
+    let a = (seed >>> 0) || 1;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const armBucket = (n) => {
+    const v = Number.isFinite(n) && n > 0 ? n : 0;
+    if (v <= 16) return 16;
+    let b = 16;
+    while (b < v && b < 1048576) b *= 2;
+    return b;
+  };
+
+  const order = Array.isArray(snap.order) ? snap.order : [];
+  const labels = snap.labels && typeof snap.labels === 'object' ? snap.labels : {};
+  const hues = snap.hues && typeof snap.hues === 'object' ? snap.hues : {};
+  const hideLabels = Array.isArray(snap.hideLabels) ? snap.hideLabels : ['Intake'];
+  const decidedWeek = Array.isArray(snap.decidedWeek) ? snap.decidedWeek : [];
+  const freshMedia = Array.isArray(snap.freshMedia) ? snap.freshMedia : [];
+  const blockedJobs = Array.isArray(snap.blockedJobs) ? snap.blockedJobs : [];
+  const undrawnJobs = Array.isArray(snap.undrawnJobs) ? snap.undrawnJobs : blockedJobs;
+  const rows = Array.isArray(snap.T) ? snap.T : [];
+
+  const cnt = {};
+  for (const t of rows) cnt[t[0]] = (cnt[t[0]] || 0) + 1;
+
+  const estList = Array.isArray(snap.armEstablished)
+    ? snap.armEstablished.filter((p) => order.includes(p))
+    : order;
+  const estSet = new Set(estList);
+  const armCounts = snap.armCounts && typeof snap.armCounts === 'object' ? snap.armCounts : {};
+
+  const base = {};
+  const wide = {};
+  let a0 = 0;
+  const tot = estList.reduce((s, p) => s + Math.sqrt(armBucket(armCounts[p] || 0)) + 3, 0);
+  if (tot > 0) {
+    for (const p of estList) {
+      const w = ((Math.sqrt(armBucket(armCounts[p] || 0)) + 3) / tot) * Math.PI * 2;
+      base[p] = a0 + w / 2;
+      wide[p] = w;
+      a0 += w;
+    }
+  }
+  // Projects opened during the running week sit deterministically at the rim without turning established arms.
+  for (const p of order) {
+    if (estSet.has(p)) continue;
+    base[p] = (hashStr('arm:' + p) / 4294967296) * Math.PI * 2;
+    wide[p] = Math.PI / 8;
+  }
+
+  const weekStart = Number.isFinite(snap.weekStart) ? snap.weekStart : (snap.now || 0);
+  const weekEndH = (weekStart - (snap.t0 || 0)) / 36e5;
+  const r0 = 0.13;
+  const rWeek = 0.84;
+  const rWeekRim = 0.90;
+  const at = (p, r, sp) => {
+    const bp = Object.prototype.hasOwnProperty.call(base, p) ? base[p] : 0;
+    const wp = Object.prototype.hasOwnProperty.call(wide, p) ? wide[p] : Math.PI * 2;
+    const th = bp + 2.5 * Math.log(Math.max(r, 0.06) / 0.13) + sp * wp;
+    return [r * Math.cos(th), r * Math.sin(th)];
+  };
+  const radialFor = (h, noise, isNewProj) => {
+    if (isNewProj) {
+      return rWeek + (rWeekRim - rWeek) * Math.min(1, Math.max(0, h / 168)) + noise * 0.012;
+    }
+    if (weekEndH > 0 && h <= weekEndH) {
+      return r0 + (rWeek - r0) * Math.pow(Math.min(1, Math.max(0, h / weekEndH)), 0.85) + noise * 0.018;
+    }
+    const sinceMonH = weekEndH > 0 ? Math.max(0, h - weekEndH) : Math.max(0, h);
+    return rWeek + (rWeekRim - rWeek) * Math.min(1, sinceMonH / 168) + noise * 0.012;
+  };
+
+  const dust = [];
+  const rawD = snap.D && typeof snap.D === 'object' ? snap.D : {};
+  for (const p of order) {
+    const arr = rawD[p];
+    if (!Array.isArray(arr)) continue;
+    const dRng = makeRng(hashStr('dust:' + p));
+    const dGs = () => (dRng() + dRng() + dRng() + dRng() - 2) / 1.1;
+    const spread = arr.length > 4000 ? 0.34 : 0.3;
+    const isNewProj = !estSet.has(p);
+    for (const h of arr) {
+      const q = at(p, radialFor(h, dGs(), isNewProj), dGs() * spread);
+      dust.push([q[0], q[1], p]);
+    }
+  }
+
+  const stars = rows.filter((t) => t[1] < 4).map((t) => {
+    const [p, k, h, id, title, asks, holds, holdIds] = t;
+    const rng = makeRng(hashStr('star:' + id));
+    const s = 0.75 + rng() * 0.5;
+    const ph = rng() * 6.3;
+    const rNoise = (rng() + rng() + rng() + rng() - 2) / 1.1;
+    const aNoise = (rng() + rng() + rng() + rng() - 2) / 1.1;
+    const rimAngle = (rng() - 0.5) * 0.72;
+    const rimRad = rng();
+    const isNewProj = !estSet.has(p);
+    let q;
+    if (k === 0) {
+      q = at(p, radialFor(h, rNoise, isNewProj), aNoise * 0.27);
+    } else if (k === 1) {
+      q = at(p, 1.0 + 0.04 * rimRad, rimAngle);
+    } else if (k === 2) {
+      q = at(p, 0.92 + 0.04 * rimRad, rimAngle * 0.88 + 0.05);
+    } else {
+      q = at(p, 1.09 + 0.06 * rimRad, rimAngle);
+    }
+    return {
+      x: q[0], y: q[1], X: 0, Y: 0, k, p, id, t: title,
+      asks: Array.isArray(asks) ? asks : [],
+      holds: Array.isArray(holds) ? holds : [],
+      holdIds: Array.isArray(holdIds) ? holdIds : [],
+      s,
+      ph,
+    };
+  });
+
+  return {
+    order,
+    labels,
+    hues,
+    hideLabels,
+    cnt,
+    base,
+    wide,
+    dust,
+    stars,
+    decidedWeek,
+    freshMedia,
+    blockedJobs,
+    undrawnJobs,
   };
 }
 
@@ -215,10 +370,55 @@ export function makeWindowAssets(cfg = {}, deps = {}) {
   };
 }
 
+function undrawnKindOf(t, at) {
+  if (!t) return null;
+  if (t.state === 'blocked') return 'hold';
+  if (t.state === 'needs_lead') return 'lead';
+  if (t.state === 'needs_foreman') return 'foreman';
+  if (t.state === 'failed') return 'failed';
+  if (t.state === 'needs_human') {
+    const humanAsks = asksOf(t).filter((a) => a.to === 'human');
+    if (humanAsks.length > 0 && humanAsks.every((a) => isDeferred(a, at))) return 'deferred';
+  }
+  return null;
+}
+
+/* Find the timestamp of the event that put ticket `t` into its current undrawn category,
+ * strictly from the ticket's own event log without adding any field to the folded state. */
+function enteredUndrawnAt(app, t, targetKind, at) {
+  const evs = app.store && typeof app.store.eventsOf === 'function' ? app.store.eventsOf(t.id) : [];
+  if (!evs.length) return Number.isFinite(t.opened) ? t.opened : (t.updated || 0);
+  const mini = newStore();
+  let prevKind = null;
+  let enteredAt = null;
+  for (const e of evs) {
+    try {
+      apply(mini, e);
+    } catch {
+      continue;
+    }
+    const cur = mini.tickets.get(t.id);
+    const curKind = undrawnKindOf(cur, at);
+    if (curKind === targetKind && prevKind !== targetKind) {
+      enteredAt = e.at;
+    }
+    prevKind = curKind;
+  }
+  if (Number.isFinite(enteredAt)) return enteredAt;
+  if (targetKind === 'deferred') {
+    const times = asksOf(t)
+      .filter((a) => a.to === 'human' && a.deferred && Number.isFinite(a.deferred.at))
+      .map((a) => a.deferred.at);
+    if (times.length) return Math.min(...times);
+  }
+  return Number.isFinite(t.opened) ? t.opened : (t.updated || 0);
+}
+
 export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', assets = null } = {}) {
   const at = Number.isFinite(now) ? Math.round(now) : Date.now();
   const loaded = assets ? assets.read() : { t0: null, D: {}, order: [], labels: {}, hues: {}, hideLabels: ['Intake'] };
   const allTickets = [...app.S.tickets.values()];
+  const wc = typeof app.weekClock === 'function' ? app.weekClock(at) : { weekStart: at, isMonday: false };
 
   // Galaxy origin t0: prefer sky.json t0 when present, else 1h before earliest ticket open time
   // (never dependent on `at`, so quiet ticks produce a stable ETag and answer 304 Not Modified).
@@ -280,8 +480,13 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
   const hours = (ms) => Math.round(((ms - t0) / 36e5) * 10) / 10;
 
   const T = [];
+  const preWeekCounts = {};
   for (const t of allTickets) {
     if (t.state === 'canceled') continue;
+    const proj = t.project || 'General';
+    if (Number.isFinite(t.opened) && t.opened < wc.weekStart) {
+      preWeekCounts[proj] = (preWeekCounts[proj] || 0) + 1;
+    }
     let k = 4;
     if (t.state === 'checked_done') k = 0;
     else if (t.state === 'claimed' || t.state === 'claimed_done') k = 1;
@@ -297,10 +502,15 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
       .map((hid) => ({ id: hid, title: byId.get(hid)?.title || hid }))
       .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id, 'en', { numeric: true }));
 
+    // For finished stars, anchor to check/done time so later post-close notes do not shift the star.
+    const starMs = k === 0
+      ? (Number.isFinite(t.lastCheck?.at) ? t.lastCheck.at : (Number.isFinite(t.doneNote?.at) ? t.doneNote.at : (Number.isFinite(t.updated) ? t.updated : at)))
+      : (Number.isFinite(t.updated) ? t.updated : at);
+
     T.push([
-      t.project || 'General',
+      proj,
       k,
-      hours(Number.isFinite(t.updated) ? t.updated : at),
+      hours(starMs),
       t.id,
       t.title || t.id,
       asks,
@@ -326,6 +536,21 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
   for (const p of loaded.order) if (discovered.has(p)) pushOrder(p);
   for (const p of cfgProjectOrder) if (discovered.has(p)) pushOrder(p);
   for (const p of [...discovered].sort((a, b) => a.localeCompare(b))) pushOrder(p);
+
+  // Established arms for this week: configured/dust arms or projects with tickets opened before weekStart.
+  // Projects first opened during the running week sit at the rim until Monday 00:00 so existing arms do not turn.
+  const loadedOrderSet = new Set(loaded.order);
+  const cfgOrderSet = new Set(cfgProjectOrder);
+  const armEstablished = [];
+  const armCounts = {};
+  for (const p of order) {
+    const dustLen = Array.isArray(loaded.D[p]) ? loaded.D[p].length : 0;
+    const preLen = preWeekCounts[p] || 0;
+    if (preLen > 0 || dustLen > 0 || loadedOrderSet.has(p) || cfgOrderSet.has(p)) {
+      armEstablished.push(p);
+      armCounts[p] = preLen + dustLen;
+    }
+  }
 
   const labels = {};
   const hues = {};
@@ -361,24 +586,53 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
     href: m.href,
   }));
 
-  // Blocked jobs (not plotted as stars): sorted longest on hold first, reason collapsed to one line.
+  // Everything open that is not drawn as a star, plus failed: sorted longest-in-state first
+  // using the ticket's own entry event (never last note/update).
   const oneLine = (s) => String(s ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
-  const blockedJobs = allTickets
-    .filter((t) => t.state === 'blocked')
-    .sort((a, b) => (Number(a.updated) || Number(a.opened) || 0) - (Number(b.updated) || Number(b.opened) || 0) || a.id.localeCompare(b.id, 'en', { numeric: true }))
-    .map((t) => ({
+  const KIND_ORDER = { hold: 0, lead: 1, foreman: 2, deferred: 3, failed: 4 };
+  const undrawnJobs = [];
+  for (const t of allTickets) {
+    const kind = undrawnKindOf(t, at);
+    if (!kind) continue;
+    const since = enteredUndrawnAt(app, t, kind, at);
+    let reason = '';
+    if (kind === 'hold') {
+      reason = oneLine(t.blocked);
+    } else if (kind === 'lead') {
+      reason = oneLine(asksOf(t).find((a) => a.to === 'lead')?.what || '');
+    } else if (kind === 'foreman') {
+      reason = oneLine(asksOf(t).find((a) => a.to === 'foreman')?.what || '');
+    } else if (kind === 'deferred') {
+      const a = asksOf(t).find((x) => x.to === 'human' && isDeferred(x, at));
+      reason = oneLine(a?.deferred?.when || a?.deferred?.label || a?.what || '');
+    } else if (kind === 'failed') {
+      reason = oneLine(t.closedWhy || t.lastCheck?.evidence || '');
+    }
+    undrawnJobs.push({
       id: t.id,
+      kind,
       project: t.project || 'General',
       title: t.title || t.id,
-      reason: oneLine(t.blocked),
-      since: Number.isFinite(t.updated) ? t.updated : (t.opened || 0),
+      reason,
+      since,
       href: `/t/${encodeURIComponent(t.id)}`,
-    }));
+    });
+  }
+  undrawnJobs.sort((a, b) => (
+    (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
+    || (a.since - b.since)
+    || a.id.localeCompare(b.id, 'en', { numeric: true })
+  ));
+  const blockedJobs = undrawnJobs.filter((x) => x.kind === 'hold');
 
   // Content fingerprint excludes `now` so unchanged ticks answer 304 Not Modified while X-Read-At stays fresh.
   const content = {
     t0,
+    weekStart: wc.weekStart,
+    isMonday: wc.isMonday,
     order,
+    armEstablished,
+    armCounts,
     labels,
     hues,
     hideLabels: loaded.hideLabels,
@@ -387,6 +641,7 @@ export function buildGalaxySnapshot(app, { now = Date.now(), humanName = '', ass
     decidedWeek,
     freshMedia,
     blockedJobs,
+    undrawnJobs,
   };
   const digest = createHash('sha256').update(JSON.stringify(content)).digest('base64url').slice(0, 22);
   const etag = `"w-${digest}"`;
@@ -412,10 +667,13 @@ export function windowPageHtml() {
 <link rel="stylesheet" href="/window.css" />
 </head>
 <body>
-<canvas id="c" role="img" aria-label="Out of the bridge window: a spiral galaxy of our work. The same is in the lists below."></canvas>
+<canvas id="c" role="img" aria-label="Out of the bridge window: a spiral galaxy of our work. Closer to the middle means finished longer ago. The same is in the lists below."></canvas>
 
 <div id="hud-top">
-  <div id="say" role="status" aria-live="polite">Reading the board…<small>Connecting to the board</small></div>
+  <div id="say">
+    <div id="say-head" role="status" aria-live="polite">Reading the board…</div>
+    <small id="say-sub"><span id="say-meta">Connecting to the board</span><span id="say-hold-wrap" hidden> · <button type="button" id="hold-link" class="hold-link" data-k="hold" aria-pressed="false"></button></span></small>
+  </div>
 </div>
 
 <nav id="sill" aria-label="Bridge window controls">
@@ -509,14 +767,19 @@ canvas {
   background: rgba(96, 22, 18, 0.88);
   border: 1px solid rgba(255, 91, 71, 0.65);
 }
+#say-hold-wrap[hidden] { display: none; }
 .hold-link {
   pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 8px;
+  margin: -11px -4px;
   border: 0;
   background: transparent;
   color: #e6d4b3;
   font: inherit;
-  padding: 2px 4px;
-  border-radius: 6px;
+  border-radius: 8px;
   text-decoration: underline;
   text-decoration-color: rgba(217, 164, 91, 0.55);
   text-underline-offset: 2px;
@@ -525,6 +788,10 @@ canvas {
 .hold-link[aria-pressed="true"] {
   color: #fff2d4;
   background: rgba(217, 164, 91, 0.16);
+}
+.hold-link:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: -4px;
 }
 
 /* Bridge sill console at the bottom */
@@ -639,6 +906,13 @@ canvas {
 .d-row.click:hover { border-color: var(--brass); }
 .d-row.hot { border-color: rgba(255, 91, 71, 0.55); }
 .d-title { font-size: 13.5px; }
+.d-section-head {
+  margin: 8px 2px 2px;
+  font: 700 12.5px/1.2 Georgia, "Times New Roman", serif;
+  color: #e6d4b3;
+  letter-spacing: 0.02em;
+}
+.d-section-head:first-child { margin-top: 2px; }
 .d-meta {
   display: flex;
   gap: 7px;
@@ -806,6 +1080,7 @@ export const WINDOW_JS = `(function () {
   let decidedWeek = [];
   let freshMedia = [];
   let blockedJobs = [];
+  let undrawnJobs = [];
 
   let activeDrawer = null;
   let selected = null;
@@ -824,7 +1099,10 @@ export const WINDOW_JS = `(function () {
   const c = document.getElementById('c');
   const ctx = c.getContext('2d');
   const hudTop = document.getElementById('hud-top');
-  const sayEl = document.getElementById('say');
+  const sayHeadEl = document.getElementById('say-head');
+  const sayMetaEl = document.getElementById('say-meta');
+  const sayHoldWrap = document.getElementById('say-hold-wrap');
+  const holdLinkBtn = document.getElementById('hold-link');
   const calmMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let W = 0, H = 0, R = 0, cx = 0, cy = 0, D = 1, ph = false;
   let bgCanvas = null, frameCanvas = null;
@@ -847,13 +1125,13 @@ export const WINDOW_JS = `(function () {
   const waitText = (s) => [...new Set((s.asks || []).map((q) => WHERE[q[1]]).filter(Boolean))].join(', ');
   const jobsWord = (n) => (n === 1 ? 'one other job' : n + ' other jobs');
 
-  function formatHoldNotice(count) {
-    return count > 0 ? count + ' more on hold, not shown as stars' : '';
-  }
+  ${formatHoldNotice.toString()}
 
-  function redRingRadius(holdsCount, u) {
-    return (holdsCount > 0 ? 5 + 1.3 * holdsCount : 4.3) * (u || 1);
-  }
+  ${redRingRadius.toString()}
+
+  ${placeTipRect.toString()}
+
+  ${computeGalaxyLayout.toString()}
 
   function hasMotion() {
     return !calmMotion && !document.hidden && (ofKind(1).length > 0 || hotList().length > 0);
@@ -888,82 +1166,20 @@ export const WINDOW_JS = `(function () {
 
   function computeLayout() {
     if (!snap) return;
-    ORDER = Array.isArray(snap.order) ? snap.order : [];
-    NAME = snap.labels && typeof snap.labels === 'object' ? snap.labels : {};
-    HUE = snap.hues && typeof snap.hues === 'object' ? snap.hues : {};
-    HIDE_LABELS = new Set(Array.isArray(snap.hideLabels) ? snap.hideLabels : ['Intake']);
-    decidedWeek = Array.isArray(snap.decidedWeek) ? snap.decidedWeek : [];
-    freshMedia = Array.isArray(snap.freshMedia) ? snap.freshMedia : [];
-    blockedJobs = Array.isArray(snap.blockedJobs) ? snap.blockedJobs : [];
-
-    const rows = Array.isArray(snap.T) ? snap.T : [];
-    cnt = {};
-    rows.forEach((t) => { cnt[t[0]] = (cnt[t[0]] || 0) + 1; });
-    base = {};
-    wide = {};
-    let a0 = 0;
-    const tot = ORDER.reduce((s, p) => s + Math.sqrt(cnt[p] || 1) + 3, 0);
-    if (tot > 0) {
-      for (const p of ORDER) {
-        const w = ((Math.sqrt(cnt[p] || 1) + 3) / tot) * Math.PI * 2;
-        base[p] = a0 + w / 2;
-        wide[p] = w;
-        a0 += w;
-      }
-    }
-
-    const END = Math.max(1, ((snap.now || Date.now()) - (snap.t0 || 0)) / 36e5);
-    let seed = 7;
-    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-    const gs = () => (rnd() + rnd() + rnd() + rnd() - 2) / 1.1;
-    const r0 = 0.13;
-    const at = (p, r, sp) => {
-      const bp = Object.prototype.hasOwnProperty.call(base, p) ? base[p] : 0;
-      const wp = Object.prototype.hasOwnProperty.call(wide, p) ? wide[p] : Math.PI * 2;
-      const th = bp + 2.5 * Math.log(Math.max(r, 0.06) / 0.13) + sp * wp;
-      return [r * Math.cos(th), r * Math.sin(th)];
-    };
-    const place = (p, h, sp) => at(p, r0 + (1 - r0) * Math.pow(Math.min(1, Math.max(0, h / END)), 0.85) + gs() * 0.018, gs() * sp);
-
-    dust = [];
-    const rawD = snap.D && typeof snap.D === 'object' ? snap.D : {};
-    for (const p of ORDER) {
-      const arr = rawD[p];
-      if (!Array.isArray(arr)) continue;
-      const spread = arr.length > 4000 ? 0.34 : 0.3;
-      for (const h of arr) {
-        const q = place(p, h, spread);
-        dust.push([q[0], q[1], p]);
-      }
-    }
-
-    const slot = {};
-    const countByPK = {};
-    for (const t of rows) {
-      if (t[1] >= 4) continue;
-      const key = t[0] + '\\0' + t[1];
-      countByPK[key] = (countByPK[key] || 0) + 1;
-    }
-
-    ALL_STARS = rows.filter((t) => t[1] < 4).map((t) => {
-      const [p, k, h, id, title, asks, holds, holdIds] = t;
-      let q;
-      if (k === 0) q = place(p, h, 0.27);
-      else {
-        const key = p + '\\0' + k;
-        const n = (slot[key] = (slot[key] || 0) + 1);
-        const m = countByPK[key] || 1;
-        q = at(p, k === 3 ? 1.10 + 0.05 * rnd() : k === 2 ? 0.93 + 0.03 * rnd() : 1 + 0.03 * rnd(), ((n - 0.5) / m - 0.5) * 0.72 + (k === 2 ? 0.05 : 0));
-      }
-      return {
-        x: q[0], y: q[1], X: 0, Y: 0, k, p, id, t: title,
-        asks: Array.isArray(asks) ? asks : [],
-        holds: Array.isArray(holds) ? holds : [],
-        holdIds: Array.isArray(holdIds) ? holdIds : [],
-        s: 0.75 + rnd() * 0.5,
-        ph: rnd() * 6.3,
-      };
-    });
+    const layout = computeGalaxyLayout(snap);
+    ORDER = layout.order;
+    NAME = layout.labels;
+    HUE = layout.hues;
+    HIDE_LABELS = new Set(layout.hideLabels);
+    cnt = layout.cnt;
+    base = layout.base;
+    wide = layout.wide;
+    dust = layout.dust;
+    ALL_STARS = layout.stars;
+    decidedWeek = layout.decidedWeek;
+    freshMedia = layout.freshMedia;
+    blockedJobs = layout.blockedJobs;
+    undrawnJobs = layout.undrawnJobs;
   }
 
   function Tproj(u, v) {
@@ -1021,16 +1237,18 @@ export const WINDOW_JS = `(function () {
     }
     if (!snap) return 'Connecting to the board';
     const calmExtra = ofKind(2).length === 0 ? (w1Count + ' being worked on \\u00b7 ') : '';
-    return 'Live \\u00b7 ' + calmExtra + 'read ' + clock + ' (' + age + ')';
+    const mondayExtra = snap.isMonday ? ' \\u00b7 A new week. Last week\\u2019s stars have moved in.' : '';
+    return 'Live \\u00b7 ' + calmExtra + 'read ' + clock + ' (' + age + ')' + mondayExtra;
   }
 
   function updateHud() {
     const w2 = ofKind(2), w1 = ofKind(1), w3 = ofKind(3);
-    document.getElementById('n2').textContent = String(w2.length);
-    document.getElementById('n1').textContent = String(w1.length);
-    document.getElementById('n3').textContent = String(w3.length);
-    document.getElementById('ndec').textContent = String(decidedWeek.length);
-    document.getElementById('nnew').textContent = String(freshMedia.length);
+    const setText = (el, val) => { if (el && el.textContent !== val) el.textContent = val; };
+    setText(document.getElementById('n2'), String(w2.length));
+    setText(document.getElementById('n1'), String(w1.length));
+    setText(document.getElementById('n3'), String(w3.length));
+    setText(document.getElementById('ndec'), String(decidedWeek.length));
+    setText(document.getElementById('nnew'), String(freshMedia.length));
 
     hudTop.classList.toggle('offline', connState === 'offline' || connState === 'signed_out');
     hudTop.dataset.status = connState;
@@ -1052,11 +1270,21 @@ export const WINDOW_JS = `(function () {
     } else if (connState === 'signed_out') {
       headline = 'Signed out.';
     }
-    const holdText = snap ? formatHoldNotice(blockedJobs.length) : '';
-    const holdHtml = holdText
-      ? ' \\u00b7 <button type="button" class="hold-link" data-k="hold" aria-pressed="' + String(activeDrawer === 'hold') + '">' + esc(holdText) + '</button>'
-      : '';
-    sayEl.innerHTML = esc(headline) + '<small>' + esc(statusSubline(w1.length)) + holdHtml + '</small>';
+    setText(sayHeadEl, headline);
+    setText(sayMetaEl, statusSubline(w1.length));
+
+    const holdText = snap ? formatHoldNotice(undrawnJobs.length) : '';
+    if (holdText) {
+      setText(holdLinkBtn, holdText);
+      const pressed = String(activeDrawer === 'hold');
+      if (holdLinkBtn && holdLinkBtn.getAttribute('aria-pressed') !== pressed) {
+        holdLinkBtn.setAttribute('aria-pressed', pressed);
+      }
+      if (sayHoldWrap && sayHoldWrap.hidden) sayHoldWrap.hidden = false;
+    } else {
+      if (sayHoldWrap && !sayHoldWrap.hidden) sayHoldWrap.hidden = true;
+      setText(holdLinkBtn, '');
+    }
   }
 
   function build() {
@@ -1379,7 +1607,7 @@ export const WINDOW_JS = `(function () {
       : '';
     const actionHtml = s.k === 2
       ? '<div class="btn-row">' + (askLinks || '<a class="btn primary" href="' + esc(ticketHref) + '">Open ' + esc(s.id) + '</a>') + '</div>'
-      : '<div class="btn-row"><a class="btn" href="' + esc(ticketHref) + '">Open ' + esc(s.id) + '</a></div><div class="tiny">' + esc(s.k === 1 ? 'Claimed on the board.' : s.k === 3 ? 'Queued ahead of the rim.' : 'Finished on the board.') + '</div>';
+      : '<div class="btn-row"><a class="btn" href="' + esc(ticketHref) + '">Open ' + esc(s.id) + '</a></div><div class="tiny">' + esc(s.k === 1 ? 'Claimed on the board.' : s.k === 3 ? 'Queued ahead of the rim.' : 'Finished on the board. Closer to the middle means finished longer ago.') + '</div>';
 
     tip.innerHTML =
       '<div class="tip-head">' +
@@ -1400,11 +1628,18 @@ export const WINDOW_JS = `(function () {
       const r = tip.getBoundingClientRect();
       const dr = document.getElementById('drawer');
       const drawerLeft = dr && !dr.hidden ? dr.getBoundingClientRect().left : null;
-      const maxRight = drawerLeft !== null ? Math.max(28 + r.width, drawerLeft - 12) : W - 28;
-      const lx = s.X < cx ? s.X + 26 : s.X - r.width - 26;
-      const ly = s.Y - 30;
-      tip.style.left = Math.max(28, Math.min(maxRight - r.width, lx)) + 'px';
-      tip.style.top = Math.max(82, Math.min(H - r.height - 96, ly)) + 'px';
+      const pos = placeTipRect({
+        starX: s.X,
+        starY: s.Y,
+        cx,
+        W,
+        H,
+        tipW: r.width,
+        tipH: r.height,
+        drawerLeft,
+      });
+      tip.style.left = pos.left + 'px';
+      tip.style.top = pos.top + 'px';
     }
     draw(performance.now());
   }
@@ -1451,15 +1686,32 @@ export const WINDOW_JS = `(function () {
         '</div>'
       ).join('') : '<div class="d-row"><div class="tiny">No unopened reports or crew logs right now.</div></div>';
     } else if (activeDrawer === 'hold') {
-      titleEl.textContent = 'On hold (' + blockedJobs.length + ')';
-      bodyEl.innerHTML = blockedJobs.length ? blockedJobs.map((b) =>
-        '<div class="d-row">' +
-          '<div class="d-meta"><span class="pill">' + esc(NAME[b.project] || b.project) + '</span><span>' + esc(b.id) + '</span></div>' +
-          '<strong class="d-title">' + esc(b.title) + '</strong>' +
-          '<div class="tiny">' + esc(b.reason || 'No reason written.') + '</div>' +
-          '<div class="btn-row"><a class="btn" href="' + esc(safeHref(b.href)) + '">Open ' + esc(b.id) + '</a></div>' +
-        '</div>'
-      ).join('') : '<div class="d-row"><div class="tiny">Nothing is on hold right now.</div></div>';
+      titleEl.textContent = 'Not shown as stars (' + undrawnJobs.length + ')';
+      const sections = [
+        ['hold', 'On hold', 'No reason written.'],
+        ['lead', 'Waiting for a lead', ''],
+        ['foreman', 'Waiting for the router', ''],
+        ['deferred', 'Put off by you', ''],
+        ['failed', 'Failed', ''],
+      ];
+      const parts = [];
+      for (const [kind, heading, emptyDetail] of sections) {
+        const items = undrawnJobs.filter((b) => (b.kind || 'hold') === kind);
+        if (!items.length) continue;
+        parts.push('<h3 class="d-section-head">' + esc(heading + ' (' + items.length + ')') + '</h3>');
+        for (const b of items) {
+          const detail = b.reason || emptyDetail;
+          parts.push(
+            '<div class="d-row">' +
+              '<div class="d-meta"><span class="pill">' + esc(NAME[b.project] || b.project) + '</span><span>' + esc(b.id) + '</span></div>' +
+              '<strong class="d-title">' + esc(b.title) + '</strong>' +
+              (detail ? '<div class="tiny">' + esc(detail) + '</div>' : '') +
+              '<div class="btn-row"><a class="btn" href="' + esc(safeHref(b.href)) + '">Open ' + esc(b.id) + '</a></div>' +
+            '</div>'
+          );
+        }
+      }
+      bodyEl.innerHTML = parts.length ? parts.join('') : '<div class="d-row"><div class="tiny">Everything open is shown on the glass.</div></div>';
     }
     dr.hidden = false;
     if (ph) {

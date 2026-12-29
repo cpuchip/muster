@@ -16,6 +16,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { mkdtempSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -565,7 +566,15 @@ test('blockedJobs reports exact blocked count longest-on-hold first with one-lin
   assert.equal(r2.json.blockedJobs[1].id, tNew.id);
   assert.equal(r2.json.blockedJobs[0].reason, 'First line reason Second detail line');
   assert.doesNotMatch(r2.json.blockedJobs[0].reason, /[\r\n]/);
-  assert.equal(formatHoldNotice(r2.json.blockedJobs.length), '2 more on hold, not shown as stars');
+  assert.equal(formatHoldNotice(r2.json.blockedJobs.length), '2 more not shown as stars');
+
+  // Writing a note on the oldest blocked job must NOT move it behind newer blocked jobs (longest-first uses block event time)
+  b.clock.t = T0 + 90_000;
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'note', ticket: tOld.id, text: 'Still checking supplier status' }).ok, true);
+  const rAfterNote = await b.req('/api/bridge/galaxy', { cookie: b.humanCookie });
+  assert.equal(rAfterNote.status, 200);
+  assert.equal(rAfterNote.json.blockedJobs[0].id, tOld.id, 'oldest blocked ticket must stay first after a note');
+  assert.equal(rAfterNote.json.blockedJobs[0].since, T0 + 1000, 'since must reflect the block event time');
 
   // Unblock both -> count returns to 0 and notice text disappears again
   assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'unblock', ticket: tOld.id }).ok, true);
@@ -573,4 +582,505 @@ test('blockedJobs reports exact blocked count longest-on-hold first with one-lin
   const rBack0 = await b.req('/api/bridge/galaxy', { cookie: b.humanCookie });
   assert.equal(rBack0.json.blockedJobs.length, 0);
   assert.equal(formatHoldNotice(rBack0.json.blockedJobs.length), '');
+});
+
+test('undrawnJobs counts every open non-star job plus failed (hold, lead, foreman, deferred, failed) sorted longest-first by entry event', async (t) => {
+  const b = await startBoard();
+  t.after(() => b.close());
+  seedProject(b, 'Alpha', 'Alice');
+
+  // 1. Blocked (hold)
+  const tHold = openTicket(b, { title: 'Held on hardware', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tHold.id }).ok, true);
+  b.clock.t = T0 + 1000;
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'block', ticket: tHold.id, reason: 'Waiting on cable' }).ok, true);
+
+  // 2. Waiting for a lead (Bob works on Alpha where Alice is lead -> request_approval lands at needs_lead)
+  const tLead = openTicket(b, { title: 'Needs lead call', project: 'Alpha', worker: 'Bob', reviewer: 'Alice' });
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'claim', ticket: tLead.id }).ok, true);
+  b.clock.t = T0 + 2000;
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, {
+    kind: 'request_approval', ticket: tLead.id, what: 'Pick bus speed', why: 'Two valid rates', options: ['Fast', 'Safe'],
+  }).ok, true);
+
+  // 3. Waiting for the router (Alice is lead of Alpha -> request_approval lands at needs_foreman)
+  const tForeman = openTicket(b, { title: 'Needs router triage', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tForeman.id }).ok, true);
+  b.clock.t = T0 + 3000;
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, {
+    kind: 'request_approval', ticket: tForeman.id, what: 'Schedule window', why: 'Needs routing', options: ['Today', 'Tomorrow'],
+  }).ok, true);
+
+  // 4. Deferred human card ("Put off by you")
+  const tDef = openTicket(b, { title: 'Put off card', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tDef.id }).ok, true);
+  const aDef = b.app.act({ name: 'Alice', role: 'seat' }, {
+    kind: 'request_approval', ticket: tDef.id, what: 'Review later', why: 'Not urgent', options: ['Yes', 'No'],
+  }).ticket.approval.id;
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, {
+    kind: 'promote', ticket: tDef.id, approval: aDef, recommend: 'Yes', against: 'No delays it',
+  }).ok, true);
+  b.clock.t = T0 + 4000;
+  assert.equal(b.app.act({ name: 'Owner', role: 'human' }, {
+    kind: 'defer_approval', ticket: tDef.id, approval: aDef, until: T0 + 86400_000, label: 'Tomorrow',
+  }).ok, true);
+
+  // 5. Failed
+  const tFail = openTicket(b, { title: 'Failed probe', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tFail.id }).ok, true);
+  b.clock.t = T0 + 5000;
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, { kind: 'fail', ticket: tFail.id, reason: 'Hardware fault' }).ok, true);
+
+  // Add later notes on each -> entry timestamp must not shift
+  b.clock.t = T0 + 50_000;
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'note', ticket: tHold.id, text: 'Checked again' }).ok, true);
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'note', ticket: tLead.id, text: 'Extra detail' }).ok, true);
+
+  const r = await b.req('/api/bridge/galaxy', { cookie: b.humanCookie });
+  assert.equal(r.status, 200);
+  assert.ok(Array.isArray(r.json.undrawnJobs), 'expected undrawnJobs array');
+  assert.equal(r.json.undrawnJobs.length, 5);
+  const byId = new Map(r.json.undrawnJobs.map((x) => [x.id, x]));
+  assert.equal(byId.get(tHold.id)?.kind, 'hold');
+  assert.equal(byId.get(tHold.id)?.since, T0 + 1000);
+  assert.equal(byId.get(tLead.id)?.kind, 'lead');
+  assert.equal(byId.get(tLead.id)?.since, T0 + 2000);
+  assert.equal(byId.get(tForeman.id)?.kind, 'foreman');
+  assert.equal(byId.get(tForeman.id)?.since, T0 + 3000);
+  assert.equal(byId.get(tDef.id)?.kind, 'deferred');
+  assert.equal(byId.get(tDef.id)?.since, T0 + 4000);
+  assert.equal(byId.get(tFail.id)?.kind, 'failed');
+  assert.equal(byId.get(tFail.id)?.since, T0 + 5000);
+});
+
+/* Lightweight DOM + Canvas harness that executes the ACTUAL served /window.js against a live test server. */
+async function runRealWindowClient(b, { viewport = { width: 1440, height: 900 } } = {}) {
+  const [rHtml, rCss, rJs] = await Promise.all([
+    b.req('/window', { cookie: b.humanCookie }),
+    b.req('/window.css', { cookie: b.humanCookie }),
+    b.req('/window.js', { cookie: b.humanCookie }),
+  ]);
+  assert.equal(rHtml.status, 200);
+  assert.equal(rCss.status, 200);
+  assert.equal(rJs.status, 200);
+
+  const elements = new Map();
+  const makeEl = (id, tag = 'div', className = '') => {
+    const attrs = new Map();
+    const classes = new Set(className ? className.split(/\s+/) : []);
+    let _text = '';
+    let _html = '';
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      hidden: id === 'drawer' || id === 'tip' || id === 'say-hold-wrap',
+      style: {},
+      dataset: {},
+      width: viewport.width,
+      height: viewport.height,
+      get className() { return [...classes].join(' '); },
+      set className(v) { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)); },
+      classList: {
+        toggle(name, force) {
+          const on = force === undefined ? !classes.has(name) : Boolean(force);
+          if (on) classes.add(name); else classes.delete(name);
+          return on;
+        },
+        contains: (name) => classes.has(name),
+      },
+      get textContent() { return _text; },
+      set textContent(v) { _text = String(v ?? ''); },
+      get innerHTML() { return _html; },
+      set innerHTML(v) { _html = String(v ?? ''); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      getBoundingClientRect() {
+        if (id === 'drawer') return { left: viewport.width - 432, top: 78, width: 400, height: 700, right: viewport.width - 32, bottom: 778 };
+        if (id === 'tip') return { left: parseFloat(el.style.left) || 0, top: parseFloat(el.style.top) || 0, width: 350, height: 190 };
+        if (id === 'hud-top') return { left: 300, top: 24, width: 760, height: 54, bottom: 78 };
+        return { left: 0, top: 0, width: 100, height: 44 };
+      },
+      addEventListener() {},
+      closest(sel) {
+        if (sel === '.hold-link' && (id === 'hold-link' || classes.has('hold-link'))) return el;
+        if (sel === '#sill .sill-btn' && classes.has('sill-btn')) return el;
+        if (sel === '[data-focus-star]' && el.dataset.focusStar) return el;
+        return null;
+      },
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  const arcCalls = [];
+  const makeCtx = (recordArcs) => {
+    let lastArc = null;
+    return {
+      setTransform() {},
+      scale() {},
+      fillRect() {},
+      drawImage() {},
+      beginPath() { lastArc = null; },
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      arc(x, y, r) { lastArc = { x, y, r }; },
+      rect() {},
+      roundRect() {},
+      fill() {},
+      stroke() { if (recordArcs && lastArc) arcCalls.push({ ...lastArc, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth }); },
+      save() {},
+      restore() {},
+      setLineDash() {},
+      fillText() {},
+      measureText(s) { return { width: String(s || '').length * 7 }; },
+      createRadialGradient() { return { addColorStop() {} }; },
+      createLinearGradient() { return { addColorStop() {} }; },
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      font: '',
+      textAlign: 'left',
+    };
+  };
+
+  const canvasEl = makeEl('c', 'canvas');
+  canvasEl.getContext = () => makeCtx(true);
+  makeEl('hud-top');
+  makeEl('say');
+  makeEl('say-head');
+  makeEl('say-sub', 'small');
+  makeEl('say-meta', 'span');
+  makeEl('say-hold-wrap', 'span');
+  const holdBtn = makeEl('hold-link', 'button', 'hold-link');
+  holdBtn.dataset.k = 'hold';
+  const sillBtns = ['2', '1', '3', 'dec', 'new'].map((k) => {
+    const sb = makeEl('sill-' + k, 'button', 'sill-btn');
+    sb.dataset.k = k;
+    return sb;
+  });
+  for (const id of ['n2', 'n1', 'n3', 'ndec', 'nnew', 'drawer', 'drawer-title', 'drawer-body', 'drawer-close', 'tip']) {
+    makeEl(id);
+  }
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const intervals = [];
+  const timeouts = [];
+  let timerSeq = 1;
+  const activeTimers = new Map();
+
+  const document = {
+    hidden: false,
+    getElementById: (id) => elements.get(id) || null,
+    querySelector: (sel) => (sel === '.hold-link' ? holdBtn : null),
+    querySelectorAll: (sel) => (sel === '#sill .sill-btn' ? sillBtns : []),
+    createElement: (tag) => {
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => makeCtx(false) };
+      return makeEl('tmp-' + Math.random(), tag);
+    },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  const sandbox = {
+    document,
+    innerWidth: viewport.width,
+    innerHeight: viewport.height,
+    devicePixelRatio: 1,
+    matchMedia: () => ({ matches: true }),
+    performance: { now: () => 1000 },
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    Boolean,
+    RegExp,
+    JSON,
+    encodeURIComponent,
+    decodeURIComponent,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    setTimeout(fn, ms) {
+      const id = timerSeq++;
+      const rec = { id, fn, ms };
+      activeTimers.set(id, rec);
+      timeouts.push(rec);
+      return id;
+    },
+    clearTimeout(id) { activeTimers.delete(id); },
+    setInterval(fn, ms) {
+      const id = timerSeq++;
+      const rec = { id, fn, ms };
+      activeTimers.set(id, rec);
+      intervals.push(rec);
+      return id;
+    },
+    clearInterval(id) { activeTimers.delete(id); },
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    fetch: (url, opts = {}) => fetch(b.base + url, {
+      ...opts,
+      headers: { ...(opts.headers || {}), Cookie: b.humanCookie },
+    }),
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+
+  vm.runInNewContext(rJs.text, sandbox, { filename: 'window.js' });
+
+  const waitForPoll = async (targetCount) => {
+    for (let i = 0; i < 60; i++) {
+      const hasNextTimer = [...activeTimers.values()].some((x) => x.ms === 30000);
+      if (sandbox.__musterWindow().pollCount >= targetCount && sandbox.__musterWindow().status === 'live' && hasNextTimer) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error('timed out waiting for window.js poll ' + targetCount);
+  };
+  await waitForPoll(1);
+
+  return {
+    html: rHtml.text,
+    css: rCss.text,
+    js: rJs.text,
+    sandbox,
+    elements,
+    arcCalls,
+    click(target) {
+      for (const fn of docListeners.get('click') || []) fn({ target });
+    },
+    async triggerPoll() {
+      const next = sandbox.__musterWindow().pollCount + 1;
+      const pending = [...activeTimers.values()].find((x) => x.ms === 30000);
+      assert.ok(pending, 'expected scheduled 30s poll timer');
+      activeTimers.delete(pending.id);
+      pending.fn();
+      await waitForPoll(next);
+    },
+    triggerAgeTick() {
+      const tick = intervals.find((x) => x.ms === 10000 && activeTimers.has(x.id));
+      assert.ok(tick, 'expected active 10s age interval');
+      tick.fn();
+    },
+  };
+}
+
+test('served /window page has 44px hold-link, headline-only aria-live, stable button on quiet ticks, and real JS count/ring/tip invariants', async (t) => {
+  const b = await startBoard();
+  t.after(() => b.close());
+  seedProject(b, 'Alpha', 'Alice');
+  seedProject(b, 'Beta', 'Bob');
+
+  // One waiting-for-human star + 2 blocked jobs + 1 deferred job (3 undrawn total)
+  const tWait = openTicket(b, { title: 'Pick engine', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tWait.id }).ok, true);
+  const askId = b.app.act({ name: 'Alice', role: 'seat' }, {
+    kind: 'request_approval', ticket: tWait.id, what: 'Choose one', why: 'Ready', options: ['A', 'B'], ready_for: 'decision',
+  }).ticket.approval.id;
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, {
+    kind: 'promote', ticket: tWait.id, approval: askId, recommend: 'A', against: 'B is slower',
+  }).ok, true);
+
+  for (let i = 0; i < 2; i++) {
+    const tk = openTicket(b, { title: 'Held ' + i, project: 'Beta', worker: 'Bob', reviewer: 'Alice' });
+    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'claim', ticket: tk.id }).ok, true);
+    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'block', ticket: tk.id, reason: 'Waiting on parts' }).ok, true);
+  }
+  const tDef = openTicket(b, { title: 'Deferred item', project: 'Beta', worker: 'Bob', reviewer: 'Alice' });
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'claim', ticket: tDef.id }).ok, true);
+  const defAsk = b.app.act({ name: 'Bob', role: 'seat' }, {
+    kind: 'request_approval', ticket: tDef.id, what: 'Later pick', why: 'No rush', options: ['One', 'Two'],
+  }).ticket.approval.id;
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, {
+    kind: 'promote', ticket: tDef.id, approval: defAsk, recommend: 'One', against: 'Two waits',
+  }).ok, true);
+  assert.equal(b.app.act({ name: 'Owner', role: 'human' }, {
+    kind: 'defer_approval', ticket: tDef.id, approval: defAsk, until: T0 + 86400_000, label: 'Next week',
+  }).ok, true);
+
+  const cli = await runRealWindowClient(b);
+
+  // HTML + CSS checks: aria-live on headline alone (not #say), .hold-link >= 44px
+  assert.doesNotMatch(cli.html, /<div id="say"[^>]*aria-live=/, '#say must not carry aria-live');
+  assert.match(cli.html, /<div id="say-head"[^>]*aria-live="polite"/, '#say-head carries aria-live="polite"');
+  assert.match(cli.css, /\.hold-link\s*\{[^}]*min-height:\s*44px/, '.hold-link must have min-height: 44px');
+
+  // Count check directly from running /window.js (catches doubled count in browser JS)
+  const holdBtn = cli.elements.get('hold-link');
+  assert.equal(holdBtn.textContent, '3 more not shown as stars');
+  assert.equal(cli.elements.get('say-hold-wrap').hidden, false);
+
+  // Quiet age tick must NOT rewrite #say-head or replace #hold-link
+  const headBefore = cli.elements.get('say-head').textContent;
+  let headWrites = 0;
+  let headVal = headBefore;
+  Object.defineProperty(cli.elements.get('say-head'), 'textContent', {
+    get: () => headVal,
+    set: (v) => { headWrites += 1; headVal = String(v); },
+  });
+  cli.triggerAgeTick();
+  assert.equal(headWrites, 0, 'quiet age tick must not rewrite #say-head');
+  assert.equal(cli.elements.get('hold-link'), holdBtn, '#hold-link element must stay identical');
+
+  // Open undrawn drawer -> headings per non-zero kind, 0 kinds omitted, "Put off by you" never red
+  cli.click(holdBtn);
+  assert.equal(cli.elements.get('drawer').hidden, false);
+  const drawerBody = cli.elements.get('drawer-body').innerHTML;
+  assert.match(drawerBody, /On hold \(2\)/);
+  assert.match(drawerBody, /Put off by you \(1\)/);
+  assert.doesNotMatch(drawerBody, /Waiting for a lead \(0\)|Failed \(0\)/);
+  const putOffIdx = drawerBody.indexOf('Put off by you (1)');
+  assert.doesNotMatch(drawerBody.slice(putOffIdx), /pill red|class="[^"]*\bhot\b/, 'Put off by you must never be red');
+
+  // Close undrawn drawer, open Waiting-for-you drawer (right side at left=1008), and pick a real star
+  // positioned where an unclamped tip would overlap the drawer (X in (640, 720) or X > 1034) ->
+  // #tip must stay strictly left of drawer (catches card drawn over drawer in browser JS).
+  for (const pName of ['Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta']) {
+    seedProject(b, pName, 'Alice');
+    openTicket(b, { title: 'Star in ' + pName, project: pName, worker: 'Alice', reviewer: 'Bob' });
+  }
+  await cli.triggerPoll();
+  const starsNow = cli.sandbox.__musterWindow().stars;
+  const rightStar = starsNow.find((s) => (s.X < 720 && s.X + 26 + 350 > 1008) || (s.X >= 720 && s.X - 26 > 1008));
+  assert.ok(rightStar, 'expected at least one star whose unclamped tip would overlap the open drawer');
+
+  cli.click(cli.elements.get('sill-2'));
+  assert.equal(cli.elements.get('drawer').hidden, false);
+  const focusBtn = {
+    id: '',
+    dataset: { focusStar: rightStar.id },
+    closest: (sel) => (sel === '[data-focus-star]' ? focusBtn : null),
+  };
+  cli.click(focusBtn);
+  const tip = cli.elements.get('tip');
+  assert.equal(tip.hidden, false);
+  const tipLeft = parseFloat(tip.style.left);
+  assert.ok(Number.isFinite(tipLeft), 'desktop #tip must set numeric left');
+  assert.ok(tipLeft + 350 <= 1008 - 12, `real /window.js placed tip (${tipLeft}..${tipLeft + 350}) over open drawer at 1008`);
+
+  // Red ring growth check directly on canvas arc() calls in running /window.js (catches frozen ring)
+  const redArcMax = () => {
+    const redArcs = cli.arcCalls.filter((a) => a.strokeStyle === '#ff4a35' || a.strokeStyle === '#f05c48').map((a) => a.r);
+    assert.ok(redArcs.length > 0, 'expected red ring arc draw call');
+    return Math.max(...redArcs);
+  };
+  const rBefore = redArcMax();
+  const tDown1 = openTicket(b, { title: 'Blocked 1', project: 'Alpha', blockedBy: [tWait.id] });
+  const tDown2 = openTicket(b, { title: 'Blocked 2', project: 'Alpha', blockedBy: [tWait.id] });
+  cli.arcCalls.length = 0;
+  await cli.triggerPoll();
+  const rAfterAdd = redArcMax();
+  assert.ok(rAfterAdd > rBefore + 2, `real /window.js red ring must grow on downstream holds (${rAfterAdd} vs ${rBefore})`);
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, { kind: 'set', ticket: tDown1.id, fields: { blockedBy: [] } }).ok, true);
+  assert.equal(b.app.act({ name: 'Cora', role: 'foreman' }, { kind: 'set', ticket: tDown2.id, fields: { blockedBy: [] } }).ok, true);
+  cli.arcCalls.length = 0;
+  await cli.triggerPoll();
+  const rAfterFree = redArcMax();
+  assert.ok(rAfterFree < rAfterAdd - 2, `real /window.js red ring must shrink when freed (${rAfterFree} vs ${rAfterAdd})`);
+});
+
+test('stars stay within 1 px across finish, add to 1-job project, 3 days, and new project; shift once at Monday 00:00 local time (incl. DST)', async (t) => {
+  // Board configured with America/Chicago timezone, starting 3 weeks before Tue 2026-03-03 (the week before spring-forward DST!)
+  // Spring-forward in America/Chicago is Sun 2026-03-08 02:00 CST -> 03:00 CDT.
+  // Mon 2026-03-02 00:00 CST = 2026-03-02T06:00:00Z
+  // Sun 2026-03-08 23:59 CDT = 2026-03-09T04:59:00Z
+  // Mon 2026-03-09 00:01 CDT = 2026-03-09T05:01:00Z
+  const b = await startBoard({ tz: 'America/Chicago' });
+  t.after(() => b.close());
+
+  const startMs = Date.parse('2026-02-10T15:00:00Z');
+  b.clock.t = startMs;
+  for (const p of ['Alpha', 'Beta', 'Gamma', 'Delta']) seedProject(b, p, 'Alice');
+
+  // Early active job that will finish mid-week
+  const earlyActive = openTicket(b, { title: 'Early active job', project: 'Alpha', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: earlyActive.id }).ok, true);
+
+  // Finished jobs across Alpha, Beta, Gamma (pre-week), plus exactly ONE finished job in Delta (1-job project!)
+  const finishedIds = [];
+  for (let i = 0; i < 18; i++) {
+    b.clock.t += 12 * 3600_000;
+    const tk = openTicket(b, { title: 'Finished ' + i, project: ['Alpha', 'Beta', 'Gamma'][i % 3], worker: 'Alice', reviewer: 'Bob' });
+    assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tk.id }).ok, true);
+    assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: tk.id, evidence: 'ok' }).ok, true);
+    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, evidence: 'ok' }).ok, true);
+    finishedIds.push(tk.id);
+  }
+  b.clock.t += 3600_000;
+  const deltaOne = openTicket(b, { title: 'Delta solo job', project: 'Delta', worker: 'Alice', reviewer: 'Bob' });
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: deltaOne.id }).ok, true);
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: deltaOne.id, evidence: 'ok' }).ok, true);
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: deltaOne.id, pass: true, evidence: 'ok' }).ok, true);
+  finishedIds.push(deltaOne.id);
+
+  // Move to Tuesday 2026-03-03 10:00 CST (mid-week)
+  b.clock.t = Date.parse('2026-03-03T16:00:00Z');
+  const cli = await runRealWindowClient(b);
+  const starMap = () => new Map(cli.sandbox.__musterWindow().stars.map((s) => [s.id, s]));
+  const maxMove = (before, after, ids) => Math.max(...ids.map((id) => {
+    const a = before.get(id); const c = after.get(id);
+    assert.ok(a && c, `missing star ${id}`);
+    return Math.hypot(a.X - c.X, a.Y - c.Y);
+  }));
+
+  const pos0 = starMap();
+  assert.doesNotMatch(cli.elements.get('say-meta').textContent, /new week/i, 'Tuesday must not show Monday notice');
+
+  // 1. Finish the early active job -> every other finished star stays within 1 px
+  assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: earlyActive.id, evidence: 'done' }).ok, true);
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: earlyActive.id, pass: true, evidence: 'ok' }).ok, true);
+  await cli.triggerPoll();
+  const posAfterFinish = starMap();
+  assert.ok(maxMove(pos0, posAfterFinish, finishedIds) <= 1, 'finishing an early job moved other finished stars by > 1 px');
+
+  // 2. Add one job to Delta (which had only 1 job) -> every other finished star stays within 1 px
+  openTicket(b, { title: 'Delta second job', project: 'Delta', worker: 'Alice', reviewer: 'Bob' });
+  await cli.triggerPoll();
+  const posAfterAdd = starMap();
+  assert.ok(maxMove(pos0, posAfterAdd, finishedIds) <= 1, 'adding a job to a 1-job project moved finished stars by > 1 px');
+
+  // 3. Add a BRAND NEW project mid-week -> stands at the rim without turning existing arms (<= 1 px)
+  seedProject(b, 'Epsilon', 'Alice');
+  openTicket(b, { title: 'Brand new project job', project: 'Epsilon', worker: 'Alice', reviewer: 'Bob' });
+  await cli.triggerPoll();
+  const posAfterNewProj = starMap();
+  assert.ok(maxMove(pos0, posAfterNewProj, finishedIds) <= 1, 'adding a new project mid-week moved existing finished stars by > 1 px');
+
+  // 4. Three days later (Friday 2026-03-06 10:00 CST) -> same week, stays within 1 px
+  b.clock.t = Date.parse('2026-03-06T16:00:00Z');
+  await cli.triggerPoll();
+  const posThreeDays = starMap();
+  assert.ok(maxMove(pos0, posThreeDays, finishedIds) <= 1, 'advancing 3 days in the same week moved finished stars by > 1 px');
+
+  // 5. DST weekend boundary: Sunday 2026-03-08 23:59 CDT -> still SAME week (<= 1 px, no Monday text)
+  b.clock.t = Date.parse('2026-03-09T04:59:00Z');
+  await cli.triggerPoll();
+  const posSunNight = starMap();
+  assert.ok(maxMove(pos0, posSunNight, finishedIds) <= 1, 'Sunday 23:59 CDT must still be in the same week');
+  assert.doesNotMatch(cli.elements.get('say-meta').textContent, /new week/i);
+
+  // 6. Monday 2026-03-09 00:01 CDT (2 minutes later, across spring-forward DST week!) -> EXACTLY ONE shift + Monday text!
+  b.clock.t = Date.parse('2026-03-09T05:01:00Z');
+  await cli.triggerPoll();
+  const posMonMorning = starMap();
+  const monShift = maxMove(posSunNight, posMonMorning, [...finishedIds, earlyActive.id]);
+  assert.ok(monShift > 1, `expected Monday 00:01 CDT weekly sky shift (> 1 px), got ${monShift.toFixed(2)}`);
+  assert.match(cli.elements.get('say-meta').textContent, /A new week\. Last week.?s stars have moved in\./);
+
+  // 7. Tuesday 2026-03-10 00:01 CDT -> no second shift (<= 1 px from Monday) and Monday text is gone!
+  b.clock.t = Date.parse('2026-03-10T05:01:00Z');
+  await cli.triggerPoll();
+  const posTueMorning = starMap();
+  assert.ok(maxMove(posMonMorning, posTueMorning, [...finishedIds, earlyActive.id]) <= 1, 'Tuesday must not shift again after Monday');
+  assert.doesNotMatch(cli.elements.get('say-meta').textContent, /new week/i, 'Monday text must disappear on Tuesday');
 });

@@ -136,6 +136,13 @@ export function makeApp(cfg = {}, deps = {}) {
     }
     return guess;
   };
+  const weekClock = (at = now()) => {
+    const p = localParts(at);
+    const dow = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+    const daysSinceMon = (dow + 6) % 7;
+    const mon = addCalendarDays(p.y, p.m, p.d, -daysSinceMon);
+    return { weekStart: localWallMs(mon.y, mon.m, mon.d, 0, 0), isMonday: dow === 1 };
+  };
   const resolveDefer = (body, at) => {
     if (body.clear !== undefined && typeof body.clear !== 'boolean') {
       return { ok: false, message: 'clear must be true or false' };
@@ -2654,5 +2661,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, weekClock, cfg };
 }
