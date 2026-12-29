@@ -421,6 +421,27 @@ test('shared question tied to ONE ask by id with lead-written fields; second ask
     await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid3, recommend: 'Warm wood', against: 'Warm wood has lower contrast in bright sunlight.' });
     const afterAsk3 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
     assert.ok(afterWithdraw.raw.equals(afterAsk3.raw), 'a third ask with the same words must still leave /api/outward byte-for-byte identical');
+    // Must 1 (follow-up): setting a new shared_ask without fresh shared_question/shared_choices/shared_against in the same call -> 400;
+    // setting shared_ask: null clears shared_question, shared_choices, and shared_against.
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { shared_ask: aid2 },
+    })).status, 400, 'new shared_ask without fresh shared_question/shared_choices/shared_against must be refused with 400');
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: {
+        shared_ask: aid2,
+        shared_question: 'Fresh question for A2?',
+        shared_choices: ['Option X', 'Option Y'],
+        shared_against: 'Fresh tradeoff for A2.',
+      },
+    })).status, 200);
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { shared_ask: null },
+    })).status, 200);
+    const afterClearAsk = (await apiJson(base, leadTok, 'GET', `/api/tickets/${tid}`)).body.ticket;
+    assert.equal(afterClearAsk.shared_ask, null);
+    assert.equal(afterClearAsk.shared_question, null, 'shared_ask: null must clear shared_question');
+    assert.equal(afterClearAsk.shared_choices, null, 'shared_ask: null must clear shared_choices');
+    assert.equal(afterClearAsk.shared_against, null, 'shared_ask: null must clear shared_against');
     assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/withdraw`, { approval: aid2, reason: 'done' })).status, 200);
     assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/withdraw`, { approval: aid3, reason: 'done' })).status, 200);
 
@@ -437,10 +458,14 @@ test('shared question tied to ONE ask by id with lead-written fields; second ask
 
     // Unrelated seat cannot retract
     assert.equal((await apiJson(base, otherTok, 'POST', `/api/tickets/${tid}/note/${evsNow[0].seq}/house`, {})).status, 403);
-    // Direct set of shared_retracted_notes by worker is refused
+    // Direct set of shared_retracted_notes is refused for BOTH worker and lead (monotonic, only via /note/:seq/house)
     assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared_retracted_notes: [evsNow[0].seq] } })).status, 403);
     // Writer retracts own note -> gone from outward, kept in house
     assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/note/${evsNow[0].seq}/house`, {})).status, 200);
+    // Must 2 (follow-up): even lead/foreman cannot clear or shrink shared_retracted_notes via /set to un-retract a note
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared_retracted_notes: [] } })).status, 400, 'lead must not clear shared_retracted_notes via set');
+    assert.equal((await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared_retracted_notes: [9999] } })).status, 400, 'foreman must not overwrite shared_retracted_notes via set');
+    assert.ok(!(await apiJson(base, outwardTok, 'GET', '/api/outward')).body.lines[0].notes.some((n) => n.text === 'Writer note for both teams'), 'retracted note stays out');
     // Lead retracts second note (and idempotent second call)
     assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/note/${evsNow[1].seq}/house`, {})).status, 200);
     assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/note/${evsNow[1].seq}/house`, {})).status, 200);

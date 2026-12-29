@@ -1731,7 +1731,7 @@ export function makeApp(cfg = {}, deps = {}) {
         if (!mayRetract) return bad(403, 'role', 'only the note writer, the project lead, the router or the human may take back a shared note');
         const prev = Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : [];
         if (prev.includes(seq)) return { status: 200, body: { ok: true, ticket: full(t), seq, alreadyRetracted: true } };
-        const extraCtx = isWriter ? { retractNoteAuthor: actor.name } : null;
+        const extraCtx = { viaRetractNoteRoute: true, ...(isWriter ? { retractNoteAuthor: actor.name } : {}) };
         const r = act(actor, { kind: 'set', ticket: t.id, fields: { shared_retracted_notes: [...prev, seq] } }, extraCtx);
         if (!r.ok) return { status: status(r), body: r };
         return { status: 200, body: { ok: true, ticket: full(S.tickets.get(t.id)), seq } };

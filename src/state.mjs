@@ -997,13 +997,22 @@ export function decide(S, actor, req, now, ctx = {}) {
       const fkeys = req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields) ? Object.keys(req.fields) : [];
       const addsOwn = isWorker && !t.check && fkeys.length === 1 && fkeys[0] === 'check';
       const setsPreview = isWorker && fkeys.length === 1 && fkeys[0] === 'preview';
-      const retractsOwn = ctx.retractNoteAuthor === actor.name && fkeys.length === 1 && fkeys[0] === 'shared_retracted_notes';
+      const retractsOwn = ctx.viaRetractNoteRoute === true && ctx.retractNoteAuthor === actor.name && fkeys.length === 1 && fkeys[0] === 'shared_retracted_notes';
       if (!steers && !addsOwn && !setsPreview && !retractsOwn) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
       if (setsPreview && !steers && CLOSED.has(t.state)) return refuse('closed', `${t.id} is ${t.state}`);
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
+      if ('shared_retracted_notes' in f) {
+        if (ctx.viaRetractNoteRoute !== true) {
+          return refuse('bad_request', 'shared_retracted_notes is updated only via POST /api/tickets/:id/note/:seq/house and cannot be set or cleared directly');
+        }
+        const prevRetracted = Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : [];
+        if (!prevRetracted.every((seq) => f.shared_retracted_notes.includes(seq))) {
+          return refuse('bad_request', 'shared_retracted_notes is append-only and cannot un-retract a note');
+        }
+      }
       if (retractsOwn && !steers) return accept([ev('set', { fields: f })]);
       if (setsPreview && !steers) return accept([ev('set', { fields: f })]);
       // someone reads a goal ticket's answers, so a check that reads nothing (a push, a CI run) never stands on one,
@@ -1085,9 +1094,22 @@ export function decide(S, actor, req, now, ctx = {}) {
           f.shared_ref = ref;
         }
       }
-      if ('shared_ask' in f && f.shared_ask !== null) {
-        const matchAsk = asksOf(t).find((a) => a && a.id === f.shared_ask && a.to === 'human' && !a.action);
-        if (!matchAsk) return refuse('bad_request', `shared_ask ${f.shared_ask} is not an open human decision ask on ${t.id}`);
+      if ('shared_ask' in f) {
+        if (f.shared_ask === null) {
+          f.shared_question = null;
+          f.shared_choices = null;
+          f.shared_against = null;
+        } else {
+          const matchAsk = asksOf(t).find((a) => a && a.id === f.shared_ask && a.to === 'human' && !a.action);
+          if (!matchAsk) return refuse('bad_request', `shared_ask ${f.shared_ask} is not an open human decision ask on ${t.id}`);
+          if (f.shared_ask !== t.shared_ask) {
+            if (typeof f.shared_question !== 'string' || !f.shared_question.trim()
+              || !Array.isArray(f.shared_choices) || f.shared_choices.length < 2
+              || typeof f.shared_against !== 'string' || !f.shared_against.trim()) {
+              return refuse('bad_request', 'setting a new shared_ask requires shared_question, shared_choices, and shared_against in the same call');
+            }
+          }
+        }
       }
       const sharedEnded = t.shared === true && f.shared === false;
       return accept([ev('set', { fields: f, ...(sharedEnded ? { shared_ended_at: now } : {}) })]);
@@ -1857,8 +1879,12 @@ export function apply(S, e) {
       const before = t.goal;
       const wasBlind = t.blind === true;
       const prevRef = t.shared_ref;
+      const prevRetracted = Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : null;
       Object.assign(t, e.fields);
       if (prevRef) t.shared_ref = prevRef; // immutable once assigned
+      if (prevRetracted || Array.isArray(e.fields?.shared_retracted_notes)) {
+        t.shared_retracted_notes = [...new Set([...(prevRetracted || []), ...(Array.isArray(e.fields?.shared_retracted_notes) ? e.fields.shared_retracted_notes : [])])];
+      }
       if (e.fields && e.fields.shared === true) delete t.sharedEndedAt;
       if (Number.isFinite(e.shared_ended_at)) t.sharedEndedAt = e.shared_ended_at;
       if (e.fields.blind === true && !wasBlind) t.readsOpened = false; // made blind again: a new round of sealed reads
