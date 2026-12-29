@@ -958,6 +958,9 @@ export function decide(S, actor, req, now, ctx = {}) {
         // from the readers only (app.mjs sealedFor): the worker keeps the reviewer's word
         const sealed = t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length > 0
           && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
+        if (audience === 'shared' && req.call === true) {
+          return refuse('bad_request', 'a note from a call stays in house and cannot be shared');
+        }
         if (audience === 'shared' && (sealed || req.read === true)) {
           return refuse('bad_request', 'a blind or marked-read note cannot be shared');
         }

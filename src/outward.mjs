@@ -137,7 +137,7 @@ function outwardNotesOf(t, state, eventsOf) {
   const evs = eventsOf(t.id);
   const shared = [];
   for (const e of evs) {
-    if (e.kind !== 'note' || e.audience !== 'shared') continue;
+    if (e.kind !== 'note' || e.audience !== 'shared' || e.call === true) continue;
     if (retracted.has(e.seq)) continue;
     if (typeof e.text !== 'string' || !e.text.trim() || e.text.length > OUTWARD_NOTE_MAX) continue;
     shared.push({ text: String(e.text) });

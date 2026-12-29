@@ -440,7 +440,7 @@ await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{c
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
 if(b.dataset.signout){b.disabled=true;try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
-if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.querySelector('input[name="audience"]');if(inp)inp.value=aud;
+if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.elements&&form.elements.audience;if(inp)inp.value=aud;
 form.querySelectorAll('button[data-aud]').forEach((x)=>{const on=x.dataset.aud===aud;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
 const bn=form.querySelector('.aud-banner');if(bn){bn.className='aud-banner '+(aud==='shared'?'aud-shared':'aud-house');bn.textContent=aud==='shared'?bn.dataset.sharedText:bn.dataset.houseText}
 const ta=form.querySelector('textarea[name="text"]');if(ta){ta.maxLength=aud==='shared'?500:Number(ta.dataset.houseMax||16000)}
@@ -826,9 +826,9 @@ ${sendBar}${context(t)}</article>`;
 /* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words.
  * On a shared ticket, two buttons under the box choose "Only us" (first, default) or "Both teams", and a live
  * banner above the box says who can read it before sending. */
-const sayBox = (t) => {
+const sayBox = (t, isStation = false) => {
   const whoLabel = esc(t.worker || t.lead || 'the router');
-  if (t.shared === true) {
+  if (t.shared === true && !isStation) {
     const houseText = 'Only us: only our team can read this note.';
     const sharedText = 'Both teams: the other team can read this note. Taking it back removes it from the shared page, but what was read stays read and copies may remain in backups.';
     return `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
@@ -1707,7 +1707,7 @@ ${(t.state === 'blocked' && !isStation) ? `<section class="card" data-card data-
 ${(closed && !isStation) ? `<section class="card" data-card data-kind="reopen" data-path="/api/tickets/${esc(t.id)}/reopen"><button type="button" class="quiet" data-reveal="1">Reopen it</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the router are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>
-${closed ? '' : `<section>${sayBox(t)}</section>`}${more}
+${closed ? '' : `<section>${sayBox(t, isStation)}</section>`}${more}
 ${section('Who was told', wakeList(t.told, now, 'ticket'))}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${nm(t)} ${t.title}`, '', body, who);

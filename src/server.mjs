@@ -1914,7 +1914,8 @@ export function makeServer(cfg = {}, deps = {}) {
         if (!app.markMediaOpened(actor.name, key)) return send(res, 400, { ok: false, code: 'bad_request', message: 'invalid report or episode key' });
         return send(res, 200, { ok: true });
       }
-      const r = app.api(actor, req.method, path + url.search, body);
+      const apiActor = stationState.isStation ? { ...actor, isStation: true } : actor;
+      const r = app.api(apiActor, req.method, path + url.search, body);
       if (r.outward === true) {
         const json = JSON.stringify(r.body);
         res.writeHead(r.status, {

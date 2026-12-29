@@ -1770,6 +1770,9 @@ export function makeApp(cfg = {}, deps = {}) {
       }
       if (seg.length === 4 && method === 'POST' && VERBS[seg[3]]) {
         const req = { ...body, kind: VERBS[seg[3]], ticket: t.id };
+        if (actor && actor.isStation === true && req.kind === 'note' && req.audience === 'shared') {
+          return bad(403, 'station', 'Do this on your own screen.');
+        }
         if (req.kind === 'defer_approval') {
           if (body.clear === true || actor.role === 'human') {
             const res = resolveDefer(body, now());
