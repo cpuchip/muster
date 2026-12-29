@@ -86,7 +86,7 @@ export const READY_FOR_LABELS = {
   time: 'A block of time',
 };
 
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_against'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_ask', 'shared_question', 'shared_choices', 'shared_against'],
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about', 'audience'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
@@ -118,7 +118,7 @@ const MAX_NOT_BEFORE_MS = Date.UTC(2100, 0, 1);
 const SHARED_WAITS = new Set(['nobody', 'a_person', 'the_other_team', 'a_computer']);
 const SHARED_WITHS = new Set(['us', 'them', 'both']);
 const SHARED_REF_RE = /^[a-f0-9]{16}$/;
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_against']);
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_ask', 'shared_question', 'shared_choices', 'shared_against', 'shared_retracted_notes']);
 
 /* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
  * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
@@ -649,11 +649,42 @@ function cleanFields(S, raw, selfId, repos) {
       if (typeof v !== 'string' || !SHARED_WITHS.has(v)) return { error: 'shared_with must be us, them, both, or null' };
       out.shared_with = v;
     }
+    if (k === 'shared_ask') {
+      if (v === null) { out.shared_ask = null; continue; }
+      if (typeof v !== 'string' || !APPROVAL.test(v)) return { error: 'shared_ask must be an ask id (like A1) or null' };
+      out.shared_ask = v;
+    }
+    if (k === 'shared_question') {
+      if (v === null) { out.shared_question = null; continue; }
+      if (!text(v, LIMITS.what, true)) return { error: `shared_question is 1 to ${LIMITS.what} characters` };
+      if (hasControl(v)) return { error: 'shared_question must be a single line with no control characters' };
+      out.shared_question = v.trim();
+    }
+    if (k === 'shared_choices') {
+      if (v === null) { out.shared_choices = null; continue; }
+      if (!Array.isArray(v) || v.length < 2 || v.length > LIMITS.options) {
+        return { error: `shared_choices must be 2 to ${LIMITS.options} choices, or null` };
+      }
+      const cleaned = [];
+      for (const opt of v) {
+        if (!text(opt, LIMITS.option, true)) return { error: `each shared_choices entry is 1 to ${LIMITS.option} characters` };
+        if (hasControl(opt)) return { error: 'shared_choices entries must be single lines with no control characters' };
+        cleaned.push(opt.trim());
+      }
+      if (new Set(cleaned).size !== cleaned.length) return { error: 'shared_choices entries must be distinct' };
+      out.shared_choices = cleaned;
+    }
     if (k === 'shared_against') {
       if (v === null) { out.shared_against = null; continue; }
       if (!text(v, LIMITS.sharedAgainst, true)) return { error: `shared_against is 1 to ${LIMITS.sharedAgainst} characters` };
       if (hasControl(v)) return { error: 'shared_against must be a single line with no control characters' };
       out.shared_against = v.trim();
+    }
+    if (k === 'shared_retracted_notes') {
+      if (!Array.isArray(v) || v.length > 500 || !v.every((n) => Number.isInteger(n) && n > 0)) {
+        return { error: 'shared_retracted_notes must be an array of positive event seq numbers' };
+      }
+      out.shared_retracted_notes = [...new Set(v)];
     }
   }
   return { fields: out };
@@ -752,7 +783,7 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview, shared, shared_title, shared_wait, shared_with, shared_against } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview, shared, shared_title, shared_wait, shared_with, shared_ask, shared_question, shared_choices, shared_against } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
@@ -767,13 +798,16 @@ export function decide(S, actor, req, now, ctx = {}) {
       ...(shared_title !== undefined && shared_title !== null ? { shared_title } : {}),
       ...(shared_wait !== undefined && shared_wait !== null ? { shared_wait } : {}),
       ...(shared_with !== undefined && shared_with !== null ? { shared_with } : {}),
+      ...(shared_ask !== undefined && shared_ask !== null ? { shared_ask } : {}),
+      ...(shared_question !== undefined && shared_question !== null ? { shared_question } : {}),
+      ...(shared_choices !== undefined && shared_choices !== null ? { shared_choices } : {}),
       ...(shared_against !== undefined && shared_against !== null ? { shared_against } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
     const f = c.fields;
     const steers = steersAll || leadOf(S, f.project) === actor.name;
-    const touchesShared = 'shared' in f || 'shared_title' in f || 'shared_wait' in f || 'shared_with' in f || 'shared_against' in f;
+    const touchesShared = 'shared' in f || 'shared_title' in f || 'shared_wait' in f || 'shared_with' in f || 'shared_ask' in f || 'shared_question' in f || 'shared_choices' in f || 'shared_against' in f;
     if (touchesShared && !steers) return refuse('role', 'only the project lead, the router or the human sets shared ticket fields');
     if (f.shared === true) {
       const allowed = ctx.sharedProjects instanceof Set ? ctx.sharedProjects.has(f.project) : Array.isArray(ctx.sharedProjects) && ctx.sharedProjects.includes(f.project);
@@ -963,12 +997,14 @@ export function decide(S, actor, req, now, ctx = {}) {
       const fkeys = req.fields && typeof req.fields === 'object' && !Array.isArray(req.fields) ? Object.keys(req.fields) : [];
       const addsOwn = isWorker && !t.check && fkeys.length === 1 && fkeys[0] === 'check';
       const setsPreview = isWorker && fkeys.length === 1 && fkeys[0] === 'preview';
-      if (!steers && !addsOwn && !setsPreview) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
+      const retractsOwn = ctx.retractNoteAuthor === actor.name && fkeys.length === 1 && fkeys[0] === 'shared_retracted_notes';
+      if (!steers && !addsOwn && !setsPreview && !retractsOwn) return refuse('role', 'only the lead, the router or the human changes a ticket\'s fields');
       if (setsPreview && !steers && CLOSED.has(t.state)) return refuse('closed', `${t.id} is ${t.state}`);
       const c = cleanFields(S, req.fields, t.id, ctx.repos);
       if (c.error) return refuse('bad_request', c.error);
       const f = c.fields;
       if (Object.keys(f).length === 0) return refuse('bad_request', 'nothing to set');
+      if (retractsOwn && !steers) return accept([ev('set', { fields: f })]);
       if (setsPreview && !steers) return accept([ev('set', { fields: f })]);
       // someone reads a goal ticket's answers, so a check that reads nothing (a push, a CI run) never stands on one,
       // and neither does a check its worker picked for itself
@@ -1048,6 +1084,10 @@ export function decide(S, actor, req, now, ctx = {}) {
           if (typeof ref !== 'string' || !SHARED_REF_RE.test(ref)) return refuse('bad_request', 'could not assign a 16-character shared ref');
           f.shared_ref = ref;
         }
+      }
+      if ('shared_ask' in f && f.shared_ask !== null) {
+        const matchAsk = asksOf(t).find((a) => a && a.id === f.shared_ask && a.to === 'human' && !a.action);
+        if (!matchAsk) return refuse('bad_request', `shared_ask ${f.shared_ask} is not an open human decision ask on ${t.id}`);
       }
       const sharedEnded = t.shared === true && f.shared === false;
       return accept([ev('set', { fields: f, ...(sharedEnded ? { shared_ended_at: now } : {}) })]);

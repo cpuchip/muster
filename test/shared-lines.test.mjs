@@ -302,15 +302,18 @@ test('byte-for-byte invariance under house noise (body + headers except Date) an
   }
 });
 
-test('shared question requires shared_against; unsharing emits no_longer_shared for 24h then disappears; ref stays immutable', async () => {
+test('shared question tied to ONE ask by id with lead-written fields; second ask, third same-word ask, and house title change stay byte-for-byte identical; shared notes can be taken back; over 40 drops done first', async () => {
   let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
   const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
   const base = await listen(s.server);
   try {
     const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
     const workerTok = s.app.store.tokens.mint('worker-a', 'seat', clock);
+    const otherTok = s.app.store.tokens.mint('other-a', 'seat', clock);
     const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
     const outwardTok = s.app.store.tokens.mint('sender-a', 'outward', clock);
+    const hCode = s.app.store.human.signinCode('owner', clock);
+    const hCookie = `muster_session=${s.app.store.human.redeem(hCode, clock).session}`;
 
     await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
     const o = await apiJson(base, leadTok, 'POST', '/api/tickets', {
@@ -326,33 +329,119 @@ test('shared question requires shared_against; unsharing emits no_longer_shared 
     const origRef = o.body.ticket.shared_ref;
     await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/claim`, {});
 
-    // Ask and promote to human stage WITHOUT shared_against -> question MUST be null
-    const ask = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/ask`, {
-      what: 'Which palette should we ship first?',
+    const baseline = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+
+    // Changing house title at home changes NOTHING outside (byte-for-byte identical)
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { title: 'Internal secret rename' },
+    })).status, 200);
+    const afterTitle = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(baseline.raw.equals(afterTitle.raw), 'changing house title must leave /api/outward byte-for-byte identical');
+
+    // Ask A1 and promote to human stage WITHOUT lead-written shared ask fields -> stays byte-for-byte identical
+    const ask1 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/ask`, {
+      what: 'Internal house wording for palette?',
       why: 'Both look good.',
-      options: ['Warm wood', 'Deep blue'],
-      recommend: 'Warm wood',
+      options: ['Internal Wood', 'Internal Blue'],
+      recommend: 'Internal Wood',
       against: 'Internal concern naming a seat',
     });
-    assert.equal(ask.status, 200);
-    const aid = ask.body.ticket.approval.id;
-    await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid, recommend: 'Warm wood', against: 'Internal concern naming a seat' });
-    await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid, recommend: 'Warm wood', against: 'Internal concern naming a seat' });
+    assert.equal(ask1.status, 200);
+    const aid1 = ask1.body.ticket.approval.id;
+    await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid1, recommend: 'Internal Wood', against: 'Internal concern naming a seat' });
+    await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid1, recommend: 'Internal Wood', against: 'Internal concern naming a seat' });
 
-    const qNone = await apiJson(base, outwardTok, 'GET', '/api/outward');
-    assert.equal(qNone.body.lines[0].question, null, 'without shared_against, question must be null');
-    assert.equal(qNone.body.lines[0].waits, 'a_person');
+    const qNone = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(baseline.raw.equals(qNone.raw), 'unshared human ask must leave /api/outward byte-for-byte identical');
+    assert.equal(JSON.parse(qNone.text).lines[0].question, null);
 
-    // Set shared_against -> question now appears with exact choices and shared_against
+    // Lead sets shared_ask + shared_question + shared_choices + shared_against -> ONLY lead-written words go out
     assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
-      fields: { shared_against: 'Warm wood has lower contrast in bright sunlight.' },
+      fields: {
+        shared_ask: aid1,
+        shared_question: 'Which palette should we ship first?',
+        shared_choices: ['Warm wood', 'Deep blue'],
+        shared_against: 'Warm wood has lower contrast in bright sunlight.',
+      },
     })).status, 200);
     const qSome = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(qSome.body.lines[0].state, 'waiting');
+    assert.equal(qSome.body.lines[0].waits, 'a_person');
     assert.deepEqual(qSome.body.lines[0].question, {
       text: 'Which palette should we ship first?',
       choices: ['Warm wood', 'Deep blue'],
       against: 'Warm wood has lower contrast in bright sunlight.',
     });
+
+    // Withdraw A1 -> question becomes null and state returns to working/nobody
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/withdraw`, { approval: aid1, reason: 'settled' })).status, 200);
+    const afterWithdraw = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.equal(JSON.parse(afterWithdraw.text).lines[0].question, null);
+    assert.ok(baseline.raw.equals(afterWithdraw.raw), 'withdrawing A1 restores baseline outward bytes');
+
+    // Second house ask A2 ("May I use the spare room on Friday?") -> MUST stay home, byte-for-byte identical
+    const ask2 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/ask`, {
+      what: 'May I use the spare room on Friday?',
+      why: 'Private house question.',
+      options: ['Yes', 'No'],
+      recommend: 'Yes',
+      against: 'Busy afternoon',
+    });
+    assert.equal(ask2.status, 200);
+    const aid2 = ask2.body.ticket.approval.id;
+    await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid2, recommend: 'Yes', against: 'Busy afternoon' });
+    await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid2, recommend: 'Yes', against: 'Busy afternoon' });
+    const afterAsk2 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(afterWithdraw.raw.equals(afterAsk2.raw), 'a second unshared ask must leave /api/outward byte-for-byte identical');
+
+    // Third ask A3 with the EXACT same words as A1 -> still stays home because id !== aid1
+    const ask3 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/ask`, {
+      what: 'Which palette should we ship first?',
+      why: 'Same words, new ask id.',
+      options: ['Warm wood', 'Deep blue'],
+      recommend: 'Warm wood',
+      against: 'Warm wood has lower contrast in bright sunlight.',
+    });
+    assert.equal(ask3.status, 200);
+    const aid3 = ask3.body.ticket.asks.at(-1).id;
+    await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid3, recommend: 'Warm wood', against: 'Warm wood has lower contrast in bright sunlight.' });
+    await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid3, recommend: 'Warm wood', against: 'Warm wood has lower contrast in bright sunlight.' });
+    const afterAsk3 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(afterWithdraw.raw.equals(afterAsk3.raw), 'a third ask with the same words must still leave /api/outward byte-for-byte identical');
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/withdraw`, { approval: aid2, reason: 'done' })).status, 200);
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/withdraw`, { approval: aid3, reason: 'done' })).status, 200);
+
+    // Must 2: shared note can be taken back by writer, lead, or human; unrelated seat gets 403; house keeps the note
+    const n1 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/note`, { text: 'Writer note for both teams', audience: 'shared' });
+    assert.equal(n1.status, 200);
+    const n2 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/note`, { text: 'Second shared note', audience: 'shared' });
+    assert.equal(n2.status, 200);
+    const n3 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/note`, { text: 'Third shared note', audience: 'shared' });
+    assert.equal(n3.status, 200);
+    const evsNow = (await apiJson(base, leadTok, 'GET', `/api/tickets/${tid}`)).body.events.filter((e) => e.kind === 'note' && e.audience === 'shared');
+    assert.equal(evsNow.length, 3);
+    assert.equal((await apiJson(base, outwardTok, 'GET', '/api/outward')).body.lines[0].notes.length, 3);
+
+    // Unrelated seat cannot retract
+    assert.equal((await apiJson(base, otherTok, 'POST', `/api/tickets/${tid}/note/${evsNow[0].seq}/house`, {})).status, 403);
+    // Direct set of shared_retracted_notes by worker is refused
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared_retracted_notes: [evsNow[0].seq] } })).status, 403);
+    // Writer retracts own note -> gone from outward, kept in house
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/note/${evsNow[0].seq}/house`, {})).status, 200);
+    // Lead retracts second note (and idempotent second call)
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/note/${evsNow[1].seq}/house`, {})).status, 200);
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/note/${evsNow[1].seq}/house`, {})).status, 200);
+    // Human retracts third note via real session cookie
+    const humanRetract = await fetch(`${base}/api/tickets/${tid}/note/${evsNow[2].seq}/house`, {
+      method: 'POST',
+      headers: { Cookie: hCookie, Origin: base, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(humanRetract.status, 200);
+
+    assert.deepEqual((await apiJson(base, outwardTok, 'GET', '/api/outward')).body.lines[0].notes, [], 'retracted notes are gone from /api/outward');
+    const houseNotesAfter = (await apiJson(base, leadTok, 'GET', `/api/tickets/${tid}`)).body.events.filter((e) => e.kind === 'note');
+    assert.equal(houseNotesAfter.length, 3, 'house keeps every retracted note intact');
 
     // Turn shared OFF -> state becomes no_longer_shared (with empty notes and null question) for 24h
     assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared: false } })).status, 200);
@@ -372,7 +461,7 @@ test('shared question requires shared_against; unsharing emits no_longer_shared 
     const reshared = await apiJson(base, outwardTok, 'GET', '/api/outward');
     assert.equal(reshared.body.lines[0].ref, origRef);
 
-    // Must 2: canceling a shared ticket shows no_longer_shared for 24h, then disappears,
+    // Must 2 (earlier): canceling a shared ticket shows no_longer_shared for 24h, then disappears,
     // and a later house note on the canceled ticket MUST NOT resurrect it (stays byte-for-byte identical)
     const o2 = await apiJson(base, leadTok, 'POST', '/api/tickets', {
       title: 'Shared ticket to cancel',
@@ -399,6 +488,26 @@ test('shared question requires shared_against; unsharing emits no_longer_shared 
     const canceledGone2 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
     assert.ok(canceledGone1.raw.equals(canceledGone2.raw), 'house note on canceled shared ticket past 24h must not resurrect it');
     assert.deepEqual(canceledGone2.headers, canceledGone1.headers);
+
+    // Should (c): over 40 shared tickets drops done/no_longer_shared first so waiting/working tickets stay
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared_wait: 'a_person' } })).status, 200);
+    for (let i = 0; i < 45; i++) {
+      const mk = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+        title: `Extra ${i}`,
+        project: 'alpha',
+        worker: 'worker-a',
+        shared: true,
+        shared_title: `Extra line ${i}`,
+      });
+      assert.equal(mk.status, 200);
+      if (i < 5) {
+        await apiJson(base, foremanTok, 'POST', `/api/tickets/${mk.body.ticket.id}/cancel`, { reason: 'done-extra' });
+      }
+    }
+    const capped = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(capped.body.lines.length, 40);
+    assert.ok(capped.body.lines.some((l) => l.ref === origRef && l.state === 'waiting'), 'waiting line must not be dropped when over 40');
+    assert.ok(!capped.body.lines.some((l) => l.state === 'no_longer_shared'), 'no_longer_shared lines drop before active ones');
   } finally {
     await s.close();
   }
@@ -475,6 +584,87 @@ test('scripts/shared-lines.mjs: fail-closed gate config, read-only log on gate f
     }));
     assert.throws(() => loadSenderConfig(emptyGateCfg), /gateCommands/);
 
+    // Must 3 + Ruling 2: exact allowHttpBoardUrl for board ONLY, never pattern, never target
+    const meshCfgBad = join(dir, 'mesh-bad.json');
+    writeFileSync(meshCfgBad, JSON.stringify({
+      boardUrl: 'http://board.example:4010',
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+    }));
+    assert.throws(() => loadSenderConfig(meshCfgBad), /allowHttpBoardUrl/);
+    const meshCfgWild = join(dir, 'mesh-wild.json');
+    writeFileSync(meshCfgWild, JSON.stringify({
+      boardUrl: 'http://board.example:4010',
+      allowHttpBoardUrl: 'http://*.example:4010',
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+    }));
+    assert.throws(() => loadSenderConfig(meshCfgWild), /allowHttpBoardUrl/);
+    const meshCfgTarget = join(dir, 'mesh-target.json');
+    writeFileSync(meshCfgTarget, JSON.stringify({
+      boardUrl: 'http://board.example:4010',
+      allowHttpBoardUrl: 'http://board.example:4010',
+      targetUrl: 'http://board.example:4010/api/servers/s1/shared-lines',
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+    }));
+    assert.throws(() => loadSenderConfig(meshCfgTarget), /targetUrl/);
+    const meshCfgOk = join(dir, 'mesh-ok.json');
+    writeFileSync(meshCfgOk, JSON.stringify({
+      boardUrl: 'http://board.example:4010',
+      allowHttpBoardUrl: 'http://board.example:4010',
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+    }));
+    const meshLoaded = loadSenderConfig(meshCfgOk);
+    assert.equal(meshLoaded.boardUrl, 'http://board.example:4010');
+    assert.equal(meshLoaded.intervalHours, 12, 'default beat is 12 hours');
+
+    // Should (a): sender rebuilds each line strictly from contract v1 so unknown fields never leave
+    const fakeBoard = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        v: 1,
+        lines: [{
+          ref: '0123456789abcdef',
+          title: 'Clean task',
+          with: 'us',
+          state: 'working',
+          waits: 'nobody',
+          question: null,
+          notes: [{ text: 'Clean note', by: 'secret-author' }],
+          worker: 'secret-seat',
+        }],
+      }));
+    });
+    const fakeBase = await listen(fakeBoard);
+    try {
+      received.length = 0;
+      const stripRes = await runOnce({
+        boardUrl: fakeBase,
+        targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+        boardToken: 'a',
+        targetToken: 'tgt_secret_123',
+        gateCommands: [[process.execPath, gateScript]],
+        timeoutMs: 5000,
+      }, { now: () => clock, log: () => {} });
+      assert.equal(stripRes.sent, true);
+      assert.ok(!received[0].body.includes('secret-seat') && !received[0].body.includes('secret-author'));
+      assert.deepEqual(Object.keys(JSON.parse(received[0].body).lines[0]), ['ref', 'title', 'with', 'state', 'waits', 'question', 'notes']);
+    } finally {
+      await new Promise((r) => fakeBoard.close(r));
+    }
+    received.length = 0;
+
+    // Beat 4 returns 409 "This trial has ended" -> daemon stops for good with exit 0 and writes ended marker
+    // Should (b): restarting the same daemon sends NOTHING (0 requests) and exits 0 cleanly
     const cfgFile = join(dir, 'sender.json');
     writeFileSync(cfgFile, JSON.stringify({
       boardUrl: base,
@@ -537,7 +727,7 @@ test('scripts/shared-lines.mjs: fail-closed gate config, read-only log on gate f
     assert.equal(chkBad.status, 1);
     assert.ok(!chkBad.stdout.includes('FORBIDDENWORD') && !chkBad.stderr.includes('FORBIDDENWORD'));
 
-    // Must 1 + Basecamp #5: real standalone daemon process with short beat (120ms):
+    // Daemon error resilience and 409 trial-end stop: real standalone daemon process with short beat (120ms):
     // receives 3 beats (including 500 and 401 errors without crashing or speeding up), stays alive after beat 3,
     // and stops for good cleanly on beat 4 when target returns 409 "This trial has ended".
     received.length = 0;
@@ -576,7 +766,7 @@ test('scripts/shared-lines.mjs: fail-closed gate config, read-only log on gate f
       assert.ok(received[1].at - received[0].at >= 80, '500 error must not speed up next beat');
       assert.ok(received[2].at - received[1].at >= 80, '401 error must not speed up next beat');
 
-      // Beat 4 returns 409 "This trial has ended" -> daemon stops for good with exit 0
+      // Beat 4 returns 409 "This trial has ended" -> daemon stops for good with exit 0 and persists ended marker
       assert.ok(await waitFor(() => exitCode !== null), 'daemon must stop for good on 409 trial ended');
       assert.equal(exitCode, 0);
       assert.equal(received.length, 4);
@@ -587,10 +777,18 @@ test('scripts/shared-lines.mjs: fail-closed gate config, read-only log on gate f
       assert.match(stderr, /sent 1, held back 1/);
       assert.match(stderr, /stopped: this trial has ended/);
       assert.ok(!stderr.includes('FORBIDDENWORD'));
+
+      // Should (b): restarting the ended daemon sends NOTHING and exits 0 immediately
+      const restart = spawnSync(process.execPath, ['scripts/shared-lines.mjs', '--config', daemonCfg], { encoding: 'utf8', timeout: 5000 });
+      assert.equal(restart.status, 0);
+      assert.equal(received.length, 4, 'restarted ended sender must send zero requests');
     } finally {
       if (exitCode === null) child.kill('SIGTERM');
     }
 
+    // Fixed 12-hour default beat math: at 01:00:00Z with default interval 12h, minute 15 -> next is 12:15:00Z (11h15m)
+    const d12 = nextBeatDelayMs(Date.UTC(2026, 5, 1, 1, 0, 0), undefined, 15);
+    assert.equal(d12, (11 * 60 + 15) * 60 * 1000);
     // Fixed 3-hour beat math: at 01:00:00Z with interval 3h, minute 15 -> next is 03:15:00Z (2h15m)
     const d1 = nextBeatDelayMs(Date.UTC(2026, 5, 1, 1, 0, 0), 3, 15);
     assert.equal(d1, (2 * 60 + 15) * 60 * 1000);

@@ -516,7 +516,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return named.find(([, n]) => !names.includes(n)) || null;
   };
 
-  function act(actor, req) {
+  function act(actor, req, extraCtx = null) {
     const t = now();
     const lost = noSeat(actor, req);
     if (lost) {
@@ -530,7 +530,8 @@ export function makeApp(cfg = {}, deps = {}) {
         return { ok: false, code: 'role', message: 'only the human, the router or the project lead writes quietly; leave quiet out' };
       }
     }
-    const r = store.submit(actor, req, t, quietNow ? { ...ctx(), quiet: true } : ctx());
+    const baseCtx = quietNow ? { ...ctx(), quiet: true } : ctx();
+    const r = store.submit(actor, req, t, extraCtx ? { ...baseCtx, ...extraCtx } : baseCtx);
     if (!r.ok) return r;
     // the event is the record and it is already down; a fault in telling people must not undo or hide it
     try {
@@ -981,7 +982,11 @@ export function makeApp(cfg = {}, deps = {}) {
     ...(t.shared_title !== undefined ? { shared_title: t.shared_title } : {}),
     ...(t.shared_wait !== undefined ? { shared_wait: t.shared_wait } : {}),
     ...(t.shared_with !== undefined ? { shared_with: t.shared_with } : {}),
-    ...(t.shared_against !== undefined ? { shared_against: t.shared_against } : {}) });
+    ...(t.shared_ask !== undefined ? { shared_ask: t.shared_ask } : {}),
+    ...(t.shared_question !== undefined ? { shared_question: t.shared_question } : {}),
+    ...(t.shared_choices !== undefined ? { shared_choices: t.shared_choices } : {}),
+    ...(t.shared_against !== undefined ? { shared_against: t.shared_against } : {}),
+    ...(Array.isArray(t.shared_retracted_notes) && t.shared_retracted_notes.length ? { shared_retracted_notes: t.shared_retracted_notes } : {}) });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -1606,7 +1611,13 @@ export function makeApp(cfg = {}, deps = {}) {
         if (!mayOutward || (checkInOnly.has(actor.name) && actor.role !== 'human')) {
           return bad(403, 'role', 'only an outward token or a lead may read /api/outward');
         }
-        return { status: 200, outward: true, body: buildOutwardPayload(S, store.eventsOf, sharedProjects, now()) };
+        return {
+          status: 200,
+          outward: true,
+          body: buildOutwardPayload(S, store.eventsOf, sharedProjects, now(), {
+            onOverflow: (dropped, total) => log(`outward: capped at 40 lines (${dropped} of ${total} dropped, done first)`),
+          }),
+        };
       }
       if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
       return bad(404, 'not_found', 'no such path');
@@ -1708,6 +1719,22 @@ export function makeApp(cfg = {}, deps = {}) {
         const w = f ? store.blobs.where(f.sha256) : null;
         if (!w) return bad(404, 'no_file', 'no such file on this ticket');
         return { status: 200, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: f.type, name: f.name };
+      }
+      if (seg.length === 6 && seg[3] === 'note' && seg[5] === 'house' && method === 'POST') {
+        const seq = Number(seg[4]);
+        if (!Number.isInteger(seq) || seq < 1 || String(seq) !== seg[4]) return bad(400, 'bad_request', 'note seq must be a positive integer');
+        const noteEv = store.eventsOf(t.id).find((e) => e.seq === seq && e.kind === 'note');
+        if (!noteEv || noteEv.audience !== 'shared') return bad(404, 'no_note', 'no such shared note on this ticket');
+        const isLead = actor.role === 'seat' && leadOf(S, t.project) === actor.name;
+        const isWriter = noteEv.by === actor.name;
+        const mayRetract = isWriter || isLead || actor.role === 'foreman' || actor.role === 'human';
+        if (!mayRetract) return bad(403, 'role', 'only the note writer, the project lead, the router or the human may take back a shared note');
+        const prev = Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : [];
+        if (prev.includes(seq)) return { status: 200, body: { ok: true, ticket: full(t), seq, alreadyRetracted: true } };
+        const extraCtx = isWriter ? { retractNoteAuthor: actor.name } : null;
+        const r = act(actor, { kind: 'set', ticket: t.id, fields: { shared_retracted_notes: [...prev, seq] } }, extraCtx);
+        if (!r.ok) return { status: status(r), body: r };
+        return { status: 200, body: { ok: true, ticket: full(S.tickets.get(t.id)), seq } };
       }
       if (seg.length === 4 && seg[3] === 'attach' && method === 'POST') {
         const p = putFile(body);

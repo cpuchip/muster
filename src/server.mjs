@@ -849,10 +849,12 @@ export function makeServer(cfg = {}, deps = {}) {
     {
       const auth = String(req.headers.authorization || '').trim();
       const m = /^Bearer\s+(\S+)$/i.exec(auth);
-      const rawTok = m ? m[1] : (auth && !auth.includes(' ') ? auth : '');
-      if (rawTok) {
+      const authTok = m ? m[1] : (auth && !auth.includes(' ') ? auth : '');
+      const queryTok = String(url.searchParams.get('token') || '').trim();
+      for (const rawTok of [authTok, queryTok]) {
+        if (!rawTok) continue;
         const tok = app.store.tokens.verify(rawTok);
-        if (tok && tok.role === 'outward' && !(req.method === 'GET' && path === '/api/outward')) {
+        if (tok && tok.role === 'outward' && !(req.method === 'GET' && path === '/api/outward' && rawTok === authTok && !queryTok)) {
           return send(res, 403, { ok: false, code: 'role', message: 'an outward token only reads GET /api/outward' });
         }
       }

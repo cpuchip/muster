@@ -24,6 +24,7 @@ export const GATE_FAILED_NOTE = "a line didn't pass";
 
 const WITH_SET = new Set(OUTWARD_WITH);
 const WAITS_SET = new Set(OUTWARD_WAITS);
+const STATE_KEEP_RANK = { waiting: 0, working: 1, planned: 2, done: 3, no_longer_shared: 4 };
 
 /* Parse cfg.sharedProjects: empty list by default (= nothing is shared).
  * Throws on misnamed keys or invalid entries so a typo stops the board at start. */
@@ -67,21 +68,50 @@ function closedEventAt(t, eventsOf) {
   return null;
 }
 
-function outwardStateOf(t, sharedActive, now, eventsOf) {
+/* Outward question: strictly lead-written fields tied to ONE specific open human ask by id.
+ * Never reads house ask wording or choices, and never attaches to any other ask. */
+function outwardQuestionOf(t, sharedActive) {
+  if (!sharedActive) return null;
+  if (t.state === 'checked_done' || t.state === 'failed' || t.state === 'canceled') return null;
+  if (typeof t.shared_ask !== 'string' || !t.shared_ask.trim()) return null;
+  const openSharedAsk = asksOf(t).find((a) => a && a.id === t.shared_ask && a.to === 'human' && !a.action);
+  if (!openSharedAsk) return null;
+  if (typeof t.shared_question !== 'string' || !t.shared_question.trim() || t.shared_question.length > OUTWARD_QUESTION_MAX) {
+    return null;
+  }
+  if (!Array.isArray(t.shared_choices) || t.shared_choices.length < 2 || t.shared_choices.length > 4
+    || !t.shared_choices.every((opt) => typeof opt === 'string' && opt.trim().length > 0 && opt.length <= OUTWARD_CHOICE_MAX)) {
+    return null;
+  }
+  if (typeof t.shared_against !== 'string' || !t.shared_against.trim() || t.shared_against.length > OUTWARD_AGAINST_MAX) {
+    return null;
+  }
+  return {
+    text: String(t.shared_question),
+    choices: t.shared_choices.map((opt) => String(opt)),
+    against: String(t.shared_against),
+  };
+}
+
+function outwardStateOf(t, sharedActive, now, eventsOf, hasSharedQuestion) {
   if (!sharedActive) {
     if (Number.isFinite(t.sharedEndedAt) && now - t.sharedEndedAt < NO_LONGER_SHARED_MS) {
       return 'no_longer_shared';
     }
     return null;
   }
+  const explicitWait = typeof t.shared_wait === 'string' && WAITS_SET.has(t.shared_wait) && t.shared_wait !== 'nobody';
   if (t.state === 'queued') return 'planned';
-  if (t.state === 'claimed') return 'working';
+  if (t.state === 'claimed') return explicitWait ? 'waiting' : 'working';
   if (t.state === 'claimed_done') {
-    return t.check && t.check.kind === 'human' ? 'waiting' : 'working';
+    return (t.check && t.check.kind === 'human') || explicitWait ? 'waiting' : 'working';
   }
-  if (t.state === 'needs_lead' || t.state === 'needs_foreman' || t.state === 'needs_human' || t.state === 'blocked') {
-    return 'waiting';
+  // An unshared house ask does not flip outward state to waiting; only an explicitly shared ask
+  // or an explicit shared_wait set by the lead moves outward state to waiting.
+  if (t.state === 'needs_lead' || t.state === 'needs_foreman' || t.state === 'needs_human') {
+    return hasSharedQuestion || explicitWait ? 'waiting' : 'working';
   }
+  if (t.state === 'blocked') return 'waiting';
   if (t.state === 'checked_done') return 'done';
   // Failed or canceled shared tickets show no_longer_shared for one day after the fail/cancel event
   // (never t.updated, so later house notes/attachments/links cannot resurrect a closed ticket).
@@ -92,59 +122,44 @@ function outwardStateOf(t, sharedActive, now, eventsOf) {
   return null;
 }
 
-function outwardWaitsOf(t, state) {
+function outwardWaitsOf(t, state, hasSharedQuestion) {
   if (state === 'done' || state === 'no_longer_shared') return 'nobody';
   if (typeof t.shared_wait === 'string' && WAITS_SET.has(t.shared_wait)) return t.shared_wait;
-  if (t.state === 'needs_human') return 'a_person';
+  if (hasSharedQuestion) return 'a_person';
   if (t.state === 'claimed_done' && t.check && t.check.kind === 'human') return 'a_person';
   if (t.state === 'blocked' && t.hold && t.hold.kind === 'human') return 'a_person';
   return 'nobody';
 }
 
-function outwardQuestionOf(t, state) {
-  if (state === 'done' || state === 'no_longer_shared') return null;
-  if (typeof t.shared_against !== 'string' || !t.shared_against.trim() || t.shared_against.length > OUTWARD_AGAINST_MAX) {
-    return null;
-  }
-  const openHumanAsk = asksOf(t).find((a) =>
-    a && a.to === 'human' && !a.action
-    && typeof a.what === 'string' && a.what.trim().length > 0 && a.what.length <= OUTWARD_QUESTION_MAX
-    && Array.isArray(a.options) && a.options.length >= 2 && a.options.length <= 4
-    && a.options.every((opt) => typeof opt === 'string' && opt.trim().length > 0 && opt.length <= OUTWARD_CHOICE_MAX),
-  );
-  if (!openHumanAsk) return null;
-  return {
-    text: String(openHumanAsk.what),
-    choices: openHumanAsk.options.map((opt) => String(opt)),
-    against: String(t.shared_against),
-  };
-}
-
 function outwardNotesOf(t, state, eventsOf) {
   if (state === 'no_longer_shared') return [];
+  const retracted = new Set(Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : []);
   const evs = eventsOf(t.id);
   const shared = [];
   for (const e of evs) {
     if (e.kind !== 'note' || e.audience !== 'shared') continue;
+    if (retracted.has(e.seq)) continue;
     if (typeof e.text !== 'string' || !e.text.trim() || e.text.length > OUTWARD_NOTE_MAX) continue;
     shared.push({ text: String(e.text) });
   }
   return shared.slice(-OUTWARD_MAX_NOTES);
 }
 
-/* Build { v: 1, lines } field-by-field from the ticket store. */
-export function buildOutwardPayload(S, eventsOf, sharedProjects, now) {
+/* Build { v: 1, lines } field-by-field from the ticket store.
+ * If more than OUTWARD_MAX_LINES exist, drop no_longer_shared and done ones first (never waiting/active),
+ * call opts.onOverflow(dropped) to log the drop without ticket names, then sort kept lines by ref. */
+export function buildOutwardPayload(S, eventsOf, sharedProjects, now, opts = {}) {
   const lines = [];
   for (const t of S.tickets.values()) {
     if (typeof t.shared_ref !== 'string' || !OUTWARD_REF_RE.test(t.shared_ref)) continue;
     if (typeof t.shared_title !== 'string' || !t.shared_title.trim() || t.shared_title.length > OUTWARD_TITLE_MAX) continue;
     const projectAllowed = sharedProjects instanceof Set && sharedProjects.has(t.project);
     const sharedActive = t.shared === true && projectAllowed;
-    const state = outwardStateOf(t, sharedActive, now, eventsOf);
+    const question = outwardQuestionOf(t, sharedActive);
+    const state = outwardStateOf(t, sharedActive, now, eventsOf, question !== null);
     if (!state) continue;
     const teamWith = typeof t.shared_with === 'string' && WITH_SET.has(t.shared_with) ? t.shared_with : 'us';
-    const waits = outwardWaitsOf(t, state);
-    const question = outwardQuestionOf(t, state);
+    const waits = outwardWaitsOf(t, state, question !== null);
     const notes = outwardNotesOf(t, state, eventsOf);
     lines.push({
       ref: String(t.shared_ref),
@@ -152,13 +167,22 @@ export function buildOutwardPayload(S, eventsOf, sharedProjects, now) {
       with: teamWith,
       state,
       waits,
-      question,
+      question: state === 'done' || state === 'no_longer_shared' ? null : question,
       notes,
     });
   }
-  lines.sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
+  let kept = lines;
+  if (lines.length > OUTWARD_MAX_LINES) {
+    const dropped = lines.length - OUTWARD_MAX_LINES;
+    kept = [...lines]
+      .sort((a, b) => (STATE_KEEP_RANK[a.state] ?? 9) - (STATE_KEEP_RANK[b.state] ?? 9)
+        || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0))
+      .slice(0, OUTWARD_MAX_LINES);
+    if (typeof opts.onOverflow === 'function') opts.onOverflow(dropped, lines.length);
+  }
+  kept.sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
   return {
     v: OUTWARD_VERSION,
-    lines: lines.slice(0, OUTWARD_MAX_LINES),
+    lines: kept,
   };
 }

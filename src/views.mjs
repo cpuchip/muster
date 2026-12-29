@@ -1633,14 +1633,20 @@ export function ticket(t, events, now, who) {
   const his = waitingNow ? asksAt(t, ['human']) : [];
   const early = waitingNow ? asksAt(t, ['lead', 'foreman']) : [];
   const cardAsks = new Set([...his, ...early].map((a) => a.id));
+  const retractedNotes = new Set(Array.isArray(t.shared_retracted_notes) ? t.shared_retracted_notes : []);
+  const isStationView = Boolean(who && who.isStation === true);
   const line = (e) => {
     if (e.kind === 'link') return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${sLink(e.by)}</span><br>linked <a href="${esc(e.url)}" rel="noreferrer noopener">${esc(e.label || e.url)}</a></li>`;
     const stamp = `<span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}${e.quiet ? ' \u00b7 quiet: no one was told' : ''}</span>`;
     if (e.kind === 'attach' && e.file) return `<li>${stamp}<br>attached <a class="ref" href="/api/tickets/${esc(t.id)}/files/${esc(e.file.sha256)}">${esc(e.file.name)}</a> (${fileSize(e.file.size)})</li>`;
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
+    const noteTag = e.audience === 'shared' ? (retractedNotes.has(e.seq) ? '[taken back · only us] ' : '[both teams] ') : '';
+    const retractForm = !isStationView && e.kind === 'note' && e.audience === 'shared' && !retractedNotes.has(e.seq)
+      ? `<form class="inline" data-post="/api/tickets/${esc(t.id)}/note/${e.seq}/house" data-done="Taken back to house only."><button type="submit" class="btn-s">Keep in house</button></form>`
+      : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${e.audience === 'shared' ? '[both teams] ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: `${noteTag}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});
@@ -1668,7 +1674,7 @@ export function ticket(t, events, now, who) {
       gate_close: 'gate opened at its scheduled time',
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
-    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d, t.repo)}</li>`;
+    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}>${stamp}<br>${rich(d, t.repo)}${retractForm}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
