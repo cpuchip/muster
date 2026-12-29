@@ -89,7 +89,7 @@ async function main() {
   const store = openStore(cfg.db);
   try {
     if (cmd === 'token' && sub === 'mint') {
-      const name = args[2]; if (!name || name.startsWith('--')) die('token mint <name> [--role seat|foreman|reporter|collector|viewer|call_feed] [--out <file>]');
+      const name = args[2]; if (!name || name.startsWith('--')) die('token mint <name> [--role seat|foreman|reporter|collector|viewer|call_feed|outward] [--out <file>]');
       const r = flag('role'); const role = r && r !== true ? r : 'seat';
       const out = flag('out');
       if (out === true) die('--out needs a file name');

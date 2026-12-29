@@ -845,6 +845,18 @@ export function makeServer(cfg = {}, deps = {}) {
     let url;
     try { url = new URL(req.url, 'http://x'); } catch { return send(res, 400, { ok: false, code: 'bad_request', message: 'bad address' }); }
     const path = url.pathname;
+    // Enforce outward token isolation before any special routes (/healthz, /signin, /house, /mcp, /events, /api/*, pages).
+    {
+      const auth = String(req.headers.authorization || '').trim();
+      const m = /^Bearer\s+(\S+)$/i.exec(auth);
+      const rawTok = m ? m[1] : (auth && !auth.includes(' ') ? auth : '');
+      if (rawTok) {
+        const tok = app.store.tokens.verify(rawTok);
+        if (tok && tok.role === 'outward' && !(req.method === 'GET' && path === '/api/outward')) {
+          return send(res, 403, { ok: false, code: 'role', message: 'an outward token only reads GET /api/outward' });
+        }
+      }
+    }
     if (path === '/healthz') return send(res, 200, { ok: true });
 
     if (path === '/signin') {
@@ -1816,6 +1828,17 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, { ok: true });
       }
       const r = app.api(actor, req.method, path + url.search, body);
+      if (r.outward === true) {
+        const json = JSON.stringify(r.body);
+        res.writeHead(r.status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(json),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(json);
+      }
       // ?download=1 on a file he can already see: the same bytes, offered to keep instead of shown in place
       if (r.bytes !== undefined || r.file !== undefined) return sendFile(req, res, r, url.searchParams.get('download') === '1');
       if (r.text !== undefined) { res.writeHead(r.status, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(r.text); }

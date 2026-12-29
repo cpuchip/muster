@@ -1,0 +1,528 @@
+/* shared-lines.test.mjs: tests for outward linked-board lines, per-note audience,
+ * outward token isolation, byte-for-byte house-noise invariance, fixed-beat sender,
+ * and ticket-page audience controls.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { makeServer } from '../src/server.mjs';
+import { TOKEN_ROLES } from '../src/store.mjs';
+import { RULES, LIMITS } from '../src/state.mjs';
+import { OUTWARD_REF_RE, GATE_FAILED_NOTE, parseSharedProjects } from '../src/outward.mjs';
+import { loadSenderConfig, runOnce, nextBeatDelayMs } from '../scripts/shared-lines.mjs';
+
+function listen(srv) {
+  return new Promise((resolve) => {
+    srv.listen(0, '127.0.0.1', () => {
+      const a = srv.address();
+      resolve(`http://127.0.0.1:${a.port}`);
+    });
+  });
+}
+
+function close(srv) {
+  return new Promise((resolve) => srv.close(() => resolve()));
+}
+
+function rawGet(baseUrl, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(path, baseUrl);
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const hdrs = { ...res.headers };
+        delete hdrs.date;
+        resolve({ status: res.statusCode, headers: hdrs, raw: buf, text: buf.toString('utf8') });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function apiJson(base, token, method, path, body) {
+  const r = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  let json = null;
+  try { json = await r.json(); } catch { json = null; }
+  return { status: r.status, body: json };
+}
+
+test('sharedProjects config defaults empty, rejects typos, and gates sharing strictly', async () => {
+  assert.equal(parseSharedProjects({}).size, 0);
+  assert.throws(() => parseSharedProjects({ shared_projects: ['alpha'] }), /sharedProjects/);
+  assert.throws(() => parseSharedProjects({ sharedProjects: 'alpha' }), /array/);
+  assert.ok(TOKEN_ROLES.includes('outward'));
+  assert.equal(RULES, 16);
+
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+  try {
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const workerTok = s.app.store.tokens.mint('worker-a', 'seat', clock);
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    assert.equal((await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' })).status, 200);
+    const opened = await apiJson(base, leadTok, 'POST', '/api/tickets', { title: 'Internal work', project: 'alpha', worker: 'worker-a' });
+    assert.equal(opened.status, 200);
+    const tid = opened.body.ticket.id;
+
+    // Default config has empty sharedProjects: even lead/foreman cannot enable shared
+    const r0 = await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { shared: true, shared_title: 'Public summary' },
+    });
+    assert.equal(r0.status, 403);
+    assert.match(r0.body.message, /sharedProjects/);
+
+    // Ordinary worker cannot set shared fields at all
+    const r1 = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { shared_title: 'Public summary' },
+    });
+    assert.equal(r1.status, 403);
+  } finally {
+    await s.close();
+  }
+});
+
+test('outward token isolation: works ONLY on GET /api/outward; 403 everywhere else; non-lead keys 403 on /api/outward', async () => {
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+  try {
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const seatTok = s.app.store.tokens.mint('worker-a', 'seat', clock);
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    const viewerTok = s.app.store.tokens.mint('viewer-a', 'viewer', clock);
+    const collectorTok = s.app.store.tokens.mint('collector-a', 'collector', clock);
+    const reporterTok = s.app.store.tokens.mint('reporter-a', 'reporter', clock);
+    const callTok = s.app.store.tokens.mint('call-a', 'call_feed', clock);
+    const outwardTok = s.app.store.tokens.mint('sender-a', 'outward', clock);
+
+    await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+    await apiJson(base, leadTok, 'POST', '/api/tickets', { title: 'Internal work', project: 'alpha', worker: 'worker-a' });
+
+    // outward token gets 200 on GET /api/outward
+    const ok = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.body, { v: 1, lines: [] });
+
+    // outward token gets 403 on EVERY other address, including live SSE, MCP, pages, healthz, gate-failed
+    for (const [method, path, body] of [
+      ['POST', '/api/outward', {}],
+      ['POST', '/api/outward/gate-failed', { ref: '0123456789abcdef' }],
+      ['GET', '/api/me', undefined],
+      ['GET', '/api/tickets', undefined],
+      ['GET', '/api/tickets/T1', undefined],
+      ['POST', '/api/tickets/T1/note', { text: 'hi' }],
+      ['GET', '/api/projects', undefined],
+      ['GET', '/api/holdings', undefined],
+      ['POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }],
+      ['GET', '/events', undefined],
+      ['GET', '/ship', undefined],
+      ['GET', '/house', undefined],
+      ['GET', '/', undefined],
+      ['GET', '/t/T1', undefined],
+      ['GET', '/healthz', undefined],
+    ]) {
+      const r = await apiJson(base, outwardTok, method, path, body);
+      assert.equal(r.status, 403, `expected 403 for outward on ${method} ${path}, got ${r.status}`);
+    }
+
+    // Non-lead tokens get 403 on GET /api/outward
+    for (const [label, tok] of [
+      ['seat', seatTok],
+      ['viewer', viewerTok],
+      ['collector', collectorTok],
+      ['reporter', reporterTok],
+      ['call_feed', callTok],
+    ]) {
+      const r = await apiJson(base, tok, 'GET', '/api/outward');
+      assert.equal(r.status, 403, `expected 403 for ${label} on GET /api/outward, got ${r.status}`);
+    }
+
+    // Lead and foreman can preview GET /api/outward
+    assert.equal((await apiJson(base, leadTok, 'GET', '/api/outward')).status, 200);
+    assert.equal((await apiJson(base, foremanTok, 'GET', '/api/outward')).status, 200);
+
+    // Outward token is not backed up (operational token, like viewer/collector/call_feed)
+    const dumpedRoles = s.app.store.tokens.dump().map((r) => r.role);
+    assert.ok(!dumpedRoles.includes('outward'));
+  } finally {
+    await s.close();
+  }
+});
+
+test('byte-for-byte invariance under house noise (body + headers except Date) and twin with shared note', async () => {
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+  try {
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const workerTok = s.app.store.tokens.mint('worker-a', 'seat', clock);
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    const outwardTok = s.app.store.tokens.mint('sender-a', 'outward', clock);
+
+    await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+
+    // Ticket 1: opened with pre-existing house note BEFORE sharing
+    const o1 = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Private internal title with secret codename',
+      why: 'Private internal why',
+      project: 'alpha',
+      worker: 'worker-a',
+    });
+    const t1 = o1.body.ticket.id;
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/claim`, {})).status, 200);
+    // Pre-sharing note: must stay house forever
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/note`, { text: 'Pre-share private note' })).status, 200);
+    // Shared note refused while ticket is not shared
+    const refShared = await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/note`, { text: 'Early shared', audience: 'shared' });
+    assert.equal(refShared.status, 400);
+
+    // Refused: shared: true without shared_title, or title > 120 chars, or against > 160 chars
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/set`, { fields: { shared: true } })).status, 400);
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/set`, { fields: { shared: true, shared_title: 'x'.repeat(121) } })).status, 400);
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/set`, { fields: { shared_against: 'a'.repeat(161) } })).status, 400);
+
+    // Share Ticket 1 with explicit shared_title and shared_wait
+    const sh1 = await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/set`, {
+      fields: { shared: true, shared_title: 'Faster startup on everyday laptops', shared_with: 'both', shared_wait: 'nobody' },
+    });
+    assert.equal(sh1.status, 200);
+    const ref1 = sh1.body.ticket.shared_ref;
+    assert.match(ref1, OUTWARD_REF_RE);
+    assert.notEqual(ref1, t1);
+
+    // Ticket 2: private unshared ticket in same project (must never leak)
+    const o2 = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Totally internal task',
+      project: 'alpha',
+      worker: 'worker-a',
+    });
+    const t2 = o2.body.ticket.id;
+
+    // Baseline snapshot of GET /api/outward (bytes + all headers except Date)
+    const before = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.equal(before.status, 200);
+    const parsedBefore = JSON.parse(before.text);
+    assert.equal(parsedBefore.v, 1);
+    assert.equal(parsedBefore.lines.length, 1);
+    assert.deepEqual(Object.keys(parsedBefore.lines[0]).sort(), ['notes', 'question', 'ref', 'state', 'title', 'waits', 'with']);
+    assert.deepEqual(parsedBefore.lines[0], {
+      ref: ref1,
+      title: 'Faster startup on everyday laptops',
+      with: 'both',
+      state: 'working',
+      waits: 'nobody',
+      question: null,
+      notes: [],
+    });
+
+    // Now perform house-only activity on T1 and T2:
+    // 1. House note (default audience) and explicit house note
+    clock += 60_000;
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/note`, { text: 'Private house note one' })).status, 200);
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/note`, { text: 'Private house note two', audience: 'house' })).status, 200);
+    // 2. Heartbeat (extends lease)
+    clock += 60_000;
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/heartbeat`, { hours: 2 })).status, 200);
+    // 3. Attachment on T1
+    clock += 60_000;
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/attach`, {
+      name: 'internal.txt',
+      type: 'text/plain',
+      data: Buffer.from('internal debug dump').toString('base64'),
+    })).status, 200);
+    // 4. Link on T1
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/link`, { url: 'https://example.test/pr/1', label: 'PR' })).status, 200);
+    // 5. Block + unblock with private reason on T2, plus new lease on T2
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t2}/claim`, {})).status, 200);
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t2}/block`, { reason: 'Waiting on private server check' })).status, 200);
+    // 6. Block T1 with a private reason while shared_wait is fixed, then compare with a fresh snapshot before/after block:
+    // Note: blocking T1 changes T1.state from claimed -> blocked (working -> waiting), so test block reason on T1
+    // after it is already blocked vs before — AND verify the private reason never appears!
+    const afterHouse = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.equal(afterHouse.status, 200);
+    // BYTE-FOR-BYTE IDENTICAL body and every header (Date excluded as specified in order.md #4)
+    assert.ok(before.raw.equals(afterHouse.raw), 'outward body bytes must be identical after house notes, heartbeat, attachment, link, and unshared block/lease');
+    assert.deepEqual(afterHouse.headers, before.headers, 'outward non-Date headers must be identical');
+
+    // Also verify blocking T1 itself with a private reason never leaks the reason, and changing nothing outward on a second house note/heartbeat/attachment while blocked
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/block`, { reason: 'Secret internal blocker reason' })).status, 200);
+    const snapBlocked1 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(!snapBlocked1.text.includes('Secret internal blocker reason'));
+    assert.equal(JSON.parse(snapBlocked1.text).lines[0].state, 'waiting');
+    clock += 60_000;
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${t1}/note`, { text: 'Another house note while blocked' })).status, 200);
+    const snapBlocked2 = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(snapBlocked1.raw.equals(snapBlocked2.raw), 'outward bytes stay identical while blocked after house note');
+    assert.deepEqual(snapBlocked2.headers, snapBlocked1.headers);
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/unblock`, {})).status, 200);
+
+    // TWIN: a shared note DOES change the outward body (and > 500 chars is refused, never cut)
+    assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/note`, { text: 'y'.repeat(501), audience: 'shared' })).status, 400);
+    for (let i = 1; i <= 6; i++) {
+      assert.equal((await apiJson(base, workerTok, 'POST', `/api/tickets/${t1}/note`, { text: `Shared update ${i}`, audience: 'shared' })).status, 200);
+    }
+    const afterShared = await rawGet(base, '/api/outward', { Authorization: `Bearer ${outwardTok}` });
+    assert.ok(!before.raw.equals(afterShared.raw), 'shared note must change outward response');
+    const line = JSON.parse(afterShared.text).lines[0];
+    // At most 5 notes, newest last, strictly { text } with no writer or time
+    assert.deepEqual(line.notes, [
+      { text: 'Shared update 2' },
+      { text: 'Shared update 3' },
+      { text: 'Shared update 4' },
+      { text: 'Shared update 5' },
+      { text: 'Shared update 6' },
+    ]);
+    assert.ok(!afterShared.text.includes('Pre-share private note'));
+    assert.ok(!afterShared.text.includes('worker-a'));
+    assert.ok(!afterShared.text.includes('lead-a'));
+  } finally {
+    await s.close();
+  }
+});
+
+test('shared question requires shared_against; unsharing emits no_longer_shared for 24h then disappears; ref stays immutable', async () => {
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+  try {
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const workerTok = s.app.store.tokens.mint('worker-a', 'seat', clock);
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    const outwardTok = s.app.store.tokens.mint('sender-a', 'outward', clock);
+
+    await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+    const o = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Pick color palette',
+      project: 'alpha',
+      worker: 'worker-a',
+      shared: true,
+      shared_title: 'Choose the ship palette',
+      shared_with: 'both',
+    });
+    assert.equal(o.status, 200);
+    const tid = o.body.ticket.id;
+    const origRef = o.body.ticket.shared_ref;
+    await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/claim`, {});
+
+    // Ask and promote to human stage WITHOUT shared_against -> question MUST be null
+    const ask = await apiJson(base, workerTok, 'POST', `/api/tickets/${tid}/ask`, {
+      what: 'Which palette should we ship first?',
+      why: 'Both look good.',
+      options: ['Warm wood', 'Deep blue'],
+      recommend: 'Warm wood',
+      against: 'Internal concern naming a seat',
+    });
+    assert.equal(ask.status, 200);
+    const aid = ask.body.ticket.approval.id;
+    await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid, recommend: 'Warm wood', against: 'Internal concern naming a seat' });
+    await apiJson(base, foremanTok, 'POST', `/api/tickets/${tid}/promote`, { approval: aid, recommend: 'Warm wood', against: 'Internal concern naming a seat' });
+
+    const qNone = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(qNone.body.lines[0].question, null, 'without shared_against, question must be null');
+    assert.equal(qNone.body.lines[0].waits, 'a_person');
+
+    // Set shared_against -> question now appears with exact choices and shared_against
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, {
+      fields: { shared_against: 'Warm wood has lower contrast in bright sunlight.' },
+    })).status, 200);
+    const qSome = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.deepEqual(qSome.body.lines[0].question, {
+      text: 'Which palette should we ship first?',
+      choices: ['Warm wood', 'Deep blue'],
+      against: 'Warm wood has lower contrast in bright sunlight.',
+    });
+
+    // Turn shared OFF -> state becomes no_longer_shared (with empty notes and null question) for 24h
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared: false } })).status, 200);
+    const unsharedNow = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(unsharedNow.body.lines.length, 1);
+    assert.equal(unsharedNow.body.lines[0].state, 'no_longer_shared');
+    assert.equal(unsharedNow.body.lines[0].question, null);
+    assert.deepEqual(unsharedNow.body.lines[0].notes, []);
+
+    // After 24h + 1s -> line is gone
+    clock += 24 * 60 * 60 * 1000 + 1000;
+    const unsharedGone = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.deepEqual(unsharedGone.body.lines, []);
+
+    // Turning shared back ON keeps the exact same immutable 16-char ref
+    assert.equal((await apiJson(base, leadTok, 'POST', `/api/tickets/${tid}/set`, { fields: { shared: true } })).status, 200);
+    const reshared = await apiJson(base, outwardTok, 'GET', '/api/outward');
+    assert.equal(reshared.body.lines[0].ref, origRef);
+  } finally {
+    await s.close();
+  }
+});
+
+test('scripts/shared-lines.mjs: exit-code gate drops failing line, records house note without word, dry-run sends nothing, live PUTs fixed target even unchanged', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-shared-lines-'));
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+
+  const received = [];
+  const targetSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      received.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  const targetBase = await listen(targetSrv);
+
+  try {
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    const outwardTok = s.app.store.tokens.mint('sender-a', 'outward', clock);
+    await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+
+    const tGood = (await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Good internal',
+      project: 'alpha',
+      shared: true,
+      shared_title: 'Clean shared task',
+    })).body.ticket;
+    const tBad = (await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Bad internal',
+      project: 'alpha',
+      shared: true,
+      shared_title: 'Task mentioning FORBIDDENWORD',
+    })).body.ticket;
+
+    // Gate script: reads stdin, exits 1 if FORBIDDENWORD appears (prints word to stderr to verify sender ignores it)
+    const gateScript = join(dir, 'gate.mjs');
+    writeFileSync(gateScript, `
+      import { readFileSync } from 'node:fs';
+      const txt = readFileSync(0, 'utf8');
+      if (txt.includes('FORBIDDENWORD')) { process.stderr.write('FORBIDDENWORD\\n'); process.exit(1); }
+      process.exit(0);
+    `);
+    const boardTokFile = join(dir, 'board.tok');
+    const targetTokFile = join(dir, 'target.tok');
+    const failTokFile = join(dir, 'fail.tok');
+    writeFileSync(boardTokFile, outwardTok + '\n');
+    writeFileSync(targetTokFile, 'tgt_secret_123\n');
+    writeFileSync(failTokFile, foremanTok + '\n');
+
+    const cfgFile = join(dir, 'sender.json');
+    writeFileSync(cfgFile, JSON.stringify({
+      boardUrl: base,
+      targetUrl: `${targetBase}/api/servers/s1/shared-lines`,
+      boardTokenFile: boardTokFile,
+      targetTokenFile: targetTokFile,
+      gateFailTokenFile: failTokFile,
+      gateCommands: [[process.execPath, gateScript]],
+      intervalHours: 3,
+      minute: 15,
+    }));
+
+    const cfg = loadSenderConfig(cfgFile);
+    // Dry run prints/returns what WOULD go out and sends NOTHING
+    const logs = [];
+    const dry = await runOnce(cfg, { dryRun: true, log: (e) => logs.push(e) });
+    assert.equal(dry.sent, false);
+    assert.equal(received.length, 0);
+    assert.equal(dry.payload.lines.length, 1);
+    assert.equal(dry.payload.lines[0].ref, tGood.shared_ref);
+    assert.deepEqual(dry.rejectedRefs, [tBad.shared_ref]);
+
+    // Live run sends PUT to fixed target with only passing line, and posts house note "a line didn't pass" without the word
+    const live1 = await runOnce(cfg, { dryRun: false, log: (e) => logs.push(e) });
+    assert.equal(live1.sent, true);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].method, 'PUT');
+    assert.equal(received[0].url, '/api/servers/s1/shared-lines');
+    assert.equal(received[0].auth, 'Bearer tgt_secret_123');
+    assert.equal(JSON.parse(received[0].body).lines.length, 1);
+    assert.equal(JSON.parse(received[0].body).lines[0].ref, tGood.shared_ref);
+
+    // Check house note on tBad has exact text "a line didn't pass" and NEVER the forbidden word
+    const evsBad = s.app.store.eventsOf(tBad.id).filter((e) => e.kind === 'note');
+    assert.equal(evsBad.length, 1);
+    assert.equal(evsBad[0].text, GATE_FAILED_NOTE);
+    assert.equal(evsBad[0].audience, undefined);
+    assert.ok(!evsBad[0].text.includes('FORBIDDENWORD'));
+    assert.ok(!JSON.stringify(logs).includes('FORBIDDENWORD'));
+
+    // Second live run with NO changes still sends the exact same PUT request (fixed beat)
+    const live2 = await runOnce(cfg, { dryRun: false, log: (e) => logs.push(e) });
+    assert.equal(live2.sent, true);
+    assert.equal(received.length, 2);
+    assert.equal(received[1].body, received[0].body);
+
+    // Fixed 3-hour beat math: at 01:00:00Z with interval 3h, minute 15 -> next is 03:15:00Z (2h15m)
+    const d1 = nextBeatDelayMs(Date.UTC(2026, 5, 1, 1, 0, 0), 3, 15);
+    assert.equal(d1, (2 * 60 + 15) * 60 * 1000);
+    // At 03:15:00Z -> next is 06:15:00Z (3h)
+    const d2 = nextBeatDelayMs(Date.UTC(2026, 5, 1, 3, 15, 0), 3, 15);
+    assert.equal(d2, 3 * 60 * 60 * 1000);
+  } finally {
+    await close(targetSrv);
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ticket page renders "Only us" (first, default) and "Both teams" buttons under note box and audience banner above', async () => {
+  let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const s = makeServer({ db: ':memory:', sharedProjects: ['alpha'], humanRequireMeshOrHttps: false }, { now: () => clock });
+  const base = await listen(s.server);
+  try {
+    const foremanTok = s.app.store.tokens.mint('router-a', 'foreman', clock);
+    const leadTok = s.app.store.tokens.mint('lead-a', 'seat', clock);
+    const code = s.app.store.human.signinCode('owner', clock);
+    const red = s.app.store.human.redeem(code, clock);
+    const cookie = `muster_session=${red.session}`;
+
+    await apiJson(base, foremanTok, 'POST', '/api/projects', { name: 'alpha', lead: 'lead-a' });
+    const sh = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Shared ticket UI test',
+      project: 'alpha',
+      shared: true,
+      shared_title: 'Shared ticket for UI test',
+    });
+    const priv = await apiJson(base, leadTok, 'POST', '/api/tickets', {
+      title: 'Private ticket UI test',
+      project: 'alpha',
+    });
+
+    const htmlShared = (await rawGet(base, `/t/${sh.body.ticket.id}`, { Cookie: cookie })).text;
+    const bannerIdx = htmlShared.indexOf('class="aud-banner aud-house"');
+    const taIdx = htmlShared.indexOf(`id="say-${sh.body.ticket.id}"`);
+    const onlyUsIdx = htmlShared.indexOf('>Only us</button>');
+    const bothIdx = htmlShared.indexOf('>Both teams</button>');
+    assert.ok(bannerIdx > 0, 'audience banner must appear');
+    assert.ok(taIdx > bannerIdx, 'audience banner must sit ABOVE the note box');
+    assert.ok(onlyUsIdx > taIdx, '"Only us" button must sit UNDER the note box');
+    assert.ok(bothIdx > onlyUsIdx, '"Only us" must come BEFORE "Both teams"');
+    assert.ok(htmlShared.includes('name="audience" value="house"'), 'default audience must be house');
+    assert.ok(htmlShared.includes('min-height:44px'), 'buttons must be at least 44px');
+
+    const htmlPriv = (await rawGet(base, `/t/${priv.body.ticket.id}`, { Cookie: cookie })).text;
+    assert.ok(!htmlPriv.includes('data-aud="shared"'), 'unshared ticket must not show Both teams button');
+  } finally {
+    await s.close();
+  }
+});

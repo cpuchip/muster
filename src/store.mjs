@@ -40,9 +40,10 @@ CREATE INDEX IF NOT EXISTS house_screens_active ON house_screens(revoked_at, cre
 
 /* collector: posts the hub's message counts and nothing else (src/hub.mjs). viewer: reads tickets, projects and
  * holdings and never writes or counts as a seat. call_feed: posts live call state, clears it, and reads typed call
- * messages and nothing else (src/call.mjs). None of the three is backed up: all are operational/display tokens made
- * again after a restore, and leaving them out keeps a backup one that an older muster can restore. */
-export const TOKEN_ROLES = ['seat', 'foreman', 'reporter', 'collector', 'viewer', 'call_feed'];
+ * messages and nothing else (src/call.mjs). outward: reads GET /api/outward and gets 403 everywhere else
+ * (src/outward.mjs). None of the four is backed up: all are operational/display tokens made again after a restore,
+ * and leaving them out keeps a backup one that an older muster can restore. */
+export const TOKEN_ROLES = ['seat', 'foreman', 'reporter', 'collector', 'viewer', 'call_feed', 'outward'];
 const BACKUP_ROLES = ['seat', 'foreman', 'reporter'];
 /* the sha256 of a file on disk, read a piece at a time so a large file is never held whole */
 export function sha256OfFile(path) {
@@ -127,7 +128,7 @@ export function openStore(path = ':memory:', opts = {}) {
   const tokens = {
     mint(name, role, now = Date.now(), opts = {}) {
       if (!validName(name)) throw new Error('a name is letters, digits, - and _, and not one the board reserves');
-      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman, reporter, collector, viewer or call_feed');
+      if (!TOKEN_ROLES.includes(role)) throw new Error('role must be seat, foreman, reporter, collector, viewer, call_feed or outward');
       if (humanNames().includes(name)) throw new Error(`${name} is the human's name`);
       const other = db.prepare('SELECT role FROM tokens WHERE name = ? AND revoked IS NULL AND role != ?').get(name, role);
       if (other) throw new Error(`${name} already holds a ${other.role} token; one name, one role`);

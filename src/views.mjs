@@ -220,6 +220,14 @@ textarea{resize:vertical;min-height:48px}
 label{font-size:14px;color:var(--muted);display:block;margin-bottom:4px}
 form.card label{margin-top:4px}
 .confirm{display:flex;flex-direction:column;gap:8px}
+.aud-banner{border-radius:8px;padding:10px 12px;font-size:14px;border:1px solid var(--line);overflow-wrap:anywhere}
+.aud-banner.aud-house{background:var(--bg);color:var(--muted);border-color:var(--line)}
+.aud-banner.aud-shared{background:#10303a;color:#e9edf4;border-color:#63e0c8}
+.aud-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.aud-btn{min-height:44px;padding:10px 12px;text-align:center;font-weight:600;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.aud-btn.aud-home.on{background:var(--surface);border:2px solid var(--accent)}
+.aud-btn.aud-both.on{background:#1c6f78;border:2px solid #63e0c8;color:#fff}
+form.card.is-shared-note{border-color:#63e0c8}
 .sending{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;background:var(--accent-soft);border-radius:8px;padding:8px 12px}
 .err{color:var(--bad);font-size:14px}
 .chips{display:flex;flex-wrap:wrap;gap:0 16px;font-size:14px;align-items:flex-start}
@@ -432,13 +440,18 @@ await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{c
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
 if(b.dataset.signout){b.disabled=true;try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
+if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.querySelector('input[name="audience"]');if(inp)inp.value=aud;
+form.querySelectorAll('button[data-aud]').forEach((x)=>{const on=x.dataset.aud===aud;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
+const bn=form.querySelector('.aud-banner');if(bn){bn.className='aud-banner '+(aud==='shared'?'aud-shared':'aud-house');bn.textContent=aud==='shared'?bn.dataset.sharedText:bn.dataset.houseText}
+const ta=form.querySelector('textarea[name="text"]');if(ta){ta.maxLength=aud==='shared'?500:Number(ta.dataset.houseMax||16000)}
+form.classList.toggle('is-shared-note',aud==='shared');return}
 if(b.dataset.post){b.disabled=true;try{await post(b.dataset.post,JSON.parse(b.dataset.body||'{}'),false,card);again()}catch(e){if(card)say(card,e.message);else line(b,e.message);b.disabled=false}}});
 function line(el,msg){let p=el.parentNode.querySelector('.err');if(!p){p=document.createElement('p');p.className='err';el.parentNode.appendChild(p)}p.textContent=msg;p.hidden=false}
 document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||!f.matches('form[data-post]'))return;ev.preventDefault();const b={};
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
-const btn=f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
+const btn=f.querySelector('button[type="submit"]')||f.querySelector('button');btn.disabled=true;
+try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');d.textContent=f.dataset.done;d.hidden=false;btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
 document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
@@ -810,12 +823,29 @@ ${shown(t)}${talk(t, now, isStation, t.id)}${controls}
 ${sendBar}${context(t)}</article>`;
 }
 
-/* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words. */
-const sayBox = (t) => `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
+/* Say: a note from him on a ticket. It decides nothing and moves nothing; the seat is told in his words.
+ * On a shared ticket, two buttons under the box choose "Only us" (first, default) or "Both teams", and a live
+ * banner above the box says who can read it before sending. */
+const sayBox = (t) => {
+  const whoLabel = esc(t.worker || t.lead || 'the router');
+  if (t.shared === true) {
+    const houseText = 'Only us: only our team can read this note.';
+    const sharedText = 'Both teams: the other team can read this note. Taking it back removes it from the shared page, but what was read stays read and copies may remain in backups.';
+    return `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
 <input type="hidden" name="about" value="${esc(nm(t))}">
-<label for="say-${esc(t.id)}">Say to ${esc(t.worker || t.lead || 'the router')} about ${esc(nm(t))} (this decides nothing)</label>
+<input type="hidden" name="audience" value="house">
+<p class="aud-banner aud-house" id="aud-banner-${esc(t.id)}" role="status" data-house-text="${esc(houseText)}" data-shared-text="${esc(sharedText)}">${esc(houseText)}</p>
+<label for="say-${esc(t.id)}">Say to ${whoLabel} about ${esc(nm(t))} (this decides nothing)</label>
+<textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="${LIMITS.note}" data-house-max="${LIMITS.note}" aria-describedby="aud-banner-${esc(t.id)}"></textarea>
+<div class="aud-btns" role="group" aria-label="Who can read this note"><button type="button" class="aud-btn aud-home on" data-aud="house" aria-pressed="true">Only us</button><button type="button" class="aud-btn aud-both" data-aud="shared" aria-pressed="false">Both teams</button></div>
+<button type="submit" class="go">Send to ${whoLabel}</button><p class="done small" hidden role="status"></p></form>`;
+  }
+  return `<form class="card" data-post="/api/tickets/${esc(t.id)}/note" data-done="Sent. ${esc(t.worker || t.lead || 'The router')} is told within a few minutes.">
+<input type="hidden" name="about" value="${esc(nm(t))}">
+<label for="say-${esc(t.id)}">Say to ${whoLabel} about ${esc(nm(t))} (this decides nothing)</label>
 <textarea id="say-${esc(t.id)}" name="text" rows="2" required maxlength="${LIMITS.note}"></textarea>
-<button type="submit" class="go">Send to ${esc(t.worker || t.lead || 'the router')}</button><p class="done small" hidden role="status"></p></form>`;
+<button type="submit" class="go">Send to ${whoLabel}</button><p class="done small" hidden role="status"></p></form>`;
+};
 
 /* the page a sign-in link opens: one button. The code is spent only when the button is pressed. */
 export function signinConfirm(code) {
@@ -1610,7 +1640,7 @@ export function ticket(t, events, now, who) {
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
     const d = { open: e.selfOpened ? 'opened it for itself' : 'opened', claim: 'claimed', heartbeat: 'still on it',
-      note: `${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
+      note: `${e.audience === 'shared' ? '[both teams] ' : ''}${e.about ? `on ${e.about} · ` : ''}${e.read ? 'its read' : ''}${e.sealed ? `${e.read ? ', ' : ''}sealed from the others until the reads open` : ''}${e.read || e.sealed ? ' · ' : ''}${e.text ?? '(sealed)'}`,
       reads_open: `opened the sealed reads${e.why ? ' (' + e.why + ')' : ''}`,
       set: (() => {
         const ks = Object.keys(e.fields || {});
@@ -1652,7 +1682,7 @@ ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take 
 ${t.blind && !t.readsOpened && events.some((e) => e.sealed) ? act('Open the sealed reads now', `<div class="card"><p class="small muted">They open by themselves when every reader and the reviewer is in, when the ticket closes, or 48 hours after the work was done. Until then each reader sees only its own.</p><button type="button" class="go" data-post="${path}/open-reads">Open them for everyone</button></div>`) : ''}
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
-  const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${previewsBlock(t)}${t.why ? `<p>${rich(t.why, t.repo)}</p>` : ''}</div>
+  const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${t.shared === true ? '<span class="pill ok">shared</span>' : ''}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${previewsBlock(t)}${t.why ? `<p>${rich(t.why, t.repo)}</p>` : ''}</div>
 ${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t) : ''}
 ${t.goalLiftedBy && t.goalLiftedBy.length ? `<p class="small muted">A goal was taken off this ticket by ${esc(t.goalLiftedBy.join(' and '))}, and ${t.goalLiftedBy.length === 1 ? 'it does' : 'they do'} not work it until someone who did not take it off sets one.</p>` : ''}
 ${his.length ? `<section class="stack" aria-label="${his.length === 1 ? 'The ask' : 'The asks'}">${his.map((a) => askCard({ ...t, approval: a }, now, isStation)).join('')}</section>` : ''}

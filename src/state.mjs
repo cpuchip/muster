@@ -49,6 +49,11 @@ export const RULES = 16; // 3: a ticket keeps its files (attach). 4: an asker ta
 //   ask or to-do off until a UTC epoch ms time (comes back by itself) or until the asking seat/worker/lead/router/human
 //   brings back an own-words deferral (until: null, when: string). Deferred asks never expire while put off and omit
 //   a.deferred when unset so earlier rules 2..15 records fold identically.
+// 16 (additive, no new event kinds): outward shared lines and per-note audience:
+//   shared, shared_ref, shared_title, shared_wait, shared_with, shared_against on open and set (lead/foreman/human only,
+//   only for projects listed in config.sharedProjects), plus optional audience ("house" | "shared", default "house") on
+//   note events (shared only on a currently shared ticket, 1..500 chars, never by editing an older note). All fields are
+//   omitted when unset so earlier records fold identically and rules 16 deploys stay cleanly reversible.
 /* the oldest rules whose events this code still folds faithfully; older or newer than the range is refused */
 export const OLDEST_RULES = 2;
 export const STATES = ['queued', 'claimed', 'needs_lead', 'needs_foreman', 'needs_human', 'blocked', 'claimed_done', 'checked_done', 'failed', 'canceled'];
@@ -65,7 +70,7 @@ export const RESERVED_NAMES = new Set(['board', 'human', 'service', 'system']);
 // that bite"), measured that day over 81 tickets: 14 notes and 14 evidences within 15% of the old caps (a note of 3,992 of
 // 4,000, an evidence of exactly 1,000, a why of 1,999). The asks on his short list (what, askWhy, against, option) stay
 // phone-sized: none came close.
-export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, url: 500, linkLabel: 100, previews: 4, previewLabel: 40,
+export const LIMITS = { title: 200, why: 8000, project: 60, label: 40, labels: 10, note: 16000, sharedNote: 500, sharedTitle: 120, sharedAgainst: 160, url: 500, linkLabel: 100, previews: 4, previewLabel: 40,
   what: 200, askWhy: 600, against: 600, option: 60, options: 4, openAsks: 5, reason: 1000, evidence: 4000, decisionNote: 1000, scope: 300, kind: 40, blockers: 20, file: 8 * 1024 * 1024, files: 20, fileName: 120, readers: 5, deferWhen: 200, deferLabel: 60 };
 export const isDeferred = (a, at) => Boolean(a && a.deferred && (a.deferred.until === null || (Number.isFinite(a.deferred.until) && at < a.deferred.until)));
 /* what each request reads beyond kind, ticket, seq, lease and quiet. Any other key is a misnamed field, dropped without
@@ -81,8 +86,8 @@ export const READY_FOR_LABELS = {
   time: 'A block of time',
 };
 
-export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview'],
-  claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
+export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'worker', 'reviewer', 'readers', 'blind', 'check', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_against'],
+  claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about', 'audience'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
   withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
@@ -110,7 +115,10 @@ const WORKFLOW = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/;
 const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
 const MIN_NOT_BEFORE_MS = Date.UTC(2000, 0, 1);
 const MAX_NOT_BEFORE_MS = Date.UTC(2100, 0, 1);
-const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview']);
+const SHARED_WAITS = new Set(['nobody', 'a_person', 'the_other_team', 'a_computer']);
+const SHARED_WITHS = new Set(['us', 'them', 'both']);
+const SHARED_REF_RE = /^[a-f0-9]{16}$/;
+const SETTABLE = new Set(['title', 'why', 'project', 'labels', 'owner', 'reviewer', 'readers', 'blind', 'check', 'worker', 'blockedBy', 'parent', 'goal', 'epic', 'relates', 'duplicates', 'repo', 'notBefore', 'gate', 'preview', 'shared', 'shared_title', 'shared_wait', 'shared_with', 'shared_against']);
 
 /* An epic is a ticket marked epic: true. It is named E with its own number as well as T (E242 is T242); T stays its
  * id, in the record and in every event, so an E is read where it is given and never written down. ticketRef(S, ref)
@@ -621,6 +629,32 @@ function cleanFields(S, raw, selfId, repos) {
       if (p.error) return { error: p.error };
       out.preview = p.preview;
     }
+    if (k === 'shared') {
+      if (v !== true && v !== false) return { error: 'shared is true or false' };
+      out.shared = v;
+    }
+    if (k === 'shared_title') {
+      if (v === null) { out.shared_title = null; continue; }
+      if (!text(v, LIMITS.sharedTitle, true)) return { error: `shared_title is 1 to ${LIMITS.sharedTitle} characters` };
+      if (hasControl(v)) return { error: 'shared_title must be a single line with no control characters' };
+      out.shared_title = v.trim();
+    }
+    if (k === 'shared_wait') {
+      if (v === null) { out.shared_wait = null; continue; }
+      if (typeof v !== 'string' || !SHARED_WAITS.has(v)) return { error: 'shared_wait must be nobody, a_person, the_other_team, a_computer, or null' };
+      out.shared_wait = v;
+    }
+    if (k === 'shared_with') {
+      if (v === null) { out.shared_with = null; continue; }
+      if (typeof v !== 'string' || !SHARED_WITHS.has(v)) return { error: 'shared_with must be us, them, both, or null' };
+      out.shared_with = v;
+    }
+    if (k === 'shared_against') {
+      if (v === null) { out.shared_against = null; continue; }
+      if (!text(v, LIMITS.sharedAgainst, true)) return { error: `shared_against is 1 to ${LIMITS.sharedAgainst} characters` };
+      if (hasControl(v)) return { error: 'shared_against must be a single line with no control characters' };
+      out.shared_against = v.trim();
+    }
   }
   return { fields: out };
 }
@@ -718,7 +752,7 @@ export function decide(S, actor, req, now, ctx = {}) {
 
   if (req.kind === 'open') {
     if (actor.role === 'service') return refuse('role', 'the board does not open tickets');
-    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview } = req;
+    const { title, why, project, labels, owner, worker, reviewer, readers, blind, check, blockedBy, parent, goal, epic, relates, duplicates, repo, notBefore, gate, preview, shared, shared_title, shared_wait, shared_with, shared_against } = req;
     const raw = { title, why: why ?? '', project, labels: labels ?? [], owner: owner ?? actor.name,
       worker: worker ?? null, reviewer: reviewer ?? null, check: check ?? null, blockedBy: blockedBy ?? [], parent: parent ?? null,
       ...(goal !== undefined && goal !== null ? { goal } : {}), ...(readers !== undefined && readers !== null ? { readers } : {}), ...(blind !== undefined && blind !== null ? { blind } : {}),
@@ -728,12 +762,27 @@ export function decide(S, actor, req, now, ctx = {}) {
       ...(repo !== undefined && repo !== null ? { repo } : {}),
       ...(notBefore !== undefined && notBefore !== null ? { notBefore } : {}),
       ...(gate !== undefined && gate !== null && gate !== false ? { gate } : {}),
-      ...(preview !== undefined && preview !== null ? { preview } : {}) };
+      ...(preview !== undefined && preview !== null ? { preview } : {}),
+      ...(shared !== undefined && shared !== null ? { shared } : {}),
+      ...(shared_title !== undefined && shared_title !== null ? { shared_title } : {}),
+      ...(shared_wait !== undefined && shared_wait !== null ? { shared_wait } : {}),
+      ...(shared_with !== undefined && shared_with !== null ? { shared_with } : {}),
+      ...(shared_against !== undefined && shared_against !== null ? { shared_against } : {}) };
     const id = 'T' + S.nextTicket;
     const c = cleanFields(S, raw, id, ctx.repos);
     if (c.error) return refuse('bad_request', c.error);
     const f = c.fields;
     const steers = steersAll || leadOf(S, f.project) === actor.name;
+    const touchesShared = 'shared' in f || 'shared_title' in f || 'shared_wait' in f || 'shared_with' in f || 'shared_against' in f;
+    if (touchesShared && !steers) return refuse('role', 'only the project lead, the router or the human sets shared ticket fields');
+    if (f.shared === true) {
+      const allowed = ctx.sharedProjects instanceof Set ? ctx.sharedProjects.has(f.project) : Array.isArray(ctx.sharedProjects) && ctx.sharedProjects.includes(f.project);
+      if (!allowed) return refuse('role', `project ${f.project} is not enabled for sharing in sharedProjects`);
+      if (typeof f.shared_title !== 'string' || !f.shared_title.trim()) return refuse('bad_request', `a shared ticket requires shared_title (1 to ${LIMITS.sharedTitle} characters)`);
+      const ref = typeof ctx.makeSharedRef === 'function' ? ctx.makeSharedRef() : ctx.sharedRef;
+      if (typeof ref !== 'string' || !SHARED_REF_RE.test(ref)) return refuse('bad_request', 'could not assign a 16-character shared ref');
+      f.shared_ref = ref;
+    }
     if (!steers) {
       // a seat may open a ticket in its own sphere: for itself, with a check the board verifies, or none yet
       if (f.worker !== null && f.worker !== actor.name) return refuse('role', 'a seat opens tickets only for itself; its lead or the router assigns others');
@@ -830,6 +879,22 @@ export function decide(S, actor, req, now, ctx = {}) {
       if (req.kind === 'note') {
         if (!text(req.text, LIMITS.note, true)) return refuse('bad_request', `a note is 1 to ${LIMITS.note} characters`);
         if (req.read !== undefined && req.read !== null && req.read !== true) return refuse('bad_request', 'read is true or left out');
+        let audience = 'house';
+        if (req.audience !== undefined && req.audience !== null) {
+          if (req.audience !== 'house' && req.audience !== 'shared') {
+            return refuse('bad_request', 'audience must be house or shared');
+          }
+          audience = req.audience;
+        }
+        if (audience === 'shared') {
+          const allowed = ctx.sharedProjects instanceof Set ? ctx.sharedProjects.has(t.project) : Array.isArray(ctx.sharedProjects) && ctx.sharedProjects.includes(t.project);
+          if (t.shared !== true || !allowed) {
+            return refuse('bad_request', 'shared notes are only allowed on a shared ticket');
+          }
+          if (req.text.length > LIMITS.sharedNote) {
+            return refuse('bad_request', `a shared note is 1 to ${LIMITS.sharedNote} characters`);
+          }
+        }
         let about = null;
         if (req.about !== undefined && req.about !== null) {
           if (typeof req.about !== 'string' || !req.about.length || req.about.length > 20) {
@@ -856,7 +921,10 @@ export function decide(S, actor, req, now, ctx = {}) {
         // from the readers only (app.mjs sealedFor): the worker keeps the reviewer's word
         const sealed = t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length > 0
           && ((readerNote && req.read === true) || (t.reviewer === actor.name && actor.role !== 'human'));
-        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}) };
+        if (audience === 'shared' && (sealed || req.read === true)) {
+          return refuse('bad_request', 'a blind or marked-read note cannot be shared');
+        }
+        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}), ...(audience === 'shared' ? { audience: 'shared' } : {}) };
       } else {
         if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length && t.reviewer === actor.name && actor.role !== 'human') {
           return refuse('blind', `${t.id}'s reads are blind until they open: put your review in a note now, and links after they open`);
@@ -962,7 +1030,27 @@ export function decide(S, actor, req, now, ctx = {}) {
       // he marked THIS task as having nothing to judge, so what the task is stays in his words. A lead or the
       // router moves it, labels it and notes on it; only he rewrites its title or its why
       if (actor.role !== 'human' && ('title' in f || 'why' in f) && t.check && t.check.kind === 'human' && t.check.mode === 'ack' && (ctx.humans || []).includes(t.checkBy)) return refuse('role', `he marked ${t.id} as having nothing to judge, so its title and its why are his: leave a note on it, or ask him`);
-      return accept([ev('set', { fields: f })]);
+      const projNow = 'project' in f ? f.project : t.project;
+      const sharedNow = 'shared' in f ? f.shared : t.shared === true;
+      const titleNow = 'shared_title' in f ? f.shared_title : t.shared_title;
+      const projAllowed = ctx.sharedProjects instanceof Set ? ctx.sharedProjects.has(projNow) : Array.isArray(ctx.sharedProjects) && ctx.sharedProjects.includes(projNow);
+      if (sharedNow === true) {
+        if (!projAllowed) {
+          return refuse('role', 'project' in f && f.project !== t.project
+            ? `unshare ${t.id} before moving it to ${projNow}, which is not enabled in sharedProjects`
+            : `project ${projNow} is not enabled for sharing in sharedProjects`);
+        }
+        if (typeof titleNow !== 'string' || !titleNow.trim()) {
+          return refuse('bad_request', `a shared ticket requires shared_title (1 to ${LIMITS.sharedTitle} characters)`);
+        }
+        if (!t.shared_ref) {
+          const ref = typeof ctx.makeSharedRef === 'function' ? ctx.makeSharedRef() : ctx.sharedRef;
+          if (typeof ref !== 'string' || !SHARED_REF_RE.test(ref)) return refuse('bad_request', 'could not assign a 16-character shared ref');
+          f.shared_ref = ref;
+        }
+      }
+      const sharedEnded = t.shared === true && f.shared === false;
+      return accept([ev('set', { fields: f, ...(sharedEnded ? { shared_ended_at: now } : {}) })]);
     }
     case 'reassign': {
       // no seat takes a sibling's ticket by itself; its lead, the foreman or the human moves it
@@ -1728,7 +1816,11 @@ export function apply(S, e) {
     case 'set': {
       const before = t.goal;
       const wasBlind = t.blind === true;
+      const prevRef = t.shared_ref;
       Object.assign(t, e.fields);
+      if (prevRef) t.shared_ref = prevRef; // immutable once assigned
+      if (e.fields && e.fields.shared === true) delete t.sharedEndedAt;
+      if (Number.isFinite(e.shared_ended_at)) t.sharedEndedAt = e.shared_ended_at;
       if (e.fields.blind === true && !wasBlind) t.readsOpened = false; // made blind again: a new round of sealed reads
       if ('check' in e.fields) t.checkBy = e.fields.check ? e.by : null;
       if ('reviewer' in e.fields) t.reviewerBy = e.fields.reviewer ? e.by : null;

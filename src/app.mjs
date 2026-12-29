@@ -21,6 +21,7 @@ import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
 import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, parseReportsConfig, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
+import { parseSharedProjects, generateSharedRef, buildOutwardPayload, OUTWARD_REF_RE, GATE_FAILED_NOTE } from './outward.mjs';
 
 export const BOARD = { name: 'board', role: 'service' };
 const DAY = 24 * 60 * 60 * 1000;
@@ -82,6 +83,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const libertyCfg = parseLibertyConfig(cfg);
   const watchersCfg = parseWatchersConfig(cfg);
   const reportsCfg = parseReportsConfig(cfg);
+  const sharedProjects = parseSharedProjects(cfg);
   const checkInOnly = new Set([...watchersCfg.entries.values()].filter((e) => e.only).map((e) => e.token));
   if (cfg.gpus !== undefined && cfg.gpus !== null && cfg.gpusFile !== undefined && cfg.gpusFile !== null) {
     throw new Error('gpus: set either "gpus" or "gpusFile" in config, not both');
@@ -347,7 +349,12 @@ export function makeApp(cfg = {}, deps = {}) {
     const ev = store.eventsOf(ticketId).find((e) => e.kind === 'request_approval' && e.approval && e.approval.id === askId);
     return ev ? ev.by : null;
   };
-  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names(), asksOnTicket, gpus });
+  const makeSharedRef = () => {
+    const used = new Set();
+    for (const tk of S.tickets.values()) if (tk && tk.shared_ref) used.add(tk.shared_ref);
+    return generateSharedRef(used);
+  };
+  const ctx = () => ({ hasForeman: foremen().length > 0, repos, council, maxHoldMs, maxFileBytes, humans: store.human.names(), asksOnTicket, gpus, sharedProjects, makeSharedRef });
   const rank = (t) => { const i = projectOrder.indexOf(t.project || ''); return i < 0 ? projectOrder.length : i; };
   /* what waits on the human, as items {t, a}: each ask that reached him (a; T245: one card per ask, not one per ticket,
    * so a ticket with two asks with him is two cards), and each done ticket whose check is his (a null); his projects
@@ -968,7 +975,13 @@ export function makeApp(cfg = {}, deps = {}) {
   // the children an epic was closed over, as read now: only those still open (the record keeps all it named)
   const stillOpen = (ids) => { const open = (ids || []).filter((id) => { const u = S.tickets.get(id); return !!u && OPEN.has(u.state); }); return open.length ? open : null; };
   const full = (t) => ({ ...brief(t), why: t.why, labels: t.labels, parent: t.parent, decisions: t.decisions, workedBy: t.workedBy, checkBy: t.checkBy, reviewerBy: t.reviewerBy, readers: t.readers || [], blind: t.blind === true, readsOpened: !!t.readsOpened, links: t.links || [], preview: t.preview || [], doneNote: t.doneNote || null, files: t.files || [], withdrawn: t.withdrawn || [], goal: t.goal || null, goalBy: t.goalBy || null, goalLiftedBy: t.goalLiftedBy || null,
-    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null, dropped: t.dropped || [], leftOpen: stillOpen(t.leftOpen) });
+    relates: t.relates || [], duplicates: t.duplicates || null, repo: t.repo || null, heldAfter: t.heldAfter || null, dropped: t.dropped || [], leftOpen: stillOpen(t.leftOpen),
+    ...(t.shared !== undefined ? { shared: t.shared === true } : {}),
+    ...(t.shared_ref ? { shared_ref: t.shared_ref } : {}),
+    ...(t.shared_title !== undefined ? { shared_title: t.shared_title } : {}),
+    ...(t.shared_wait !== undefined ? { shared_wait: t.shared_wait } : {}),
+    ...(t.shared_with !== undefined ? { shared_with: t.shared_with } : {}),
+    ...(t.shared_against !== undefined ? { shared_against: t.shared_against } : {}) });
   const projectsList = () => [...S.projects.values()].map((p) => ({ name: p.name, lead: p.lead }));
 
   function readyFor(actor) {
@@ -1584,6 +1597,38 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[0] !== 'api') return bad(404, 'not_found', 'no such path');
     // a call_feed token only feeds, clears and reads typed call messages (handled in server.mjs) and touches nothing else
     if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only feeds, clears and reads typed call messages');
+    // outward shared lines (GET /api/outward): readable only by an outward token, or by a lead/foreman/human for preview
+    if (seg[1] === 'outward') {
+      if (seg.length === 2) {
+        if (method !== 'GET') return actor.role === 'outward' ? bad(403, 'role', 'an outward token only reads GET /api/outward') : bad(405, 'bad_method', 'GET required');
+        const isLead = actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
+        const mayOutward = actor.role === 'outward' || actor.role === 'human' || actor.role === 'foreman' || isLead;
+        if (!mayOutward || (checkInOnly.has(actor.name) && actor.role !== 'human')) {
+          return bad(403, 'role', 'only an outward token or a lead may read /api/outward');
+        }
+        return { status: 200, outward: true, body: buildOutwardPayload(S, store.eventsOf, sharedProjects, now()) };
+      }
+      if (seg.length === 3 && seg[2] === 'gate-failed' && method === 'POST') {
+        if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
+        const ref = typeof body.ref === 'string' ? body.ref.trim() : '';
+        if (!OUTWARD_REF_RE.test(ref)) return bad(400, 'bad_request', 'ref must be a 16-character shared line reference');
+        const tk = [...S.tickets.values()].find((x) => x && x.shared_ref === ref) || null;
+        if (!tk) return bad(404, 'no_ticket', 'no shared ticket for that ref');
+        const steersTk = actor.role === 'human' || actor.role === 'foreman' || (actor.role === 'seat' && leadOf(S, tk.project) === actor.name);
+        if (!steersTk) return bad(403, 'role', 'only the project lead, the router or the human records a gate failure');
+        const prevQuiet = quietNow;
+        quietNow = true;
+        try {
+          const r = act(actor, { kind: 'note', ticket: tk.id, text: GATE_FAILED_NOTE, audience: 'house' });
+          return r.ok ? { status: 200, body: { ok: true } } : bad(r.code === 'role' ? 403 : 400, r.code || 'bad_request', r.message);
+        } finally {
+          quietNow = prevQuiet;
+        }
+      }
+      if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
+      return bad(404, 'not_found', 'no such path');
+    }
+    if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
     // a token an entry marks `only` does check-ins and nothing else, whatever its role may do
     if (checkInOnly.has(actor.name) && actor.role !== 'human' && !(seg[1] === 'watchers' && seg.length === 2 && method === 'POST')) {
       return bad(403, 'role', 'this token only posts watcher check-ins');
