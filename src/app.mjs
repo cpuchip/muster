@@ -1346,7 +1346,7 @@ export function makeApp(cfg = {}, deps = {}) {
     return true;
   }
 
-  function unopenedMedia(humanName) {
+  function unopenedMediaList(humanName) {
     const opened = openedMediaOf(humanName);
     const { days } = collectReports(S, store.blobs, reportLabels());
     const eps = episodeList();
@@ -1392,6 +1392,11 @@ export function makeApp(cfg = {}, deps = {}) {
       });
     }
     items.sort((a, b) => b.day.localeCompare(a.day) || b.checkedAt - a.checkedAt || (a.kind === 'episode' ? -1 : 1));
+    return items;
+  }
+
+  function unopenedMedia(humanName) {
+    const items = unopenedMediaList(humanName);
     return items.length ? { ...items[0], moreCount: items.length - 1 } : null;
   }
 
@@ -2649,5 +2654,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
+  return { store, S, forgeWeb, act, api, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, cfg };
 }

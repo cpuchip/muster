@@ -15,6 +15,7 @@ import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { SHIP_CSP, SHIP_CSS, SHIP_JS, SHIP_ROOMS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
+import { WINDOW_CSP, WINDOW_CSS, WINDOW_JS, buildGalaxySnapshot, makeWindowAssets, windowPageHtml } from './window.mjs';
 import {
   HOUSE_ADMIN_CSP, HOUSE_ADMIN_CSS, HOUSE_ADMIN_JS, HOUSE_CSP, HOUSE_CSS, HOUSE_HEARTBEAT_MS,
   HOUSE_INACTIVITY_MS, HOUSE_JS, HOUSE_OFFLINE_BLANK_MS, HOUSE_OFFLINE_NOTICE_MS, HOUSE_ROOM_SURFACES,
@@ -128,7 +129,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
   return true;
 }
 
@@ -176,6 +177,7 @@ export function makeServer(cfg = {}, deps = {}) {
     return tok ? { Authorization: `Bearer ${tok}` } : {};
   };
   const theme = makeTheme(cfg, deps);
+  const windowAssets = makeWindowAssets(cfg, deps);
   const sendThemeAsset = (res, asset) => {
     res.writeHead(200, {
       'Content-Type': asset.type,
@@ -993,7 +995,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -1030,7 +1032,7 @@ export function makeServer(cfg = {}, deps = {}) {
           return false;
         })();
         if (!stationAllowed) {
-          if (path.startsWith('/api/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || req.method !== 'GET') {
+          if (path.startsWith('/api/') || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || req.method !== 'GET') {
             return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
           }
           views.setCallEnabled(callCfg.enabled);
@@ -1335,6 +1337,32 @@ export function makeServer(cfg = {}, deps = {}) {
           return send(res, 200, { ok: true });
         }
         return send(res, 404, { ok: false, code: 'not_found', message: 'no such passkey endpoint' });
+      }
+      if (path === '/api/bridge/galaxy') {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to read the bridge window' });
+        if (via !== 'cookie' || actor.role !== 'human') {
+          return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may read the bridge window' });
+        }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          return send(res, 405, { ok: false, code: 'bad_method', message: 'GET only' }, { Allow: 'GET, HEAD' });
+        }
+        const snap = buildGalaxySnapshot(app, { now: now(), humanName: actor.name, assets: windowAssets });
+        const commonHeaders = {
+          ETag: snap.etag,
+          'X-Read-At': String(snap.payload.now),
+          'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        };
+        if (String(req.headers['if-none-match'] || '').trim() === snap.etag) {
+          res.writeHead(304, commonHeaders);
+          return res.end();
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', ...commonHeaders });
+          return res.end();
+        }
+        return send(res, 200, snap.payload, commonHeaders);
       }
       if (path.startsWith('/api/ship/')) {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
@@ -1851,6 +1879,10 @@ export function makeServer(cfg = {}, deps = {}) {
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
     if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
     if (!actor || actor.role !== 'human') {
+      if (path === '/window.js' || path === '/window.css') {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the bridge window' });
+        return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may open the bridge window' });
+      }
       const isShipRoute = path === '/ship' || path.startsWith('/ship/') || path === '/ship.js' || path === '/ship.css';
       if (isShipRoute && (path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || actor)) {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
@@ -1892,6 +1924,16 @@ export function makeServer(cfg = {}, deps = {}) {
         'Content-Security-Policy': HOUSE_ADMIN_CSP,
         'Cache-Control': 'private, no-store',
       });
+    }
+    if (path === '/window.js') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'bridge window requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(WINDOW_JS);
+    }
+    if (path === '/window.css') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'bridge window requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(WINDOW_CSS);
     }
     if (path === '/ship.js') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship pages require a signed-in browser session' });
@@ -1957,6 +1999,13 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     const clean = stripRetryParam(req.url, url);
     if (clean) return send(res, 303, '', { Location: clean });
+    if (path === '/window' || path === '/window/') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'bridge window requires a signed-in browser session' });
+      return send(res, 200, windowPageHtml(), {
+        'Content-Security-Policy': WINDOW_CSP,
+        'Cache-Control': 'private, no-store',
+      });
+    }
     if (path === '/call' || path === '/call/') {
       if (!callCfg.enabled) return send(res, 404, views.signedOut('Not found.'));
       return send(res, 200, callPageHtml({ hasThemeStyle: theme.hasStyle(), isStation: stationState.isStation }), {
