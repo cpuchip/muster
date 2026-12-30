@@ -405,6 +405,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
       readSeconds: parsed.short ? estimateTextReadSeconds(parsed.short) : estimateReadSeconds(parsed.report),
       hasAudio: Boolean(audioBlob),
       audioSeconds: audioBlob ? parsed.audio.seconds : null,
+      audioSha256: audioBlob ? parsed.audio.sha256 : null,
       audioChapters: audioBlob && parsed.audio.chapters ? parsed.audio.chapters : null,
       hasFreeAudio: false,
       freeAudioSeconds: null,

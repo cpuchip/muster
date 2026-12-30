@@ -1213,7 +1213,7 @@ export function makeServer(cfg = {}, deps = {}) {
             if (path === '/ship' || path === '/ship/' || parseShipRoom(path) !== null) return true;
             if (path === '/ship.js' || path === '/ship.css' || path === '/ship/events' || path === '/api/ship/state') return true;
             if (path === '/call' || path === '/call/' || path === '/call.js' || path === '/call.css' || path === '/call/events' || path === '/api/call/state') return true;
-            if (path === '/reports' || path === '/reports/' || path.startsWith('/reports/') || path === '/lounge.js' || path === '/lounge.css') return true;
+            if (path === '/reports' || path === '/reports/' || path.startsWith('/reports/') || path === '/lounge.js' || path === '/lounge.css' || path === '/api/lounge/asks') return true;
             if (path === '/advisors' || path === '/advisors/' || path.startsWith('/advisors/')) return true;
             if (path === '/tickets' || /^\/t\/[^/]+$/.test(path) || /^\/t\/[^/]+\/files\/[^/]+(?:\/frame)?$/.test(path)) return true;
             if (path === '/p' || path.startsWith('/p/')) return true;
@@ -1571,6 +1571,12 @@ export function makeServer(cfg = {}, deps = {}) {
           return res.end();
         }
         return send(res, 200, snap.payload, commonHeaders);
+      }
+      if (path === '/api/lounge/asks') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+        if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'human session required' });
+        return send(res, 200, { ok: true, asksBySeat: loungeAsksBySeat(app, now()) }, { 'Cache-Control': 'private, no-store' });
       }
       if (path.startsWith('/api/ship/')) {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
@@ -2494,14 +2500,18 @@ export function makeServer(cfg = {}, deps = {}) {
     const ownScreen = Boolean(via === 'cookie' && actor && actor.role === 'human' && !stationState.isStation && !stationState.locked);
     if (path === '/reports' || path === '/reports/') {
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
-      if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       if (url.searchParams.get('view') === 'lounge') {
+        const allDays = [view.current, ...(view.older || [])].filter(Boolean);
+        const audioDay = allDays.find((d) => !d.broken && !d.freeOnly && d.hasAudio) || view.current;
+        if (audioDay && audioDay.day && !audioDay.broken) app.markMediaOpened(actor.name, 'report:' + audioDay.day);
         return send(res, 200, loungePage(view, {
           hasPortrait: (seat) => theme.hasSeatPortrait(seat),
           crewProfiles: theme.readCrewProfiles(),
+          readAudioChapters: (sha) => theme.readAudioChapters(sha),
           asksBySeat: loungeAsksBySeat(app, now()),
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }
+      if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       return send(res, 200, reportsPage(view, {
         hasStyle: theme.hasStyle(),
         hasBackdrop: theme.hasBackdrop(),
@@ -2534,6 +2544,7 @@ export function makeServer(cfg = {}, deps = {}) {
         return send(res, 200, loungePage(view, {
           hasPortrait: (seat) => theme.hasSeatPortrait(seat),
           crewProfiles: theme.readCrewProfiles(),
+          readAudioChapters: (sha) => theme.readAudioChapters(sha),
           asksBySeat: loungeAsksBySeat(app, now()),
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }

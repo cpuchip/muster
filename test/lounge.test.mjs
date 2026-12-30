@@ -325,7 +325,7 @@ test('Observation Lounge (/reports?view=lounge) and /crew: auth walls, real voic
   }
 });
 
-test('Observation Lounge: text-only report renders honestly without <audio>', async () => {
+test('Observation Lounge: no day with audio opens newest text-only honestly without <audio> or inline style', async () => {
   const { srv, app } = setupBoard();
   publishReport(app, {
     audioBytes: null,
@@ -340,12 +340,110 @@ test('Observation Lounge: text-only report renders honestly without <audio>', as
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   try {
     const cookie = await signInHuman(baseUrl, srv);
-    const res = await fetch(`${baseUrl}/reports/2026-12-28?view=lounge`, { headers: { Cookie: cookie } });
+    const res = await fetch(`${baseUrl}/reports?view=lounge`, { headers: { Cookie: cookie } });
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.doesNotMatch(html, /<audio\b/i);
-    assert.match(html, /Text-only report/i);
+    assert.doesNotMatch(html, /id="lounge-play"/);
+    assert.doesNotMatch(html, /\bstyle=/i);
+    assert.match(html, /No recording yet/);
+    assert.doesNotMatch(html, /—/);
   } finally {
     await srv.close();
+  }
+});
+
+test('Observation Lounge: opens newest day with voices, lists newer text days above, loads chapters.json, never guesses unmeasured timing, and serves live /api/lounge/asks', async () => {
+  const dir = mkTmp('muster-lounge-v2-');
+  const { srv, app } = setupBoard({ theme_dir: dir });
+  // Older day WITH audio (no chapters in JSON -> unmeasured unless in theme chapters.json)
+  publishReport(app, {
+    audioBytes: FAKE_MP3,
+    jsonObj: {
+      day: '2026-12-26',
+      title: 'Voice day',
+      report: [
+        { seat: 'alpha', text: 'Alpha spoke.' },
+        { seat: 'bravo', text: 'Bravo spoke.' },
+      ],
+      audio: { seconds: 30 },
+    },
+  });
+  // Two newer days WITHOUT audio
+  publishReport(app, {
+    audioBytes: null,
+    jsonObj: { day: '2026-12-27', title: 'Read day 1', report: [{ seat: 'alpha', text: 'Dec 27 text.' }] },
+  });
+  publishReport(app, {
+    audioBytes: null,
+    jsonObj: { day: '2026-12-28', title: 'Read day 2', report: [{ seat: 'bravo', text: 'Dec 28 text.' }] },
+  });
+
+  // Ask made by lead (foreman) on a ticket worked by alpha -> should appear under alpha with by='lead'
+  const tk = app.api(FOREMAN, 'POST', '/api/tickets', {
+    title: 'Shared task', why: 'test attribution', project: 'Ops', worker: ALPHA.name,
+  });
+  assert.equal(tk.status, 200);
+  const tid = tk.body.ticket.id;
+  assert.equal(app.api(ALPHA, 'POST', `/api/tickets/${tid}/claim`, {}).status, 200);
+  const askRes = app.api(FOREMAN, 'POST', `/api/tickets/${tid}/ask`, {
+    what: 'Ready for second look?', why: 'check attribution', options: ['Yes', 'No'], ready_for: 'decision', recommend: 'Yes', against: 'Wait',
+  });
+  assert.equal(askRes.status, 200);
+  const askId = askRes.body.ticket.asks.at(-1).id;
+  if (askRes.body.ticket.asks.find((a) => a.id === askId)?.to !== 'human') {
+    app.api(FOREMAN, 'POST', `/api/tickets/${tid}/promote`, { approval: askId, recommend: 'Yes', against: 'Wait' });
+  }
+
+  const addr = await srv.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    // Signed-out /api/lounge/asks must fail 401
+    const unauth = await fetch(`${baseUrl}/api/lounge/asks`);
+    assert.equal(unauth.status, 401);
+
+    const cookie = await signInHuman(baseUrl, srv);
+    const headers = { Cookie: cookie };
+
+    // Default /reports?view=lounge opens Dec 26 (newest with audio) and shows Newer, to read: Dec 27, Dec 28
+    const res = await fetch(`${baseUrl}/reports?view=lounge`, { headers });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Voice day/);
+    assert.match(html, /Newer, to read:/);
+    assert.match(html, /\/reports\/2026-12-27\?view=lounge/);
+    assert.match(html, /\/reports\/2026-12-28\?view=lounge/);
+    // Unmeasured audio: NO pause selector and hasMeasuredTiming: false
+    assert.doesNotMatch(html, /id="lounge-wait"/);
+    assert.match(html, /"hasMeasuredTiming":false/);
+
+    // Now add measured chapters in private theme_dir/chapters.json keyed by audio sha256
+    const audioSha = app.reportsView({ day: '2026-12-26' }).current.audioSha256;
+    assert.match(audioSha, /^[a-f0-9]{64}$/);
+    writeFileSync(join(dir, 'chapters.json'), JSON.stringify({
+      [audioSha]: [
+        { seat: 'alpha', start: 0, end: 14.5 },
+        { seat: 'bravo', start: 15.36, end: 30 },
+      ],
+    }));
+    const resMeasured = await fetch(`${baseUrl}/reports?view=lounge`, { headers });
+    assert.equal(resMeasured.status, 200);
+    const htmlMeasured = await resMeasured.text();
+    assert.match(htmlMeasured, /id="lounge-wait"/);
+    assert.match(htmlMeasured, /"hasMeasuredTiming":true/);
+
+    // Live /api/lounge/asks includes by='lead' under alpha, and drops once decided
+    const live1 = await (await fetch(`${baseUrl}/api/lounge/asks`, { headers })).json();
+    assert.equal(live1.ok, true);
+    const alphaAsk = (live1.asksBySeat.alpha || []).find((a) => a.id === askId);
+    assert.ok(alphaAsk);
+    assert.equal(alphaAsk.by, 'lead');
+
+    assert.equal(app.api(HUMAN, 'POST', `/api/tickets/${tid}/decide`, { approval: askId, choice: 'Yes' }).status, 200);
+    const live2 = await (await fetch(`${baseUrl}/api/lounge/asks`, { headers })).json();
+    assert.equal((live2.asksBySeat.alpha || []).some((a) => a.id === askId), false);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

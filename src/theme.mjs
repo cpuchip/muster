@@ -164,6 +164,34 @@ export function makeTheme(cfg = {}, deps = {}) {
     return out;
   }
 
+  function readAudioChapters(sha256) {
+    const key = String(sha256 || '').trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(key)) return null;
+    const r = root();
+    if (!r) return null;
+    const f = containedFile(r, join(r, 'chapters.json'), MAX_JSON_BYTES);
+    if (!f) return null;
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync(f.file, 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const bag = raw.recordings && typeof raw.recordings === 'object' && !Array.isArray(raw.recordings) ? raw.recordings : raw;
+    const list = bag[key];
+    if (!Array.isArray(list) || !list.length || list.length > 200) return null;
+    const out = [];
+    for (const ch of list) {
+      if (!ch || typeof ch !== 'object' || Array.isArray(ch)) return null;
+      if (typeof ch.start !== 'number' || !Number.isFinite(ch.start) || ch.start < 0) return null;
+      if (typeof ch.end !== 'number' || !Number.isFinite(ch.end) || ch.end <= ch.start) return null;
+      const seat = typeof ch.seat === 'string' && ch.seat.trim() ? ch.seat.trim().slice(0, 100) : null;
+      out.push({ seat, start: ch.start, end: ch.end });
+    }
+    return out;
+  }
+
   return {
     hasStyle,
     readStyle,
@@ -174,5 +202,6 @@ export function makeTheme(cfg = {}, deps = {}) {
     hasSeatClassicPortrait,
     readSeatClassicPortrait,
     readCrewProfiles,
+    readAudioChapters,
   };
 }

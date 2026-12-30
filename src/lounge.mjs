@@ -53,6 +53,7 @@ export function loungeAsksBySeat(app, at = Date.now()) {
         ticketId: t.id,
         title: t.title || t.id,
         what: a.what || '',
+        by: a.by || null,
         readyFor: a.ready_for || null,
         action: Boolean(a.action),
         href: `/t/${enc(t.id)}#${enc(a.id)}`,
@@ -67,35 +68,24 @@ export function loungeAsksBySeat(app, at = Date.now()) {
 }
 
 /* Build chapters with start/end timestamps.
- * Uses exact entry.audioChapters when present and matching; otherwise allocates proportional
- * word-count spans across entry.audioSeconds (marked estimated: true). */
-export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProfiles = new Map() } = {}) {
+ * Never guesses speaker boundaries from word counts: start/end are populated ONLY when
+ * measured chapters exist (either in entry.audioChapters or in private theme_dir chapters.json
+ * keyed by entry.audioSha256). Without measured times, hasMeasuredTiming is false and the
+ * player plays continuously with no end-of-speaker mark and no auto-pause. */
+export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProfiles = new Map(), externalChapters = null } = {}) {
   const items = Array.isArray(entry?.report) ? entry.report : [];
   const totalSec = entry?.hasAudio && Number.isFinite(entry.audioSeconds) && entry.audioSeconds > 0
     ? entry.audioSeconds
     : 0;
-  const exact = Array.isArray(entry?.audioChapters) && entry.audioChapters.length === items.length
+  const candidate = Array.isArray(entry?.audioChapters) && entry.audioChapters.length === items.length
     ? entry.audioChapters
-    : null;
-  const words = items.map((it) => Math.max(1, String(it.text || '').trim().split(/\s+/).filter(Boolean).length));
-  const sumWords = words.reduce((a, b) => a + b, 0) || 1;
+    : (Array.isArray(externalChapters) && externalChapters.length === items.length ? externalChapters : null);
+  const measured = totalSec > 0 && candidate ? candidate : null;
 
-  let cursor = 0;
   const chapters = items.map((it, i) => {
     const profile = crewProfiles instanceof Map ? crewProfiles.get(it.seat) : null;
-    let start = null;
-    let end = null;
-    if (totalSec > 0) {
-      if (exact) {
-        start = exact[i].start;
-        end = exact[i].end;
-      } else {
-        start = cursor;
-        const dur = i === items.length - 1 ? Math.max(0, totalSec - cursor) : (words[i] / sumWords) * totalSec;
-        end = Math.min(totalSec, start + dur);
-        cursor = end;
-      }
-    }
+    const start = measured ? measured[i].start : null;
+    const end = measured ? measured[i].end : null;
     return {
       index: i,
       seat: it.seat,
@@ -110,7 +100,7 @@ export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProf
       end,
     };
   });
-  return { chapters, estimatedTiming: Boolean(totalSec > 0 && !exact) };
+  return { chapters, hasMeasuredTiming: Boolean(measured), estimatedTiming: false };
 }
 
 export const LOUNGE_CSS = `
@@ -187,6 +177,11 @@ a:hover{text-decoration:underline}
 .lg-empty{margin:0;color:var(--muted);font-size:.92rem}
 .lg-older{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
 .lg-older-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:11px;border:1px solid var(--line);background:var(--panel2)}
+.lg-next-wide{grid-column:span 4}
+.lg-mt12{margin-top:12px}
+.lg-newer{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:10px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel);font-size:.92rem;color:var(--muted)}
+.lg-newer-link{display:inline-flex;align-items:center;min-height:44px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--amber);font-weight:600;touch-action:pan-y}
+.lg-newer-link:hover{border-color:#3a5580;text-decoration:none}
 .lg-foot{margin:4px 0 0;text-align:center;color:var(--muted);font-size:.82rem}
 `.trim();
 
@@ -235,6 +230,8 @@ export const LOUNGE_JS = `(function(){
   var waitTimer = null;
   var waitLeft = 0;
   var pausedAtEndOfIdx = -1;
+  var restoredOnce = false;
+  var asksFetchSeq = 0;
 
   try {
     var savedWait = localStorage.getItem(WAIT_KEY);
@@ -325,6 +322,11 @@ export const LOUNGE_JS = `(function(){
         rf.textContent = '· ' + a.readyFor;
         top.appendChild(rf);
       }
+      if (a.by && a.by !== seat) {
+        var bySpan = document.createElement('span');
+        bySpan.textContent = '· asked by ' + a.by;
+        top.appendChild(bySpan);
+      }
       li.appendChild(top);
 
       var what = document.createElement('p');
@@ -401,6 +403,19 @@ export const LOUNGE_JS = `(function(){
     updateMediaSession();
   }
 
+  function refreshAsks() {
+    var seq = ++asksFetchSeq;
+    fetch('/api/lounge/asks', { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(data){
+        if (seq !== asksFetchSeq || !data || !data.ok || !data.asksBySeat) return;
+        state.asksBySeat = data.asksBySeat;
+        var ch = chapters[idx];
+        if (ch) renderAsks(ch.seat);
+      })
+      .catch(function(){});
+  }
+
   function updateBar() {
     var dur = totalDuration();
     var ch = chapters[idx];
@@ -410,7 +425,7 @@ export const LOUNGE_JS = `(function(){
       barFill.style.width = pct.toFixed(2) + '%';
     }
     if (endMark) {
-      if (dur > 0 && ch && Number.isFinite(ch.end)) {
+      if (state.hasMeasuredTiming && dur > 0 && ch && Number.isFinite(ch.end)) {
         var endPct = Math.min(100, Math.max(0, (ch.end / dur) * 100));
         endMark.style.left = endPct.toFixed(2) + '%';
         endMark.hidden = false;
@@ -420,8 +435,8 @@ export const LOUNGE_JS = `(function(){
     }
     if (timeCur) timeCur.textContent = fmt(cur);
     if (timeEnd) {
-      timeEnd.textContent = (ch && Number.isFinite(ch.end))
-        ? ('Speaker ends ' + fmt(ch.end) + (state.estimatedTiming ? ' (est.)' : ''))
+      timeEnd.textContent = (state.hasMeasuredTiming && ch && Number.isFinite(ch.end))
+        ? ('Speaker ends ' + fmt(ch.end))
         : '';
     }
     if (timeTot) timeTot.textContent = dur > 0 ? fmt(dur) : '';
@@ -439,10 +454,11 @@ export const LOUNGE_JS = `(function(){
     pausedAtEndOfIdx = -1;
     idx = nextIdx;
     var ch = chapters[idx];
-    if (audio && ch && Number.isFinite(ch.start)) {
+    if (audio && state.hasMeasuredTiming && ch && Number.isFinite(ch.start)) {
       try { audio.currentTime = ch.start; } catch {}
     }
     renderChapter();
+    refreshAsks();
     savePos();
     if (audio && autoPlay) {
       var p = audio.play();
@@ -450,20 +466,28 @@ export const LOUNGE_JS = `(function(){
     }
   }
 
-  function syncByTime(cur) {
+  function chapterForTime(cur) {
+    if (!state.hasMeasuredTiming) return -1;
     for (var i = 0; i < chapters.length; i++) {
       var c = chapters[i];
-      if (Number.isFinite(c.start) && Number.isFinite(c.end) && cur >= c.start - 0.05 && cur <= c.end + 0.55) {
-        if (i !== idx) {
-          idx = i;
-          renderChapter();
-        }
-        return;
-      }
+      if (!Number.isFinite(c.start) || !Number.isFinite(c.end)) continue;
+      if (cur >= c.start && (cur < c.end || i === chapters.length - 1)) return i;
+    }
+    if (chapters.length && Number.isFinite(chapters[0].start) && cur < chapters[0].start) return 0;
+    return -1;
+  }
+
+  function syncByTime(cur) {
+    var target = chapterForTime(cur);
+    if (target >= 0 && target !== idx) {
+      idx = target;
+      renderChapter();
+      refreshAsks();
     }
   }
 
   function startAutoWait(finishedIdx) {
+    if (!state.hasMeasuredTiming) return;
     if (finishedIdx >= chapters.length - 1) return;
     var nextCh = chapters[finishedIdx + 1];
     pausedAtEndOfIdx = finishedIdx;
@@ -505,7 +529,9 @@ export const LOUNGE_JS = `(function(){
       clearWait();
       pausedAtEndOfIdx = -1;
       audio.currentTime = Math.max(0, (audio.currentTime || 0) - 15);
+      syncByTime(audio.currentTime || 0);
       updateBar();
+      updateMediaSession();
       savePos();
     });
   }
@@ -547,53 +573,67 @@ export const LOUNGE_JS = `(function(){
       clearWait();
       pausedAtEndOfIdx = -1;
       audio.currentTime = ratio * dur;
-      for (var i = 0; i < chapters.length; i++) {
-        if (Number.isFinite(chapters[i].start) && Number.isFinite(chapters[i].end) && audio.currentTime >= chapters[i].start && audio.currentTime <= chapters[i].end) {
-          idx = i;
-          break;
-        }
-      }
-      renderChapter();
+      syncByTime(audio.currentTime || 0);
+      updateBar();
+      updateMediaSession();
       savePos();
     });
+  }
+
+  function restoreSavedPosition() {
+    if (restoredOnce || !audio) return;
+    restoredOnce = true;
+    try {
+      var saved = JSON.parse(sessionStorage.getItem(POS_KEY) || 'null');
+      if (saved && Number.isFinite(saved.t) && saved.t > 0 && saved.t < totalDuration()) {
+        audio.currentTime = saved.t;
+        if (state.hasMeasuredTiming) {
+          syncByTime(saved.t);
+        } else if (Number.isInteger(saved.idx) && saved.idx >= 0 && saved.idx < chapters.length) {
+          idx = saved.idx;
+          renderChapter();
+        }
+      }
+    } catch {}
+    updateBar();
+    updateMediaSession();
+  }
+
+  function handleExternalSeek(newTime) {
+    if (!audio) return;
+    clearWait();
+    pausedAtEndOfIdx = -1;
+    var dur = totalDuration();
+    var clamped = Math.max(0, dur > 0 ? Math.min(dur, newTime) : newTime);
+    try { audio.currentTime = clamped; } catch {}
+    syncByTime(clamped);
+    updateBar();
+    updateMediaSession();
+    savePos();
   }
 
   if (audio) {
     audio.addEventListener('play', function(){ syncPlayLabel(); updateMediaSession(); });
     audio.addEventListener('pause', function(){ syncPlayLabel(); savePos(); });
-    audio.addEventListener('loadedmetadata', function(){
-      try {
-        var saved = JSON.parse(sessionStorage.getItem(POS_KEY) || 'null');
-        if (saved && Number.isFinite(saved.t) && saved.t > 0 && saved.t < totalDuration()) {
-          audio.currentTime = saved.t;
-          if (Number.isInteger(saved.idx) && saved.idx >= 0 && saved.idx < chapters.length) {
-            idx = saved.idx;
-            renderChapter();
-          }
-        }
-      } catch {}
+    audio.addEventListener('loadedmetadata', restoreSavedPosition);
+    audio.addEventListener('seeked', function(){
+      syncByTime(audio.currentTime || 0);
       updateBar();
       updateMediaSession();
+      savePos();
     });
     audio.addEventListener('timeupdate', function(){
       if (audio.paused) return;
       var cur = audio.currentTime || 0;
       var ch = chapters[idx];
-      if (!audio.paused && !document.hidden && ch && Number.isFinite(ch.end) && idx < chapters.length - 1 && cur >= ch.end - 0.15 && pausedAtEndOfIdx !== idx) {
+      if (state.hasMeasuredTiming && !document.hidden && ch && Number.isFinite(ch.end) && idx < chapters.length - 1 && cur >= ch.end - 0.08 && pausedAtEndOfIdx !== idx) {
         startAutoWait(idx);
-      } else {
+      } else if (state.hasMeasuredTiming) {
         syncByTime(cur);
       }
       updateBar();
       updateMediaSession();
       savePos();
-    });
-    document.addEventListener('visibilitychange', function(){
-      if (!document.hidden && audio) {
-        syncByTime(audio.currentTime || 0);
-        updateBar();
-        updateMediaSession();
-      }
     });
     if ('mediaSession' in navigator) {
       try {
@@ -601,24 +641,51 @@ export const LOUNGE_JS = `(function(){
         navigator.mediaSession.setActionHandler('pause', function(){ audio.pause(); });
         navigator.mediaSession.setActionHandler('previoustrack', function(){ selectChapter(idx - 1, !audio.paused); });
         navigator.mediaSession.setActionHandler('nexttrack', function(){ selectChapter(idx + 1, !audio.paused); });
-        navigator.mediaSession.setActionHandler('seekbackward', function(d){ audio.currentTime = Math.max(0, audio.currentTime - ((d && d.seekOffset) || 15)); });
-        navigator.mediaSession.setActionHandler('seekforward', function(d){ audio.currentTime = Math.min(totalDuration(), audio.currentTime + ((d && d.seekOffset) || 15)); });
-        navigator.mediaSession.setActionHandler('seekto', function(d){ if (d && Number.isFinite(d.seekTime)) audio.currentTime = d.seekTime; });
+        navigator.mediaSession.setActionHandler('seekbackward', function(d){ handleExternalSeek((audio.currentTime || 0) - ((d && d.seekOffset) || 15)); });
+        navigator.mediaSession.setActionHandler('seekforward', function(d){ handleExternalSeek((audio.currentTime || 0) + ((d && d.seekOffset) || 15)); });
+        navigator.mediaSession.setActionHandler('seekto', function(d){ if (d && Number.isFinite(d.seekTime)) handleExternalSeek(d.seekTime); });
       } catch {}
     }
   }
 
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden) {
+      if (waitTimer && state.hasMeasuredTiming && idx < chapters.length - 1) {
+        clearWait();
+        selectChapter(idx + 1, true);
+      }
+      return;
+    }
+    if (audio && state.hasMeasuredTiming) syncByTime(audio.currentTime || 0);
+    updateBar();
+    updateMediaSession();
+    refreshAsks();
+  });
+
   renderChapter();
   syncPlayLabel();
+  if (audio && audio.readyState >= 1) restoreSavedPosition();
 })();
 `;
 
 export function loungePage(view, {
   hasPortrait = () => false,
   crewProfiles = new Map(),
+  readAudioChapters = () => null,
   asksBySeat = {},
 } = {}) {
-  const entry = view?.current || null;
+  const allDays = [view?.current, ...(view?.older || [])].filter(Boolean);
+  let entry = view?.current || null;
+  let newerTextDays = [];
+  if (!view?.requestedDay && allDays.length) {
+    const audioIdx = allDays.findIndex((d) => !d.broken && !d.freeOnly && d.hasAudio);
+    if (audioIdx > 0) {
+      entry = allDays[audioIdx];
+      newerTextDays = allDays.slice(0, audioIdx).filter((d) => !d.broken && !d.freeOnly).reverse();
+    } else if (audioIdx === 0) {
+      entry = allDays[0];
+    }
+  }
   const classicHref = view?.requestedDay ? `/reports/${enc(view.requestedDay)}` : '/reports';
   const header = `<header class="lg-panel lg-top">
 <a class="lg-link" href="/">&#8592; Board</a>
@@ -635,41 +702,27 @@ export function loungePage(view, {
         : "This report can't be shown.";
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Observation Lounge · muster</title><link rel="stylesheet" href="/lounge.css"></head>
-<body><main class="lg-shell">${header}<section class="lg-panel"><h1 class="lg-h1">Observation Lounge</h1><p class="lg-sub">${esc(msg)}</p><p style="margin-top:12px"><a class="lg-link" href="${esc(classicHref)}">Open classic view</a></p></section><p class="lg-foot">Behind board sign-in</p></main></body></html>`;
+<body><main class="lg-shell">${header}<section class="lg-panel"><h1 class="lg-h1">Observation Lounge</h1><p class="lg-sub">${esc(msg)}</p><p class="lg-mt12"><a class="lg-link" href="${esc(classicHref)}">Open classic view</a></p></section><p class="lg-foot">Behind board sign-in</p></main></body></html>`;
   }
 
-  const { chapters, estimatedTiming } = buildLoungeChapters(entry, { hasPortrait, crewProfiles });
+  const externalChapters = entry.hasAudio && entry.audioSha256 ? readAudioChapters(entry.audioSha256) : null;
+  const { chapters, hasMeasuredTiming } = buildLoungeChapters(entry, { hasPortrait, crewProfiles, externalChapters });
   const dateLabel = fmtShortDate(entry.day);
   const heading = entry.title ? `${entry.title} · ${dateLabel}` : `Crew report · ${dateLabel}`;
+
+  const newerHtml = newerTextDays.length
+    ? `<nav class="lg-newer" aria-label="Newer text-only reports"><span>Newer, to read:</span>${newerTextDays.map((d) =>
+        `<a class="lg-newer-link" href="/reports/${enc(d.day)}?view=lounge">${esc(fmtShortDate(d.day))}</a>`,
+      ).join('')}</nav>`
+    : '';
 
   const first = chapters[0] || null;
   const chipsHtml = chapters.map((ch, i) =>
     `<button type="button" class="lg-chip" data-idx="${i}" aria-current="${i === 0 ? 'true' : 'false'}">${i + 1}. ${esc(ch.seat)}</button>`,
   ).join('');
 
-  const audioControlsHtml = entry.hasAudio
-    ? `<audio id="lounge-audio" preload="metadata" playsinline src="/reports/${enc(entry.day)}/audio"></audio>
-<div class="lg-scrub-wrap">
-  <div id="lounge-bar" class="lg-bar-hit" role="group" aria-label="Playback position">
-    <div class="lg-bar-track">
-      <div id="lounge-bar-fill" class="lg-bar-fill"></div>
-      <div id="lounge-end-mark" class="lg-end-mark" title="End of current speaker"></div>
-    </div>
-  </div>
-  <div class="lg-times">
-    <span id="lounge-time-cur">0:00</span>
-    <span id="lounge-time-end" class="lg-end-label"></span>
-    <span id="lounge-time-tot">${esc(fmtClock(entry.audioSeconds))}</span>
-  </div>
-</div>
-<div class="lg-controls">
-  <button type="button" id="lounge-prev" class="lg-btn">Prev</button>
-  <button type="button" id="lounge-back" class="lg-btn">-15s</button>
-  <button type="button" id="lounge-play" class="lg-btn lg-btn-pri" aria-pressed="false">Play</button>
-  <button type="button" id="lounge-speed" class="lg-btn">1.0x</button>
-  <button type="button" id="lounge-next" class="lg-btn">Next</button>
-</div>
-<div class="lg-wait-row">
+  const waitControlsHtml = hasMeasuredTiming
+    ? `<div class="lg-wait-row">
   <label for="lounge-wait" class="lg-wait-label">Pause between speakers</label>
   <select id="lounge-wait" class="lg-select">
     <option value="0">0s (straight through)</option>
@@ -686,15 +739,41 @@ export function loungePage(view, {
     <button type="button" id="lounge-banner-stay" class="lg-btn">Stay here</button>
   </div>
 </div>`
-    : `<div class="lg-notice">Text-only report — no recorded crew voice attached for this day. Step through speakers below.</div>
+    : '';
+
+  const audioControlsHtml = entry.hasAudio
+    ? `<audio id="lounge-audio" preload="metadata" playsinline src="/reports/${enc(entry.day)}/audio"></audio>
+<div class="lg-scrub-wrap">
+  <div id="lounge-bar" class="lg-bar-hit" role="group" aria-label="Playback position">
+    <div class="lg-bar-track">
+      <div id="lounge-bar-fill" class="lg-bar-fill"></div>
+      <div id="lounge-end-mark" class="lg-end-mark" title="End of current speaker" hidden></div>
+    </div>
+  </div>
+  <div class="lg-times">
+    <span id="lounge-time-cur">0:00</span>
+    <span id="lounge-time-end" class="lg-end-label"></span>
+    <span id="lounge-time-tot">${esc(fmtClock(entry.audioSeconds))}</span>
+  </div>
+</div>
 <div class="lg-controls">
   <button type="button" id="lounge-prev" class="lg-btn">Prev</button>
-  <button type="button" id="lounge-next" class="lg-btn lg-btn-pri" style="grid-column:span 4">Next speaker</button>
+  <button type="button" id="lounge-back" class="lg-btn">-15s</button>
+  <button type="button" id="lounge-play" class="lg-btn lg-btn-pri" aria-pressed="false">Play</button>
+  <button type="button" id="lounge-speed" class="lg-btn">1.0x</button>
+  <button type="button" id="lounge-next" class="lg-btn">Next</button>
+</div>
+${waitControlsHtml}`
+    : `<div class="lg-notice">No recording yet. Step through speakers below.</div>
+<div class="lg-controls">
+  <button type="button" id="lounge-prev" class="lg-btn">Prev</button>
+  <button type="button" id="lounge-next" class="lg-btn lg-btn-pri lg-next-wide">Next speaker</button>
 </div>`;
 
-  const olderHtml = (view.older || []).length
-    ? `<section class="lg-panel"><h2 class="lg-aside-title">Other days</h2><ul class="lg-older">${view.older.slice(0, 6).map((d) =>
-        `<li class="lg-older-row"><div><b>${esc(fmtLongDate(d.day))}</b><div class="lg-sub">${d.hasAudio ? 'Recorded audio' : 'Text only'}</div></div><a class="lg-link" href="/reports/${enc(d.day)}?view=lounge">Open</a></li>`,
+  const otherDays = allDays.filter((d) => d.day !== entry.day);
+  const olderHtml = otherDays.length
+    ? `<section class="lg-panel"><h2 class="lg-aside-title">Other days</h2><ul class="lg-older">${otherDays.slice(0, 6).map((d) =>
+        `<li class="lg-older-row"><div><b>${esc(fmtLongDate(d.day))}</b><div class="lg-sub">${d.hasAudio ? 'Recorded audio' : 'No recording yet'}</div></div><a class="lg-link" href="/reports/${enc(d.day)}?view=lounge">Open</a></li>`,
       ).join('')}</ul></section>`
     : '';
 
@@ -703,7 +782,7 @@ export function loungePage(view, {
     title: entry.title || '',
     hasAudio: Boolean(entry.hasAudio),
     audioSeconds: entry.audioSeconds || 0,
-    estimatedTiming,
+    hasMeasuredTiming,
     chapters,
     asksBySeat,
   };
@@ -714,6 +793,7 @@ export function loungePage(view, {
 </head><body>
 <main class="lg-shell">
 ${header}
+${newerHtml}
 <section class="lg-panel lg-player">
   <div class="lg-head-meta">
     <h1 class="lg-h1">${esc(heading)}</h1>
