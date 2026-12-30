@@ -447,3 +447,72 @@ test('Observation Lounge: opens newest day with voices, lists newer text days ab
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Observation Lounge polish: folded /crew tickets, non-seat section heading, untimed audio note, newest-first 3-ask cap, and seeking guard', async () => {
+  const { srv, app } = setupBoard();
+  // Report with a non-seat section first + a real seat second, and unmeasured audio
+  publishReport(app, {
+    audioBytes: FAKE_MP3,
+    jsonObj: {
+      day: '2026-12-23',
+      title: 'Mixed sections',
+      report: [
+        { seat: 'opening-thanks', text: 'A brief note.' },
+        { seat: 'alpha', text: 'Alpha update.' },
+      ],
+      audio: { seconds: 25 },
+    },
+  });
+
+  // Create 4 open human asks on alpha to verify newest-first ordering
+  const askIds = [];
+  for (let i = 1; i <= 4; i++) {
+    const tk = app.api(FOREMAN, 'POST', '/api/tickets', {
+      title: `Task ${i}`, why: `why ${i}`, project: 'Ops', worker: ALPHA.name,
+    }).body.ticket;
+    app.api(ALPHA, 'POST', `/api/tickets/${tk.id}/claim`, {});
+    const ar = app.api(FOREMAN, 'POST', `/api/tickets/${tk.id}/ask`, {
+      what: `Question ${i}?`, why: `why ${i}`, options: ['Yes', 'No'], ready_for: 'decision', recommend: 'Yes', against: 'No',
+    });
+    const aid = ar.body.ticket.asks.at(-1).id;
+    if (ar.body.ticket.asks.find((a) => a.id === aid)?.to !== 'human') {
+      app.api(FOREMAN, 'POST', `/api/tickets/${tk.id}/promote`, { approval: aid, recommend: 'Yes', against: 'No' });
+    }
+    askIds.push(aid);
+  }
+
+  const addr = await srv.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const cookie = await signInHuman(baseUrl, srv);
+    const headers = { Cookie: cookie };
+
+    // 1. /crew folds open tickets behind <details class="crew-tickets">
+    const crewHtml = await (await fetch(`${baseUrl}/crew`, { headers })).text();
+    assert.match(crewHtml, /<details class="crew-tickets"><summary>4 open tickets<\/summary>/);
+
+    // 2. Non-seat section ("opening-thanks") renders as heading without portrait or asks panel, while real seat ("alpha") stays isSeat: true
+    const loungeHtml = await (await fetch(`${baseUrl}/reports/2026-12-23?view=lounge`, { headers })).text();
+    assert.match(loungeHtml, /Opening thanks/);
+    assert.match(loungeHtml, /"seat":"opening-thanks","isSeat":false/);
+    assert.match(loungeHtml, /"seat":"alpha","isSeat":true/);
+    assert.match(loungeHtml, /id="lounge-avatar" class="lg-avatar" hidden/);
+    assert.match(loungeHtml, /id="lounge-asks-panel" class="lg-panel"[^>]*hidden/);
+    assert.match(loungeHtml, /Speaker times aren't measured for this recording yet/);
+
+    // 3. Live asks sorted newest-first (askIds[3] first, askIds[0] last)
+    const live = await (await fetch(`${baseUrl}/api/lounge/asks`, { headers })).json();
+    const gotIds = (live.asksBySeat.alpha || []).map((a) => a.id);
+    assert.equal(gotIds[0], askIds[3]);
+    assert.equal(gotIds[3], askIds[0]);
+
+    // 4. CSS has dark/thin scrollbar and JS guards audio.seeking + " more" cap
+    const css = await (await fetch(`${baseUrl}/lounge.css`, { headers })).text();
+    assert.match(css, /scrollbar-color:\s*var\(--line\)\s*transparent/);
+    const js = await (await fetch(`${baseUrl}/lounge.js`, { headers })).text();
+    assert.match(js, /audio\.seeking/);
+    assert.match(js, /' more'/);
+  } finally {
+    await srv.close();
+  }
+});

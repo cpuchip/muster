@@ -61,6 +61,7 @@ const app = srv.app;
 app.store.tokens.mint('lead', 'foreman');
 app.store.tokens.mint('alpha', 'seat');
 app.store.tokens.mint('bravo', 'seat');
+app.store.tokens.mint('gamma', 'seat');
 app.store.tokens.mint('checker', 'seat');
 assert.equal(app.api(HUMAN, 'POST', '/api/projects', { name: 'Ops', lead: 'lead' }).status, 200);
 

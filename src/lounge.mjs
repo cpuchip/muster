@@ -54,6 +54,7 @@ export function loungeAsksBySeat(app, at = Date.now()) {
         title: t.title || t.id,
         what: a.what || '',
         by: a.by || null,
+        at: Number(a.at || t.updated || 0),
         readyFor: a.ready_for || null,
         action: Boolean(a.action),
         href: `/t/${enc(t.id)}#${enc(a.id)}`,
@@ -63,8 +64,16 @@ export function loungeAsksBySeat(app, at = Date.now()) {
     }
   }
   const out = {};
-  for (const [seat, list] of map.entries()) out[seat] = list;
+  for (const [seat, list] of map.entries()) {
+    list.sort((x, y) => (y.at - x.at) || String(y.id).localeCompare(String(x.id)));
+    out[seat] = list;
+  }
   return out;
+}
+
+function sectionHeading(raw) {
+  const s = String(raw || '').trim().replace(/[-_]+/g, ' ');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
 }
 
 /* Build chapters with start/end timestamps.
@@ -72,7 +81,7 @@ export function loungeAsksBySeat(app, at = Date.now()) {
  * measured chapters exist (either in entry.audioChapters or in private theme_dir chapters.json
  * keyed by entry.audioSha256). Without measured times, hasMeasuredTiming is false and the
  * player plays continuously with no end-of-speaker mark and no auto-pause. */
-export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProfiles = new Map(), externalChapters = null } = {}) {
+export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProfiles = new Map(), externalChapters = null, knownSeats = null } = {}) {
   const items = Array.isArray(entry?.report) ? entry.report : [];
   const totalSec = entry?.hasAudio && Number.isFinite(entry.audioSeconds) && entry.audioSeconds > 0
     ? entry.audioSeconds
@@ -81,17 +90,21 @@ export function buildLoungeChapters(entry, { hasPortrait = () => false, crewProf
     ? entry.audioChapters
     : (Array.isArray(externalChapters) && externalChapters.length === items.length ? externalChapters : null);
   const measured = totalSec > 0 && candidate ? candidate : null;
+  const hasKnown = knownSeats instanceof Set && knownSeats.size > 0;
 
   const chapters = items.map((it, i) => {
-    const profile = crewProfiles instanceof Map ? crewProfiles.get(it.seat) : null;
+    const isSeat = hasKnown ? knownSeats.has(it.seat) : true;
+    const profile = isSeat && crewProfiles instanceof Map ? crewProfiles.get(it.seat) : null;
     const start = measured ? measured[i].start : null;
     const end = measured ? measured[i].end : null;
     return {
       index: i,
       seat: it.seat,
+      isSeat,
+      heading: isSeat ? it.seat : sectionHeading(it.seat),
       monogram: monogram(it.seat),
-      hasPortrait: Boolean(hasPortrait(it.seat)),
-      portraitUrl: hasPortrait(it.seat) ? `/theme/seats/${enc(it.seat)}` : null,
+      hasPortrait: isSeat && Boolean(hasPortrait(it.seat)),
+      portraitUrl: isSeat && hasPortrait(it.seat) ? `/theme/seats/${enc(it.seat)}` : null,
       deck: profile?.deck || null,
       role: profile?.role || null,
       pronouns: profile?.pronouns || null,
@@ -152,7 +165,12 @@ a:hover{text-decoration:underline}
 .lg-banner[hidden]{display:none}
 .lg-banner-actions{display:flex;flex-wrap:wrap;gap:8px}
 .lg-notice{padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);font-size:.92rem}
-.lg-chapters{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;scrollbar-width:thin;touch-action:pan-x pan-y}
+.lg-chapters{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent;touch-action:pan-x pan-y}
+.lg-chapters::-webkit-scrollbar{height:6px}
+.lg-chapters::-webkit-scrollbar-track{background:transparent}
+.lg-chapters::-webkit-scrollbar-thumb{background:var(--line);border-radius:999px}
+.lg-more-btn{margin-top:8px;width:100%}
+.lg-avatar[hidden],.lg-panel[hidden]{display:none}
 .lg-chip{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 13px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);color:var(--ink);font:inherit;font-size:.9rem;font-weight:600;cursor:pointer;touch-action:pan-y;white-space:nowrap}
 .lg-chip[aria-current="true"]{border-color:var(--amber);color:var(--amber);background:#1b2840}
 .lg-speaker{display:flex;align-items:center;gap:14px;min-width:0}
@@ -223,6 +241,8 @@ export const LOUNGE_JS = `(function(){
   var textEl = document.getElementById('lounge-text');
   var asksTitle = document.getElementById('lounge-asks-title');
   var asksWrap = document.getElementById('lounge-asks');
+  var asksPanel = document.getElementById('lounge-asks-panel');
+  var expandedAsksSeat = null;
 
   var idx = 0;
   var speedIdx = 0;
@@ -304,10 +324,12 @@ export const LOUNGE_JS = `(function(){
       asksWrap.appendChild(p);
       return;
     }
+    var showAll = expandedAsksSeat === seat || list.length <= 3;
+    var visible = showAll ? list : list.slice(0, 3);
     var ul = document.createElement('ul');
     ul.className = 'lg-ask-list';
-    for (var i = 0; i < list.length; i++) {
-      var a = list[i];
+    for (var i = 0; i < visible.length; i++) {
+      var a = visible[i];
       var li = document.createElement('li');
       li.className = 'lg-ask-card';
 
@@ -350,39 +372,55 @@ export const LOUNGE_JS = `(function(){
       ul.appendChild(li);
     }
     asksWrap.appendChild(ul);
+    if (!showAll) {
+      var rem = list.length - visible.length;
+      var more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'lg-btn lg-more-btn';
+      more.textContent = rem + ' more';
+      more.addEventListener('click', function(){
+        expandedAsksSeat = seat;
+        renderAsks(seat);
+      });
+      asksWrap.appendChild(more);
+    }
   }
 
   function renderChapter() {
     var ch = chapters[idx];
     if (!ch) return;
+    var isSeat = ch.isSeat !== false;
     if (avatarEl) {
+      avatarEl.hidden = !isSeat;
       avatarEl.textContent = '';
-      if (ch.portraitUrl) {
-        var img = document.createElement('img');
-        img.src = ch.portraitUrl;
-        img.alt = ch.seat;
-        avatarEl.appendChild(img);
-      } else {
-        avatarEl.textContent = ch.monogram || '?';
+      if (isSeat) {
+        if (ch.portraitUrl) {
+          var img = document.createElement('img');
+          img.src = ch.portraitUrl;
+          img.alt = ch.seat;
+          avatarEl.appendChild(img);
+        } else {
+          avatarEl.textContent = ch.monogram || '?';
+        }
       }
     }
-    if (stepTag) stepTag.textContent = 'Speaker ' + (idx + 1) + ' of ' + chapters.length;
-    if (seatNameEl) seatNameEl.textContent = ch.seat;
+    if (stepTag) stepTag.textContent = (isSeat ? 'Speaker ' : 'Section ') + (idx + 1) + ' of ' + chapters.length;
+    if (seatNameEl) seatNameEl.textContent = isSeat ? ch.seat : (ch.heading || ch.seat);
     if (pillsEl) {
       pillsEl.textContent = '';
-      if (ch.deck) {
+      if (isSeat && ch.deck) {
         var d = document.createElement('span');
         d.className = 'lg-pill';
         d.textContent = ch.deck;
         pillsEl.appendChild(d);
       }
-      if (ch.pronouns) {
+      if (isSeat && ch.pronouns) {
         var pr = document.createElement('span');
         pr.className = 'lg-pill lg-pill-pronoun';
         pr.textContent = ch.pronouns;
         pillsEl.appendChild(pr);
       }
-      if (ch.role) {
+      if (isSeat && ch.role) {
         var rl = document.createElement('span');
         rl.className = 'lg-pill';
         rl.textContent = ch.role;
@@ -398,7 +436,8 @@ export const LOUNGE_JS = `(function(){
     }
     if (btnPrev) btnPrev.disabled = idx <= 0;
     if (btnNext) btnNext.disabled = idx >= chapters.length - 1;
-    renderAsks(ch.seat);
+    if (asksPanel) asksPanel.hidden = !isSeat;
+    if (isSeat) renderAsks(ch.seat);
     updateBar();
     updateMediaSession();
   }
@@ -623,7 +662,7 @@ export const LOUNGE_JS = `(function(){
       savePos();
     });
     audio.addEventListener('timeupdate', function(){
-      if (audio.paused) return;
+      if (audio.paused || audio.seeking) return;
       var cur = audio.currentTime || 0;
       var ch = chapters[idx];
       if (state.hasMeasuredTiming && !document.hidden && ch && Number.isFinite(ch.end) && idx < chapters.length - 1 && cur >= ch.end - 0.08 && pausedAtEndOfIdx !== idx) {
@@ -672,6 +711,7 @@ export function loungePage(view, {
   hasPortrait = () => false,
   crewProfiles = new Map(),
   readAudioChapters = () => null,
+  knownSeats = null,
   asksBySeat = {},
 } = {}) {
   const allDays = [view?.current, ...(view?.older || [])].filter(Boolean);
@@ -706,7 +746,7 @@ export function loungePage(view, {
   }
 
   const externalChapters = entry.hasAudio && entry.audioSha256 ? readAudioChapters(entry.audioSha256) : null;
-  const { chapters, hasMeasuredTiming } = buildLoungeChapters(entry, { hasPortrait, crewProfiles, externalChapters });
+  const { chapters, hasMeasuredTiming } = buildLoungeChapters(entry, { hasPortrait, crewProfiles, externalChapters, knownSeats });
   const dateLabel = fmtShortDate(entry.day);
   const heading = entry.title ? `${entry.title} · ${dateLabel}` : `Crew report · ${dateLabel}`;
 
@@ -718,7 +758,7 @@ export function loungePage(view, {
 
   const first = chapters[0] || null;
   const chipsHtml = chapters.map((ch, i) =>
-    `<button type="button" class="lg-chip" data-idx="${i}" aria-current="${i === 0 ? 'true' : 'false'}">${i + 1}. ${esc(ch.seat)}</button>`,
+    `<button type="button" class="lg-chip" data-idx="${i}" aria-current="${i === 0 ? 'true' : 'false'}">${i + 1}. ${esc(ch.isSeat ? ch.seat : ch.heading)}</button>`,
   ).join('');
 
   const waitControlsHtml = hasMeasuredTiming
@@ -739,7 +779,7 @@ export function loungePage(view, {
     <button type="button" id="lounge-banner-stay" class="lg-btn">Stay here</button>
   </div>
 </div>`
-    : '';
+    : `<p class="lg-sub">Speaker times aren't measured for this recording yet; tap a speaker below to read along.</p>`;
 
   const audioControlsHtml = entry.hasAudio
     ? `<audio id="lounge-audio" preload="metadata" playsinline src="/reports/${enc(entry.day)}/audio"></audio>
@@ -805,16 +845,16 @@ ${newerHtml}
 <div class="lg-grid">
   <section class="lg-panel">
     <div class="lg-speaker">
-      <div id="lounge-avatar" class="lg-avatar">${first?.portraitUrl ? `<img src="${esc(first.portraitUrl)}" alt="${esc(first.seat)}">` : esc(first?.monogram || '?')}</div>
+      <div id="lounge-avatar" class="lg-avatar"${first && !first.isSeat ? ' hidden' : ''}>${first?.portraitUrl ? `<img src="${esc(first.portraitUrl)}" alt="${esc(first.seat)}">` : esc(first?.monogram || '?')}</div>
       <div class="lg-speaker-meta">
-        <span id="lounge-step-tag" class="lg-step-tag">${first ? `Speaker 1 of ${chapters.length}` : ''}</span>
-        <h2 id="lounge-seat-name" class="lg-seat-name">${esc(first?.seat || '')}</h2>
+        <span id="lounge-step-tag" class="lg-step-tag">${first ? `${first.isSeat ? 'Speaker' : 'Section'} 1 of ${chapters.length}` : ''}</span>
+        <h2 id="lounge-seat-name" class="lg-seat-name">${esc(first ? (first.isSeat ? first.seat : first.heading) : '')}</h2>
         <div id="lounge-pills" class="lg-pills"></div>
       </div>
     </div>
     <p id="lounge-text" class="lg-text">${esc(first?.text || '')}</p>
   </section>
-  <aside class="lg-panel" aria-label="Open asks for speaker">
+  <aside id="lounge-asks-panel" class="lg-panel" aria-label="Open asks for speaker"${first && !first.isSeat ? ' hidden' : ''}>
     <h2 id="lounge-asks-title" class="lg-aside-title">Open asks</h2>
     <div id="lounge-asks"><p class="lg-empty">Loading…</p></div>
   </aside>

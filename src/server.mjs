@@ -2504,10 +2504,13 @@ export function makeServer(cfg = {}, deps = {}) {
         const allDays = [view.current, ...(view.older || [])].filter(Boolean);
         const audioDay = allDays.find((d) => !d.broken && !d.freeOnly && d.hasAudio) || view.current;
         if (audioDay && audioDay.day && !audioDay.broken) app.markMediaOpened(actor.name, 'report:' + audioDay.day);
+        const crewProfiles = theme.readCrewProfiles();
+        const knownSeats = new Set([...app.store.tokens.list().map((t) => t.name).filter(Boolean), ...crewProfiles.keys()]);
         return send(res, 200, loungePage(view, {
           hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-          crewProfiles: theme.readCrewProfiles(),
+          crewProfiles,
           readAudioChapters: (sha) => theme.readAudioChapters(sha),
+          knownSeats,
           asksBySeat: loungeAsksBySeat(app, now()),
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }
@@ -2541,10 +2544,13 @@ export function makeServer(cfg = {}, deps = {}) {
       if (!view.found) return send(res, 404, views.signedOut('No such report.'));
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       if (url.searchParams.get('view') === 'lounge') {
+        const crewProfiles = theme.readCrewProfiles();
+        const knownSeats = new Set([...app.store.tokens.list().map((t) => t.name).filter(Boolean), ...crewProfiles.keys()]);
         return send(res, 200, loungePage(view, {
           hasPortrait: (seat) => theme.hasSeatPortrait(seat),
-          crewProfiles: theme.readCrewProfiles(),
+          crewProfiles,
           readAudioChapters: (sha) => theme.readAudioChapters(sha),
+          knownSeats,
           asksBySeat: loungeAsksBySeat(app, now()),
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }

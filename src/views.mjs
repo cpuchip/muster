@@ -350,6 +350,8 @@ a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
 .crew-av-cap{font-size:.72rem;color:var(--muted)}
 .crew-info{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:4px}
 .crew-bio{margin:2px 0 0;color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
+.crew-tickets{margin-top:4px}
+.crew-tickets summary{min-height:44px;display:inline-flex;align-items:center;cursor:pointer;color:var(--muted);font-size:.9rem;font-weight:600}
 `;
 
 const JS = `
@@ -1325,7 +1327,7 @@ export function crew(x, who, opts = {}) {
     const roleLine = [profile?.role, profile?.bio].filter(Boolean).join(' · ');
     return `<article class="card"><div class="crew-card-head"><div class="crew-portraits">${currBox}${oldBox}</div><div class="crew-info"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>${profilePills}${s.lastDay ? `<a href="${dayLink(s.lastDay, s.name)}">day ${esc(s.lastDay)}</a>` : ''}
 <span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>${roleLine ? `<p class="crew-bio">${esc(roleLine)}</p>` : ''}${mediaLinkLine(seatMedia.get(s.name))}</div></div>
-${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`;
+${s.open.length ? `<details class="crew-tickets"><summary>${s.open.length} open ticket${s.open.length === 1 ? '' : 's'}</summary><ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul></details>` : '<p class="small muted">No open tickets.</p>'}</article>`;
   }).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
 }
