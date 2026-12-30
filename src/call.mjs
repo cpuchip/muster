@@ -755,6 +755,17 @@ function askCardShape(t, a, pinned) {
   const previewChanged = t.previewChanged && typeof t.previewChanged === 'object'
     ? { at: t.previewChanged.at || 0, by: t.previewChanged.by || '' }
     : null;
+  const files = Array.isArray(t.files)
+    ? t.files
+      .filter((f) => f && typeof f.sha256 === 'string' && /^[0-9a-f]{64}$/.test(f.sha256) && typeof f.name === 'string' && f.name)
+      .map((f) => ({
+        sha256: f.sha256,
+        name: f.name,
+        type: typeof f.type === 'string' ? f.type : 'application/octet-stream',
+        size: Number.isFinite(f.size) ? f.size : 0,
+        by: typeof f.by === 'string' ? f.by : '',
+      }))
+    : [];
   return {
     id: ap.id || '',
     ticketId: t.id,
@@ -767,6 +778,7 @@ function askCardShape(t, a, pinned) {
     effects,
     preview,
     previewChanged,
+    files,
     recommend: ap.recommend || null,
     forSeat: ap.forSeat || ap.by || t.worker || t.lead || '',
     recommendSeat: ap.recommendSeat || null,

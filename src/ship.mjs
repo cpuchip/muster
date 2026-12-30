@@ -342,6 +342,17 @@ function buildShipProjects(app, ex, callSnap) {
         const attr = typeof app.askAttribution === 'function' ? app.askAttribution(t.id, a) : null;
         const askerSeat = (attr && attr.forSeat) || a.by || t.worker || t.lead || '';
         const recSeat = (attr && attr.recommendSeat) || (a.recommend ? askerSeat : '');
+        const files = Array.isArray(t.files)
+          ? t.files
+            .filter((f) => f && typeof f.sha256 === 'string' && /^[0-9a-f]{64}$/.test(f.sha256) && typeof f.name === 'string' && f.name)
+            .map((f) => ({
+              sha256: f.sha256,
+              name: f.name,
+              type: typeof f.type === 'string' ? f.type : 'application/octet-stream',
+              size: Number.isFinite(f.size) ? f.size : 0,
+              by: typeof f.by === 'string' ? f.by : '',
+            }))
+          : [];
         allAsks.push({
           project: t.project,
           at: a.at || t.updated || 0,
@@ -355,6 +366,7 @@ function buildShipProjects(app, ex, callSnap) {
             against: a.against || '',
             options,
             effects,
+            files,
             recommend: a.recommend || null,
             forSeat: askerSeat,
             recommendSeat: recSeat,
@@ -797,6 +809,22 @@ button{font:inherit;color:inherit;cursor:pointer}
 .ask-what a:hover{color:var(--teal);text-decoration:underline}
 .ask-why,.ask-against{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
 .ask-against{color:#d8c4a0}
+.ask-files{border:1px solid rgba(79,209,197,.42);background:rgba(79,209,197,.08);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.ask-files-lab{display:block;font-size:12.5px;font-weight:700;color:var(--teal);letter-spacing:.02em}
+.ask-files-more{margin:0;font-size:13px;color:var(--muted)}
+.ask-files-more a{display:inline-flex;align-items:center;min-height:44px;font-weight:600}
+.ask-file{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;min-width:0}
+.ask-file-open{flex:1 1 11rem;min-width:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;min-height:44px;padding:8px 12px;border-radius:9px;border:1px solid rgba(79,209,197,.55);background:var(--panel);color:var(--ink);text-decoration:none;overflow-wrap:anywhere}
+.ask-file-open:hover{border-color:var(--teal);background:#14263f;text-decoration:none}
+.ask-file-name{font-size:14px;font-weight:650;color:var(--ink);overflow-wrap:anywhere}
+.ask-file-sub{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.ask-file-dl{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:44px;padding:0 12px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--teal);font-size:13px;font-weight:650;text-decoration:none;flex:none}
+.ask-file-dl:hover{border-color:var(--teal);text-decoration:none}
+.ask-media{margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+.ask-media-link{display:block;min-height:0}
+.ask-media img,.ask-media video{max-width:100%;max-height:55vh;border-radius:8px;border:1px solid var(--line);display:block}
+.ask-media audio{width:100%;min-height:44px;display:block}
+.ask-media-cap{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
 .ask-opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:2px}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:44px;padding:8px 15px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:14px;font-weight:650;text-decoration:none}
 .btn:hover{border-color:#3d5a87;text-decoration:none}
@@ -1015,6 +1043,50 @@ export const SHIP_JS = `(() => {
   const cardInstances = new Map(); // key -> Set<cardRec>
   const askOps = new Map(); // key -> { decideSending, decideChoice, decideError, noteSending, noteError, noteSaved }
   const savedDrafts = new Map(); // key -> { note, confirmNote }
+  const SHIP_DRAFT_PREFIX = 'muster-note-draft:ship|';
+  function deleteShipDraft(key) {
+    savedDrafts.delete(key);
+    try { sessionStorage.removeItem(SHIP_DRAFT_PREFIX + key); } catch {}
+  }
+  function saveShipDraft(key, draft) {
+    if (!draft || (!draft.note && !draft.confirmNote)) {
+      deleteShipDraft(key);
+      return;
+    }
+    savedDrafts.set(key, draft);
+    if (isStation) return;
+    try {
+      sessionStorage.setItem(SHIP_DRAFT_PREFIX + key, JSON.stringify({
+        note: typeof draft.note === 'string' ? draft.note : '',
+        confirmNote: typeof draft.confirmNote === 'string' ? draft.confirmNote : '',
+      }));
+    } catch {}
+  }
+  function loadShipDrafts() {
+    if (isStation) {
+      try {
+        for (const k of Object.keys(sessionStorage)) {
+          if (k.indexOf(SHIP_DRAFT_PREFIX) === 0) sessionStorage.removeItem(k);
+        }
+      } catch {}
+      return;
+    }
+    try {
+      for (const k of Object.keys(sessionStorage)) {
+        if (k.indexOf(SHIP_DRAFT_PREFIX) !== 0) continue;
+        const dk = k.slice(SHIP_DRAFT_PREFIX.length);
+        if (!dk) continue;
+        const raw = sessionStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') continue;
+        const note = typeof parsed.note === 'string' ? parsed.note : '';
+        const confirmNote = typeof parsed.confirmNote === 'string' ? parsed.confirmNote : '';
+        if (note || confirmNote) savedDrafts.set(dk, { note, confirmNote });
+      }
+    } catch {}
+  }
+  loadShipDrafts();
   const orphanDrafts = new Map(); // key -> { key, what, note, confirmNote }
   const closedNotices = new Map(); // key -> { key, what, node }
   const localDecided = new Map();
@@ -1531,7 +1603,7 @@ export const SHIP_JS = `(() => {
 
   function showDecidedInPlace(a, key, card, { choice, note, srv }) {
     const list = $('bridge-asks-list');
-    savedDrafts.delete(key);
+    deleteShipDraft(key);
     orphanDrafts.delete(key);
     askOps.delete(key);
     renderOrphanDrafts();
@@ -1572,6 +1644,123 @@ export const SHIP_JS = `(() => {
       }
     }
     cardInstances.delete(key);
+  }
+
+  function viewableFileKind(name) {
+    const n = String(name || '').trim().toLowerCase();
+    if (n.endsWith('.md') || n.endsWith('.markdown')) return 'markdown';
+    if (n.endsWith('.txt')) return 'text';
+    if (n.endsWith('.html') || n.endsWith('.htm')) return 'html';
+    return null;
+  }
+
+  function formatFileSize(n) {
+    const v = Number(n) || 0;
+    if (v < 1024) return v + ' B';
+    if (v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+    return (v / 1048576).toFixed(1) + ' MB';
+  }
+
+  function renderAskFiles(a, backPath) {
+    const fs = Array.isArray(a && a.files)
+      ? a.files.filter((f) => f && typeof f.sha256 === 'string' && /^[0-9a-f]{64}$/.test(f.sha256) && f.name)
+      : [];
+    if (!fs.length || !a.ticketId) return null;
+    const wrap = el('div', 'ask-files');
+    wrap.setAttribute('aria-label', 'Files on this card');
+    const by = [...new Set(fs.map((f) => f.by).filter(Boolean))];
+    const labText = fs.length + ' file' + (fs.length === 1 ? '' : 's') + (by.length === 1 ? ' from ' + by[0] : '');
+    wrap.appendChild(el('span', 'ask-files-lab', labText));
+    if (fs.length > 4) {
+      const more = el('p', 'ask-files-more');
+      const earlier = fs.length - 4;
+      more.appendChild(document.createTextNode(earlier + ' earlier file' + (earlier === 1 ? '' : 's') + ' on '));
+      const tLink = el('a', '', 'the ticket');
+      tLink.href = '/t/' + encodeURIComponent(a.ticketId);
+      more.appendChild(tLink);
+      wrap.appendChild(more);
+    }
+    const back = backPath && backPath.startsWith('/ship') ? backPath : '/ship';
+    for (const f of fs.slice(-4)) {
+      const rawUrl = '/api/tickets/' + encodeURIComponent(a.ticketId) + '/files/' + encodeURIComponent(f.sha256);
+      const dlUrl = rawUrl + '?download=1';
+      const type = String(f.type || 'application/octet-stream');
+      const subParts = [type, formatFileSize(f.size)];
+      if (f.by) subParts.push('from ' + f.by);
+      const subText = subParts.join(' · ');
+
+      const makeMediaCap = () => {
+        const cap = el('figcaption', 'ask-media-cap');
+        const info = el('span', '');
+        const nm = el('span', 'ask-file-name', f.name);
+        info.appendChild(nm);
+        info.appendChild(document.createTextNode(' · ' + formatFileSize(f.size) + (f.by ? ' · from ' + f.by : '')));
+        cap.appendChild(info);
+        const dl = el('a', 'ask-file-dl', 'Download');
+        dl.href = dlUrl;
+        dl.setAttribute('download', '');
+        cap.appendChild(dl);
+        return cap;
+      };
+
+      if (/^image\\/(png|jpeg|gif|webp)$/i.test(type)) {
+        const fig = el('figure', 'ask-media');
+        const aImg = el('a', 'ask-media-link');
+        aImg.href = rawUrl;
+        const img = document.createElement('img');
+        img.src = rawUrl;
+        img.alt = f.name;
+        img.loading = 'lazy';
+        aImg.appendChild(img);
+        fig.appendChild(aImg);
+        fig.appendChild(makeMediaCap());
+        wrap.appendChild(fig);
+        continue;
+      }
+      if (/^video\\/(mp4|webm)$/i.test(type)) {
+        const fig = el('figure', 'ask-media');
+        const vid = document.createElement('video');
+        vid.controls = true;
+        vid.playsInline = true;
+        vid.preload = 'metadata';
+        vid.src = rawUrl;
+        vid.setAttribute('aria-label', f.name);
+        fig.appendChild(vid);
+        fig.appendChild(makeMediaCap());
+        wrap.appendChild(fig);
+        continue;
+      }
+      if (/^audio\\/(mpeg|mp4|wav|x-wav|ogg|webm)$/i.test(type)) {
+        const fig = el('figure', 'ask-media');
+        const aud = document.createElement('audio');
+        aud.controls = true;
+        aud.preload = 'none';
+        aud.src = rawUrl;
+        aud.setAttribute('aria-label', f.name);
+        fig.appendChild(aud);
+        fig.appendChild(makeMediaCap());
+        wrap.appendChild(fig);
+        continue;
+      }
+
+      const row = el('div', 'ask-file');
+      const openLink = el('a', 'ask-file-open');
+      if (viewableFileKind(f.name)) {
+        openLink.href = '/t/' + encodeURIComponent(a.ticketId) + '/files/' + encodeURIComponent(f.sha256) + '?back=' + encodeURIComponent(back);
+        openLink.setAttribute('data-file-view', '1');
+      } else {
+        openLink.href = rawUrl;
+      }
+      openLink.appendChild(el('span', 'ask-file-name', f.name));
+      openLink.appendChild(el('span', 'ask-file-sub', subText));
+      row.appendChild(openLink);
+      const dl = el('a', 'ask-file-dl', 'Download');
+      dl.href = dlUrl;
+      dl.setAttribute('download', '');
+      row.appendChild(dl);
+      wrap.appendChild(row);
+    }
+    return wrap;
   }
 
   function createAskCard(a, opts = {}) {
@@ -1617,6 +1806,8 @@ export const SHIP_JS = `(() => {
     card.appendChild(whatP);
     if (a.why) card.appendChild(el('p', 'ask-why', a.why));
     if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
+    const filesBox = renderAskFiles(a, opts.backPath || (location.pathname && location.pathname.startsWith('/ship') ? location.pathname : '/ship'));
+    if (filesBox) card.appendChild(filesBox);
 
     const optsBox = el('div', 'ask-opts');
     const optButtons = [];
@@ -1635,8 +1826,7 @@ export const SHIP_JS = `(() => {
     confirmNote.addEventListener('input', () => {
       const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
       cur.confirmNote = confirmNote.value;
-      if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
-      else savedDrafts.delete(key);
+      saveShipDraft(key, cur);
       for (const inst of liveCardInstances(key)) {
         if (inst.confirmNote !== confirmNote && inst.confirmNote.value !== confirmNote.value) {
           inst.confirmNote.value = confirmNote.value;
@@ -1663,8 +1853,7 @@ export const SHIP_JS = `(() => {
     noteInput.addEventListener('input', () => {
       const cur = savedDrafts.get(key) || { note: '', confirmNote: '' };
       cur.note = noteInput.value;
-      if (cur.note || cur.confirmNote) savedDrafts.set(key, cur);
-      else savedDrafts.delete(key);
+      saveShipDraft(key, cur);
       for (const inst of liveCardInstances(key)) {
         if (inst.noteInput !== noteInput && inst.noteInput.value !== noteInput.value) {
           inst.noteInput.value = noteInput.value;
@@ -1822,7 +2011,7 @@ export const SHIP_JS = `(() => {
       op.noteSending = false;
       if (r.ok) {
         const cur = savedDrafts.get(key);
-        if (cur) { cur.note = ''; if (!cur.confirmNote) savedDrafts.delete(key); }
+        if (cur) { cur.note = ''; saveShipDraft(key, cur); }
         op.noteSaved = 'Note saved.';
         op.noteError = '';
         syncAskCards(key, { clearNoteInput: true });
@@ -2066,7 +2255,7 @@ export const SHIP_JS = `(() => {
     let orphansChanged = false;
     for (const [key, draft] of [...savedDrafts.entries()]) {
       const hasText = Boolean((draft.note && draft.note.trim()) || (draft.confirmNote && draft.confirmNote.trim()));
-      if (!hasText) { savedDrafts.delete(key); continue; }
+      if (!hasText) { deleteShipDraft(key); continue; }
       if (!isStillOpen(key) && !localDecided.has(key)) {
         const op = askOps.get(key);
         if (op && (op.decideSending || op.noteSending)) continue;
@@ -2078,7 +2267,7 @@ export const SHIP_JS = `(() => {
           note: draft.note || '',
           confirmNote: draft.confirmNote || '',
         });
-        savedDrafts.delete(key);
+        deleteShipDraft(key);
         orphansChanged = true;
       }
     }
@@ -2257,7 +2446,8 @@ export const SHIP_JS = `(() => {
             ordered.push(existing.node);
           } else {
             if (existing && existing.cardRec && cardInstances.has(key)) cardInstances.get(key).delete(existing.cardRec);
-            const cardRec = createAskCard(a, { key });
+            const backPath = ctx === projCtx ? '/ship/projects' : (location.pathname === '/ship' ? '/ship' : '/ship/bridge');
+            const cardRec = createAskCard(a, { key, backPath });
             ctx.nodes.set(key, { node: cardRec.node, sig: aSig, ask: a, decided: false, closed: false, cardRec });
             ordered.push(cardRec.node);
           }
@@ -3556,6 +3746,7 @@ export const SHIP_JS = `(() => {
   }
 
   function applyStationMode() {
+    savedDrafts.clear();
     clearMusterSessionDrafts();
     document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
     if (isStation) return;

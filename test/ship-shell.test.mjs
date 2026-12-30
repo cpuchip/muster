@@ -680,3 +680,110 @@ test('T512 reports warning: logs once at start for unknown project or seat, igno
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ship Needs you and Projects ask cards carry attached files and link to the on-board viewer (44 px targets)', async () => {
+  let clock = 1798080000000;
+  const srv = makeServer({ humanRequireMeshOrHttps: false }, { now: () => clock, log: () => {} });
+  srv._now = () => clock;
+  const { port } = await srv.listen(0, '127.0.0.1');
+  try {
+    const h = { name: 'owner1', role: 'human' };
+    assert.equal(srv.app.api(h, 'POST', '/api/projects', { name: 'Atlas', lead: 'lead1' }).status, 200);
+    const leadTok = srv.app.store.tokens.mint('lead1', 'foreman', clock);
+    const seatTok = srv.app.store.tokens.mint('crew1', 'seat', clock);
+    const tRes = await req(port, 'POST', '/api/tickets', {
+      headers: { Authorization: `Bearer ${leadTok}` },
+      body: { title: 'Review the attached page', project: 'Atlas', worker: 'crew1', check: { kind: 'human', mode: 'ack' } },
+    });
+    assert.equal(tRes.status, 200);
+    const tid = tRes.json.ticket.id;
+
+    // Attach 5 files: an earlier bin, then png, txt, md, and html
+    const attach = async (name, type, buf) => {
+      const r = await req(port, 'POST', `/api/tickets/${tid}/attach`, {
+        headers: { Authorization: `Bearer ${leadTok}` },
+        body: { name, type, data: Buffer.from(buf).toString('base64') },
+      });
+      assert.equal(r.status, 200, `attach ${name} failed`);
+      return r.json.file || r.json.ticket.files.at(-1);
+    };
+    const fBin = await attach('early.bin', 'application/octet-stream', Buffer.from([1, 2, 3, 4]));
+    const fPng = await attach('shot.png', 'image/png', Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex'));
+    const fTxt = await attach('notes.txt', 'text/plain', 'Plain text notes.');
+    const fMd = await attach('plan.md', 'text/markdown', '# Attached Plan\n\nSee details here.');
+    const fHtml = await attach('preview.html', 'text/html', '<!doctype html><html><body><h1>Demo</h1></body></html>');
+
+    const claim = await req(port, 'POST', `/api/tickets/${tid}/claim`, {
+      headers: { Authorization: `Bearer ${seatTok}` },
+      body: {},
+    });
+    assert.equal(claim.status, 200);
+    const ask = await req(port, 'POST', `/api/tickets/${tid}/ask`, {
+      headers: { Authorization: `Bearer ${leadTok}` },
+      body: {
+        what: 'Read the attached page and choose a direction?',
+        why: 'The attached page compares both routes.',
+        against: 'Waiting another day delays the build.',
+        options: ['Go', 'Wait'],
+        recommend: 'Go',
+        to: 'human',
+      },
+    });
+    assert.equal(ask.status, 200, JSON.stringify(ask.json));
+
+    const { cookie } = await signIn(port, srv, 'owner1');
+    const st = await req(port, 'GET', '/api/ship/state', { headers: { Cookie: cookie } });
+    assert.equal(st.status, 200);
+
+    // Bridge "Needs you" card carries all 5 attached files
+    const bridgeAsk = st.json.asks.items.find((a) => a.ticketId === tid);
+    assert.ok(bridgeAsk, 'ask must appear in Bridge Needs you');
+    assert.ok(Array.isArray(bridgeAsk.files), 'Bridge ask must include files array');
+    assert.deepEqual(bridgeAsk.files.map((f) => f.name), ['early.bin', 'shot.png', 'notes.txt', 'plan.md', 'preview.html']);
+    assert.equal(bridgeAsk.files[3].sha256, fMd.sha256);
+    assert.equal(bridgeAsk.files[4].sha256, fHtml.sha256);
+    assert.equal(bridgeAsk.files[1].type, 'image/png');
+    assert.equal(bridgeAsk.files[3].by, 'lead1');
+    assert.ok(bridgeAsk.files[0].size === 4 && fBin.sha256 === bridgeAsk.files[0].sha256);
+
+    // Projects room ask card carries the same files
+    const proj = st.json.projects.find((p) => p.name === 'Atlas');
+    const projAsk = proj && proj.asks.find((a) => a.ticketId === tid);
+    assert.ok(projAsk && Array.isArray(projAsk.files), 'Projects ask must include files array');
+    assert.deepEqual(projAsk.files.map((f) => f.sha256), [fBin.sha256, fPng.sha256, fTxt.sha256, fMd.sha256, fHtml.sha256]);
+
+    // Ship CSS has >= 44px touch targets for ask file open and download links
+    const css = await req(port, 'GET', '/ship.css', { headers: { Cookie: cookie } });
+    assert.equal(css.status, 200);
+    assert.match(css.text, /\.ask-file-open\{[^}]*min-height:4[48]px/);
+    assert.match(css.text, /\.ask-file-dl\{[^}]*min-height:44px/);
+
+    // Ship JS renders ask files under text, routes viewable docs to /t/:id/files/:sha?back=... with data-file-view,
+    // and persists ask note drafts in sessionStorage (off-station, cleared on sign-out)
+    const js = await req(port, 'GET', '/ship.js', { headers: { Cookie: cookie } });
+    assert.equal(js.status, 200);
+    assert.match(js.text, /renderAskFiles/);
+    assert.match(js.text, /data-file-view/);
+    assert.match(js.text, /\/files\//);
+    assert.match(js.text, /muster-note-draft:ship\|/);
+    assert.match(js.text, /loadShipDrafts/);
+
+    // Following the viewer URL with ?back=/ship opens the attached Markdown page and offers Back to /ship
+    const viewMd = await req(port, 'GET', `/t/${tid}/files/${fMd.sha256}?back=${encodeURIComponent('/ship')}`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(viewMd.status, 200);
+    assert.match(viewMd.text, /Attached Plan/);
+    assert.match(viewMd.text, /href="\/ship"/);
+
+    // Following the viewer URL for HTML opens the closed HTML viewer with Back to /ship/bridge
+    const viewHtml = await req(port, 'GET', `/t/${tid}/files/${fHtml.sha256}?back=${encodeURIComponent('/ship/bridge')}`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(viewHtml.status, 200);
+    assert.match(viewHtml.text, /href="\/ship\/bridge"/);
+    assert.match(viewHtml.text, new RegExp(`/t/${tid}/files/${fHtml.sha256}/frame`));
+  } finally {
+    await srv.close();
+  }
+});
