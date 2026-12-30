@@ -450,19 +450,29 @@ export const LOUNGE_JS = `(function(){
     }
   }
 
+  function syncByTime(cur) {
+    for (var i = 0; i < chapters.length; i++) {
+      var c = chapters[i];
+      if (Number.isFinite(c.start) && Number.isFinite(c.end) && cur >= c.start - 0.05 && cur <= c.end + 0.55) {
+        if (i !== idx) {
+          idx = i;
+          renderChapter();
+        }
+        return;
+      }
+    }
+  }
+
   function startAutoWait(finishedIdx) {
     if (finishedIdx >= chapters.length - 1) return;
     var nextCh = chapters[finishedIdx + 1];
     pausedAtEndOfIdx = finishedIdx;
-    if (waitMode === '0') {
-      selectChapter(finishedIdx + 1, true);
-      return;
-    }
+    if (waitMode === '0') return;
     if (audio && !audio.paused) audio.pause();
     clearWait();
     if (!banner || !bannerMsg) return;
     if (waitMode === 'manual') {
-      bannerMsg.textContent = 'End of ' + chapters[finishedIdx].seat + ' — tap Next for ' + nextCh.seat + '.';
+      bannerMsg.textContent = 'End of ' + chapters[finishedIdx].seat + ': tap Next for ' + nextCh.seat + '.';
       banner.hidden = false;
       return;
     }
@@ -566,14 +576,24 @@ export const LOUNGE_JS = `(function(){
       updateMediaSession();
     });
     audio.addEventListener('timeupdate', function(){
+      if (audio.paused) return;
       var cur = audio.currentTime || 0;
       var ch = chapters[idx];
-      if (!audio.paused && ch && Number.isFinite(ch.end) && idx < chapters.length - 1 && cur >= ch.end - 0.15 && pausedAtEndOfIdx !== idx) {
+      if (!audio.paused && !document.hidden && ch && Number.isFinite(ch.end) && idx < chapters.length - 1 && cur >= ch.end - 0.15 && pausedAtEndOfIdx !== idx) {
         startAutoWait(idx);
+      } else {
+        syncByTime(cur);
       }
       updateBar();
       updateMediaSession();
       savePos();
+    });
+    document.addEventListener('visibilitychange', function(){
+      if (!document.hidden && audio) {
+        syncByTime(audio.currentTime || 0);
+        updateBar();
+        updateMediaSession();
+      }
     });
     if ('mediaSession' in navigator) {
       try {
