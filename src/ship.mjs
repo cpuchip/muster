@@ -3541,7 +3541,7 @@ export const SHIP_JS = `(() => {
     }
 
     shell.appendChild(sections);
-    if (!houseView) shell.appendChild(el('p', 'room-footnote', 'Items live on this board (not in event backups); removing an item clears it from every open screen right away.'));
+    if (!houseView) shell.appendChild(el('p', 'room-footnote', 'Items and their pictures travel in board backups; removing an item clears it from every open screen right away, though older backups keep prior copies.'));
     box.appendChild(shell);
   }
 

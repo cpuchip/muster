@@ -14,7 +14,7 @@
  * Anti-swap rule: every item stores contentHash over its text, html, link, and media sha256. Any edit that changes
  * contentHash resets visibility from 'house' back to 'his' and clears reviewedBy/reviewedAt/reviewedHash.
  *
- * Storage: lives in operational SQLite table crew_room_items (never in events, never in event backups; RULES stays 16).
+ * Storage: lives in operational SQLite table crew_room_items (backed up in backup JSONL with crew_rooms_sha256; RULES stays 16).
  * Deleting an item removes it immediately and broadcasts onChange to every open /ship/crew stream.
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -85,20 +85,22 @@ export function filterHouseRoomItems(items) {
 function cleanText(raw, max) {
   if (raw === undefined || raw === null) return '';
   if (typeof raw !== 'string') return null;
-  const s = raw.replace(/\r\n/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
+  if (!raw.isWellFormed() || raw.includes('\u0000')) return null;
+  const s = raw.replace(/\r\n/g, '\n').replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
   return s.length > max ? null : s;
 }
 
 function cleanLinkUrl(raw) {
   if (raw === undefined || raw === null || raw === '') return '';
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string' || !raw.isWellFormed() || raw.includes('\u0000')) return null;
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (trimmed.length > MAX_LINK_LEN || /[\u0000-\u001f]/.test(trimmed)) return null;
+  if (/[\u0000-\u001f]/.test(trimmed)) return null;
   let u;
   try { u = new URL(trimmed); } catch { return null; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
   if (!u.hostname || u.username || u.password) return null;
+  if (u.href.length > MAX_LINK_LEN || /[\u0000-\u001f]/.test(u.href)) return null;
   return u.href;
 }
 
@@ -124,6 +126,8 @@ export function validateRoomItemInput(raw, { blobs, existing = null } = {}) {
       html = '';
     } else if (typeof raw.html !== 'string') {
       return { ok: false, code: 'bad_request', message: 'html must be a string' };
+    } else if (!raw.html.isWellFormed() || raw.html.includes('\u0000')) {
+      return { ok: false, code: 'bad_request', message: 'html must be valid text without zero bytes or unpaired surrogates' };
     } else if (Buffer.byteLength(raw.html, 'utf8') > MAX_HTML_BYTES) {
       return { ok: false, code: 'too_large', message: `html exceeds ${MAX_HTML_BYTES} bytes` };
     } else {
@@ -175,7 +179,7 @@ export function validateRoomItemInput(raw, { blobs, existing = null } = {}) {
     if (typeof raw.sortOrder !== 'number' || !Number.isInteger(raw.sortOrder) || raw.sortOrder < -1000 || raw.sortOrder > 1000) {
       return { ok: false, code: 'bad_request', message: 'sortOrder must be an integer between -1000 and 1000' };
     }
-    sortOrder = raw.sortOrder;
+    sortOrder = raw.sortOrder || 0;
   }
 
   let requestedVis = raw.visibility !== undefined ? String(raw.visibility).trim() : null;
@@ -237,6 +241,191 @@ export function isValidSeatRoomName(seat) {
 
 export function isValidMediaSha(sha) {
   return typeof sha === 'string' && SHA_RE.test(sha);
+}
+
+function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().filter((k) => v[k] !== undefined)
+      .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+export function crewRoomsBackupHash(items) {
+  return createHash('sha256').update(canonicalJson(Array.isArray(items) ? items : []), 'utf8').digest('hex');
+}
+
+export function validateCrewRoomBackupRow(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return { ok: false, message: 'row must be an object' };
+  if (!isValidItemId(r.id)) return { ok: false, message: 'invalid item id' };
+  if (!isValidSeatRoomName(r.seat)) return { ok: false, message: 'invalid seat name' };
+  if (!ROOM_KINDS.has(r.kind)) return { ok: false, message: 'invalid item kind' };
+  if (typeof r.title !== 'string' || !r.title.isWellFormed() || r.title.includes('\u0000') || !r.title.trim() || r.title.length > MAX_TITLE_LEN) return { ok: false, message: 'invalid title' };
+  if (typeof r.body !== 'string' || !r.body.isWellFormed() || r.body.includes('\u0000') || r.body.length > MAX_BODY_LEN) return { ok: false, message: 'invalid body' };
+  if (typeof r.html !== 'string' || !r.html.isWellFormed() || r.html.includes('\u0000') || Buffer.byteLength(r.html, 'utf8') > MAX_HTML_BYTES) return { ok: false, message: 'invalid html' };
+  if (typeof r.link_url !== 'string' || (r.link_url !== '' && cleanLinkUrl(r.link_url) !== r.link_url)) return { ok: false, message: 'invalid link_url' };
+  if (typeof r.link_label !== 'string' || !r.link_label.isWellFormed() || r.link_label.includes('\u0000') || r.link_label.length > 80) return { ok: false, message: 'invalid link_label' };
+  if (typeof r.media_sha !== 'string' || (r.media_sha !== '' && !isValidMediaSha(r.media_sha))) return { ok: false, message: 'invalid media_sha' };
+  if (typeof r.media_type !== 'string') return { ok: false, message: 'invalid media_type' };
+  if (r.media_sha) {
+    if (!ALLOWED_MEDIA_TYPES.has(r.media_type)) return { ok: false, message: 'invalid media_type for media_sha' };
+  } else if (r.media_type !== '') {
+    return { ok: false, message: 'media_type without media_sha' };
+  }
+  if (typeof r.media_alt !== 'string' || !r.media_alt.isWellFormed() || r.media_alt.includes('\u0000') || r.media_alt.length > 160) return { ok: false, message: 'invalid media_alt' };
+  if (r.media_size !== undefined && r.media_size !== null) {
+    if (!Number.isInteger(r.media_size) || r.media_size < 0 || r.media_size > MAX_MEDIA_BYTES) return { ok: false, message: 'invalid media_size' };
+  }
+  if (r.visibility !== 'his' && r.visibility !== 'house_pending' && r.visibility !== 'house') return { ok: false, message: 'invalid visibility' };
+  const expectedHash = computeItemHash({
+    kind: r.kind,
+    title: r.title,
+    body: r.body,
+    html: r.html,
+    linkUrl: r.link_url,
+    linkLabel: r.link_label,
+    mediaSha: r.media_sha,
+    mediaType: r.media_type,
+    mediaAlt: r.media_alt,
+  });
+  if (typeof r.content_hash !== 'string' || r.content_hash !== expectedHash) return { ok: false, message: 'content_hash does not match item content' };
+  let reviewedBy = null;
+  let reviewedAt = null;
+  let reviewedHash = null;
+  if (r.visibility === 'house') {
+    if (!isValidSeatRoomName(r.reviewed_by) || r.reviewed_by === r.seat) return { ok: false, message: 'house item requires another seat as reviewed_by' };
+    if (!Number.isFinite(r.reviewed_at)) return { ok: false, message: 'house item requires finite reviewed_at' };
+    if (typeof r.reviewed_hash !== 'string' || r.reviewed_hash !== r.content_hash) return { ok: false, message: 'house item reviewed_hash must match content_hash' };
+    reviewedBy = r.reviewed_by;
+    reviewedAt = r.reviewed_at;
+    reviewedHash = r.reviewed_hash;
+  } else if (r.reviewed_by != null || r.reviewed_at != null || r.reviewed_hash != null) {
+    return { ok: false, message: 'non-house item cannot carry review fields' };
+  }
+  if (!Number.isInteger(r.sort_order) || r.sort_order < -1000 || r.sort_order > 1000) return { ok: false, message: 'invalid sort_order' };
+  if (!Number.isFinite(r.created_at) || !Number.isFinite(r.updated_at)) return { ok: false, message: 'invalid timestamps' };
+  return {
+    ok: true,
+    item: {
+      id: r.id,
+      seat: r.seat,
+      kind: r.kind,
+      title: r.title,
+      body: r.body,
+      html: r.html,
+      linkUrl: r.link_url,
+      linkLabel: r.link_label,
+      mediaSha: r.media_sha,
+      mediaType: r.media_type,
+      mediaAlt: r.media_alt,
+      mediaSize: Number.isInteger(r.media_size) ? r.media_size : 0,
+      visibility: r.visibility,
+      contentHash: r.content_hash,
+      reviewedBy,
+      reviewedAt,
+      reviewedHash,
+      sortOrder: r.sort_order || 0,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    },
+  };
+}
+
+function safeBackupStr(v, maxLen) {
+  if (typeof v !== 'string') return '';
+  const cleaned = v.replace(/\u0000/g, '').toWellFormed();
+  return maxLen !== undefined ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function clampUtf8Bytes(s, maxBytes) {
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let end = Math.min(s.length, maxBytes);
+  while (end > 0 && Buffer.byteLength(s.slice(0, end), 'utf8') > maxBytes) end -= 1;
+  return s.slice(0, end).toWellFormed();
+}
+
+/* Inspect every crew_room line from a verified backup without ever refusing the whole board for an item's content:
+ * - Missing/unusable id, seat, or kind (or duplicate id): left out (counted and named in skipped).
+ * - Content or review doesn't hold: downgraded to private ('his'), review cleared, hash freshly computed
+ *   (counted and named in downgraded). */
+export function inspectCrewRoomBackupRows(rows) {
+  const items = [];
+  const downgraded = [];
+  const skipped = [];
+  const seenIds = new Set();
+  const list = Array.isArray(rows) ? rows : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const r = list[i];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      skipped.push(`row#${i}: not an object`);
+      continue;
+    }
+    if (!isValidItemId(r.id)) {
+      skipped.push(`${typeof r.seat === 'string' && r.seat ? r.seat : '?'}/row#${i}: invalid item id`);
+      continue;
+    }
+    if (!isValidSeatRoomName(r.seat)) {
+      skipped.push(`?/${r.id}: invalid seat name`);
+      continue;
+    }
+    if (!ROOM_KINDS.has(r.kind)) {
+      skipped.push(`${r.seat}/${r.id}: invalid item kind`);
+      continue;
+    }
+    if (seenIds.has(r.id)) {
+      skipped.push(`${r.seat}/${r.id}: duplicate item id`);
+      continue;
+    }
+    seenIds.add(r.id);
+
+    const v = validateCrewRoomBackupRow(r);
+    if (v.ok) {
+      items.push(v.item);
+      continue;
+    }
+
+    const title = safeBackupStr(r.title, MAX_TITLE_LEN).trim() || r.id;
+    const body = safeBackupStr(r.body, MAX_BODY_LEN);
+    const html = clampUtf8Bytes(safeBackupStr(r.html), MAX_HTML_BYTES);
+    const linkUrl = typeof r.link_url === 'string' ? (cleanLinkUrl(r.link_url) || '') : '';
+    const linkLabel = safeBackupStr(r.link_label, 80);
+    const hasValidMedia = isValidMediaSha(r.media_sha) && ALLOWED_MEDIA_TYPES.has(r.media_type);
+    const mediaSha = hasValidMedia ? r.media_sha : '';
+    const mediaType = hasValidMedia ? r.media_type : '';
+    const mediaAlt = hasValidMedia ? safeBackupStr(r.media_alt, 160) : '';
+    const mediaSize = hasValidMedia && Number.isInteger(r.media_size) && r.media_size >= 0 && r.media_size <= MAX_MEDIA_BYTES ? r.media_size : 0;
+    const sortOrder = Number.isInteger(r.sort_order) ? (Math.max(-1000, Math.min(1000, r.sort_order)) || 0) : 0;
+    const createdAt = Number.isFinite(r.created_at) ? r.created_at : 0;
+    const updatedAt = Number.isFinite(r.updated_at) ? r.updated_at : createdAt;
+    const contentHash = computeItemHash({
+      kind: r.kind, title, body, html, linkUrl, linkLabel, mediaSha, mediaType, mediaAlt,
+    });
+    items.push({
+      id: r.id,
+      seat: r.seat,
+      kind: r.kind,
+      title,
+      body,
+      html,
+      linkUrl,
+      linkLabel,
+      mediaSha,
+      mediaType,
+      mediaAlt,
+      mediaSize,
+      visibility: 'his',
+      contentHash,
+      reviewedBy: null,
+      reviewedAt: null,
+      reviewedHash: null,
+      sortOrder,
+      createdAt,
+      updatedAt,
+    });
+    downgraded.push(`${r.seat}/${r.id}: ${v.message}`);
+  }
+  return { items, downgraded, skipped };
 }
 
 export function serializeRoomItem(item, opts = {}) {

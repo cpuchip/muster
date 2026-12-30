@@ -1754,9 +1754,9 @@ export function makeApp(cfg = {}, deps = {}) {
     if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, box checks, and Claude sign-in dates');
     const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
-      // the attached files, for the machine that keeps the second copy: the list, then each file by its sha256
+      // the attached files (and crew room pictures), for the machine that keeps the second copy: the list, then each file by its sha256
       if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'backups are fetched with a reporter token');
-      const named = filesOf(store.allEvents());
+      const named = filesOf(store.allEvents(), store.crewRooms ? store.crewRooms.dumpBackup() : []);
       if (seg.length === 3) return { status: 200, body: { ok: true, files: named.map((f) => ({ sha256: f.sha256, size: f.size })) } };
       const f = named.find((x) => x.sha256 === seg[3]);
       const w = f ? store.blobs.where(f.sha256) : null;
@@ -2297,7 +2297,8 @@ export function makeApp(cfg = {}, deps = {}) {
       mkdirSync(filesDir, { recursive: true });
       const have = new Set(readdirSync(filesDir));
       let wrote = 0; let lost = 0;
-      for (const f of filesOf(store.allEvents())) {
+      const namedFiles = filesOf(store.allEvents(), store.crewRooms ? store.crewRooms.dumpBackup() : []);
+      for (const f of namedFiles) {
         // a kept copy is trusted by its bytes, not its name: one that no longer hashes to its name is written again
         if (have.has(f.sha256) && sha256OfFile(join(filesDir, f.sha256)) === f.sha256) continue;
         const w = store.blobs.where(f.sha256);
@@ -2306,7 +2307,7 @@ export function makeApp(cfg = {}, deps = {}) {
         renameSync(join(filesDir, f.sha256 + '.tmp'), join(filesDir, f.sha256)); wrote += 1;
       }
       if (lost) problem('files', `${lost} attached file${lost === 1 ? ' is' : 's are'} named in the log but missing from the board`);
-      store.drills.record('backup', true, { file: `muster-${day}.jsonl`, ...trailer, files: filesOf(store.allEvents()).length, filesWritten: wrote, filesLost: lost }, at);
+      store.drills.record('backup', true, { file: `muster-${day}.jsonl`, ...trailer, files: namedFiles.length, filesWritten: wrote, filesLost: lost }, at);
       store.meta.set('last_backup_day', day);
       if (!store.meta.get('first_backup_at')) store.meta.set('first_backup_at', at);
       return { ok: true, file, trailer };

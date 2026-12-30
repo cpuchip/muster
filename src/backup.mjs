@@ -9,9 +9,11 @@
  * collector token, which is not backed up).
  */
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { sha256OfFile } from './store.mjs';
 import { replay, RULES, OLDEST_RULES } from './state.mjs';
 import { collectionBackupHash } from './collection.mjs';
+import { crewRoomsBackupHash, inspectCrewRoomBackupRows } from './crew-rooms.mjs';
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 const MAX_BACKUP = 512 * 1024 * 1024;
@@ -50,6 +52,7 @@ export function exportBackup(store, now = Date.now()) {
   const tokens = store.tokens.dump();
   const drills = store.drills.dump();
   const col = store.collection ? store.collection.dumpBackup() : { marks: [], notes: [], picks: [] };
+  const rooms = store.crewRooms ? store.crewRooms.dumpBackup() : [];
   const lines = [JSON.stringify({ muster_backup: 3, rules: RULES, at: now })];
   for (const e of events) lines.push(JSON.stringify({ e }));
   for (const t of tokens) lines.push(JSON.stringify({ token: t }));
@@ -57,6 +60,7 @@ export function exportBackup(store, now = Date.now()) {
   for (const m of col.marks) lines.push(JSON.stringify({ collection_mark: m }));
   for (const n of col.notes) lines.push(JSON.stringify({ collection_note: n }));
   for (const p of col.picks) lines.push(JSON.stringify({ collection_picks: p }));
+  for (const r of rooms) lines.push(JSON.stringify({ crew_room: r }));
   const trailer = {
     events: events.length,
     log_sha256: logHash(events),
@@ -66,13 +70,15 @@ export function exportBackup(store, now = Date.now()) {
     collection_notes: col.notes.length,
     collection_picks: col.picks.length,
     collection_sha256: collectionBackupHash(col.marks, col.notes, col.picks),
+    crew_rooms: rooms.length,
+    crew_rooms_sha256: crewRoomsBackupHash(rooms),
   };
   lines.push(JSON.stringify({ trailer }));
   return { text: lines.join('\n') + '\n', trailer };
 }
 
 export function parseBackup(text) {
-  const out = { header: null, events: [], tokens: [], drills: [], collection_marks: [], collection_notes: [], collection_picks: [], trailer: null };
+  const out = { header: null, events: [], tokens: [], drills: [], collection_marks: [], collection_notes: [], collection_picks: [], crew_rooms: [], trailer: null };
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const o = JSON.parse(line);
@@ -84,36 +90,52 @@ export function parseBackup(text) {
     else if (o.collection_mark) out.collection_marks.push(o.collection_mark);
     else if (o.collection_note) out.collection_notes.push(o.collection_note);
     else if (o.collection_picks) out.collection_picks.push(o.collection_picks);
+    else if (o.crew_room) out.crew_rooms.push(o.crew_room);
     else if (o.trailer) out.trailer = o.trailer;
   }
   return out;
 }
 
-/* The files a backup names: every attach event's file, once each. The log carries each file's name, size and
- * sha256; the bytes are kept beside the backups, one file per sha256, so a file is stored once however many
- * nightly backups name it. */
-export function filesOf(events) {
+/* The files a backup names: every attach event's file and every crew room picture, once each. The bytes are kept
+ * beside the backups, one file per sha256, so a file is stored once however many nightly backups name it.
+ * Ticket attachments are immutable (missing one fails verify). Crew-room-only pictures can be removed between
+ * fetching /api/backup and /api/backup/files, so a missing crew-room-only picture is named in missingRoom without
+ * failing the record, while corrupted bytes (wrong hash) always fail verify. */
+const SHA_RE = /^[0-9a-f]{64}$/;
+export function filesOf(events, crewRooms = []) {
   const seen = new Map();
-  for (const e of events) if (e && e.kind === 'attach' && e.file && typeof e.file.sha256 === 'string') seen.set(e.file.sha256, { sha256: e.file.sha256, size: e.file.size, name: e.file.name });
+  for (const e of events) if (e && e.kind === 'attach' && e.file && typeof e.file.sha256 === 'string') seen.set(e.file.sha256, { sha256: e.file.sha256, size: e.file.size, name: e.file.name, source: 'ticket' });
+  for (const r of Array.isArray(crewRooms) ? crewRooms : []) {
+    const sha = r && typeof r.media_sha === 'string' ? r.media_sha : (r && typeof r.mediaSha === 'string' ? r.mediaSha : '');
+    if (!SHA_RE.test(sha) || seen.has(sha)) continue;
+    const size = Number.isFinite(r.media_size) ? r.media_size : (Number.isFinite(r.mediaSize) ? r.mediaSize : 0);
+    seen.set(sha, { sha256: sha, size, name: `crew-room ${r.seat || 'seat'}/${r.id || sha.slice(0, 12)}`, source: 'crew_room' });
+  }
   return [...seen.values()];
 }
 
 /* a kept file is given either as its bytes or as {path}; a path is hashed a piece at a time */
 const hashOf = (got) => (Buffer.isBuffer(got) ? createHash('sha256').update(got).digest('hex') : sha256OfFile(got.path));
+const sizeOf = (got) => (Buffer.isBuffer(got) ? got.length : statSync(got.path).size);
 
-/* checkFiles(events, read) -> {referenced, bytes, missing, bad}: read(sha256) gives the bytes kept for it, or
- * {path} to where they are kept, or null. */
-export function checkFiles(events, read) {
-  const out = { referenced: 0, bytes: 0, missing: [], bad: [] };
-  for (const f of filesOf(events)) {
+/* checkFiles(events, read, crewRooms) -> {referenced, bytes, missing, missingRoom, bad}: read(sha256) gives the
+ * bytes kept for it, or {path} to where they are kept, or null. */
+export function checkFiles(events, read, crewRooms = []) {
+  const out = { referenced: 0, bytes: 0, missing: [], missingRoom: [], bad: [] };
+  for (const f of filesOf(events, crewRooms)) {
     out.referenced += 1;
     let got = null;
     try { got = read(f.sha256); } catch { got = null; }
-    if (!got) { out.missing.push(f.name + ' (' + f.sha256.slice(0, 12) + ')'); continue; }
+    if (!got) {
+      const label = f.name + ' (' + f.sha256.slice(0, 12) + ')';
+      if (f.source === 'crew_room') out.missingRoom.push(label);
+      else out.missing.push(label);
+      continue;
+    }
     let sha = null;
     try { sha = hashOf(got); } catch { sha = null; }
     if (sha !== f.sha256) out.bad.push(f.name + ' (' + f.sha256.slice(0, 12) + ')');
-    else out.bytes += f.size;
+    else out.bytes += (Number.isFinite(f.size) && f.size > 0 ? f.size : sizeOf(got));
   }
   return out;
 }
@@ -140,18 +162,34 @@ export function verifyBackup(text, opts = {}) {
         return { ok: false, reason: 'the collection marks, notes or picks do not match their hash or count' };
       }
     }
+    const hasCrewRooms = b.trailer.crew_rooms_sha256 !== undefined || b.trailer.crew_rooms !== undefined || b.crew_rooms.length > 0;
+    let inspectedRooms = { items: [], downgraded: [], skipped: [] };
+    if (hasCrewRooms) {
+      if (b.crew_rooms.length !== b.trailer.crew_rooms || crewRoomsBackupHash(b.crew_rooms) !== b.trailer.crew_rooms_sha256) {
+        return { ok: false, reason: 'the crew rooms do not match their hash or count' };
+      }
+      inspectedRooms = inspectCrewRoomBackupRows(b.crew_rooms);
+    }
     let S;
     try { S = replay(b.events); } catch (err) { return { ok: false, reason: 'the log does not replay: ' + err.message }; }
     const sh = stateHash(S, b.header.rules);
     if (sh !== b.trailer.state_sha256) return { ok: false, reason: 'the replayed state does not match its hash' };
-    const colCounts = { collection_marks: b.collection_marks.length, collection_notes: b.collection_notes.length, collection_picks: b.collection_picks.length };
-    const named = filesOf(b.events).length;
+    const colCounts = {
+      collection_marks: b.collection_marks.length,
+      collection_notes: b.collection_notes.length,
+      collection_picks: b.collection_picks.length,
+      crew_rooms: inspectedRooms.items.length,
+      ...(inspectedRooms.downgraded.length ? { crew_rooms_downgraded: inspectedRooms.downgraded.length, crew_rooms_downgraded_items: inspectedRooms.downgraded } : {}),
+      ...(inspectedRooms.skipped.length ? { crew_rooms_skipped: inspectedRooms.skipped.length, crew_rooms_skipped_items: inspectedRooms.skipped } : {}),
+    };
+    const named = filesOf(b.events, inspectedRooms.items).length;
     if (typeof opts.files !== 'function') return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, ...colCounts, files: { referenced: named, checked: false }, parsed: b };
-    const fc = checkFiles(b.events, opts.files);
+    const fc = checkFiles(b.events, opts.files, inspectedRooms.items);
     if (fc.missing.length || fc.bad.length) {
       return { ok: false, reason: `the log is whole, but ${fc.missing.length} of its ${fc.referenced} attached files are missing and ${fc.bad.length} do not match their hash: ${[...fc.missing, ...fc.bad].slice(0, 5).join(', ')}`, files: { ...fc, checked: true } };
     }
-    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, ...colCounts, files: { referenced: fc.referenced, bytes: fc.bytes, checked: true }, parsed: b };
+    const filesOut = { referenced: fc.referenced, bytes: fc.bytes, checked: true, ...(fc.missingRoom.length ? { missingRoom: fc.missingRoom } : {}) };
+    return { ok: true, events: b.events.length, tickets: S.tickets.size, at: b.header.at, log_sha256: lh, state_sha256: sh, ...colCounts, files: filesOut, parsed: b };
   } catch (err) { return { ok: false, reason: 'the file could not be checked: ' + err.message }; }
 }
 
@@ -165,9 +203,16 @@ export function restoreBackup(text, store, opts = {}) {
   if (v.files.referenced && !v.files.checked && opts.withoutFiles !== true) {
     return { ok: false, reason: `this backup names ${v.files.referenced} attached files; give the directory that holds them (--files), or say --without-files to restore the record alone` };
   }
-  if (store.eventCount() !== 0) return { ok: false, reason: 'restore needs an empty database; this one already holds events' };
+  if (store.eventCount() !== 0 || (store.crewRooms && store.crewRooms.listAll().length !== 0)) return { ok: false, reason: 'restore needs an empty database; this one already holds data' };
   try { store.restoreAll(v.parsed); } catch (err) { return { ok: false, reason: err.message }; }
-  if (v.files.checked) for (const f of filesOf(v.parsed.events)) { const got = opts.files(f.sha256); if (Buffer.isBuffer(got)) store.blobs.put(got); else store.blobs.copyIn(got.path, f.sha256); }
+  if (v.files.checked) {
+    const inspected = inspectCrewRoomBackupRows(v.parsed.crew_rooms);
+    for (const f of filesOf(v.parsed.events, inspected.items)) {
+      const got = opts.files(f.sha256);
+      if (!got) continue; // crew-room picture removed between backup and files fetch (already named in files.missingRoom)
+      if (Buffer.isBuffer(got)) store.blobs.put(got); else store.blobs.copyIn(got.path, f.sha256);
+    }
+  }
   if (stateHash(store.S, v.parsed.header.rules) !== v.state_sha256) return { ok: false, reason: 'restored state differs from the backup' };
   const { parsed, ...rest } = v;
   return rest;

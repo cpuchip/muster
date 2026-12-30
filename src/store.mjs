@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { newStore, decide, apply, validName, ticketRef } from './state.mjs';
 import { initCollectionStore } from './collection.mjs';
+import { inspectCrewRoomBackupRows } from './crew-rooms.mjs';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
@@ -441,9 +442,9 @@ export function openStore(path = ':memory:', opts = {}) {
   };
 
   /* restoreAll: used only by restore, to load a verified backup into an empty database as one unit: tokens,
-   * events, drills and collection marks/notes/picks all land, or none do. */
-  function restoreAll({ events, tokens: tokenRows, drills: drillRows, collection_marks = [], collection_notes = [], collection_picks = [] }) {
-    if (eventCount() !== 0) throw new Error('restore needs an empty database');
+   * events, drills, collection marks/notes/picks and crew rooms all land, or none do. */
+  function restoreAll({ events, tokens: tokenRows, drills: drillRows, collection_marks = [], collection_notes = [], collection_picks = [], crew_rooms = [] }) {
+    if (eventCount() !== 0 || db.prepare('SELECT COUNT(*) c FROM crew_room_items').get().c !== 0) throw new Error('restore needs an empty database');
     for (const e of events) {
       if (!e || typeof e.kind !== 'string' || !Number.isFinite(e.at)) throw new Error('the backup holds an event with no kind or time');
     }
@@ -453,6 +454,7 @@ export function openStore(path = ':memory:', opts = {}) {
       for (const e of events) insertEvent.run(typeof e.ticket === 'string' ? e.ticket : null, e.kind, e.at, JSON.stringify(e));
       drills.load(drillRows);
       collection.loadBackup({ marks: collection_marks, notes: collection_notes, picks: collection_picks });
+      crewRooms.loadBackup(crew_rooms);
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -661,7 +663,7 @@ export function openStore(path = ':memory:', opts = {}) {
     },
   };
 
-  /* per-seat Crew Quarters items (T513): operational table, never in events or event backups (RULES stays 16) */
+  /* per-seat Crew Quarters items (T513): operational table, backed up in backup JSONL with crew_rooms_sha256 (RULES stays 16) */
   const mapRoomRow = (r) => (!r ? null : {
     id: r.id,
     seat: r.seat,
@@ -710,6 +712,49 @@ export function openStore(path = ':memory:', opts = {}) {
       return crewRooms.get(item.id);
     },
     remove: (seat, id) => db.prepare('DELETE FROM crew_room_items WHERE seat = ? AND id = ?').run(seat, id).changes > 0,
+    dumpBackup() {
+      return db.prepare('SELECT * FROM crew_room_items ORDER BY seat ASC, sort_order ASC, updated_at DESC, id ASC').all().map((r) => {
+        const w = r.media_sha ? blobs.where(r.media_sha) : null;
+        return {
+          id: r.id,
+          seat: r.seat,
+          kind: r.kind,
+          title: r.title,
+          body: r.body,
+          html: r.html,
+          link_url: r.link_url,
+          link_label: r.link_label,
+          media_sha: r.media_sha,
+          media_type: r.media_type,
+          media_alt: r.media_alt,
+          ...(r.media_sha && w ? { media_size: w.size } : {}),
+          visibility: r.visibility,
+          content_hash: r.content_hash,
+          reviewed_by: r.reviewed_by || null,
+          reviewed_at: Number.isFinite(r.reviewed_at) ? r.reviewed_at : null,
+          reviewed_hash: r.reviewed_hash || null,
+          sort_order: r.sort_order,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+        };
+      });
+    },
+    loadBackup(rows = []) {
+      const { items } = inspectCrewRoomBackupRows(rows);
+      const ins = db.prepare(`INSERT INTO crew_room_items
+        (id, seat, kind, title, body, html, link_url, link_label, media_sha, media_type, media_alt, visibility, content_hash, reviewed_by, reviewed_at, reviewed_hash, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const it of items) {
+        ins.run(
+          it.id, it.seat, it.kind, it.title, it.body, it.html,
+          it.linkUrl, it.linkLabel,
+          it.mediaSha, it.mediaType, it.mediaAlt,
+          it.visibility, it.contentHash,
+          it.reviewedBy, it.reviewedAt, it.reviewedHash,
+          it.sortOrder, it.createdAt, it.updatedAt,
+        );
+      }
+    },
   };
 
   const collection = initCollectionStore(db, { tokens });

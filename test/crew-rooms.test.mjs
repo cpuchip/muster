@@ -1,9 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { makeServer } from '../src/server.mjs';
-import { MAX_ITEMS_PER_ROOM } from '../src/crew-rooms.mjs';
+import { exportBackup, verifyBackup, restoreBackup } from '../src/backup.mjs';
+import { openStore } from '../src/store.mjs';
+import { RULES } from '../src/state.mjs';
+import { MAX_ITEMS_PER_ROOM, isEffectiveHouse } from '../src/crew-rooms.mjs';
 import { SHIP_CSP, seatFrameSrcdoc } from '../src/ship.mjs';
+
+const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'muster.mjs');
 
 const HUMAN = { name: 'owner1', role: 'human' };
 
@@ -583,4 +593,348 @@ test('T513 SHIP_CSP allows the exact seatFrameSrcdoc <style> by sha256 hash with
   const styleDirective = SHIP_CSP.split(';').map((s) => s.trim()).find((s) => s.startsWith('style-src '));
   assert.ok(styleDirective, 'SHIP_CSP must have a style-src directive');
   assert.ok(styleDirective.includes(`'${expectedHash}'`), `style-src must include exact hash '${expectedHash}'`);
+});
+
+test('crew rooms backup & restore: items, pictures, house clearance, removals, tamper detection, and older-backup compatibility (RULES unchanged)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-crbk-'));
+  const backupDir = join(dir, 'backups');
+  let clock = 1_760_200_000_000;
+  const now = () => { clock += 1000; return clock; };
+  const srv = makeServer({ db: join(dir, 'board.db'), backupDir, humanRequireMeshOrHttps: false }, { now, log: () => {} });
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const app = srv.app;
+    const reporterTok = app.store.tokens.mint('drill1', 'reporter');
+    const seat1Tok = app.store.tokens.mint('crew1', 'seat');
+    const seat2Tok = app.store.tokens.mint('crew2', 'seat');
+    assert.equal(app.api(HUMAN, 'POST', '/api/projects', { name: 'Atlas', lead: 'crew2' }).status, 200);
+    app.api({ name: 'crew1', role: 'seat' }, 'POST', '/api/heartbeat', { box: 'node-alpha', vendor: 'test' });
+    app.api({ name: 'crew2', role: 'seat' }, 'POST', '/api/heartbeat', { box: 'node-beta', vendor: 'test' });
+
+    // 1. Empty board backup carries crew_rooms: 0 without bumping RULES
+    assert.equal(RULES, 16, 'RULES must stay 16');
+    const emptyBk = exportBackup(app.store, now());
+    assert.equal(emptyBk.trailer.crew_rooms, 0);
+    assert.match(emptyBk.trailer.crew_rooms_sha256, /^[0-9a-f]{64}$/);
+    const vEmpty = verifyBackup(emptyBk.text);
+    assert.equal(vEmpty.ok, true, vEmpty.reason);
+    assert.equal(vEmpty.crew_rooms, 0);
+
+    // 2. Older backup without any crew_rooms trailer fields still verifies and restores cleanly
+    const legacyLines = emptyBk.text.trim().split('\n');
+    const legacyTr = JSON.parse(legacyLines.at(-1));
+    delete legacyTr.trailer.crew_rooms;
+    delete legacyTr.trailer.crew_rooms_sha256;
+    legacyLines[legacyLines.length - 1] = JSON.stringify(legacyTr);
+    const legacyText = legacyLines.join('\n') + '\n';
+    const vLegacy = verifyBackup(legacyText);
+    assert.equal(vLegacy.ok, true, vLegacy.reason);
+    assert.equal(vLegacy.crew_rooms, 0);
+    const legacyStore = openStore(':memory:');
+    const rLegacy = restoreBackup(legacyText, legacyStore);
+    assert.equal(rLegacy.ok, true, rLegacy.reason);
+    assert.equal(legacyStore.crewRooms.listAll().length, 0);
+    legacyStore.close();
+
+    // 3. Populate crew rooms: private item + pic1, house-cleared item + pic2, pending item, and a removed item + pic3
+    const h1 = { Authorization: `Bearer ${seat1Tok}`, 'Content-Type': 'application/json' };
+    const h2 = { Authorization: `Bearer ${seat2Tok}`, 'Content-Type': 'application/json' };
+    const picPrivate = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04]);
+    const picHouse = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xaa, 0xbb, 0xff, 0xd9]);
+    const picRemoved = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+
+    const addPriv = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({
+        kind: 'note', title: 'Private desk note', body: 'Only on signed-in screens.',
+        html: '<p>Private HTML</p>', linkUrl: 'https://example.org/private', linkLabel: 'Private ref',
+        media: { type: 'image/png', data: picPrivate.toString('base64'), alt: 'Private sketch' },
+        sortOrder: 2,
+      }),
+    });
+    assert.equal(addPriv.status, 200);
+    const privItem = (await addPriv.json()).item;
+
+    const addHouse = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({
+        kind: 'feature', title: 'Cleared showcase', body: 'Safe for house screens.',
+        visibility: 'house_pending',
+        media: { type: 'image/jpeg', data: picHouse.toString('base64'), alt: 'Showcase photo' },
+        sortOrder: 1,
+      }),
+    });
+    assert.equal(addHouse.status, 200);
+    const houseItem = (await addHouse.json()).item;
+
+    // Second seat clears the showcase item for the house
+    const rev = await fetch(`${base}/api/crew-rooms/crew1/items/${houseItem.id}/review-house`, {
+      method: 'POST', headers: h2,
+      body: JSON.stringify({ pass: true, contentHash: houseItem.contentHash }),
+    });
+    assert.equal(rev.status, 200);
+    const clearedItem = (await rev.json()).item;
+    assert.equal(clearedItem.visibility, 'house');
+    assert.equal(clearedItem.reviewedBy, 'crew2');
+
+    // Pending item waiting on a second seat
+    const addPending = await fetch(`${base}/api/crew-rooms/crew2/items`, {
+      method: 'POST', headers: h2,
+      body: JSON.stringify({ kind: 'shelf', title: 'Pending read', body: 'Awaiting second seat.', visibility: 'house_pending' }),
+    });
+    assert.equal(addPending.status, 200);
+    const pendingItem = (await addPending.json()).item;
+
+    // Item added and then REMOVED before backup (must NOT appear in backup, /api/backup/files, or restored DB)
+    const addGone = await fetch(`${base}/api/crew-rooms/crew1/items`, {
+      method: 'POST', headers: h1,
+      body: JSON.stringify({
+        kind: 'log', title: 'Removed log', body: 'Should never come back.',
+        media: { type: 'image/png', data: picRemoved.toString('base64'), alt: 'Gone pic' },
+      }),
+    });
+    assert.equal(addGone.status, 200);
+    const goneItem = (await addGone.json()).item;
+    const delGone = await fetch(`${base}/api/crew-rooms/crew1/items/${goneItem.id}`, { method: 'DELETE', headers: h1 });
+    assert.equal(delGone.status, 200);
+
+    // 4. Nightly writeBackup writes surviving crew-room pictures and records crew_rooms count in drill
+    const wb = app.writeBackup();
+    assert.equal(wb.ok, true, wb.error);
+    assert.equal(wb.trailer.crew_rooms, 3);
+    const keptFiles = readdirSync(join(backupDir, 'files')).sort();
+    assert.deepEqual(keptFiles, [privItem.mediaSha, clearedItem.mediaSha].sort());
+    assert.ok(!keptFiles.includes(goneItem.mediaSha), 'removed item picture must not be backed up');
+    const drill = app.store.drills.last('backup');
+    assert.equal(drill.detail.crew_rooms, 3);
+    assert.equal(drill.detail.files, 2);
+
+    // 5. Reporter backup API lists and serves crew-room pictures, and 404s the removed picture
+    const filesRes = await fetch(`${base}/api/backup/files`, { headers: { Authorization: `Bearer ${reporterTok}` } });
+    assert.equal(filesRes.status, 200);
+    const filesJson = await filesRes.json();
+    assert.deepEqual(filesJson.files.map((f) => f.sha256).sort(), [privItem.mediaSha, clearedItem.mediaSha].sort());
+    const fetchedHousePic = Buffer.from(await (await fetch(`${base}/api/backup/files/${clearedItem.mediaSha}`, { headers: { Authorization: `Bearer ${reporterTok}` } })).arrayBuffer());
+    assert.ok(fetchedHousePic.equals(picHouse));
+    assert.equal((await fetch(`${base}/api/backup/files/${goneItem.mediaSha}`, { headers: { Authorization: `Bearer ${reporterTok}` } })).status, 404);
+
+    // 6. Verify backup (with and without files) + falsify drop, tamper, missing/corrupt picture, and forged self-approval
+    const bkText = readFileSync(wb.file, 'utf8');
+    const readFile = (sha) => { try { return readFileSync(join(backupDir, 'files', sha)); } catch { return null; } };
+    const vNoFiles = verifyBackup(bkText);
+    assert.equal(vNoFiles.ok, true, vNoFiles.reason);
+    assert.equal(vNoFiles.crew_rooms, 3);
+    assert.deepEqual(vNoFiles.files, { referenced: 2, checked: false });
+    const vWithFiles = verifyBackup(bkText, { files: readFile });
+    assert.equal(vWithFiles.ok, true, vWithFiles.reason);
+    assert.equal(vWithFiles.files.referenced, 2);
+    assert.equal(vWithFiles.files.bytes, picPrivate.length + picHouse.length);
+
+    // Missing room-only picture (e.g. deleted between backup and files fetch) lets record pass and names it; corrupted bytes still fail RED
+    const vMissingRoom = verifyBackup(bkText, { files: (sha) => (sha === clearedItem.mediaSha ? null : readFile(sha)) });
+    assert.equal(vMissingRoom.ok, true, vMissingRoom.reason);
+    assert.equal(vMissingRoom.files.missingRoom.length, 1);
+    assert.match(vMissingRoom.files.missingRoom[0], new RegExp(clearedItem.id));
+    assert.equal(verifyBackup(bkText, { files: (sha) => (sha === privItem.mediaSha ? Buffer.from('corrupt') : readFile(sha)) }).ok, false);
+
+    // Dropping a crew_room line or tampering content fails verifyBackup RED
+    const droppedRoom = bkText.trim().split('\n').filter((l) => !l.includes(pendingItem.id)).join('\n') + '\n';
+    assert.equal(verifyBackup(droppedRoom, { files: readFile }).ok, false);
+    const tamperedRoom = bkText.replace('Safe for house screens.', 'Safe for HOUSE screens.');
+    assert.equal(verifyBackup(tamperedRoom, { files: readFile }).ok, false);
+
+    // Older muster compatibility: ignoring crew_room lines and crew_rooms* trailer keys still leaves a valid RULES 16 backup
+    const asOlderMuster = bkText.trim().split('\n')
+      .filter((l) => !l.includes('"crew_room":'))
+      .map((l, idx, arr) => {
+        if (idx !== arr.length - 1) return l;
+        const o = JSON.parse(l);
+        delete o.trailer.crew_rooms;
+        delete o.trailer.crew_rooms_sha256;
+        return JSON.stringify(o);
+      }).join('\n') + '\n';
+    assert.equal(verifyBackup(asOlderMuster).ok, true);
+
+    // Forged self-approved house item (even with recomputed crew_rooms_sha256) never breaks board restore and is downgraded to private ('his') without review, counted & named
+    const forgedLines = bkText.trim().split('\n').map((l) => JSON.parse(l));
+    const privLine = forgedLines.find((o) => o.crew_room && o.crew_room.id === privItem.id);
+    privLine.crew_room.visibility = 'house';
+    privLine.crew_room.reviewed_by = 'crew1'; // self-approval!
+    privLine.crew_room.reviewed_at = now();
+    privLine.crew_room.reviewed_hash = privLine.crew_room.content_hash;
+    const allForgedRooms = forgedLines.filter((o) => o.crew_room).map((o) => o.crew_room);
+    const { crewRoomsBackupHash } = await import('../src/crew-rooms.mjs');
+    forgedLines.at(-1).trailer.crew_rooms_sha256 = crewRoomsBackupHash(allForgedRooms);
+    const forgedText = forgedLines.map((o) => JSON.stringify(o)).join('\n') + '\n';
+    const vForged = verifyBackup(forgedText, { files: readFile });
+    assert.equal(vForged.ok, true, vForged.reason);
+    assert.equal(vForged.crew_rooms_downgraded, 1);
+    assert.match(vForged.crew_rooms_downgraded_items[0], new RegExp(`crew1/${privItem.id}`));
+    const forgedStore = openStore(':memory:');
+    const rForged = restoreBackup(forgedText, forgedStore, { files: readFile });
+    assert.equal(rForged.ok, true, rForged.reason);
+    assert.equal(rForged.crew_rooms_downgraded, 1);
+    const downgradedPriv = forgedStore.crewRooms.get(privItem.id);
+    assert.equal(downgradedPriv.visibility, 'his');
+    assert.equal(downgradedPriv.reviewedBy, null);
+    assert.equal(isEffectiveHouse(downgradedPriv), false);
+    forgedStore.close();
+
+    // 7. Restore without --files refuses; CLI verify & CLI restore --files succeed end-to-end
+    const refuseNoFiles = restoreBackup(bkText, openStore(':memory:'));
+    assert.equal(refuseNoFiles.ok, false);
+    assert.match(refuseNoFiles.reason, /2 attached files/);
+
+    const cliVerify = JSON.parse(execFileSync(process.execPath, [BIN, 'verify', wb.file, '--files', join(backupDir, 'files')], { encoding: 'utf8' }));
+    assert.equal(cliVerify.ok, true);
+    assert.equal(cliVerify.crew_rooms, 3);
+    assert.equal(cliVerify.files.referenced, 2);
+
+    const restoredDb = join(dir, 'restored.db');
+    const cliRestore = JSON.parse(execFileSync(process.execPath, [BIN, 'restore', wb.file, '--db', restoredDb, '--files', join(backupDir, 'files')], { encoding: 'utf8' }));
+    assert.equal(cliRestore.ok, true);
+    assert.equal(cliRestore.crew_rooms, 3);
+
+    // 8. Boot a server on the restored DB: items, pictures, house clearance, and absence of removed item all hold
+    const srv2 = makeServer({ db: restoredDb, humanRequireMeshOrHttps: false }, { now, log: () => {} });
+    const addr2 = await srv2.listen(0, '127.0.0.1');
+    const base2 = `http://127.0.0.1:${addr2.port}`;
+    try {
+      const allRestored = srv2.app.store.crewRooms.listAll();
+      assert.equal(allRestored.length, 3);
+      assert.ok(!allRestored.some((x) => x.id === goneItem.id), 'removed item must stay removed after restore');
+
+      const rHouse = allRestored.find((x) => x.id === clearedItem.id);
+      assert.ok(rHouse && isEffectiveHouse(rHouse), 'cleared-for-house yes must survive restore');
+      assert.equal(rHouse.reviewedBy, 'crew2');
+      assert.equal(rHouse.reviewedHash, rHouse.contentHash);
+
+      const rPriv = allRestored.find((x) => x.id === privItem.id);
+      assert.equal(rPriv.visibility, 'his');
+      assert.equal(rPriv.html, '<p>Private HTML</p>');
+      assert.equal(rPriv.linkUrl, 'https://example.org/private');
+      assert.equal(rPriv.sortOrder, 2);
+
+      const ownCookie = await signInHuman(base2, srv2);
+      const stationCookie = await signInHuman(base2, srv2, { station: true });
+
+      // Surviving pictures serve with exact bytes on the restored board
+      const imgHouse = await fetch(`${base2}/api/crew-rooms/crew1/media/${clearedItem.mediaSha}`, { headers: { Cookie: stationCookie } });
+      assert.equal(imgHouse.status, 200);
+      assert.ok(Buffer.from(await imgHouse.arrayBuffer()).equals(picHouse));
+      const imgPrivOwn = await fetch(`${base2}/api/crew-rooms/crew1/media/${privItem.mediaSha}`, { headers: { Cookie: ownCookie } });
+      assert.equal(imgPrivOwn.status, 200);
+      assert.ok(Buffer.from(await imgPrivOwn.arrayBuffer()).equals(picPrivate));
+      // Private picture stays hidden from station after restore
+      const imgPrivStation = await fetch(`${base2}/api/crew-rooms/crew1/media/${privItem.mediaSha}`, { headers: { Cookie: stationCookie } });
+      assert.equal(imgPrivStation.status, 404);
+
+      // Station /api/ship/state sees ONLY the cleared-for-house item; own screen sees all 3
+      const stSnap = await (await fetch(`${base2}/api/ship/state`, { headers: { Cookie: stationCookie } })).json();
+      const stItems = stSnap.crew.flatMap((c) => (c.room && c.room.items) || []);
+      assert.deepEqual(stItems.map((i) => i.id), [clearedItem.id]);
+
+      const ownSnap = await (await fetch(`${base2}/api/ship/state`, { headers: { Cookie: ownCookie } })).json();
+      const ownItems = ownSnap.crew.flatMap((c) => (c.room && c.room.items) || []);
+      assert.deepEqual(ownItems.map((i) => i.id).sort(), [privItem.id, clearedItem.id, pendingItem.id].sort());
+    } finally {
+      srv2.server?.closeAllConnections?.();
+      await srv2.close();
+    }
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('crew rooms door checks & backup resilience: bad door inputs refused; legacy odd items never block board restore beside tickets', async () => {
+  const { srv, foremanTok, seat1Tok } = setupBoard();
+  const { port } = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const h1 = { Authorization: `Bearer ${seat1Tok}`, 'Content-Type': 'application/json' };
+    const hf = { Authorization: `Bearer ${foremanTok}`, 'Content-Type': 'application/json' };
+
+    // Create 5 real tickets beside the rooms so we prove a bad room item never loses board events
+    for (let i = 0; i < 5; i += 1) {
+      const tr = await fetch(`${base}/api/tickets`, {
+        method: 'POST', headers: hf,
+        body: JSON.stringify({ title: `Ticket ${i}`, project: 'Atlas', worker: 'crew1', check: { kind: 'human', mode: 'ack' } }),
+      });
+      assert.equal(tr.status, 200);
+    }
+
+    // At the door: refuse lone surrogates, zero bytes, and URLs that exceed 512 chars once stored
+    const badInputs = [
+      { kind: 'note', title: 'half \ud83d' },
+      { kind: 'note', title: 'ok', body: 'cut \ud83d' },
+      { kind: 'note', title: 'ok', html: '<p>\ud83d</p>' },
+      { kind: 'note', title: 'ok', html: '<p>a\u0000b</p>' },
+      { kind: 'note', title: 'ok', html: '\u0000' },
+      { kind: 'note', title: 'ok', body: 'zero\u0000byte' },
+      { kind: 'note', title: 'ok', linkUrl: 'https://example.invalid/' + 'é'.repeat(276) },
+    ];
+    for (const bad of badInputs) {
+      const r = await fetch(`${base}/api/crew-rooms/crew1/items`, { method: 'POST', headers: h1, body: JSON.stringify(bad) });
+      assert.equal(r.status, 400, `door must refuse ${JSON.stringify(bad)}`);
+    }
+
+    // Good edge inputs accepted through the real door round-trip identically through backup & restore
+    const goodInputs = [
+      { kind: 'note', title: 'é 🌊 ñ', body: 'a\r\nb\rc', html: '<p>a\r\nb</p>', sortOrder: -1000 },
+      { kind: 'note', title: 'links', linkUrl: 'https://example.invalid/' + 'a'.repeat(456), sortOrder: -0 },
+    ];
+    for (const good of goodInputs) {
+      const r = await fetch(`${base}/api/crew-rooms/crew1/items`, { method: 'POST', headers: h1, body: JSON.stringify(good) });
+      assert.equal(r.status, 200, `door must accept ${JSON.stringify(good)}`);
+    }
+    const cleanBk = exportBackup(srv.app.store).text;
+    const cleanStore = openStore(':memory:');
+    const rClean = restoreBackup(cleanBk, cleanStore);
+    assert.equal(rClean.ok, true, rClean.reason);
+    assert.deepEqual(cleanStore.crewRooms.listAll(), srv.app.store.crewRooms.listAll());
+    assert.equal(cleanStore.eventCount(), srv.app.store.eventCount());
+    cleanStore.close();
+
+    // Legacy live-DB resilience: inject an oversized stored URL item + an unusable-kind row directly into backup JSONL
+    const { crewRoomsBackupHash } = await import('../src/crew-rooms.mjs');
+    const nowTs = Date.now();
+    srv.app.store.db.prepare(`INSERT INTO crew_room_items
+      (id, seat, kind, title, body, html, link_url, link_label, media_sha, media_type, media_alt, visibility, content_hash, reviewed_by, reviewed_at, reviewed_hash, sort_order, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'house', ?, 'crew2', ?, ?, 0, ?, ?)`)
+      .run('r_deadbeef1234', 'crew1', 'note', 'Legacy long link', '', '', 'https://example.invalid/' + '%C3%A9'.repeat(276), '', '0'.repeat(64), nowTs, '0'.repeat(64), nowTs, nowTs);
+
+    const legacyLines = exportBackup(srv.app.store).text.trim().split('\n').map((l) => JSON.parse(l));
+    // Also splice in a row with an unusable kind and recompute trailer count + hash
+    legacyLines.splice(legacyLines.length - 1, 0, { crew_room: { id: 'r_badkind0001', seat: 'crew1', kind: 'bogus_kind', title: 'Bad' } });
+    const allRooms = legacyLines.filter((o) => o.crew_room).map((o) => o.crew_room);
+    legacyLines.at(-1).trailer.crew_rooms = allRooms.length;
+    legacyLines.at(-1).trailer.crew_rooms_sha256 = crewRoomsBackupHash(allRooms);
+    const mixedBk = legacyLines.map((o) => JSON.stringify(o)).join('\n') + '\n';
+
+    const vMixed = verifyBackup(mixedBk);
+    assert.equal(vMixed.ok, true, vMixed.reason);
+    assert.equal(vMixed.crew_rooms_downgraded, 1);
+    assert.match(vMixed.crew_rooms_downgraded_items[0], /crew1\/r_deadbeef1234/);
+    assert.equal(vMixed.crew_rooms_skipped, 1);
+    assert.match(vMixed.crew_rooms_skipped_items[0], /crew1\/r_badkind0001/);
+
+    const restored = openStore(':memory:');
+    const rMixed = restoreBackup(mixedBk, restored);
+    assert.equal(rMixed.ok, true, rMixed.reason);
+    assert.equal(restored.eventCount(), srv.app.store.eventCount(), 'all board events must restore beside bad room items');
+    assert.equal(restored.crewRooms.listAll().length, 3, '2 clean + 1 downgraded restored, 1 unusable skipped');
+    const fixed = restored.crewRooms.get('r_deadbeef1234');
+    assert.equal(fixed.visibility, 'his');
+    assert.equal(fixed.reviewedBy, null);
+    assert.equal(fixed.linkUrl, '');
+    assert.equal(isEffectiveHouse(fixed), false);
+    assert.equal(restored.crewRooms.get('r_badkind0001'), null);
+    restored.close();
+  } finally {
+    srv.server?.closeAllConnections?.();
+    await srv.close();
+  }
 });
