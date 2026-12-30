@@ -1659,6 +1659,37 @@ export function makeApp(cfg = {}, deps = {}) {
   /* --- the API, as a function: (actor, method, path, body) -> {status, body} ----------------------- */
   /* quiet: true in the body of a write tells nobody about it: no seat is woken and nobody is paged. The event
    * itself carries quiet: true, so the record says no one was told. */
+  const bad = (status, code, message) => ({ status, body: { ok: false, code, message } });
+
+  /* One shared gate for reading an attached ticket file: used by both /api/tickets/:id/files/:sha256
+   * and the on-board viewer/frame addresses so every caller gets the exact same access answer. */
+  function readTicketFile(actor, ref, sha256) {
+    if (!actor) return bad(401, 'no_auth', 'send a Bearer token or sign in on a browser');
+    if (actor.role === 'call_feed') return bad(403, 'role', 'a call_feed token only feeds, clears and reads typed call messages');
+    if (actor.role === 'outward') return bad(403, 'role', 'an outward token only reads GET /api/outward');
+    if (checkInOnly.has(actor.name) && actor.role !== 'human') return bad(403, 'role', 'this token only posts watcher check-ins');
+    if (actor.role === 'collector') return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, box checks, and Claude sign-in dates');
+    if (actor.role === 'reporter') return bad(403, 'role', 'a reporter token only fetches backups and records drills');
+    if (actor.role === 'viewer') return bad(403, 'role', 'a viewer token only reads tickets, projects and holdings');
+    if (actor.role !== 'human' && actor.role !== 'seat' && actor.role !== 'foreman') {
+      return bad(403, 'role', 'this token cannot read ticket files');
+    }
+    const own = actor.scope === 'own';
+    const mine = (t) => t.worker === actor.name || t.reviewer === actor.name || (t.readers || []).includes(actor.name) || t.owner === actor.name || t.workedBy.includes(actor.name);
+    let decodedRef = String(ref || '');
+    try { decodedRef = decodeURIComponent(decodedRef); } catch { decodedRef = ''; }
+    const found = ticketRef(S, decodedRef);
+    const t = found.t || null;
+    if (!t || (own && !mine(t))) return bad(404, 'no_ticket', 'no such ticket');
+    if (found.code === 'not_epic') return bad(404, 'not_epic', found.error);
+    let decodedSha = String(sha256 || '');
+    try { decodedSha = decodeURIComponent(decodedSha); } catch { decodedSha = ''; }
+    const f = (t.files || []).find((x) => x.sha256 === decodedSha);
+    const w = f ? store.blobs.where(f.sha256) : null;
+    if (!w) return bad(404, 'no_file', 'no such file on this ticket');
+    return { status: 200, ticket: t, meta: f, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: f.type, name: f.name };
+  }
+
   function api(actor, method, path, body = {}) {
     quietNow = method === 'POST' && !!body && typeof body === 'object' && body.quiet === true;
     try {
@@ -1791,10 +1822,9 @@ export function makeApp(cfg = {}, deps = {}) {
         told: toldOf(t.id, { forStation: actor.isStation === true }).filter((w) => !own || w.seat === actor.name) } };
       }
       if (seg.length === 5 && seg[3] === 'files' && method === 'GET') {
-        const f = (t.files || []).find((x) => x.sha256 === seg[4]);
-        const w = f ? store.blobs.where(f.sha256) : null;
-        if (!w) return bad(404, 'no_file', 'no such file on this ticket');
-        return { status: 200, ...(w.path ? { file: w.path } : { bytes: w.bytes }), size: w.size, type: f.type, name: f.name };
+        const resFile = readTicketFile(actor, seg[2], seg[4]);
+        if (resFile.status !== 200) return resFile;
+        return { status: 200, ...(resFile.file ? { file: resFile.file } : { bytes: resFile.bytes }), size: resFile.size, type: resFile.type, name: resFile.name };
       }
       if (seg.length === 6 && seg[3] === 'note' && seg[5] === 'house' && method === 'POST') {
         const seq = Number(seg[4]);
@@ -2728,5 +2758,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, eventsFor, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, weekClock, cfg };
+  return { store, S, forgeWeb, act, api, readTicketFile, eventsFor, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, weekClock, cfg };
 }

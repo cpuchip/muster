@@ -667,8 +667,8 @@ test('http: a card shows its ticket and ask numbers, a ticket or ask named in a 
     const home = await (await call('/', { cookie })).text();
     assert.match(home, new RegExp(`<article class="card yours" id="${a}" data-card data-kind="approval" data-approval="${a}"`));
     assert.match(home, new RegExp(`<a class="num" href="/t/${t.id}" aria-label="Ticket ${t.id}, ask ${a}">${t.id} · ask ${a}</a>`));
-    // the seat's file is in a marked box that names who put it there, a button to open it, and it comes before the case against
-    const box = `<div class="files shown" aria-label="Files on this card"><span class="lab">1 file from ann</span><div class="file"><a class="open" href="/api/tickets/${t.id}/files/${sha}"><b>reading copy.txt</b><span class="small muted">text/plain · 25 B · from ann</span></a><a class="tap" href="/api/tickets/${t.id}/files/${sha}?download=1" download>Download</a></div></div>`;
+    // the seat's file is in a marked box that names who put it there, a button to open it on the board, and it comes before the case against
+    const box = `<div class="files shown" aria-label="Files on this card"><span class="lab">1 file from ann</span><div class="file"><a class="open" href="/t/${t.id}/files/${sha}?back=${encodeURIComponent('/#' + a)}" data-file-view="1"><b>reading copy.txt</b><span class="small muted">text/plain · 25 B · from ann</span></a><a class="tap" href="/api/tickets/${t.id}/files/${sha}?download=1" download>Download</a></div></div>`;
     assert.ok(home.includes(box), 'the file box is on the card');
     assert.ok(home.indexOf(box) > home.indexOf('<h3>use the long cut?</h3>') && home.indexOf(box) < home.indexOf('<div class="against">'), 'the file sits under what is asked and above the case against');
 
@@ -684,7 +684,7 @@ test('http: a card shows its ticket and ask numbers, a ticket or ask named in a 
     assert.match(open, new RegExp(`<p class="meta"><span class="num">${t.id}</span>.*<a href="#files">1 file</a></p>`));
     assert.match(open, new RegExp(`<section class="stack" id="files"><h2>Files \\(1\\)</h2><div class="files"><span class="lab">1 file from ann</span><div class="file">`));
     assert.ok(open.indexOf('id="files"') < open.indexOf('<dl class="kv">'), 'the files come before the facts');
-    assert.match(open, new RegExp(`<br>attached <a class="ref" href="/api/tickets/${t.id}/files/${sha}">reading copy\\.txt</a> \\(25 B\\)</li>`));
+    assert.match(open, new RegExp(`<br>attached <a class="ref" href="/t/${t.id}/files/${sha}\\?back=${encodeURIComponent(`/t/${t.id}#files`).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" data-file-view="1">reading copy\\.txt</a> \\(25 B\\)</li>`));
     assert.match(open, new RegExp(`<br>asked the router \\(ask ${A.replace(/[/#]/g, '\\$&')}\\): use the long cut\\?</li>`));
     assert.match(open, new RegExp(`<br>took ask ${A.replace(/[/#]/g, '\\$&')} to you, recommending &quot;Yes&quot;</li>`));
 

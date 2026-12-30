@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { LIMITS, READY_FOR_LABELS, effectText, isDeferred } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ, GOOGLE_SOURCE, GOOGLE_READ, planName } from './prices.mjs';
+import { renderSafeMarkdown } from './collection.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -315,6 +316,31 @@ body.wide main,body.wide header.top{max-width:1280px}
 .listen-strip .listen-play,.listen-strip a.listen-go{min-height:44px;padding:8px 16px;flex:0 0 auto;border-radius:8px;font-weight:600;text-decoration:none}
 .listen-strip a.listen-go{background:var(--accent);color:var(--accent-ink);display:inline-flex;align-items:center;justify-content:center}
 .listen-strip audio.listen-audio{width:100%;min-height:44px}
+.doc-bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between}
+a.doc-back{display:inline-flex;align-items:center;min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:600;text-decoration:none}
+a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
+.doc-body{min-width:0;max-width:100%;overflow-wrap:anywhere}
+.doc-md{gap:10px}
+.doc-md .col-md-h{margin:8px 0 2px;line-height:1.25;color:var(--ink);font-weight:600;text-transform:none;letter-spacing:0;overflow-wrap:anywhere}
+.doc-md .col-md-h1{font-size:22px}.doc-md .col-md-h2{font-size:19px}.doc-md .col-md-h3{font-size:17px}.doc-md .col-md-h4,.doc-md .col-md-h5,.doc-md .col-md-h6{font-size:15px;color:var(--muted)}
+.doc-md p{margin:0;overflow-wrap:anywhere}
+.doc-md a{display:inline;min-height:0;text-decoration:underline;overflow-wrap:anywhere}
+.doc-md ul.col-md-ul,.doc-md ol.col-md-ol{margin:0;padding-left:1.4em;display:flex;flex-direction:column;gap:4px}
+.doc-md li{overflow-wrap:anywhere}
+.doc-md blockquote.col-md-q{margin:0;padding:4px 0 4px 12px;border-left:3px solid var(--accent);color:var(--muted);overflow-wrap:anywhere}
+.doc-md pre.col-md-pre,.doc-txt{margin:0;padding:12px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:400 14px/1.5 var(--mono);max-width:100%;overflow-x:auto}
+.doc-md pre.col-md-pre code{background:none;padding:0;font-size:inherit;white-space:pre}
+.doc-txt{white-space:pre-wrap;overflow-wrap:anywhere}
+.doc-md hr.col-md-hr{border:0;border-top:1px solid var(--line);margin:4px 0}
+.doc-md .col-md-table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:8px}
+.doc-md table.col-md-table{border-collapse:collapse;width:100%;font-size:14px}
+.doc-md table.col-md-table th,.doc-md table.col-md-table td{padding:8px 10px;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:break-word}
+.doc-md table.col-md-table th:last-child,.doc-md table.col-md-table td:last-child{border-right:0}
+.doc-md table.col-md-table tr:last-child td{border-bottom:0}
+.doc-md table.col-md-table th{background:var(--bg);font-weight:600}
+.doc-frame{width:100%;height:calc(100dvh - 220px);min-height:460px;border:1px solid var(--line);border-radius:12px;background:#fff;display:block}
+.doc-notice{margin:0;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.doc-notice a{display:inline;min-height:0;text-decoration:underline;color:var(--ink);font-weight:600}
 `;
 
 const JS = `
@@ -329,11 +355,20 @@ function find(k){if(k.charAt(0)==='#'){const i=k.lastIndexOf('@'),e=document.get
 const i=k.indexOf('|'),p=k.slice(0,i),a=k.slice(i+1);for(const e of document.querySelectorAll('main [data-card]'))if(e.dataset.path===p&&(e.dataset.approval||'')===a)return e;return null}
 function hold(ms){for(const m of ms){const e=find(m[0]);if(e&&e.getBoundingClientRect().height>0){scrollBy(0,e.getBoundingClientRect().top-m[1]);return true}}return false}
 function held(){try{const h=JSON.parse(sessionStorage.getItem('muster-hold')||'null');return h&&Date.now()-h.t<15000?h:null}catch(e){return null}}
+function retHeld(){try{const h=JSON.parse(sessionStorage.getItem('muster-return')||'null');return h&&Date.now()-h.t<1800000?h:null}catch(e){return null}}
+function isStationPage(){return !!(document.body&&document.body.dataset.station==='1')}
+function clearStoredDrafts(includeReturn){try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0||k.indexOf('muster-note-draft:')===0||(includeReturn&&k==='muster-return'))sessionStorage.removeItem(k)}catch(e){}}
+function draftKey(ta){if(!ta||ta.tagName!=='TEXTAREA')return '';const c=ta.closest('[data-card]');if(c)return 'muster-note-draft:'+location.pathname+location.search+'|c|'+key(c);const f=ta.closest('form[data-post]');if(f)return 'muster-note-draft:'+location.pathname+location.search+'|f|'+(f.dataset.post||'')+'|'+(ta.id||ta.name||'text');return ''}
+function saveDraft(ta){if(isStationPage())return;const k=draftKey(ta);if(!k)return;try{if(ta.value)sessionStorage.setItem(k,ta.value);else sessionStorage.removeItem(k)}catch(e){}}
+function clearDraft(scope){if(!scope)return;scope.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(k)try{sessionStorage.removeItem(k)}catch(e){}})}
+function restoreDrafts(){if(isStationPage()){clearStoredDrafts(false);return}document.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(!k||ta.value)return;try{const v=sessionStorage.getItem(k);if(v){ta.value=v;grow(ta)}}catch(e){}})}
 function again(){try{if(location.hash)history.replaceState(history.state,'',location.pathname+location.search);
 sessionStorage.setItem('muster-hold',JSON.stringify({u:location.pathname+location.search,y:scrollY,m:marks(),t:Date.now()}));history.scrollRestoration='manual'}catch(e){}location.reload()}
-(function(){const h=held();try{sessionStorage.removeItem('muster-hold')}catch(e){}if(!h||h.u!==location.pathname+location.search||location.hash)return;
-if(!hold(h.m||[]))scrollTo(0,h.y||0);let at=scrollY,moved=false;addEventListener('scroll',()=>{if(Math.abs(scrollY-at)>2)moved=true},{passive:true});
-addEventListener('load',()=>{if(!moved){hold(h.m||[]);at=scrollY}})})();
+(function(){const h=held();try{sessionStorage.removeItem('muster-hold')}catch(e){}const rh=!h?retHeld():null;const u=location.pathname+location.search;
+const use=h&&h.u===u&&!location.hash?h:(rh&&rh.u===u?rh:null);if(rh&&rh.u===u)try{sessionStorage.removeItem('muster-return')}catch(e){}
+if(!use)return;
+if(!hold(use.m||[]))scrollTo(0,use.y||0);let at=scrollY,moved=false;addEventListener('scroll',()=>{if(Math.abs(scrollY-at)>2)moved=true},{passive:true});
+addEventListener('load',()=>{if(!moved){hold(use.m||[]);at=scrollY}})})();
 addEventListener('pagehide',()=>{if(!held())try{history.scrollRestoration='auto'}catch(e){}});
 function hushOn(card){const h=document.getElementById('hush');if(h&&h.checked)return true;const c=card&&card.querySelector('input.hushbox');return !!(c&&c.checked)}
 async function post(path, body, keep, card){if(hushOn(card))body=Object.assign({},body||{},{quiet:true});
@@ -347,11 +382,12 @@ const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=b
 const eff=b.dataset.effect?' ('+b.dataset.effect+')':'';
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'"'+eff+' in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
-try{await post(card.dataset.path,body,keep,card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+try{await post(card.dataset.path,body,keep,card);clearDraft(card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
-document.addEventListener('click',async(ev)=>{const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
+document.addEventListener('click',async(ev)=>{const fl=ev.target.closest('a[data-file-view]');if(fl){try{const here=location.pathname+location.search;sessionStorage.setItem('muster-return',JSON.stringify({u:here,y:scrollY,m:marks(),t:Date.now()}))}catch(e){}return}
+const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.fresh!==undefined){fresh(true);return}
 if(b.dataset.listenPlay){const strip=b.closest('.listen-strip');const au=strip&&strip.querySelector('audio.listen-audio');const src=b.dataset.listenPlay;
 if(au&&typeof src==='string'&&src.indexOf('/reports/')===0){if(!au.getAttribute('src')){au.src=src;au.hidden=false;
@@ -408,11 +444,11 @@ try{await post(box.dataset.deferPath,body,false,card);again()}catch(e){btns.forE
 if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
 if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
 const body={text:text};if(b.dataset.about)body.about=b.dataset.about;
-b.disabled=true;try{await post(b.dataset.follow,body,false,card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
+b.disabled=true;try{await post(b.dataset.follow,body,false,card);clearDraft(card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
 if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')&&!b.dataset.post&&!b.dataset.deferClear){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
-try{await post(card.dataset.path,body,false,card);again()}catch(e){say(card,e.message);b.disabled=false}return}
+try{await post(card.dataset.path,body,false,card);clearDraft(card);again()}catch(e){say(card,e.message);b.disabled=false}return}
 if(b.dataset.pkRegister!==undefined){const box=b.closest('[data-pk-add]');if(!box)return;const errEl=box.querySelector('.pk-err'),stEl=box.querySelector('.pk-status'),inp=box.querySelector('#pk-new-name');
 const showErr=(m)=>{if(errEl){errEl.textContent=m;errEl.hidden=!m}};const showSt=(m)=>{if(stEl){stEl.textContent=m;stEl.hidden=!m}};
 showErr('');showSt('');
@@ -439,7 +475,7 @@ showSt('Saving passkey...');
 await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),attestationObject:bufToB64(cred.response.attestationObject),transports:transports}});
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
-if(b.dataset.signout){b.disabled=true;try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
+if(b.dataset.signout){b.disabled=true;clearStoredDrafts(true);try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
 if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.elements&&form.elements.audience;if(inp)inp.value=aud;
 form.querySelectorAll('button[data-aud]').forEach((x)=>{const on=x.dataset.aud===aud;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
 const bn=form.querySelector('.aud-banner');if(bn){bn.className='aud-banner '+(aud==='shared'?'aud-shared':'aud-house');bn.textContent=aud==='shared'?bn.dataset.sharedText:bn.dataset.houseText}
@@ -451,7 +487,7 @@ document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button[type="submit"]')||f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');if(d){d.textContent=f.dataset.done;d.hidden=false}btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
+try{await post(f.dataset.post,b);clearDraft(f);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');if(d){d.textContent=f.dataset.done;d.hidden=false}btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
 document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
@@ -460,6 +496,8 @@ const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
+document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')saveDraft(ev.target)});
+restoreDrafts();
 document.addEventListener('change',(ev)=>{const f=ev.target.tagName==='SELECT'&&ev.target.closest('form[data-auto]');if(f)f.submit()});
 /* a link to one card (/#D12) or fold (/#put-off) opens the folds it sits in, then goes to it */
 function toHash(){let e=null;try{e=document.getElementById(decodeURIComponent(location.hash.slice(1)))}catch(x){}if(!e||!location.hash)return;let shut=false;
@@ -484,8 +522,8 @@ else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
-const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0)sessionStorage.removeItem(k)}catch(e){}};
-const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());clearStoredDrafts(true)};
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
@@ -670,23 +708,36 @@ const where = (t, a, now) => {
   const on = a ? null : t.onAsk || null;
   return `<div class="meta"><a class="num" href="/t/${esc(t.id)}" aria-label="${t.epic ? 'Epic' : 'Ticket'} ${esc(nm(t))}${a ? ', ask ' + esc(a.id) : on ? ', on ask ' + esc(on) : ''}">${esc(nm(t))}${a ? ' · ask ' + esc(a.id) : on ? ' · on ' + esc(on) : ''}</a>${pLink(t.project)}${sLink(a ? a.by : t.worker)}<span>${a ? 'asked ' + ago(a.askedAt, now) : 'done ' + ago(t.updated, now)}</span>${a ? readyPill(a) : ''}</div>`;
 };
+/* Which attached files open on the board itself, by filename ending: Markdown, plain text, or closed HTML. */
+export function viewableFileKind(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (n.endsWith('.md') || n.endsWith('.markdown')) return 'markdown';
+  if (n.endsWith('.txt')) return 'text';
+  if (n.endsWith('.html') || n.endsWith('.htm')) return 'html';
+  return null;
+}
+
 /* one attached file, shown where he is reading: a picture as a picture, a video or a sound with its player,
- * anything else as a link that downloads it */
-function media(t, f) {
+ * Markdown/text/HTML on the board itself, anything else as a link that downloads it */
+function media(t, f, backHref = '') {
   const url = `/api/tickets/${esc(t.id)}/files/${esc(f.sha256)}`;
   const cap = `<p class="small muted"><span class="name">${esc(f.name)}</span> · ${fileSize(f.size)} · from ${esc(f.by)} · <a class="tap" href="${url}?download=1" download>Download</a></p>`;
   if (/^image\/(png|jpeg|gif|webp)$/.test(f.type)) return `<figure class="media"><a href="${url}" style="display:block;min-height:0"><img src="${url}" alt="${esc(f.name)}" loading="lazy"></a>${cap}</figure>`;
   if (/^video\/(mp4|webm)$/.test(f.type)) return `<figure class="media"><video controls playsinline preload="metadata" src="${url}" aria-label="${esc(f.name)}"></video>${cap}</figure>`;
   if (/^audio\/(mpeg|mp4|wav|x-wav|ogg|webm)$/.test(f.type)) return `<figure class="media"><audio controls preload="none" src="${url}" aria-label="${esc(f.name)}"></audio>${cap}</figure>`;
+  if (viewableFileKind(f.name)) {
+    const viewUrl = `/t/${enc(t.id)}/files/${enc(f.sha256)}${backHref ? '?back=' + enc(backHref) : ''}`;
+    return `<div class="file"><a class="open" href="${viewUrl}" data-file-view="1"><b>${esc(f.name)}</b><span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></a><a class="tap" href="${url}?download=1" download>Download</a></div>`;
+  }
   return `<div class="file"><a class="open" href="${url}"><b>${esc(f.name)}</b><span class="small muted">${esc(f.type)} · ${fileSize(f.size)} · from ${esc(f.by)}</span></a><a class="tap" href="${url}?download=1" download>Download</a></div>`;
 }
 /* who put the files there, for the label: one name when they all came from one hand */
 const filesLabel = (fs) => { const by = [...new Set(fs.map((f) => f.by))]; return `${fs.length} file${fs.length === 1 ? '' : 's'}${by.length === 1 ? ' from ' + esc(by[0]) : ''}`; };
 /* the files on a card: what the seat is showing him, newest last; a long list keeps its older ones a tap away */
-function shown(t) {
+function shown(t, backHref = '') {
   const fs = t.files || [];
   if (!fs.length) return '';
-  const last = fs.slice(-4).map((f) => media(t, f)).join('');
+  const last = fs.slice(-4).map((f) => media(t, f, backHref)).join('');
   return `<div class="files shown" aria-label="Files on this card"><span class="lab">${filesLabel(fs)}</span>${fs.length > 4 ? `<p class="small muted">${fs.length - 4} earlier file${fs.length - 4 === 1 ? '' : 's'} on ${tLink(t.id, 'the ticket')}</p>` : ''}${last}</div>`;
 }
 /* what was said on a card since it came to him, and the way to say more without answering */
@@ -735,7 +786,7 @@ function previewsBlock(t) {
 }
 
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
-function askCard(t, now, isStation = false) {
+function askCard(t, now, isStation = false, pageBase = '') {
   const a = t.approval;
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const def = isDeferred(a, now) ? a.deferred : null;
@@ -785,7 +836,7 @@ function askCard(t, now, isStation = false) {
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${recNote}${deferBar}
 <h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
-${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
+${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t, pageBase ? `${pageBase}#${a.id}` : `/t/${t.id}#${a.id}`)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
 ${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
 ${talk(t, now, isStation, a.id)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id, isStation)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc(a.id)}">Advisor view</a></p>${context(t)}</article>`;
@@ -810,7 +861,7 @@ ${g.out ? `<p class="small muted">Out of scope: ${rich(g.out)}</p>` : ''}${spend
 }
 
 /* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
-function checkCard(t, now, isStation = false) {
+function checkCard(t, now, isStation = false, pageBase = '') {
   const d = t.doneNote;
   const ack = t.check && t.check.mode === 'ack';
   const yes = (t.check && t.check.yes) || (ack ? 'Got it' : 'Looks right');
@@ -819,13 +870,13 @@ function checkCard(t, now, isStation = false) {
     ? `<p class="small muted">Do this on your own screen.</p>`
     : `<div class="opts"><button type="button" data-pick="pass" data-label="${esc(yes)}">${esc(yes)}</button><button type="button" data-pick="fail" data-label="${esc(no)}">${esc(no)}</button>
 <textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t, nm(t))}</div>`;
-  return `<article class="card yours" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
+  return `<article class="card yours" id="check-${esc(t.id)}" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
 ${where(t, null, now)}<h3>${esc(t.title)}</h3>${previewsBlock(t)}
 ${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence, t.repo)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
 ${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo)}</div>` : ''}
 ${t.goal ? goalBlock(t) : ''}
-${shown(t)}${talk(t, now, isStation, t.id)}${controls}
+${shown(t, pageBase ? `${pageBase}#check-${t.id}` : `/t/${t.id}#check-${t.id}`)}${talk(t, now, isStation, t.id)}${controls}
 ${sendBar}${context(t)}</article>`;
 }
 
@@ -992,8 +1043,9 @@ export function home(x, who, opts = {}) {
   const renewCards = isStation ? '' : (ca.due || []).map((b) => renewCard(b, now, { transportOk, meshUrl: ca.meshUrl })).join('');
   const renewedStrips = (ca.recentlyRenewed || []).map((b) => `<div class="strip">Renewed Claude sign-in on <b>${esc(b.box)}</b> · expires ${esc(utcShort(b.expiresAt))}</div>`).join('');
   const n = x.waitingTotal + (isStation ? 0 : (ca.due || []).length);
+  const homeBase = by === 'now' ? '/' : `/?by=${by}`;
   // one card per ask that reached him (T245: a card carries its own ask), and one per done ticket whose check is his
-  const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now, isStation) : checkCard(t, now, isStation));
+  const his = x.his; const cardOf = (t) => (t.ask ? askCard(t, now, isStation, homeBase) : checkCard(t, now, isStation, homeBase));
   const deferredList = Array.isArray(x.deferred) ? x.deferred : [];
   const putOffBlock = deferredList.length
     ? `<section class="stack" aria-label="Put off for later"><details class="more" id="put-off" data-k="put-off"><summary>Put off for later (${deferredList.length})</summary><p class="small muted">Not answered. Timed cards come back by themselves; cards with your own words wait for the asking seat or your tap on Bring back.</p><div class="stack">${deferredList.map(cardOf).join('')}</div></details></section>`
@@ -1053,7 +1105,7 @@ ${putOffBlock}
   // the first few cards of a group, and the rest of it behind one tap
   const few = (list, show, key, more) => list.slice(0, show).map(cardOf).join('')
     + (list.length > show ? `<details class="more" data-k="${key}"><summary>${list.length - show} ${more}</summary><div class="stack">${list.slice(show).map(cardOf).join('')}</div></details>` : '');
-  const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now, isStation)}</section>` : '';
+  const nextBlock = his.next ? `<section class="stack" id="next" aria-label="Next"><h2>Next</h2><p class="small muted">${his.next.chosenBy === who?.name ? 'You' : sLink(his.next.chosenBy)} put this on top, ${ago(his.next.chosenAt, now)}.</p>${askCard(his.next, now, isStation, homeBase)}</section>` : '';
   const newBlock = his.fresh.length ? `<section class="stack" id="new" aria-label="New today"><h2>New today (${his.fresh.length})</h2>${his.fresh.length > 1 ? `<ul class="rows toc">${his.fresh.map((t) => `<li><a href="${t.ask ? '#' + esc(t.ask.id) : '/t/' + esc(t.id)}">${esc(t.ask ? t.ask.what : t.title)}</a><span class="small muted">${t.ask ? esc(t.ask.id) + (t.ask.action ? ' · to do' : ' · question') : esc(nm(t)) + ' · yours to check'}</span></li>`).join('')}</ul>` : ''}${few(his.fresh, 5, 'new-more', 'more from today')}</section>` : '';
   const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
@@ -1188,7 +1240,7 @@ export function intake(names, who) {
 }
 
 const fileSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
-const filesBlock = (t) => ((t.files || []).length ? `<section class="stack" id="files"><h2>Files (${t.files.length})</h2><div class="files"><span class="lab">${filesLabel(t.files)}</span>${t.files.map((f) => media(t, f)).join('')}</div></section>` : '');
+const filesBlock = (t) => ((t.files || []).length ? `<section class="stack" id="files"><h2>Files (${t.files.length})</h2><div class="files"><span class="lab">${filesLabel(t.files)}</span>${t.files.map((f) => media(t, f, `/t/${t.id}#files`)).join('')}</div></section>` : '');
 
 /* the Tickets page's status list, in his words, and which tickets each one means */
 const ENDED = ['checked_done', 'failed', 'canceled'];
@@ -1644,7 +1696,12 @@ export function ticket(t, events, now, who) {
   const line = (e) => {
     if (e.kind === 'link') return `<li><span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${sLink(e.by)}</span><br>linked <a href="${esc(e.url)}" rel="noreferrer noopener">${esc(e.label || e.url)}</a></li>`;
     const stamp = `<span class="small muted">${esc(new Date(e.at).toISOString().replace('T', ' ').slice(0, 16))}Z · ${e.role === 'human' ? 'you' : sLink(e.by) || esc(e.by)}${e.quiet ? ' \u00b7 quiet: no one was told' : ''}</span>`;
-    if (e.kind === 'attach' && e.file) return `<li>${stamp}<br>attached <a class="ref" href="/api/tickets/${esc(t.id)}/files/${esc(e.file.sha256)}">${esc(e.file.name)}</a> (${fileSize(e.file.size)})</li>`;
+    if (e.kind === 'attach' && e.file) {
+      const fHref = viewableFileKind(e.file.name)
+        ? `/t/${enc(t.id)}/files/${enc(e.file.sha256)}?back=${enc(`/t/${t.id}#files`)}`
+        : `/api/tickets/${esc(t.id)}/files/${esc(e.file.sha256)}`;
+      return `<li>${stamp}<br>attached <a class="ref" href="${fHref}"${viewableFileKind(e.file.name) ? ' data-file-view="1"' : ''}>${esc(e.file.name)}</a> (${fileSize(e.file.size)})</li>`;
+    }
     const ask = e.kind === 'request_approval' ? e.approval?.id : e.approval; // the ask this line is about, when it is about one
     const n = typeof ask === 'string' ? ask : '';
     const noteTag = e.audience === 'shared' ? (retractedNotes.has(e.seq) ? '[taken back · only us] ' : '[both teams] ') : '';
@@ -1775,4 +1832,34 @@ ${directUrl ? `<a class="small" href="${esc(directUrl)}" target="_blank" rel="no
 
   const body = `<div class="stack" data-canvas-guard="1"><h1>Canvas</h1>${picker}${fetchNote}${content}</div>`;
   return layout('Canvas · muster', '/canvas', body, who, { wide: true });
+}
+
+/* On-board viewer for attached Markdown, plain text, and sandboxed HTML files. */
+export function fileView({ ticket: t, file: f, kind, text = '', hasScripts = false, plainFallback = false, error = '', backHref = '' }, who) {
+  const safeBack = backHref || `/t/${enc(t.id)}`;
+  const downloadUrl = `/api/tickets/${enc(t.id)}/files/${enc(f.sha256)}?download=1`;
+  const frameUrl = `/t/${enc(t.id)}/files/${enc(f.sha256)}/frame`;
+  const bar = `<div class="doc-bar"><a class="doc-back" href="${esc(safeBack)}" data-viewer-back="1">Back to the card</a><a class="tap" href="${downloadUrl}" download>Download</a></div>`;
+  const head = `<div class="stack">${bar}<p class="meta"><span class="num">${esc(nm(t))}</span>${tLink(t.id, esc(t.title))}<span>${fileSize(f.size)} · from ${esc(f.by)}</span></p><h1>${esc(f.name)}</h1></div>`;
+  let content = '';
+  if (error) {
+    content = `<section class="card"><div class="warn">${esc(error)}</div><p><a class="tap" href="${downloadUrl}" download>Download ${esc(f.name)}</a></p></section>`;
+  } else if (kind === 'markdown') {
+    content = `<article class="card doc-body doc-md">${renderSafeMarkdown(text) || '<p class="muted">This file is empty.</p>'}</article>`;
+  } else if (kind === 'text') {
+    const note = plainFallback
+      ? `<p class="doc-notice">This Markdown file is over 512 KB, so the board shows it as plain text. Use <a href="${downloadUrl}" download>Download</a> to open it.</p>`
+      : '';
+    content = `${note}<article class="card doc-body"><pre class="doc-txt">${esc(text)}</pre></article>`;
+  } else if (kind === 'html') {
+    const selfUrl = `/t/${enc(t.id)}/files/${enc(f.sha256)}${backHref ? `?back=${enc(backHref)}` : ''}`;
+    const notice = hasScripts
+      ? `<p class="doc-notice">Scripts are turned off in this view. If this page needs them to work, use <a href="${downloadUrl}" download>Download</a> to open it.</p>`
+      : '';
+    const hint = `<p class="doc-notice doc-frame-hint">Links to other pages don't open here. Tapped one? <a href="${esc(selfUrl)}">Open again</a>.</p>`;
+    content = `${notice}<iframe class="doc-frame" title="${esc(f.name)}" src="${frameUrl}" sandbox="" referrerpolicy="no-referrer"></iframe>${hint}`;
+  } else {
+    content = `<section class="card"><div class="warn">This file type cannot be opened on the board. Use Download instead.</div><p><a class="tap" href="${downloadUrl}" download>Download ${esc(f.name)}</a></p></section>`;
+  }
+  return layout(`${f.name} · ${nm(t)}`, '', `${head}${content}${bar}`, who, { wide: kind === 'html' && !error });
 }

@@ -3545,7 +3545,18 @@ export const SHIP_JS = `(() => {
     box.appendChild(shell);
   }
 
+  function clearMusterSessionDrafts() {
+    try {
+      for (const k of Object.keys(sessionStorage)) {
+        if (k.indexOf('muster-col-draft:') === 0 || k.indexOf('muster-note-draft:') === 0 || k === 'muster-return') {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {}
+  }
+
   function applyStationMode() {
+    clearMusterSessionDrafts();
     document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
     if (isStation) return;
     isStation = true;
@@ -3618,6 +3629,7 @@ export const SHIP_JS = `(() => {
     localDecided.clear();
     savedDrafts.clear();
     orphanDrafts.clear();
+    clearMusterSessionDrafts();
     closedNotices.clear();
     knownAskKeys.clear();
     pendingAsksSnap = null;
@@ -3733,6 +3745,7 @@ export const SHIP_JS = `(() => {
   if (signoutBtn) {
     signoutBtn.addEventListener('click', async () => {
       signoutBtn.disabled = true;
+      clearMusterSessionDrafts();
       try {
         await fetch('/api/signout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' });
       } finally {

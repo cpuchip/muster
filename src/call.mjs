@@ -1245,9 +1245,20 @@ export const CALL_JS = `(function () {
     renderTyped();
   }
 
+  function clearMusterSessionDrafts() {
+    try {
+      for (const k of Object.keys(sessionStorage)) {
+        if (k.indexOf('muster-col-draft:') === 0 || k.indexOf('muster-note-draft:') === 0 || k === 'muster-return') {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {}
+  }
+
   function handleSignedOut() {
     if (signedOut) return;
     signedOut = true;
+    clearMusterSessionDrafts();
     if (es) { try { es.close(); } catch {} es = null; }
     myTyped = [];
     renderTyped();
@@ -2299,6 +2310,7 @@ export const CALL_JS = `(function () {
     });
     s.addEventListener('station', () => {
       isStation = true;
+      clearMusterSessionDrafts();
       if (document.body) document.body.dataset.station = '1';
       if (sayForm) sayForm.remove();
       if (btnSignoutAll) btnSignoutAll.remove();

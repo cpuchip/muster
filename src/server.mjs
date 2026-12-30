@@ -38,6 +38,8 @@ import { BOX_RE, CODE_RE, MAX_EXPIRY_MS, isEncryptedOrMeshIp, readStrictTokenFil
 const MAX_BODY = 256 * 1024;
 const MAX_CREW_ROOM_BODY = 1024 * 1024; // 512 KB base64 picture + JSON item fields
 const MAX_UPLOAD = 96 * 1024 * 1024; // ten files of 8 MB in base64, with room
+const MAX_VIEW_BYTES = 2 * 1024 * 1024; // attached .md/.txt/.html opened on the board: checked by size before reading
+const MAX_MD_RENDER_BYTES = 512 * 1024; // Markdown laid out up to 512 KB; above that (up to 2 MB) shown as plain text
 const COOKIE = 'muster_session';
 const DOOR_COOKIE = '__Host-muster_session'; // the HTTPS door's own: a browser shares cookies between the ports of one name
 const HOUSE_COOKIE = 'muster_house';
@@ -46,6 +48,8 @@ const RETRY_PARAM = '_r';
 const CANVAS_SURFACE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const ADVISORS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const HTML_FRAME_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+const FILE_FRAME_RE = /^\/t\/[^/]+\/files\/[^/]+\/frame$/;
 
 function parseNavLinks(raw) {
   if (!Array.isArray(raw)) return [];
@@ -134,8 +138,48 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) return false;
   return true;
+}
+
+function safeBackHref(raw, fallback) {
+  if (typeof raw !== 'string' || !raw || raw.length > 512 || /[\u0000-\u001f]/.test(raw)) return fallback;
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return fallback;
+  let u;
+  try { u = new URL(raw, 'http://x'); } catch { return fallback; }
+  if (!isSafeLocalPage(u.pathname + u.search, u)) return fallback;
+  return u.pathname + u.search + u.hash;
+}
+
+function readViewableText(r) {
+  if (!Number.isFinite(r.size) || r.size > MAX_VIEW_BYTES) {
+    return { ok: false, status: 413, reason: 'too_big', message: 'This file is over 2 MB, so the board does not open it here. Use Download to read it.' };
+  }
+  let buf;
+  try {
+    buf = r.bytes !== undefined ? r.bytes : readFileSync(r.file);
+  } catch {
+    return { ok: false, status: 415, reason: 'unreadable', message: 'This file could not be read here. Use Download instead.' };
+  }
+  if (buf.length > MAX_VIEW_BYTES) {
+    return { ok: false, status: 413, reason: 'too_big', message: 'This file is over 2 MB, so the board does not open it here. Use Download to read it.' };
+  }
+  if (buf.includes(0)) {
+    return { ok: false, status: 415, reason: 'unreadable', message: 'This file is not plain text (it contains binary bytes), so the board cannot open it here. Use Download instead.' };
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    return { ok: false, status: 415, reason: 'unreadable', message: 'This file is not valid UTF-8 text, so the board cannot open it here. Use Download instead.' };
+  }
+  return { ok: true, text, buf };
+}
+
+function htmlUsesScripts(text) {
+  return /<script[\s>/]/i.test(text)
+    || /<[^<>]*\son(?:click|load|error|mouseover|mouseenter|mouseleave|mousedown|mouseup|submit|change|input|focus|blur|keydown|keyup|keypress|touchstart|touchend|pointerdown|pointerup|toggle|play|pause|ended|animationstart|transitionend|message|hashchange|popstate|resize|scroll)[ \t\r\n]{0,20}=/i.test(text)
+    || /<[^<>]*\b(?:href|src|action|formaction)[ \t\r\n]{0,20}=[\s'"]{0,20}javascript:/i.test(text);
 }
 
 function sameBoardRetry(reqUrl, url) {
@@ -1147,7 +1191,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -1163,7 +1207,7 @@ export function makeServer(cfg = {}, deps = {}) {
             if (path === '/call' || path === '/call/' || path === '/call.js' || path === '/call.css' || path === '/call/events' || path === '/api/call/state') return true;
             if (path === '/reports' || path === '/reports/' || path.startsWith('/reports/')) return true;
             if (path === '/advisors' || path === '/advisors/' || path.startsWith('/advisors/')) return true;
-            if (path === '/tickets' || /^\/t\/[^/]+$/.test(path)) return true;
+            if (path === '/tickets' || /^\/t\/[^/]+$/.test(path) || /^\/t\/[^/]+\/files\/[^/]+(?:\/frame)?$/.test(path)) return true;
             if (path === '/p' || path.startsWith('/p/')) return true;
             if (path === '/crew' || path.startsWith('/s/')) return true;
             if (path === '/days' || path === '/holdings' || path === '/hub') return true;
@@ -2271,6 +2315,10 @@ export function makeServer(cfg = {}, deps = {}) {
     if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'get_only', message: 'pages are read with GET' });
     if (!isHumanTransportAllowed(req)) return send(res, 403, views.meshOnly(cfg.publicUrl || ''));
     if (!actor || actor.role !== 'human') {
+      if (FILE_FRAME_RE.test(path)) {
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+        return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may open attached file frames' });
+      }
       if (path === '/window.js' || path === '/window.css') {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the bridge window' });
         return send(res, 403, { ok: false, code: 'role', message: 'only the signed-in human may open the bridge window' });
@@ -2559,6 +2607,51 @@ export function makeServer(cfg = {}, deps = {}) {
       return send(res, 200, views.tickets(list, now(), pick, viewActor, [...app.S.projects.values()].map((p) => p.name)));
     }
     if (path.startsWith('/t/')) {
+      const fm = /^\/t\/([^/]+)\/files\/([^/]+)(\/frame)?$/.exec(path);
+      if (fm) {
+        const r = app.readTicketFile(actor, fm[1], fm[2]);
+        if (r.status !== 200) {
+          if (fm[3]) return send(res, r.status, r.body);
+          return send(res, r.status, views.signedOut((r.body && r.body.message) || 'No such file.'));
+        }
+        const kind = views.viewableFileKind(r.name);
+        if (fm[3]) {
+          if (kind !== 'html') return send(res, 400, { ok: false, code: 'not_html', message: 'only attached HTML files open in a frame' });
+          const read = readViewableText(r);
+          if (!read.ok) {
+            res.writeHead(read.status, {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Referrer-Policy': 'no-referrer',
+              'Content-Security-Policy': "default-src 'none'; sandbox",
+            });
+            return res.end(read.message);
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': read.buf.length,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Content-Security-Policy': HTML_FRAME_CSP,
+          });
+          return res.end(read.buf);
+        }
+        const backHref = safeBackHref(url.searchParams.get('back') || '', `/t/${encodeURIComponent(r.ticket.id)}`);
+        if (!kind) {
+          return send(res, 200, views.fileView({ ticket: r.ticket, file: r.meta, kind: null, error: 'This file type cannot be opened on the board. Use Download instead.', backHref }, viewActor));
+        }
+        const read = readViewableText(r);
+        if (!read.ok) {
+          return send(res, 200, views.fileView({ ticket: r.ticket, file: r.meta, kind, error: read.message, backHref }, viewActor));
+        }
+        const plainFallback = kind === 'markdown' && read.buf.length > MAX_MD_RENDER_BYTES;
+        const renderKind = plainFallback ? 'text' : kind;
+        const hasScripts = renderKind === 'html' ? htmlUsesScripts(read.text) : false;
+        const headers = renderKind === 'html' ? { 'Content-Security-Policy': `${DEFAULT_CSP}; frame-src 'self'` } : {};
+        return send(res, 200, views.fileView({ ticket: r.ticket, file: r.meta, kind: renderKind, text: renderKind === 'html' ? '' : read.text, hasScripts, plainFallback, backHref }, viewActor), headers);
+      }
       let id = '';
       try { id = decodeURIComponent(path.slice(3)); } catch { id = ''; }
       // /t/E242 is the epic T242 (T243); the E of a ticket that is not an epic says so

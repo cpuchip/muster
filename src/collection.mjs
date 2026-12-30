@@ -161,22 +161,26 @@ export function renderSafeMarkdown(raw) {
   const BR_MARK = '\u0000BR\u0000';
 
   const inline = (text) => {
-    const codeSlots = [];
-    const masked = esc(text).replace(/`([^`]+)`/g, (_, inner) => {
-      const idx = codeSlots.length;
-      codeSlots.push(`<code>${inner}</code>`);
-      return `\u0000C${idx}\u0000`;
-    });
-    let out = masked;
+    const slots = [];
+    const stash = (fragment) => {
+      const idx = slots.length;
+      slots.push(fragment);
+      return `\u0000S${idx}\u0000`;
+    };
+    const emph = (s) => s
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    let out = esc(text).replace(/`([^`\n]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
     // Neutralize image syntax ![alt](url) to plain text so zero external images can load
-    out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, '$1');
-    // Allow http:// and https:// links only
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, href) => (
-      `<a href="${href}" target="_blank" rel="noreferrer noopener">${label}</a>`
+    out = out.replace(/!\[([^\][\n]{0,500})\]\(([^)\s(\n]{1,2000})\)/g, '$1');
+    // Allow http:// and https:// links only; stash emitted <a> so emphasis never rewrites href
+    out = out.replace(/\[([^\][\n]{1,500})\]\((https?:\/\/[^\s)(\n]{1,2000})\)/g, (_, label, href) => (
+      stash(`<a href="${href}" target="_blank" rel="noreferrer noopener">${emph(label)}</a>`)
     ));
-    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/(^|[^\w*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>');
-    out = out.replace(/\u0000C(\d+)\u0000/g, (_, n) => codeSlots[Number(n)] || '');
+    out = emph(out);
+    for (let pass = 0; pass < 2 && out.includes('\u0000S'); pass += 1) {
+      out = out.replace(/\u0000S(\d+)\u0000/g, (_, n) => slots[Number(n)] || '');
+    }
     return out.replaceAll(BR_MARK, '<br>');
   };
 
@@ -184,25 +188,81 @@ export function renderSafeMarkdown(raw) {
     let out = '';
     for (let k = 0; k < blockLines.length; k += 1) {
       const ln = blockLines[k];
-      const hard = k < blockLines.length - 1 && /[ ]{2,}$/.test(ln);
+      const hard = k < blockLines.length - 1 && ln.endsWith('  ');
       const trimmed = ln.trim();
       if (!trimmed) continue;
-      if (out) out += hard ? '' : '';
       out += trimmed;
       if (k < blockLines.length - 1) out += hard ? BR_MARK : ' ';
     }
     return inline(out.trim());
   };
 
-  const isHeading = (l) => /^(#{1,3})\s+(.+)$/.exec(l.trim());
-  const isQuote = (l) => /^\s*>\s?/.test(l);
+  const isHeading = (l) => /^(#{1,6})\s+(.+)$/.exec(l.trim());
+  const isFence = (l) => /^(`{3,})/.exec(l.trimStart());
+  const isFenceClose = (l, ticks) => {
+    const s = l.trim();
+    if (s.length < ticks) return false;
+    for (let k = 0; k < s.length; k += 1) if (s[k] !== '`') return false;
+    return true;
+  };
+  const isHr = (l) => {
+    const s = l.trim();
+    if (s.length < 3) return false;
+    let mark = '';
+    let count = 0;
+    for (let k = 0; k < s.length; k += 1) {
+      const ch = s[k];
+      if (ch === '-' || ch === '*' || ch === '_') {
+        if (!mark) mark = ch;
+        else if (ch !== mark) return false;
+        count += 1;
+      } else if (ch !== ' ' && ch !== '\t') return false;
+    }
+    return count >= 3;
+  };
+  const isQuote = (l) => l.trimStart().startsWith('>');
   const isUl = (l) => /^(\s*)[-*]\s+(.+)$/.exec(l);
   const isOl = (l) => /^(\s*)(\d+)\.\s+(.+)$/.exec(l);
-  const isBlockStart = (l) => Boolean(isHeading(l) || isQuote(l) || isUl(l) || isOl(l));
+  const isTableSep = (l) => {
+    let s = l.trim();
+    if (!s.includes('-')) return false;
+    const hadOuterPipe = s.startsWith('|') && s.endsWith('|');
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    const parts = s.split('|');
+    if (parts.length < 2 && !hadOuterPipe) return false;
+    if (parts.length < 1) return false;
+    return parts.every((c) => /^:?-{3,}:?$/.test(c.trim()));
+  };
+  const isTableStart = (idx) => idx + 1 < lines.length
+    && lines[idx].includes('|')
+    && isTableSep(lines[idx + 1]);
+  const splitTableRow = (rowLine) => {
+    let s = rowLine.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    let inCode = false;
+    for (let k = 0; k < s.length; k += 1) {
+      const ch = s[k];
+      if (ch === '\\' && s[k + 1] === '|') { cur += '|'; k += 1; continue; }
+      if (ch === '`') { inCode = !inCode; cur += ch; continue; }
+      if (ch === '|' && !inCode) { cells.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+  const isBlockStart = (l, idx = -1) => Boolean(
+    isHeading(l) || isFence(l) || isHr(l) || isQuote(l) || isUl(l) || isOl(l)
+    || (idx >= 0 && isTableStart(idx))
+  );
 
   const lines = src.split('\n');
   const html = [];
   let i = 0;
+  let docTableCells = 0;
 
   const consumeListItem = (firstText) => {
     const paras = [[firstText]];
@@ -212,7 +272,7 @@ export function renderSafeMarkdown(raw) {
         // Peek ahead: if followed by an indented non-list line, start a new paragraph inside this list item
         let j = i;
         while (j < lines.length && !lines[j].trim()) j += 1;
-        if (j < lines.length && /^[ \t]{2,}\S/.test(lines[j]) && !isOl(lines[j]) && !isUl(lines[j]) && !isHeading(lines[j]) && !isQuote(lines[j])) {
+        if (j < lines.length && /^[ \t]{2,}\S/.test(lines[j]) && !isOl(lines[j]) && !isUl(lines[j]) && !isHeading(lines[j]) && !isQuote(lines[j]) && !isFence(lines[j]) && !isHr(lines[j])) {
           i = j;
           paras.push([lines[i].trim()]);
           i += 1;
@@ -220,7 +280,7 @@ export function renderSafeMarkdown(raw) {
         }
         break;
       }
-      if (isOl(ln) || isUl(ln) || isHeading(ln) || isQuote(ln)) break;
+      if (isOl(ln) || isUl(ln) || isHeading(ln) || isQuote(ln) || isFence(ln) || isHr(ln) || isTableStart(i)) break;
       // Indented continuation or immediate soft wrap belongs to this list item
       paras[paras.length - 1].push(ln);
       i += 1;
@@ -232,11 +292,70 @@ export function renderSafeMarkdown(raw) {
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { i += 1; continue; }
+    const f0 = isFence(line);
+    if (f0) {
+      const ticks = f0[1].length;
+      i += 1;
+      const codeLines = [];
+      while (i < lines.length && !isFenceClose(lines[i], ticks)) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      html.push(`<pre class="col-md-pre"><code>${esc(codeLines.join('\n'))}</code></pre>`);
+      continue;
+    }
     const h = isHeading(line);
     if (h) {
-      const lvl = Math.min(4, h[1].length + 2);
-      html.push(`<h${lvl} class="col-md-h">${inline(h[2].trim())}</h${lvl}>`);
+      const depth = h[1].length;
+      const lvl = Math.min(6, depth + 2);
+      html.push(`<h${lvl} class="col-md-h col-md-h${depth}">${inline(h[2].trim())}</h${lvl}>`);
       i += 1;
+      continue;
+    }
+    if (isHr(line)) {
+      html.push('<hr class="col-md-hr">');
+      i += 1;
+      continue;
+    }
+    if (isTableStart(i)) {
+      const MAX_TABLE_COLS = 50;
+      const MAX_TABLE_CELLS = 20_000;
+      const rawLines = [lines[i], lines[i + 1]];
+      const headers = splitTableRow(lines[i]);
+      i += 2;
+      let tooBig = headers.length > MAX_TABLE_COLS || docTableCells + headers.length > MAX_TABLE_CELLS;
+      const bodyRows = [];
+      let maxBodyCols = 0;
+      let totalCells = headers.length;
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !isFence(lines[i]) && !isHeading(lines[i]) && !isHr(lines[i])) {
+        rawLines.push(lines[i]);
+        if (!tooBig) {
+          const row = splitTableRow(lines[i]);
+          if (row.length > MAX_TABLE_COLS) {
+            tooBig = true;
+          } else {
+            bodyRows.push(row);
+            if (row.length > maxBodyCols) maxBodyCols = row.length;
+            totalCells += row.length;
+            const emittedCells = headers.length + bodyRows.length * maxBodyCols;
+            if (docTableCells + totalCells > MAX_TABLE_CELLS || docTableCells + emittedCells > MAX_TABLE_CELLS) {
+              tooBig = true;
+            }
+          }
+        }
+        i += 1;
+      }
+      if (tooBig) {
+        html.push(`<pre class="col-md-pre"><code>${esc(rawLines.join('\n'))}</code></pre>`);
+      } else {
+        docTableCells += headers.length + bodyRows.length * maxBodyCols;
+        const thead = `<thead><tr>${headers.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead>`;
+        const tbody = bodyRows.length
+          ? `<tbody>${bodyRows.map((r) => `<tr>${Array.from({ length: maxBodyCols }, (_, k) => `<td>${inline(r[k] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+          : '';
+        html.push(`<div class="col-md-table-wrap"><table class="col-md-table">${thead}${tbody}</table></div>`);
+      }
       continue;
     }
     if (isQuote(line)) {
@@ -287,7 +406,7 @@ export function renderSafeMarkdown(raw) {
       continue;
     }
     const para = [];
-    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i], i)) {
       para.push(lines[i]);
       i += 1;
     }
