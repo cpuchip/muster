@@ -334,13 +334,22 @@ a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
 .doc-md hr.col-md-hr{border:0;border-top:1px solid var(--line);margin:4px 0}
 .doc-md .col-md-table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:8px}
 .doc-md table.col-md-table{border-collapse:collapse;width:100%;font-size:14px}
-.doc-md table.col-md-table th,.doc-md table.col-md-table td{padding:8px 10px;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:break-word}
+.doc-md table.col-md-table th,.doc-md table.col-md-table td{padding:8px 10px;border-bottom:1px solid var(--line);border-right:1px solid var(--line);text-align:left;vertical-align:top;overflow-wrap:anywhere}
 .doc-md table.col-md-table th:last-child,.doc-md table.col-md-table td:last-child{border-right:0}
 .doc-md table.col-md-table tr:last-child td{border-bottom:0}
 .doc-md table.col-md-table th{background:var(--bg);font-weight:600}
 .doc-frame{width:100%;height:calc(100dvh - 220px);min-height:460px;border:1px solid var(--line);border-radius:12px;background:#fff;display:block}
 .doc-notice{margin:0;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--muted);font-size:14px;overflow-wrap:anywhere}
 .doc-notice a{display:inline;min-height:0;text-decoration:underline;color:var(--ink);font-weight:600}
+.crew-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.crew-card-head{display:flex;align-items:flex-start;gap:12px;min-width:0}
+.crew-portraits{display:flex;gap:8px;flex:none}
+.crew-av{width:64px;height:64px;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:700;color:var(--muted);flex:none}
+.crew-av img{width:100%;height:100%;object-fit:cover;display:block}
+.crew-av-wrap{display:flex;flex-direction:column;align-items:center;gap:3px}
+.crew-av-cap{font-size:.72rem;color:var(--muted)}
+.crew-info{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:4px}
+.crew-bio{margin:2px 0 0;color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
 `;
 
 const JS = `
@@ -1287,9 +1296,37 @@ ${section(ended.length > most ? `Closed (latest ${most} of ${ended.length})` : '
 export function crew(x, who, opts = {}) {
   const now = x.at;
   const seatMedia = opts.seatMedia instanceof Map ? opts.seatMedia : new Map();
-  const body = `<h1>Crew</h1><p><a class="tap" href="/days">Daily pages</a></p><section class="stack">${x.seats.map((s) => `<article class="card"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>${s.lastDay ? `<a href="${dayLink(s.lastDay, s.name)}">day ${esc(s.lastDay)}</a>` : ''}
-<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>${mediaLinkLine(seatMedia.get(s.name))}
-${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
+  const hasPortrait = typeof opts.hasPortrait === 'function' ? opts.hasPortrait : () => false;
+  const hasClassicPortrait = typeof opts.hasClassicPortrait === 'function' ? opts.hasClassicPortrait : () => false;
+  const crewProfiles = opts.crewProfiles instanceof Map ? opts.crewProfiles : new Map();
+  const showClassic = Boolean(opts.showClassic);
+  const anyClassic = x.seats.some((s) => hasClassicPortrait(s.name));
+  const classicToggle = anyClassic
+    ? (showClassic
+      ? '<a class="tap" href="/crew">Hide classic portraits</a>'
+      : '<a class="tap" href="/crew?classic=1">Show classic portraits</a>')
+    : '';
+  const body = `<h1>Meet the crew</h1><p class="crew-bar"><a class="tap" href="/days">Daily pages</a><a class="tap" href="/reports?view=lounge">Observation Lounge</a>${classicToggle}</p><section class="stack">${x.seats.map((s) => {
+    const profile = crewProfiles.get(s.name) || null;
+    const hasCurr = hasPortrait(s.name);
+    const hasOld = hasClassicPortrait(s.name);
+    const mono = esc(String(s.name || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?');
+    const currBox = hasCurr
+      ? `<div class="crew-av-wrap"><span class="crew-av"><img src="/theme/seats/${enc(s.name)}" alt="${esc(s.name)}" loading="lazy"></span>${showClassic && hasOld ? '<span class="crew-av-cap">Current</span>' : ''}</div>`
+      : `<div class="crew-av-wrap"><span class="crew-av" aria-hidden="true">${mono}</span>${showClassic && hasOld ? '<span class="crew-av-cap">Current</span>' : ''}</div>`;
+    const oldBox = showClassic && hasOld
+      ? `<div class="crew-av-wrap"><span class="crew-av"><img src="/theme/classic/${enc(s.name)}" alt="${esc(s.name)} (classic)" loading="lazy"></span><span class="crew-av-cap">Classic</span></div>`
+      : '';
+    const profilePills = [
+      profile?.deck ? `<span class="pill">${esc(profile.deck)}</span>` : '',
+      profile?.pronouns ? `<span class="pill">${esc(profile.pronouns)}</span>` : '',
+      !showClassic && hasOld ? '<span class="pill">classic kept</span>' : '',
+    ].filter(Boolean).join('');
+    const roleLine = [profile?.role, profile?.bio].filter(Boolean).join(' · ');
+    return `<article class="card"><div class="crew-card-head"><div class="crew-portraits">${currBox}${oldBox}</div><div class="crew-info"><div class="meta"><b style="color:var(--ink)">${sLink(s.name)}</b>${profilePills}${s.lastDay ? `<a href="${dayLink(s.lastDay, s.name)}">day ${esc(s.lastDay)}</a>` : ''}
+<span class="pill ${s.live ? 'ok' : ''}">${s.live ? 'live' : 'quiet'}</span>${s.holdsToken === false ? '<span class="pill bad">no token: cannot be given work</span>' : ''}<span>${[s.vendor, s.box].filter(Boolean).map(esc).join(' on ') || ''}</span><span>seen ${ago(s.lastSeen, now)}</span><span>woken ${s.wakes} time${s.wakes === 1 ? '' : 's'} this week</span>${s.leads.length ? `<span>leads ${s.leads.map(pLink).join(', ')}</span>` : ''}</div>${roleLine ? `<p class="crew-bio">${esc(roleLine)}</p>` : ''}${mediaLinkLine(seatMedia.get(s.name))}</div></div>
+${s.open.length ? `<ul class="rows" style="border:0">${s.open.map((t) => row(t, now)).join('')}</ul>` : '<p class="small muted">No open tickets.</p>'}</article>`;
+  }).join('') || '<p class="muted">No seat has checked in yet.</p>'}</section>`;
   return layout('Crew', '/crew', body, who);
 }
 

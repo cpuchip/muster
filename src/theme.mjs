@@ -20,7 +20,16 @@ const IMAGE_EXTS = [
   ['.webp', 'image/webp'],
 ];
 const MAX_CSS_BYTES = 256 * 1024;
+const MAX_JSON_BYTES = 256 * 1024;
 const MAX_IMG_BYTES = 8 * 1024 * 1024;
+const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
+
+function cleanProfileText(raw, maxLen) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  return s.slice(0, maxLen);
+}
 
 export function isInside(rootReal, targetReal) {
   const r = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
@@ -107,5 +116,63 @@ export function makeTheme(cfg = {}, deps = {}) {
     return Boolean(readSeatPortrait(seat));
   }
 
-  return { hasStyle, readStyle, hasBackdrop, readBackdrop, hasSeatPortrait, readSeatPortrait };
+  function readSeatClassicPortrait(seat) {
+    const name = String(seat || '');
+    if (!SAFE_NAME_RE.test(name)) return null;
+    const r = root();
+    if (!r) return null;
+    const classicRoot = resolveDir(join(r, 'classic'));
+    if (!classicRoot || !isInside(r, classicRoot)) return null;
+    return findImage(classicRoot, join(classicRoot, name));
+  }
+
+  function hasSeatClassicPortrait(seat) {
+    return Boolean(readSeatClassicPortrait(seat));
+  }
+
+  function readCrewProfiles() {
+    const out = new Map();
+    const r = root();
+    if (!r) return out;
+    const f = containedFile(r, join(r, 'crew.json'), MAX_JSON_BYTES);
+    if (!f) return out;
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync(f.file, 'utf8'));
+    } catch {
+      return out;
+    }
+    if (!raw || typeof raw !== 'object') return out;
+    const addEntry = (seatName, info) => {
+      const name = String(seatName || '').trim();
+      if (!SAFE_NAME_RE.test(name) || !info || typeof info !== 'object' || Array.isArray(info)) return;
+      const deck = cleanProfileText(info.deck, 60);
+      const role = cleanProfileText(info.role, 140);
+      const bio = cleanProfileText(info.bio, 300);
+      const pronouns = cleanProfileText(info.pronouns, 40);
+      if (!deck && !role && !bio && !pronouns) return;
+      out.set(name, { deck, role, bio, pronouns });
+    };
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (item && typeof item === 'object') addEntry(item.seat, item);
+      }
+      return out;
+    }
+    const bag = raw.seats && typeof raw.seats === 'object' && !Array.isArray(raw.seats) ? raw.seats : raw;
+    for (const [k, v] of Object.entries(bag)) addEntry(k, v);
+    return out;
+  }
+
+  return {
+    hasStyle,
+    readStyle,
+    hasBackdrop,
+    readBackdrop,
+    hasSeatPortrait,
+    readSeatPortrait,
+    hasSeatClassicPortrait,
+    readSeatClassicPortrait,
+    readCrewProfiles,
+  };
 }

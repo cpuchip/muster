@@ -206,9 +206,32 @@ export function parseReportJson(buf) {
     if (typeof raw.audio.sha256 !== 'string' || !SHA_RE.test(raw.audio.sha256.trim())) {
       return { ok: false, day, reason: 'invalid_audio_sha' };
     }
+    let chapters = null;
+    if (raw.audio.chapters !== undefined && raw.audio.chapters !== null) {
+      if (!Array.isArray(raw.audio.chapters) || raw.audio.chapters.length > 200) {
+        return { ok: false, day, reason: 'invalid_audio_chapters' };
+      }
+      chapters = [];
+      for (const ch of raw.audio.chapters) {
+        if (!ch || typeof ch !== 'object' || Array.isArray(ch)) {
+          return { ok: false, day, reason: 'invalid_audio_chapters' };
+        }
+        if (typeof ch.seat !== 'string' || !ch.seat.trim() || ch.seat.length > 100) {
+          return { ok: false, day, reason: 'invalid_audio_chapters' };
+        }
+        if (typeof ch.start !== 'number' || !Number.isFinite(ch.start) || ch.start < 0) {
+          return { ok: false, day, reason: 'invalid_audio_chapters' };
+        }
+        if (typeof ch.end !== 'number' || !Number.isFinite(ch.end) || ch.end < ch.start || ch.end > raw.audio.seconds + 5) {
+          return { ok: false, day, reason: 'invalid_audio_chapters' };
+        }
+        chapters.push({ seat: ch.seat.trim(), start: ch.start, end: ch.end });
+      }
+    }
     audio = {
       seconds: raw.audio.seconds,
       sha256: raw.audio.sha256.trim().toLowerCase(),
+      ...(chapters ? { chapters } : {}),
     };
   }
   return { ok: true, day, title, short, report, free, work, audio };
@@ -382,6 +405,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
       readSeconds: parsed.short ? estimateTextReadSeconds(parsed.short) : estimateReadSeconds(parsed.report),
       hasAudio: Boolean(audioBlob),
       audioSeconds: audioBlob ? parsed.audio.seconds : null,
+      audioChapters: audioBlob && parsed.audio.chapters ? parsed.audio.chapters : null,
       hasFreeAudio: false,
       freeAudioSeconds: null,
       freeAudioCheckedBy: null,
@@ -499,7 +523,7 @@ export function fmtShortDate(day) {
   return `${MONTHS_SHORT[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
 }
 
-function fmtLongDate(day) {
+export function fmtLongDate(day) {
   const m = DATE_RE.exec(String(day || ''));
   if (!m) return String(day || '');
   return `${MONTHS_LONG[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
@@ -514,7 +538,7 @@ export function fmtDurationWords(sec) {
   return s === 0 ? `${m}m` : `${m}m ${s}s`;
 }
 
-function fmtClock(sec) {
+export function fmtClock(sec) {
   if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
   const total = Math.round(sec);
   const m = Math.floor(total / 60);
@@ -1036,7 +1060,8 @@ function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
 
 export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false } = {}) {
   const extra = renderTopLinks(navLinks, ownScreen);
-  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div>${extra}<a class="top-link" href="/advisors">Advisors</a></header>`;
+  const loungeHref = view.requestedDay ? `/reports/${enc(view.requestedDay)}?view=lounge` : '/reports?view=lounge';
+  const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div><a class="top-link" href="${esc(loungeHref)}">Lounge</a>${extra}<a class="top-link" href="/advisors">Advisors</a></header>`;
 
   // The newest log comes before a report that is no newer: a long report would push it out of sight.
   const all = view.episodes || [];
