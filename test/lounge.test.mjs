@@ -466,10 +466,12 @@ test('Observation Lounge polish: folded /crew tickets, non-seat section heading,
 
   // Create 4 open human asks on alpha to verify newest-first ordering
   const askIds = [];
+  const taskIds = [];
   for (let i = 1; i <= 4; i++) {
     const tk = app.api(FOREMAN, 'POST', '/api/tickets', {
       title: `Task ${i}`, why: `why ${i}`, project: 'Ops', worker: ALPHA.name,
     }).body.ticket;
+    taskIds.push(tk.id);
     app.api(ALPHA, 'POST', `/api/tickets/${tk.id}/claim`, {});
     const ar = app.api(FOREMAN, 'POST', `/api/tickets/${tk.id}/ask`, {
       what: `Question ${i}?`, why: `why ${i}`, options: ['Yes', 'No'], ready_for: 'decision', recommend: 'Yes', against: 'No',
@@ -480,6 +482,8 @@ test('Observation Lounge polish: folded /crew tickets, non-seat section heading,
     }
     askIds.push(aid);
   }
+  // Posting a fresh note on Task 1 updates t.updated, but must NOT bump Task 1's older ask ahead of Task 4
+  assert.equal(app.api(ALPHA, 'POST', `/api/tickets/${taskIds[0]}/note`, { text: 'touching old ticket' }).status, 200);
 
   const addr = await srv.listen(0, '127.0.0.1');
   const baseUrl = `http://127.0.0.1:${addr.port}`;

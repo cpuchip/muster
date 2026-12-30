@@ -54,7 +54,7 @@ export function loungeAsksBySeat(app, at = Date.now()) {
         title: t.title || t.id,
         what: a.what || '',
         by: a.by || null,
-        at: Number(a.at || t.updated || 0),
+        at: Number(a.askedAt || a.stageAt || a.at || t.updated || 0),
         readyFor: a.ready_for || null,
         action: Boolean(a.action),
         href: `/t/${enc(t.id)}#${enc(a.id)}`,
