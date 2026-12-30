@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeServer } from '../src/server.mjs';
+import { closedHtml, makeServer } from '../src/server.mjs';
 import { renderSafeMarkdown } from '../src/collection.mjs';
 
 const PUBLIC = 'http://board.example';
@@ -275,7 +275,7 @@ test('closed HTML frame: strict CSP header on /frame, frame-src self only on HTM
     assert.equal(frame.headers.get('content-security-policy'), EXPECTED_FRAME_CSP);
     assert.equal(frame.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(frame.headers.get('referrer-policy'), 'no-referrer');
-    assert.equal(await frame.text(), hostileHtml);
+    assert.equal(await frame.text(), closedHtml(hostileHtml));
 
     // Non-HTML files cannot be served from /frame
     const badFrame = await b.call(`/t/${t.id}/files/${mdFile.sha256}/frame`, { cookie });
@@ -534,4 +534,32 @@ test('markdown DoS guards: oversized table, unclosed 200 KB links/images, and >5
   } finally {
     await b.s.close();
   }
+});
+
+test('closed HTML: head links, frames and embeds are taken out by name, everything else stays as written', async () => {
+  const gone = ['<link rel=prerender href=https://example.com/a>', '<LINK\nREL="stylesheet" href="https://example.com/b">', '<link/rel=next href=https://example.com/c>',
+    '<iframe src=https://example.com/d></iframe>', '<IFRAME\tsrcdoc="<link rel=prerender href=https://example.com/e>"></IFRAME>', '<frameset><frame src=https://example.com/f></frameset>',
+    '<object data=https://example.com/g></object>', '<embed src=https://example.com/h>', '<noscript><link rel=prerender href=https://example.com/i></noscript>'];
+  for (const g of gone) assert.doesNotMatch(closedHtml(g), /<\/?(?:link|iframe|frame|frameset|object|embed)[\s/>]/i, g);
+  const kept = '<style>a > b{color:red}</style><h1>Linked \u00e4\u00f6</h1><link-card>x</link-card><p>5 < 6 <a href="https://example.com">out</a></p>';
+  assert.equal(closedHtml(kept), kept);
+  const b = await boot();
+  try {
+    const cookie = await b.signIn();
+    const t = await b.openTicket();
+    const f = await b.attach(t.id, 'page.html', 'text/html', `<p>\u00e4</p>${gone.join('')}`);
+    const r = await b.call(`/t/${t.id}/files/${f.sha256}/frame`, { cookie });
+    const body = Buffer.from(await r.arrayBuffer());
+    assert.equal(Number(r.headers.get('content-length')), body.length);
+    assert.equal(r.headers.get('x-dns-prefetch-control'), 'off');
+    assert.doesNotMatch(body.toString('utf8'), /<\/?(?:link|iframe|frame|frameset|object|embed)[\s/>]/i);
+    const raw = await b.call(`/api/tickets/${t.id}/files/${f.sha256}?download=1`, { cookie });
+    assert.match(await raw.text(), /<iframe src=https/, 'the download stays as it was attached');
+  } finally { await b.s.close(); }
+});
+
+test('renderSafeMarkdown: control marks in the text never become part of a link', () => {
+  const html = renderSafeMarkdown('[a](https://example.com/\u0000S1\u0000) [b](https://example.com/title=x//)');
+  assert.doesNotMatch(html, /href="[^"]*<a/);
+  assert.equal((html.match(/<a /g) || []).length, 2);
 });

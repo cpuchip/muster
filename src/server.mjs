@@ -182,6 +182,13 @@ function htmlUsesScripts(text) {
     || /<[^<>]*\b(?:href|src|action|formaction)[ \t\r\n]{0,20}=[\s'"]{0,20}javascript:/i.test(text);
 }
 
+/* The closed view shows one page and nothing around it: head links, frames and embeds have no use in there, so they are taken out by name. */
+export function closedHtml(text) {
+  return text
+    .replace(/<link(?=[\s/>])/gi, '<meta data-link')
+    .replace(/<(\/?)(iframe|frameset|frame|object|embed|portal|fencedframe)(?=[\s/>])/gi, '<$1x-$2');
+}
+
 function sameBoardRetry(reqUrl, url) {
   if (!isSafeLocalPage(reqUrl, url) || url.searchParams.has(RETRY_PARAM)) return '';
   const qs = new URLSearchParams(url.searchParams);
@@ -2628,15 +2635,17 @@ export function makeServer(cfg = {}, deps = {}) {
             });
             return res.end(read.message);
           }
+          const closed = Buffer.from(closedHtml(read.text), 'utf8');
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
-            'Content-Length': read.buf.length,
+            'Content-Length': closed.length,
+            'X-DNS-Prefetch-Control': 'off',
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'no-referrer',
             'Content-Security-Policy': HTML_FRAME_CSP,
           });
-          return res.end(read.buf);
+          return res.end(closed);
         }
         const backHref = safeBackHref(url.searchParams.get('back') || '', `/t/${encodeURIComponent(r.ticket.id)}`);
         if (!kind) {

@@ -156,7 +156,7 @@ export function collectionBackupHash(marks, notes, picks) {
  * Joins soft-wrapped lines before inline formatting (only two trailing spaces or blank lines break),
  * keeps blank-line-separated ordered/unordered items in one list (<ol start="N">), and folds indented continuation lines. */
 export function renderSafeMarkdown(raw) {
-  const src = String(raw ?? '').replace(/\r\n?/g, '\n').trim();
+  const src = String(raw ?? '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim(); // \u0000 marks our own slots below
   if (!src) return '';
   const BR_MARK = '\u0000BR\u0000';
 
