@@ -2521,6 +2521,10 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     const ownScreen = Boolean(via === 'cookie' && actor && actor.role === 'human' && !stationState.isStation && !stationState.locked);
     if (path === '/reports' || path === '/reports/') {
+      if (url.searchParams.has('signed-in')) {
+        res.writeHead(200, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+        return res.end();
+      }
       const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
       if (url.searchParams.get('view') === 'lounge') {
         const allDays = [view.current, ...(view.older || [])].filter(Boolean);

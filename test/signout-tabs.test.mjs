@@ -347,3 +347,73 @@ test('T549 Observation Lounge (/lounge.js): empties body, stops audio, and redir
     await srv.close();
   }
 });
+
+test('T549 /reports?signed-in check does not mark the newest report as opened', async () => {
+  let clock = 1_798_300_200_000;
+  const now = () => { clock += 1000; return clock; };
+  const srv = makeServer({ db: ':memory:' }, { now });
+  const app = srv.app;
+  const addr = await srv.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    app.store.tokens.mint('lead', 'foreman', now());
+    app.store.tokens.mint('writer', 'seat', now());
+    app.store.tokens.mint('checker', 'seat', now());
+    assert.equal(app.api(HUMAN, 'POST', '/api/projects', { name: 'Ops', lead: 'lead' }).status, 200);
+    const opened = app.api({ name: 'lead', role: 'foreman' }, 'POST', '/api/tickets', {
+      title: 'Daily report',
+      project: 'Ops',
+      labels: ['crew-report'],
+      worker: 'writer',
+      reviewer: 'checker',
+      check: { kind: 'review' },
+    });
+    assert.equal(opened.status, 200);
+    const tid = opened.body.ticket.id;
+    assert.equal(app.api({ name: 'writer', role: 'seat' }, 'POST', `/api/tickets/${tid}/claim`, {}).status, 200);
+    const aud = app.api({ name: 'writer', role: 'seat' }, 'POST', `/api/tickets/${tid}/attach`, {
+      name: 'daily.mp3',
+      type: 'audio/mpeg',
+      data: Buffer.from('ID3-test-audio').toString('base64'),
+    });
+    assert.equal(aud.status, 200);
+    const audioSha = aud.body.ticket.files.at(-1).sha256;
+    const repJson = JSON.stringify({
+      day: '2026-12-27',
+      entries: [{ seat: 'writer', text: 'All steady.' }],
+      audio: { seconds: 12, sha256: audioSha },
+    });
+    const js = app.api({ name: 'writer', role: 'seat' }, 'POST', `/api/tickets/${tid}/attach`, {
+      name: 'daily.crew-report.json',
+      type: 'application/json',
+      data: Buffer.from(repJson).toString('base64'),
+    });
+    assert.equal(js.status, 200);
+    const jsonSha = js.body.ticket.files.at(-1).sha256;
+    assert.equal(app.api({ name: 'writer', role: 'seat' }, 'POST', `/api/tickets/${tid}/done`, { evidence: 'attached' }).status, 200);
+    assert.equal(app.api({ name: 'checker', role: 'seat' }, 'POST', `/api/tickets/${tid}/check-result`, {
+      pass: true,
+      evidence: `crew-report-json: ${jsonSha}`,
+    }).status, 200);
+
+    const owner = await signIn(base, srv, now);
+
+    // Before check: newest report waits unopened on the short list.
+    const homeBefore = await (await fetch(`${base}/`, { headers: { Cookie: owner.cookie } })).text();
+    assert.match(homeBefore, /listen-strip/, 'newest report must wait in listen strip before opened');
+
+    // Script's signed-in check hits /reports?signed-in: returns empty 200 and leaves report unopened.
+    assert.ok(reports.REPORTS_SIGNOUT_SCRIPT.includes('/reports?signed-in'), 'reports script must probe /reports?signed-in');
+    const probe = await fetch(`${base}/reports?signed-in`, { headers: { Cookie: owner.cookie } });
+    assert.equal(probe.status, 200);
+    assert.equal(await probe.text(), '', '/reports?signed-in must return an empty 200');
+    const homeAfter = await (await fetch(`${base}/`, { headers: { Cookie: owner.cookie } })).text();
+    assert.match(homeAfter, /listen-strip/, 'newest report must STILL wait after /reports?signed-in');
+
+    // Signed-out probe gets 401.
+    const probeOut = await fetch(`${base}/reports?signed-in`);
+    assert.equal(probeOut.status, 401);
+  } finally {
+    await srv.close();
+  }
+});

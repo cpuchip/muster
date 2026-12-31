@@ -4049,11 +4049,14 @@ ${CLIENT_PASTE_JS}
       signoutBtn.disabled = true;
       clearMusterSessionDrafts();
       try {
-        await fetch('/api/signout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' });
-        bcPost({ type: 'signed_out' });
-      } finally {
-        wipeSignedOut();
-      }
+        const r = await fetch('/api/signout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' });
+        if (r.ok || r.status === 401) {
+          bcPost({ type: 'signed_out' });
+          wipeSignedOut();
+          return;
+        }
+      } catch {}
+      signoutBtn.disabled = false;
     });
   }
 
