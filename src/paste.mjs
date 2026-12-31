@@ -34,6 +34,27 @@ export const CLIENT_PASTE_JS = `
     'image/webp': '.webp',
   };
   var pasteSeq = 0;
+  var pasteTrays = [];
+  var pasteUploading = 0;
+
+  function pasteAnyWaitingOrUploading() {
+    if (pasteUploading > 0) return true;
+    for (var i = 0; i < pasteTrays.length; i += 1) {
+      var entry = pasteTrays[i];
+      if (entry && entry.input && entry.input.isConnected && entry.ctrl && entry.ctrl.hasUnuploaded()) return true;
+    }
+    return false;
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window._musterPasteBeforeUnload) {
+    window._musterPasteBeforeUnload = true;
+    window.addEventListener('beforeunload', function(ev) {
+      if (pasteAnyWaitingOrUploading()) {
+        ev.preventDefault();
+        ev.returnValue = '';
+      }
+    });
+  }
 
   function pasteFmtSize(n) {
     var v = Number(n) || 0;
@@ -184,24 +205,27 @@ export const CLIENT_PASTE_JS = `
           nm.textContent = item.name;
           var sz = document.createElement('span');
           sz.className = 'paste-size';
-          sz.textContent = pasteFmtSize(item.size) + (item.uploaded ? ' · uploaded' : '');
+          sz.textContent = pasteFmtSize(item.size) + (item.uploaded ? ' · uploaded (on ticket)' : '');
           meta.appendChild(nm);
           meta.appendChild(sz);
           chip.appendChild(meta);
 
-          var rm = document.createElement('button');
-          rm.type = 'button';
-          rm.className = 'paste-rm';
-          rm.textContent = '\\u00d7';
-          rm.setAttribute('aria-label', 'Remove ' + item.name);
-          rm.addEventListener('click', function() {
-            var idx = items.indexOf(item);
-            if (idx >= 0) items.splice(idx, 1);
-            setErr('');
-            renderTray();
-            notifyChange();
-          });
-          chip.appendChild(rm);
+          if (!item.uploaded) {
+            var rm = document.createElement('button');
+            rm.type = 'button';
+            rm.className = 'paste-rm';
+            rm.textContent = '\\u00d7';
+            rm.setAttribute('aria-label', 'Remove ' + item.name);
+            rm.addEventListener('click', function() {
+              if (item.uploaded) return;
+              var idx = items.indexOf(item);
+              if (idx >= 0) items.splice(idx, 1);
+              setErr('');
+              renderTray();
+              notifyChange();
+            });
+            chip.appendChild(rm);
+          }
           tray.appendChild(chip);
         })(items[i]);
       }
@@ -252,6 +276,14 @@ export const CLIENT_PASTE_JS = `
         setErr('');
         renderTray();
       },
+      restore: function(saved) {
+        if (!saved || !saved.length) return;
+        for (var i = 0; i < saved.length && items.length < maxCount; i += 1) {
+          items.push(saved[i]);
+        }
+        setErr('');
+        renderTray();
+      },
       setError: setErr,
       toBase64List: async function() {
         var list = [];
@@ -270,35 +302,42 @@ export const CLIENT_PASTE_JS = `
         var uo = uOpts || {};
         if (!items.length) return 0;
         var sent = 0;
-        for (var i = 0; i < items.length; i += 1) {
-          var it = items[i];
-          if (it.uploaded) continue;
-          if (typeof uo.onProgress === 'function') uo.onProgress(i + 1, items.length, it);
-          var sep = uploadUrl.indexOf('?') >= 0 ? '&' : '?';
-          var url = uploadUrl + sep + 'name=' + encodeURIComponent(it.name) + (uo.quiet ? '&quiet=1' : '');
-          var r;
-          try {
-            r = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': it.type || 'application/octet-stream' },
-              body: it.file,
-            });
-          } catch (_) {
-            throw new Error('Could not reach the board while uploading ' + it.name + '.');
+        pasteUploading += 1;
+        try {
+          for (var i = 0; i < items.length; i += 1) {
+            var it = items[i];
+            if (it.uploaded) continue;
+            if (typeof uo.onProgress === 'function') uo.onProgress(i + 1, items.length, it);
+            var sep = uploadUrl.indexOf('?') >= 0 ? '&' : '?';
+            var url = uploadUrl + sep + 'name=' + encodeURIComponent(it.name) + (uo.quiet ? '&quiet=1' : '');
+            var r;
+            try {
+              r = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': it.type || 'application/octet-stream' },
+                body: it.file,
+              });
+            } catch (_) {
+              throw new Error('Could not reach the board while uploading ' + it.name + '.');
+            }
+            var j = {};
+            try { j = await r.json(); } catch (_) {}
+            if (!r.ok) {
+              throw new Error(it.name + ': ' + (j.message || ('refused (' + r.status + ')')));
+            }
+            it.uploaded = true;
+            sent += 1;
+            renderTray();
           }
-          var j = {};
-          try { j = await r.json(); } catch (_) {}
-          if (!r.ok) {
-            throw new Error(it.name + ': ' + (j.message || ('refused (' + r.status + ')')));
-          }
-          it.uploaded = true;
-          sent += 1;
-          renderTray();
+        } finally {
+          pasteUploading = Math.max(0, pasteUploading - 1);
         }
         return sent;
       },
     };
     inputEl._pasteTray = ctrl;
+    pasteTrays = pasteTrays.filter(function(e) { return e && e.input && e.input.isConnected; });
+    pasteTrays.push({ input: inputEl, ctrl: ctrl });
     return ctrl;
   }
 `;

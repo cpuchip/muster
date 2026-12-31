@@ -122,16 +122,26 @@ test('T604/T717 rich() & linkifyPlainText(): plain http(s) links, verbatim label
       assert.ok(plain.includes(`href="${expectedHref}"`), `plain ${sample}: expected href="${expectedHref}", got ${plain}`);
     }
 
-    // 4c. Linear time on 16k closing brackets and 16k bold-stars + URLs on one line
-    for (const [label, sample] of [
-      ['16k closing brackets', 'https://a.b/' + ')'.repeat(16000)],
-      ['16k stars + urls', '** https://a.b '.repeat(1100)],
+    // 4c. Linear scaling (16k vs 64k, after warm-up) on closing brackets and bold-stars + URLs (threadchip #41891)
+    for (const [label, makeSample] of [
+      ['closing brackets', (n) => 'https://a.b/' + ')'.repeat(n)],
+      ['stars + urls', (n) => '** https://a.b '.repeat(Math.floor(n / 15))],
     ]) {
-      const t0 = performance.now();
-      views.rich(sample);
-      linkifyPlainText(sample);
-      const ms = performance.now() - t0;
-      assert.ok(ms < 100, `${label}: expected < 100 ms, took ${ms.toFixed(1)} ms`);
+      const s16 = makeSample(16000);
+      const s64 = makeSample(64000);
+      // Warm-up call so cold JIT/load spikes do not flake on busy machines
+      views.rich(s16);
+      linkifyPlainText(s16);
+      const t1 = performance.now();
+      views.rich(s16);
+      linkifyPlainText(s16);
+      const ms16 = performance.now() - t1;
+      const t2 = performance.now();
+      views.rich(s64);
+      linkifyPlainText(s64);
+      const ms64 = performance.now() - t2;
+      const baseMs = Math.max(ms16, 1);
+      assert.ok(ms64 < baseMs * 10, `${label}: 64k (${ms64.toFixed(1)} ms) should scale linearly vs 16k (${ms16.toFixed(1)} ms)`);
     }
 
     // 5. Code spans stay as they are

@@ -447,7 +447,7 @@ function ticketUploadPath(path){const m=/^\\/api\\/tickets\\/([^/]+)\\//.exec(St
 function bindPasteBoxes(scope){if(isStationPage())return;(scope||document).querySelectorAll('textarea').forEach((ta)=>{const f=ta.closest('form[data-intake],form[data-post="/api/tickets"],form[data-post^="/api/tickets/"]');const c=ta.closest('[data-card]');if(!f&&!(c&&ticketUploadPath(c.dataset.path)))return;if(ta.required)ta.dataset.origReq='1';attachPasteTray(ta,{isStation:isStationPage,onChange:(items)=>{if(ta.dataset.origReq==='1')ta.required=items.length===0}})})}
 function clearPasteTrays(scope){(scope||document).querySelectorAll('textarea').forEach((ta)=>{if(ta._pasteTray)ta._pasteTray.clear()})}
 function clearStoredDrafts(includeReturn){try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0||k.indexOf('muster-note-draft:')===0||(includeReturn&&k==='muster-return'))sessionStorage.removeItem(k)}catch(e){}}
-function draftKey(ta){if(!ta||ta.tagName!=='TEXTAREA')return '';const c=ta.closest('[data-card]');if(c)return 'muster-note-draft:'+location.pathname+location.search+'|c|'+key(c);const f=ta.closest('form[data-post]');if(f)return 'muster-note-draft:'+location.pathname+location.search+'|f|'+(f.dataset.post||'')+'|'+(ta.id||ta.name||'text');return ''}
+function draftKey(ta){if(!ta||ta.tagName!=='TEXTAREA')return '';const c=ta.closest('[data-card]');if(c)return 'muster-note-draft:'+location.pathname+location.search+'|c|'+key(c);const f=ta.closest('form[data-post]');if(f)return 'muster-note-draft:'+location.pathname+location.search+'|f|'+(f.dataset.post||'')+'|'+(ta.id||ta.name||'text');const fi=ta.closest('form[data-intake]');if(fi)return 'muster-note-draft:'+location.pathname+location.search+'|i|'+(ta.id||ta.name||'text');return ''}
 function saveDraft(ta){if(isStationPage())return;const k=draftKey(ta);if(!k)return;try{if(ta.value)sessionStorage.setItem(k,ta.value);else sessionStorage.removeItem(k)}catch(e){}}
 function clearDraft(scope){if(!scope)return;scope.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(k)try{sessionStorage.removeItem(k)}catch(e){}})}
 function restoreDrafts(){if(isStationPage()){clearStoredDrafts(false);return}document.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(!k||ta.value)return;try{const v=sessionStorage.getItem(k);if(v){ta.value=v;grow(ta)}}catch(e){}})}
@@ -471,10 +471,11 @@ const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=b
 const eff=b.dataset.effect?' ('+b.dataset.effect+')':'';
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'"'+eff+' in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
-try{const tray=ta&&ta._pasteTray,up=ticketUploadPath(card.dataset.path);if(tray&&tray.hasPending()&&up){what.textContent='Uploading pictures...';await tray.uploadAll(up,{quiet:hushOn(card)});what.textContent='Sending...'}await post(card.dataset.path,body,keep,card);if(tray)tray.clear();clearDraft(card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+if(keep){clearDraft(card);post(card.dataset.path,body,true,card).catch(()=>{});return}
+try{const tray=ta&&ta._pasteTray,up=ticketUploadPath(card.dataset.path);if(tray&&tray.hasPending()&&up){card._keepSend=()=>{clearDraft(card);post(card.dataset.path,body,true,card).catch(()=>{})};what.textContent='Uploading pictures...';await tray.uploadAll(up,{quiet:hushOn(card)});what.textContent='Sending...'}card._keepSend=null;await post(card.dataset.path,body,false,card);if(tray)tray.clear();clearDraft(card);again()}catch(e){card._keepSend=null;bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
-function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
-addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
+function undo(card){clearInterval(card._t);card._send=null;card._keepSend=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
+addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true);else if(c._keepSend){const fn=c._keepSend;c._keepSend=null;fn()}})});
 document.addEventListener('click',async(ev)=>{if(ev.target.closest('a.url')){ev.stopPropagation();return}
 const fl=ev.target.closest('a[data-file-view]');if(fl){try{const here=location.pathname+location.search;sessionStorage.setItem('muster-return',JSON.stringify({u:here,y:scrollY,m:marks(),t:Date.now()}))}catch(e){}return}
 const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
@@ -581,9 +582,14 @@ const ta=f.querySelector('textarea');const tray=ta&&ta._pasteTray;const hasPics=
 try{
 if(f.dataset.post==='/api/tickets'){
 let tid=f.dataset.createdTicket||'';
-if(!tid){const created=await post(f.dataset.post,b,false,f);tid=(created&&created.ticket&&created.ticket.id)||'';if(tid)f.dataset.createdTicket=tid}
-if(hasPics&&tid)await tray.uploadAll('/api/tickets/'+encodeURIComponent(tid)+'/upload',{quiet:hushOn(f)});
-if(tray)tray.clear();delete f.dataset.createdTicket;clearDraft(f);again();return}
+const curTitle=String(b.title||'').trim(),curWhy=String(b.why||'').trim();
+const isRetry=!!tid;
+if(!tid){const created=await post(f.dataset.post,b,false,f);tid=(created&&created.ticket&&created.ticket.id)||'';if(tid){f.dataset.createdTicket=tid;f.dataset.createdWords=JSON.stringify({title:curTitle,why:curWhy})}}
+if(hasPics&&tid){try{await tray.uploadAll('/api/tickets/'+encodeURIComponent(tid)+'/upload',{quiet:hushOn(f)})}catch(ue){throw new Error('Ticket '+tid+' is open, only the picture is missing ('+ue.message+')')}}
+if(isRetry&&tid){let prev={title:'',why:''};try{prev=JSON.parse(f.dataset.createdWords||'{}')||prev}catch(_){}
+const parts=[];if(curTitle&&curTitle!==(prev.title||''))parts.push(curTitle);if(curWhy&&curWhy!==(prev.why||''))parts.push(curWhy);
+if(parts.length){await post('/api/tickets/'+encodeURIComponent(tid)+'/note',{text:parts.join('\\n\\n')},false,f);f.dataset.createdWords=JSON.stringify({title:curTitle,why:curWhy})}}
+if(tray)tray.clear();delete f.dataset.createdTicket;delete f.dataset.createdWords;clearDraft(f);again();return}
 if(hasPics&&up)await tray.uploadAll(up,{quiet:hushOn(f)});
 const isNoteForm=/^\\/api\\/tickets\\/[^/]+\\/note$/.test(f.dataset.post||'');
 if(!isNoteForm||(b.text&&String(b.text).trim()))await post(f.dataset.post,b,false,f);
@@ -624,7 +630,13 @@ b.innerHTML='<span>Something changed on the board. It shows when you are done he
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
-else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';bindPasteBoxes(main);
+else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;
+const savedTrays=new Map(),savedTexts=new Map(),savedForms=new Map();
+main.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(!k)return;if(ta.value){saveDraft(ta);savedTexts.set(k,ta.value)}if(ta._pasteTray&&ta._pasteTray.items.length)savedTrays.set(k,ta._pasteTray.items.slice())});
+main.querySelectorAll('form[data-post="/api/tickets"]').forEach((pf)=>{const ti=pf.querySelector('input[name="title"]'),wi=pf.querySelector('input[name="worker"]');savedForms.set(pf.dataset.post,{title:ti?ti.value:'',worker:wi?wi.value:'',createdTicket:pf.dataset.createdTicket||'',createdWords:pf.dataset.createdWords||''})});
+main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';bindPasteBoxes(main);restoreDrafts();
+main.querySelectorAll('textarea').forEach((ta)=>{const k=draftKey(ta);if(!k)return;if(!ta.value&&savedTexts.has(k)){ta.value=savedTexts.get(k);grow(ta)}if(ta._pasteTray&&savedTrays.has(k))ta._pasteTray.restore(savedTrays.get(k))});
+main.querySelectorAll('form[data-post="/api/tickets"]').forEach((pf)=>{const sf=savedForms.get(pf.dataset.post);if(!sf)return;const ti=pf.querySelector('input[name="title"]'),wi=pf.querySelector('input[name="worker"]');if(ti&&!ti.value&&sf.title)ti.value=sf.title;if(wi&&!wi.value&&sf.worker)wi.value=sf.worker;if(sf.createdTicket)pf.dataset.createdTicket=sf.createdTicket;if(sf.createdWords)pf.dataset.createdWords=sf.createdWords});
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
