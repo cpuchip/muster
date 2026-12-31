@@ -603,7 +603,7 @@ const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.lengt
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
 if(tray&&tray.hasPending()){const pasted=await tray.toBase64List();for(const pf of pasted)files.push(pf)}
 if(files.length>10)throw new Error('At most ten files at a time');
-const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});if(tray)tray.clear();location.href='/t/'+j.ticket.id}
+const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});if(tray)tray.clear();clearDraft(nf);location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});

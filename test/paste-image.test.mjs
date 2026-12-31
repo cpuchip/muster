@@ -791,3 +791,53 @@ test('T717 Step 2 mend (4 & 5): "Show it now" preserves waiting pictures AND res
     await srv.close();
   }
 });
+
+test('T717 Step 2 mend (/new draft): submitting /new clears stored draft so reopening /new starts empty', async () => {
+  let clock = 1_760_000_000_000;
+  const now = () => { clock += 1000; return clock; };
+  const srv = makeServer({ db: ':memory:' }, { now });
+  const app = srv.app;
+  app.store.tokens.mint(FOREMAN.name, 'foreman');
+  assert.equal(app.api(HUMAN, 'POST', '/api/projects', { name: 'Ops', lead: FOREMAN.name }).status, 200);
+
+  const addr = await srv.listen(0, '127.0.0.1');
+  try {
+    const base = `http://127.0.0.1:${addr.port}`;
+    const code = app.store.human.signinCode(HUMAN.name, now());
+    const sr = await fetch(`${base}/signin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `code=${encodeURIComponent(code)}`,
+      redirect: 'manual',
+    });
+    const cookie = `muster_session=${/muster_session=([^;]+)/.exec(sr.headers.get('set-cookie') || '')[1]}`;
+    const newHtml = await (await fetch(`${base}/new`, { headers: { Cookie: cookie } })).text();
+
+    const dom = bootInlineScript(newHtml, {
+      pathname: '/new',
+      fetchImpl: (url, init = {}) => fetch(`${base}${url}`, {
+        ...init,
+        headers: { ...(init.headers || {}), Cookie: cookie, Origin: base },
+      }),
+    });
+
+    const nf = dom.main.querySelector('form[data-intake]');
+    assert.ok(nf, '/new intake form present');
+    const ta = nf.querySelector('textarea');
+    const fi = nf.querySelector('[type="file"]');
+    if (fi) fi.files = [];
+    ta.value = 'One-time idea that must not come back';
+    dom.fireDoc('input', makeEvent('input', { target: ta }));
+    const savedKeysBefore = Object.keys(dom.win.sessionStorage).filter((k) => k.startsWith('muster-note-draft:'));
+    assert.equal(savedKeysBefore.length, 1, 'draft saved on input');
+
+    dom.fireDoc('submit', makeEvent('submit', { target: nf }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.equal(dom.win.location.href, '/t/T1', 'submitted /new redirected to new ticket');
+    const savedKeysAfter = Object.keys(dom.win.sessionStorage).filter((k) => k.startsWith('muster-note-draft:'));
+    assert.equal(savedKeysAfter.length, 0, 'submitting /new must clear the stored draft');
+  } finally {
+    await srv.close();
+  }
+});
