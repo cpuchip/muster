@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { makeServer } from '../src/server.mjs';
 import * as views from '../src/views.mjs';
 import { CLIENT_LINKIFY_JS, isSafeHttpUrl, linkifyPlainText } from '../src/links.mjs';
+import { firstLine } from '../src/line.mjs';
+import { renderSafeMarkdown } from '../src/collection.mjs';
 import { LOUNGE_JS } from '../src/lounge.mjs';
-import { SHIP_JS } from '../src/ship.mjs';
+import { SHIP_JS, cleanLine } from '../src/ship.mjs';
 import { CALL_JS } from '../src/call.mjs';
 
 const HUMAN = { name: 'owner', role: 'human' };
@@ -429,6 +431,103 @@ test('T604/T717 http: owner sees tappable links across /, /t/:id, /advisors/:id,
     assert.ok(stationHome.includes('Pick a song draft from https://suno.com/playlist/p1'));
     assert.ok(stationHome.includes('Alternative at http://example.org/against.'));
     assert.ok(stationHome.includes('Opening note with https://suno.com/song/note-1.'));
+
+    // 6. Attached .md (bare URL) and .txt files open with tappable links for owner; escaped HTML stays escaped; station stays link-free
+    const mdAttach = app.api(WORKER, 'POST', '/api/tickets/T1/attach', {
+      name: 'links.md',
+      type: 'text/markdown',
+      data: Buffer.from('Listen https://suno.com/song/md-bare and [Docs](https://example.org/md-doc) and `https://code.example/md` and <iframe src="https://evil.test/f"></iframe>.').toString('base64'),
+    });
+    assert.equal(mdAttach.status, 200);
+    const mdSha = mdAttach.body.ticket.files.at(-1).sha256;
+    const txtAttach = app.api(WORKER, 'POST', '/api/tickets/T1/attach', {
+      name: 'links.txt',
+      type: 'text/plain',
+      data: Buffer.from('Plain https://suno.com/song/txt-bare and javascript:alert(1).').toString('base64'),
+    });
+    assert.equal(txtAttach.status, 200);
+    const txtSha = txtAttach.body.ticket.files.at(-1).sha256;
+
+    const mdPage = await (await fetch(`${base}/t/T1/files/${mdSha}`, { headers: { Cookie: ownerCookie } })).text();
+    assert.ok(mdPage.includes('<a class="url" href="https://suno.com/song/md-bare" target="_blank" rel="noopener noreferrer">https://suno.com/song/md-bare</a>'));
+    assert.ok(mdPage.includes('href="https://example.org/md-doc"'));
+    assert.ok(mdPage.includes('<code>https://code.example/md</code>'));
+    assert.ok(mdPage.includes('&lt;iframe src=&quot;https://evil.test/f&quot;&gt;&lt;/iframe&gt;'));
+    assert.doesNotMatch(mdPage, /href="https:\/\/evil\.test\/f"/);
+
+    const txtPage = await (await fetch(`${base}/t/T1/files/${txtSha}`, { headers: { Cookie: ownerCookie } })).text();
+    assert.ok(txtPage.includes('<a class="url" href="https://suno.com/song/txt-bare" target="_blank" rel="noopener noreferrer">https://suno.com/song/txt-bare</a>'));
+    assert.doesNotMatch(txtPage, /href="javascript:/i);
+
+    assert.doesNotMatch(renderSafeMarkdown('Bare https://suno.com/song/md-bare and [Docs](https://example.org/md-doc)', { links: false }), /<a\b/);
+    const stFileView = views.fileView({
+      ticket: app.S.tickets.get('T1'),
+      file: { sha256: txtSha, name: 'links.txt', type: 'text/plain', size: 60, by: WORKER.name },
+      kind: 'text',
+      text: 'Plain https://suno.com/song/txt-bare',
+    }, { name: HUMAN.name, role: 'human', isStation: true });
+    assert.doesNotMatch(stFileView, /class="url"/);
+    assert.doesNotMatch(stFileView, /target="_blank"/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T717 firstLine & cleanLine: never cut mid-URL (real note + 1 char before, at, and after end of address)', async () => {
+  // Real sentence from hmi review (#41865): cut at 137 fell inside suno.com UUID
+  const realNote = 'The new take with the slower piano is up, and I think the second verse is much better now: https://suno.com/song/76831fb4-4959-432d-bbb8-abf60ef578e7';
+  const flReal = firstLine(realNote);
+  assert.ok(flReal.endsWith('...'), `expected ellipsis: ${flReal}`);
+  assert.doesNotMatch(flReal, /https?:\/\//, `must not keep half-URL: ${flReal}`);
+  assert.doesNotMatch(linkifyPlainText(flReal), /<a\b/, `must not link shortened URL: ${linkifyPlainText(flReal)}`);
+
+  // Boundary around 137-char firstLine cut (total length > 140 so firstLine shortens)
+  const url = 'https://suno.com/song/abcd1234'; // 30 chars
+  // 1 char before end of address: url ends at 138 -> cut at 137 falls inside URL
+  const before137 = 'x'.repeat(107) + ' ' + url + ' trailing words after'; // uStart=108, uEnd=138
+  const flBefore = firstLine(before137);
+  assert.ok(flBefore.endsWith('...'));
+  assert.doesNotMatch(linkifyPlainText(flBefore), /<a\b/, `1 char before end must not link half-URL: ${flBefore}`);
+
+  // At exact end of address: url ends at 137 -> fits whole
+  const at137 = 'x'.repeat(106) + ' ' + url + ' trailing words after'; // uStart=107, uEnd=137
+  const flAt = firstLine(at137);
+  assert.ok(flAt.endsWith('...'));
+  assert.ok(linkifyPlainText(flAt).includes(`href="${url}"`), `at exact end must keep full link: ${flAt}`);
+
+  // 1 char after end of address: url ends at 136 -> fits whole
+  const after137 = 'x'.repeat(105) + ' ' + url + ' trailing words after'; // uStart=106, uEnd=136
+  const flAfter = firstLine(after137);
+  assert.ok(flAfter.endsWith('...'));
+  assert.ok(linkifyPlainText(flAfter).includes(`href="${url}"`), `1 char after end must keep full link: ${flAfter}`);
+
+  // cleanLine boundary around max=200
+  const clBefore = cleanLine('x'.repeat(170) + ' ' + url + ' trailing words', 200); // uStart=171, uEnd=201
+  assert.ok(clBefore.endsWith('...'), `cleanLine mid-URL cut ends with ellipsis: ${clBefore}`);
+  assert.doesNotMatch(linkifyPlainText(clBefore), /<a\b/, `cleanLine 1 char before end must not link half-URL: ${clBefore}`);
+
+  const clAt = cleanLine('x'.repeat(169) + ' ' + url + ' trailing words', 200); // uStart=170, uEnd=200
+  assert.ok(linkifyPlainText(clAt).includes(`href="${url}"`), `cleanLine at exact end must keep full link: ${clAt}`);
+
+  const clAfter = cleanLine('x'.repeat(168) + ' ' + url + ' trailing words', 200); // uStart=169, uEnd=199
+  assert.ok(linkifyPlainText(clAfter).includes(`href="${url}"`), `cleanLine 1 char after end must keep full link: ${clAfter}`);
+
+  // End-to-end on /: working ticket with hmi's real note must NEVER render a shortened suno.com link
+  const { srv, app, now } = setupBoard();
+  const addr = await srv.listen(0, '127.0.0.1');
+  try {
+    const base = `http://127.0.0.1:${addr.port}`;
+    const ownerCookie = await signInHuman(base, srv, now, { station: false });
+    assert.equal(app.api(FOREMAN, 'POST', '/api/tickets', {
+      title: 'Slower piano note',
+      project: 'Ops',
+      worker: WORKER.name,
+    }).status, 200);
+    assert.equal(app.api(WORKER, 'POST', '/api/tickets/T1/claim', {}).status, 200);
+    assert.equal(app.api(WORKER, 'POST', '/api/tickets/T1/note', { text: realNote }).status, 200);
+    const homeHtml = await (await fetch(`${base}/`, { headers: { Cookie: ownerCookie } })).text();
+    assert.doesNotMatch(homeHtml, /href="https:\/\/suno\.com\/song\/76831fb4-4959-432d-bbb8-"/, 'home must never link truncated suno URL');
+    assert.ok(homeHtml.includes('second verse is much better now:...'));
   } finally {
     await srv.close();
   }

@@ -16,6 +16,8 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 
+import { trimUrl, isSafeHttpUrl } from './links.mjs';
+
 export const COLLECTION_CSP = "default-src 'none'; img-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 /* Explicit list-of-one token-read exception: every other collection path refuses non-foreman tokens
@@ -155,7 +157,8 @@ export function collectionBackupHash(marks, notes, picks) {
 /* Safe Markdown -> HTML: escapes all HTML first, allows http/https links only, never emits raw HTML or external images.
  * Joins soft-wrapped lines before inline formatting (only two trailing spaces or blank lines break),
  * keeps blank-line-separated ordered/unordered items in one list (<ol start="N">), and folds indented continuation lines. */
-export function renderSafeMarkdown(raw) {
+export function renderSafeMarkdown(raw, opts = null) {
+  const linkUrls = !(opts && opts.links === false);
   const src = String(raw ?? '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim(); // \u0000 marks our own slots below
   if (!src) return '';
   const BR_MARK = '\u0000BR\u0000';
@@ -175,8 +178,42 @@ export function renderSafeMarkdown(raw) {
     out = out.replace(/!\[([^\][\n]{0,500})\]\(([^)\s(\n]{1,2000})\)/g, '$1');
     // Allow http:// and https:// links only; stash emitted <a> so emphasis never rewrites href
     out = out.replace(/\[([^\][\n]{1,500})\]\((https?:\/\/[^\s)(\n]{1,2000})\)/g, (_, label, href) => (
-      stash(`<a href="${href}" target="_blank" rel="noreferrer noopener">${emph(label)}</a>`)
+      linkUrls
+        ? stash(`<a href="${href}" target="_blank" rel="noreferrer noopener">${emph(label)}</a>`)
+        : emph(label)
     ));
+    if (linkUrls && /https?:\/\//i.test(out)) {
+      let scanPos = 0;
+      let curParity = 0;
+      const advanceBold = (chunk) => {
+        const nl = chunk.lastIndexOf('\n');
+        const seg = nl === -1 ? chunk : chunk.slice(nl + 1);
+        const cnt = (seg.match(/\*\*/g) || []).length;
+        curParity = nl === -1 ? (curParity + cnt) % 2 : cnt % 2;
+      };
+      out = out.replace(/(^|[^\w:/])(https?:\/\/(?:[^\s\u0000<>"'`&]|&amp;)+)/gi, (m, pre, cand, off, str) => {
+        const beforeEnd = off + pre.length;
+        if (pre === ';' && /&(?:quot|#39|lt|gt);$/i.test(str.slice(Math.max(0, beforeEnd - 6), beforeEnd))) {
+          advanceBold(str.slice(scanPos, beforeEnd));
+          scanPos = beforeEnd;
+          return m;
+        }
+        advanceBold(str.slice(scanPos, beforeEnd));
+        const boldOpen = curParity === 1;
+        let leadStars = 0;
+        while (beforeEnd - 1 - leadStars >= 0 && str[beforeEnd - 1 - leadStars] === '*') leadStars += 1;
+        const starBefore = (leadStars % 2) === 1;
+        const rawCand = cand.replace(/&amp;/g, '&');
+        const u = trimUrl(rawCand, boldOpen, starBefore);
+        if (!u || !isSafeHttpUrl(u)) {
+          scanPos = beforeEnd;
+          return m;
+        }
+        scanPos = beforeEnd + cand.length;
+        const tail = rawCand.slice(u.length);
+        return `${pre}${stash(`<a class="url" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>`)}${esc(tail)}`;
+      });
+    }
     out = emph(out);
     for (let pass = 0; pass < 2 && out.includes('\u0000S'); pass += 1) {
       out = out.replace(/\u0000S(\d+)\u0000/g, (_, n) => slots[Number(n)] || '');

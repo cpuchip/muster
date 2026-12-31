@@ -77,6 +77,30 @@ export function isSafeHttpUrl(u) {
 
 export const URL_CAND_RE = /(^|[^\w:/])(https?:\/\/[^\s<>"'`]+)/gi;
 
+/* When shortening a single-line string at cutIdx, never cut inside an http(s) URL.
+ * If cutIdx falls strictly inside a URL (uStart < cutIdx < uEnd), back up to before the URL
+ * (trimming spaces before it) and report cutMidUrl: true so the caller can append "...".
+ * A URL that fits whole (uEnd <= cutIdx) is left intact. */
+export function cutBeforeUrl(text, cutIdx) {
+  const s = String(text ?? '');
+  if (cutIdx >= s.length || !/https?:\/\//i.test(s)) return { cut: Math.min(cutIdx, s.length), cutMidUrl: false };
+  const re = new RegExp(URL_CAND_RE.source, 'gi');
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const uStart = m.index + m[1].length;
+    if (uStart >= cutIdx) break;
+    const cand = m[2];
+    const u = trimUrl(cand, false, false);
+    const uEnd = uStart + (u ? u.length : cand.length);
+    if (uStart < cutIdx && cutIdx < uEnd) {
+      let end = uStart;
+      while (end > 0 && /\s/.test(s[end - 1])) end -= 1;
+      return { cut: end, cutMidUrl: true };
+    }
+  }
+  return { cut: cutIdx, cutMidUrl: false };
+}
+
 /* Escape plain text and turn bare http(s) URLs (outside inline `code` spans) into safe new-tab links.
  * Returns plain escaped text when opts.links === false (station views). */
 export function linkifyPlainText(s, opts = null) {

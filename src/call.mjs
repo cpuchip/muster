@@ -2207,7 +2207,9 @@ ${CLIENT_LINKIFY_JS}
         for (const sh of shows) {
           const box = el('div', 'show-card');
           box.appendChild(el('div', 'show-who', sh.who));
-          box.appendChild(el('p', 'show-text', sh.text));
+          const st = el('p', 'show-text');
+          appendLinkedText(st, sh.text, !isStation);
+          box.appendChild(st);
           callShow.appendChild(box);
         }
       } else {
@@ -2244,7 +2246,9 @@ ${CLIENT_LINKIFY_JS}
           head.appendChild(el('span', 'line-who', ln.who));
           head.appendChild(el('div', 'line-actions')); // room for future Keep action
           item.appendChild(head);
-          item.appendChild(el('p', 'line-text', ln.text));
+          const lt = el('p', 'line-text');
+          appendLinkedText(lt, ln.text, !isStation);
+          item.appendChild(lt);
           callLines.appendChild(item);
           renderedLines.push({ el: item, who: ln.who, text: ln.text });
         }
@@ -2353,6 +2357,8 @@ ${CLIENT_LINKIFY_JS}
       askNodes.clear();
       asksList.textContent = '';
       lastAsksSig = null;
+      lastShowSig = null;
+      lastLinesSig = null;
       fetchState();
     });
     s.onerror = () => {

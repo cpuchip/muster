@@ -402,6 +402,7 @@ a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
 .doc-md pre.col-md-pre,.doc-txt{margin:0;padding:12px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:400 14px/1.5 var(--mono);max-width:100%;overflow-x:auto}
 .doc-md pre.col-md-pre code{background:none;padding:0;font-size:inherit;white-space:pre}
 .doc-txt{white-space:pre-wrap;overflow-wrap:anywhere}
+.doc-txt a.url{padding:4px 0;margin:-4px 0}
 .doc-md hr.col-md-hr{border:0;border-top:1px solid var(--line);margin:4px 0}
 .doc-md .col-md-table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:8px}
 .doc-md table.col-md-table{border-collapse:collapse;width:100%;font-size:14px}
@@ -1958,6 +1959,7 @@ ${directUrl ? `<a class="small" href="${esc(directUrl)}" target="_blank" rel="no
 
 /* On-board viewer for attached Markdown, plain text, and sandboxed HTML files. */
 export function fileView({ ticket: t, file: f, kind, text = '', hasScripts = false, plainFallback = false, error = '', backHref = '' }, who) {
+  const isStation = Boolean(who && who.isStation === true);
   const safeBack = backHref || `/t/${enc(t.id)}`;
   const downloadUrl = `/api/tickets/${enc(t.id)}/files/${enc(f.sha256)}?download=1`;
   const frameUrl = `/t/${enc(t.id)}/files/${enc(f.sha256)}/frame`;
@@ -1967,12 +1969,12 @@ export function fileView({ ticket: t, file: f, kind, text = '', hasScripts = fal
   if (error) {
     content = `<section class="card"><div class="warn">${esc(error)}</div><p><a class="tap" href="${downloadUrl}" download>Download ${esc(f.name)}</a></p></section>`;
   } else if (kind === 'markdown') {
-    content = `<article class="card doc-body doc-md">${renderSafeMarkdown(text) || '<p class="muted">This file is empty.</p>'}</article>`;
+    content = `<article class="card doc-body doc-md">${renderSafeMarkdown(text, { links: !isStation }) || '<p class="muted">This file is empty.</p>'}</article>`;
   } else if (kind === 'text') {
     const note = plainFallback
       ? `<p class="doc-notice">This Markdown file is over 512 KB, so the board shows it as plain text. Use <a href="${downloadUrl}" download>Download</a> to open it.</p>`
       : '';
-    content = `${note}<article class="card doc-body"><pre class="doc-txt">${esc(text)}</pre></article>`;
+    content = `${note}<article class="card doc-body"><pre class="doc-txt">${linkifyPlainText(text, { links: !isStation })}</pre></article>`;
   } else if (kind === 'html') {
     const selfUrl = `/t/${enc(t.id)}/files/${enc(f.sha256)}${backHref ? `?back=${enc(backHref)}` : ''}`;
     const notice = hasScripts

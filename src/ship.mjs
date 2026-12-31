@@ -9,7 +9,7 @@ import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 import { sanitizeForStation } from './app.mjs';
 import { filterHouseRoomItems, isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
-import { CLIENT_LINKIFY_JS } from './links.mjs';
+import { CLIENT_LINKIFY_JS, cutBeforeUrl } from './links.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -77,8 +77,15 @@ export function seatFrameSrcdoc(rawHtml, title = 'Seat note') {
 </html>`;
 }
 
-function cleanLine(s, max = 180) {
-  return String(s ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+export function cleanLine(s, max = 180) {
+  const flat = String(s ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  const { cut, cutMidUrl } = cutBeforeUrl(flat, max);
+  if (cutMidUrl) {
+    const limit = Math.max(0, max - 3);
+    return flat.slice(0, Math.min(cut, limit)).trimEnd() + '...';
+  }
+  return flat.slice(0, max);
 }
 
 function buildShipAsks(app, callSnap, opts = {}) {
@@ -3143,7 +3150,8 @@ ${CLIENT_LINKIFY_JS}
           if (n.text) {
             const nKey = proj.name + ':' + (n.ticketId || n.title);
             const isOpen = expandedNotes.has(nKey);
-            const bodyEl = el('div', 'note-item-body', n.text);
+            const bodyEl = el('div', 'note-item-body');
+            appendLinkedText(bodyEl, n.text, !isStation);
             bodyEl.hidden = !isOpen;
             const tBtn = el('button', 'note-toggle-btn', isOpen ? 'Hide note' : 'Show note');
             tBtn.type = 'button';
@@ -3749,7 +3757,11 @@ ${CLIENT_LINKIFY_JS}
         const vt = visTag(it);
         if (vt) top.appendChild(vt);
         row.appendChild(top);
-        if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+        if (it.body) {
+          const nb = el('div', 'note-item-body');
+          appendLinkedText(nb, it.body, allowCrewLinks);
+          row.appendChild(nb);
+        }
         if (it.srcdoc) {
           const fr = document.createElement('iframe');
           fr.className = 'seat-frame';

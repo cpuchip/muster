@@ -6,6 +6,8 @@
  * strike inside it; bold marks go when they are a pair; list marks, code ticks and link targets go; a heading
  * is passed over when words follow it, and so is a quoted line, which is somebody else's words. "~~5 min",
  * "2**10" and "src/**" are left alone. The cut is by whole characters as a reader sees them, and by length. */
+import { cutBeforeUrl } from './links.mjs';
+
 let seg = null; // made on first use: loading this file asks nothing of the machine
 const MAX_SCAN = 2000;
 const FENCE_OPEN = /^[^\S\n]*(`{3,}|~{3,})/;
@@ -43,5 +45,6 @@ export const firstLine = (s) => {
   if (gs.length <= 140 && words.length <= 600) return words;
   let cut = ''; let k = 0;
   for (const g of gs) { if (k === 137 || cut.length + g.length > 600) break; cut += g; k += 1; }
-  return cut + '...';
+  const { cut: safeEnd } = cutBeforeUrl(words, cut.length);
+  return words.slice(0, safeEnd) + '...';
 };
