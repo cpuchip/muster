@@ -32,10 +32,12 @@ export function makeNtfy(cfg, { fetch: f = fetch } = {}) {
 
 export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
   if (!cfg || !cfg.url || !cfg.from) return null;
-  return async function dm(to, text) {
-    const token = cfg.token || secretFrom(cfg.tokenFile);
+  const baseUrl = cfg.url.replace(/\/+$/, '');
+  const getToken = () => cfg.token || secretFrom(cfg.tokenFile);
+  async function dm(to, text) {
+    const token = getToken();
     if (!token) throw Object.assign(new Error('chillacks: no token'), { code: 'no_token' });
-    const res = await f(cfg.url.replace(/\/+$/, '') + '/send', {
+    const res = await f(baseUrl + '/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-chillacks-token': token },
       body: JSON.stringify({ from: cfg.from, to, channel: null, text }),
@@ -48,5 +50,17 @@ export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
       const n = JSON.parse(await res.text()).delivered_to;
       return Number.isInteger(n) ? n : null;
     } catch { return null; }
+  }
+  dm.probe = async () => {
+    const token = getToken();
+    if (!token) throw Object.assign(new Error('chillacks: no token'), { code: 'no_token' });
+    const res = await f(baseUrl + '/roster', {
+      method: 'GET',
+      headers: { 'x-chillacks-token': token },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) throw Object.assign(new Error('chillacks ' + res.status), { status: res.status });
+    return true;
   };
+  return dm;
 }

@@ -348,7 +348,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const wakeFails = new Map(); // seat -> consecutive HTTP 400 (refused seat name) failures
   const hubFailedSeats = new Set(); // seats whose lastWake was stamped by a hub-level outage failure
   const loadHubOutage = () => {
-    const empty = { downSince: null, pagedAt: null, lastErrorAt: null, lastError: null };
+    const empty = { downSince: null, pagedAt: null, lastErrorAt: null, lastError: null, lastStatus: null };
     try {
       const raw = JSON.parse(store.meta.get('hub_outage') || 'null');
       if (!raw || typeof raw !== 'object') return empty;
@@ -357,35 +357,53 @@ export function makeApp(cfg = {}, deps = {}) {
         pagedAt: Number.isFinite(raw.pagedAt) ? raw.pagedAt : null,
         lastErrorAt: Number.isFinite(raw.lastErrorAt) ? raw.lastErrorAt : null,
         lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+        lastStatus: Number.isInteger(raw.lastStatus) ? raw.lastStatus : null,
       };
     } catch { return empty; }
   };
   let hubOutage = loadHubOutage();
   const saveHubOutage = () => store.meta.set('hub_outage', JSON.stringify(hubOutage));
   const formatOutageTime = (ms) => (hubOutageCfg ? hubOutageCfg.timeFmt.format(new Date(ms)) : new Date(ms).toISOString().slice(11, 16) + 'Z');
-  const formatOutagePage = (downSince) => {
+  const isAuthRefusal = (status) => status === 401 || status === 403;
+  const isPerSendRefusal = (err) => !!(err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500
+    && err.status !== 401 && err.status !== 403 && err.status !== 408 && err.status !== 429);
+  const formatOutagePage = (downSince, lastStatus) => {
     const since = formatOutageTime(downSince);
-    if (hubOutageCfg && hubOutageCfg.message) return hubOutageCfg.message.replace(/\{since\}/g, since);
-    const parts = [hubOutageCfg && hubOutageCfg.hubName ? `the hub on ${hubOutageCfg.hubName} is gone since ${since}` : `the message hub is gone since ${since}`];
+    const where = hubOutageCfg && hubOutageCfg.hubName ? `the hub on ${hubOutageCfg.hubName}` : 'the message hub';
+    if (isAuthRefusal(lastStatus)) {
+      const parts = [`${where} is refusing the board's token (HTTP ${lastStatus}) since ${since}`];
+      if (hubOutageCfg && hubOutageCfg.meeting) parts.push(`the seats meet on ${hubOutageCfg.meeting}`);
+      if (hubOutageCfg && hubOutageCfg.lead) parts.push(`${hubOutageCfg.lead} leads`);
+      return { title: 'Message hub refusing the board', message: parts.join(', ') };
+    }
+    if (hubOutageCfg && hubOutageCfg.message) {
+      return { title: 'Message hub unreachable', message: hubOutageCfg.message.replace(/\{since\}/g, since) };
+    }
+    const parts = [`${where} is gone since ${since}`];
     if (hubOutageCfg && hubOutageCfg.meeting) parts.push(`the seats meet on ${hubOutageCfg.meeting}`);
     if (hubOutageCfg && hubOutageCfg.lead) parts.push(`${hubOutageCfg.lead} leads`);
-    return parts.join(', ');
+    return { title: 'Message hub unreachable', message: parts.join(', ') };
   };
-  const formatOutageBack = (downSince, at) => {
+  const formatOutageBack = (downSince, at, lastStatus) => {
     const since = formatOutageTime(downSince);
     const mins = Math.max(1, Math.round((at - downSince) / MIN));
-    const head = hubOutageCfg && hubOutageCfg.hubName ? `the hub on ${hubOutageCfg.hubName} is back` : 'the message hub is back';
-    return `${head} (was gone since ${since}, ${mins} min).`;
+    const where = hubOutageCfg && hubOutageCfg.hubName ? `the hub on ${hubOutageCfg.hubName}` : 'the message hub';
+    if (isAuthRefusal(lastStatus)) {
+      return `${where} is accepting the board again (was refusing it since ${since}, ${mins} min).`;
+    }
+    return `${where} is back (was gone since ${since}, ${mins} min).`;
   };
   const recordHubUp = (at) => {
     if (hubOutage.downSince === null) return null;
     const downSince = hubOutage.downSince;
-    const wasLong = !!hubOutageCfg && (hubOutage.pagedAt !== null || at - downSince >= hubOutageCfg.afterMs);
-    hubOutage = { downSince: null, pagedAt: null, lastErrorAt: null, lastError: null };
+    const lastStatus = hubOutage.lastStatus;
+    const confirmedSpan = hubOutage.lastErrorAt !== null ? hubOutage.lastErrorAt - downSince : 0;
+    const wasLong = !!hubOutageCfg && (hubOutage.pagedAt !== null || confirmedSpan >= hubOutageCfg.afterMs);
+    hubOutage = { downSince: null, pagedAt: null, lastErrorAt: null, lastError: null, lastStatus: null };
     saveHubOutage();
     for (const seat of hubFailedSeats) lastWake.delete(seat);
     hubFailedSeats.clear();
-    return wasLong ? { downSince } : null;
+    return wasLong ? { downSince, lastStatus } : null;
   };
   const recordHubDown = (at, err) => {
     if (hubOutage.downSince === null) {
@@ -394,6 +412,7 @@ export function makeApp(cfg = {}, deps = {}) {
     }
     hubOutage.lastErrorAt = at;
     hubOutage.lastError = String((err && err.message) || 'unreachable').slice(0, 160);
+    hubOutage.lastStatus = err && Number.isInteger(err.status) ? err.status : null;
     saveHubOutage();
   };
   // a watcher's news for a seat (`tell`) stays owed until the room hands it over. Each try is kept by the room for good,
@@ -2297,6 +2316,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const at = now();
     roomWakeTimes = roomWakeTimes.filter((ts) => ts > at - wakeRoomWindowMs);
     let triedHub = false;
+    let confirmedHubDown = false;
     let recoveredOutage = null;
     if (dm) {
       const raw = store.inbox.undelivered();
@@ -2334,15 +2354,16 @@ export function makeApp(cfg = {}, deps = {}) {
           if (rec && !recoveredOutage) recoveredOutage = rec;
           return 'ok';
         } catch (err) {
-          // Only HTTP 400 (the hub refuses this seat name) counts toward giving up.
-          // 401 (hub rejected board token), 5xx, timeouts, and network errors never spend tries.
-          if (err && err.status === 400) {
+          // Per-seat / per-message 4xx refusals (e.g. 400 unknown seat, 413 payload too large) mean the hub
+          // itself is up; only those count toward giving up on that seat. 401/403 (auth), 408/429/5xx,
+          // timeouts, and network errors are hub-level failures and never spend tries.
+          if (isPerSendRefusal(err)) {
             const rec = recordHubUp(at);
             if (rec && !recoveredOutage) recoveredOutage = rec;
             const n = (wakeFails.get(g.key) || 0) + 1;
             wakeFails.set(g.key, n);
             log('wake failed for ' + g.key + ': ' + err.message);
-            if (n >= 5) { // a name the hub will not take: stop sending; the items still wait in the seat's inbox
+            if (n >= 5) { // a name or message the hub will not take: stop sending; the items still wait in the seat's inbox
               const gaveUp = g.items.filter((i) => i.kind !== 'watcher');
               store.inbox.markGaveUp(gaveUp.map((i) => i.id), at);
               if (gaveUp.some((i) => i.kind === 'decided')) notifyListeners();
@@ -2352,12 +2373,13 @@ export function makeApp(cfg = {}, deps = {}) {
             }
             return 'bad_seat';
           }
+          confirmedHubDown = true;
           hubFailedSeats.add(g.key);
           recordHubDown(at, err);
           if (g.items.every((i) => i.kind === 'watcher')) {
             watcherRetryAt.set(g.key, at + WATCHER_RETRY); // watcher news backs off to 30 min instead of hammering a down hub
           }
-          if (err && err.status === 401) {
+          if (isAuthRefusal(err && err.status)) {
             log('wake failed for ' + g.key + ': ' + err.message + ' (board token rejected by hub; waiting, not giving up)');
           } else {
             log('wake failed for ' + g.key + ': ' + err.message + ' (hub unreachable; waiting, not giving up)');
@@ -2369,21 +2391,38 @@ export function makeApp(cfg = {}, deps = {}) {
         const outcome = await attemptSend(g);
         if (outcome === 'hub_down') break; // do not stall the tick trying more seats against a dead hub
       }
-      // Before paging for a >= afterMs outage (e.g. right as quiet hours end at 07:00), confirm the hub
-      // is still down if we have a pending wake and have not probed on this tick yet.
+      // Before paging for a >= afterMs outage, the board MUST verify on this tick that the hub is still
+      // failing: try a waiting wake if one exists, otherwise ask the hub a harmless read-only GET /roster.
       if (hubOutageCfg && ntfy && !pagesQuiet(at) && hubOutage.downSince !== null && hubOutage.pagedAt === null
-          && at - hubOutage.downSince >= hubOutageCfg.afterMs && !triedHub && live.length > 0) {
-        const probePlan = planPacedWakes(live, {
-          S, now: at, lastSent: new Map(), roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
-          projectOrder, gapMs: wakeGap, settleMs: 0, maxWaitMs: wakeGap,
-          roomCap: Math.max(1, wakeRoomCap), roomWindowMs: wakeRoomWindowMs, maxItemsPerDm: wakeMaxItems,
-        });
-        if (probePlan.sendNow.length > 0) await attemptSend(probePlan.sendNow[0]);
+          && at - hubOutage.downSince >= hubOutageCfg.afterMs && !triedHub) {
+        let probedViaWake = false;
+        if (live.length > 0) {
+          const probePlan = planPacedWakes(live, {
+            S, now: at, lastSent: new Map(), roomSent: roomWakeTimes, busySeats: busySeatsAt(at),
+            projectOrder, gapMs: wakeGap, settleMs: 0, maxWaitMs: wakeGap,
+            roomCap: Math.max(1, wakeRoomCap), roomWindowMs: wakeRoomWindowMs, maxItemsPerDm: wakeMaxItems,
+          });
+          if (probePlan.sendNow.length > 0) {
+            probedViaWake = true;
+            await attemptSend(probePlan.sendNow[0]);
+          }
+        }
+        if (!probedViaWake && typeof dm.probe === 'function') {
+          triedHub = true;
+          try {
+            await dm.probe();
+            const rec = recordHubUp(at);
+            if (rec && !recoveredOutage) recoveredOutage = rec;
+          } catch (err) {
+            confirmedHubDown = true;
+            recordHubDown(at, err);
+          }
+        }
       }
       // If a long outage just ended, tell only the configured recovery seats (never the phone).
       if (recoveredOutage && hubOutageCfg) {
         const targets = hubOutageCfg.notifyBack !== null ? hubOutageCfg.notifyBack : foremen();
-        const backText = formatOutageBack(recoveredOutage.downSince, at);
+        const backText = formatOutageBack(recoveredOutage.downSince, at, recoveredOutage.lastStatus);
         const body = wakeText([{ ticket: null, kind: 'hub_back', text: backText }], cfg.publicUrl);
         for (const seat of targets) {
           try {
@@ -2391,7 +2430,7 @@ export function makeApp(cfg = {}, deps = {}) {
           } catch (err) {
             // If the hub flapped right back down, keep the notice in the seat's inbox for the next recovery.
             store.inbox.push(seat, { ticket: null, kind: 'hub_back', text: backText }, at);
-            if (!err || err.status !== 400) recordHubDown(at, err);
+            if (!isPerSendRefusal(err)) recordHubDown(at, err);
             log('hub-back notice failed for ' + seat + ': ' + err.message);
           }
         }
@@ -2401,13 +2440,14 @@ export function makeApp(cfg = {}, deps = {}) {
     // inside his quiet hours nothing is sent. Nothing is dropped either: the page that is owed stays owed (it is in
     // the record) and problems stay queued, so both go out on the first tick after the window ends
     if (pagesQuiet(at)) return;
-    // Hub outage page: once per outage after afterMs of continuous silence, outside quiet hours, only if still gone.
-    if (hubOutageCfg && hubOutage.downSince !== null && hubOutage.pagedAt === null
+    // Hub outage page: once per outage after afterMs of continuous silence, outside quiet hours, ONLY if confirmed down this tick.
+    if (confirmedHubDown && hubOutageCfg && hubOutage.downSince !== null && hubOutage.pagedAt === null
         && at - hubOutage.downSince >= hubOutageCfg.afterMs) {
       try {
+        const pg = formatOutagePage(hubOutage.downSince, hubOutage.lastStatus);
         await ntfy({
-          title: 'Message hub unreachable',
-          message: formatOutagePage(hubOutage.downSince),
+          title: pg.title,
+          message: pg.message,
           priority: 4,
           tags: 'warning',
           click: cfg.publicUrl || '',

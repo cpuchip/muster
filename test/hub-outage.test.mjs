@@ -32,6 +32,19 @@ function rig({ startAt = DAY_START, db = ':memory:', chillacks = {}, cfg = {}, f
     ntfyDown: false,
   };
   const fetch = async (url, init = {}) => {
+    if (String(url).endsWith('/roster')) {
+      const mode = typeof net.hubMode === 'function' ? net.hubMode({ to: null, probe: true }, clock.t) : net.hubMode;
+      if (mode === 'network') throw new TypeError('fetch failed');
+      if (mode === 'timeout') {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (typeof mode === 'number' && mode !== 200) {
+        return { ok: false, status: mode, text: async () => '' };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ members: [] }) };
+    }
     if (String(url).endsWith('/send')) {
       const m = JSON.parse(init.body);
       sent.tries.push({ ...m, at: clock.t });
@@ -377,5 +390,61 @@ test('hub-back notice survives a flap during recovery and delivers once without 
   assert.equal(leadBacks.length, 1);
   assert.doesNotMatch(leadBacks[0].text, /the ticket is the record/);
   assert.match(leadBacks[0].text, /No reply needed\.$/);
+});
+
+test('hub back after 1 min with waiting wake acked or ticket canceled: probes hub and sends no false page', async () => {
+  // Case A: seat acks its own inbox while hub recovers -> no live wakes remain
+  const r = rig({ chillacks: { outage: OUTAGE_CFG } });
+  r.net.hubMode = 'network';
+  r.openTicket('one job', 'ann');
+  await r.app.tick(); // t = 0, send fails
+  r.clock.t += 1 * MIN;
+  r.net.hubMode = 'ok';
+  const q = r.app.api(r.tok.ann, 'GET', '/api/inbox');
+  const up = Math.max(...(q.body.items || []).map((x) => x.id));
+  assert.equal(r.app.api(r.tok.ann, 'POST', '/api/inbox/ack', { upTo: up }).status, 200);
+  await r.advance(75, 1);
+  assert.equal(r.sent.ntfy.length, 0, 'hub recovered while no wake waited must not false-page');
+  assert.equal(r.sent.dm.filter((m) => /is back/i.test(m.text)).length, 0, 'unconfirmed 1-min blip must not send back notice');
+
+  // Case B: ticket canceled while hub recovers -> no live wakes remain
+  const r2 = rig({ chillacks: { outage: OUTAGE_CFG } });
+  r2.net.hubMode = 'network';
+  const tid = r2.openTicket('cancel job', 'ann');
+  await r2.app.tick();
+  r2.net.hubMode = 'ok';
+  assert.equal(r2.app.api(r2.tok.lead, 'POST', `/api/tickets/${tid}/cancel`, { reason: 'done elsewhere' }).status, 200);
+  await r2.advance(75, 1);
+  assert.equal(r2.sent.ntfy.length, 0, 'canceled wake + recovered hub must not false-page');
+
+  // Case C: ticket canceled while hub STAYS down -> probe confirms hub still down and pages once
+  const r3 = rig({ chillacks: { outage: OUTAGE_CFG } });
+  r3.net.hubMode = 'network';
+  const tid3 = r3.openTicket('cancel while down', 'ann');
+  await r3.app.tick();
+  r3.app.api(r3.tok.lead, 'POST', `/api/tickets/${tid3}/cancel`, { reason: 'done elsewhere' });
+  await r3.advance(75, 1);
+  assert.equal(r3.sent.ntfy.length, 1, 'probe confirms hub still really down -> pages once');
+});
+
+test('HTTP 401 refusal pages with a true auth sentence (never says gone) and 413 on one seat never triggers outage', async () => {
+  const r = rig({ chillacks: { outage: OUTAGE_CFG } });
+  r.net.hubMode = 401;
+  r.openTicket('auth job', 'ann');
+  await r.advance(75, 1);
+  assert.equal(r.sent.ntfy.length, 1);
+  assert.doesNotMatch(r.sent.ntfy[0].title, /\bgone\b|\bunreachable\b/i);
+  assert.doesNotMatch(r.sent.ntfy[0].body, /\bgone\b/i);
+  assert.match(r.sent.ntfy[0].body, /refusing.*token|401/i);
+
+  // Single seat getting 413 while other seats succeed must not page or block others
+  const r2 = rig({ chillacks: { outage: OUTAGE_CFG } });
+  r2.net.hubMode = (m) => (m.to === 'bob' ? 413 : 200);
+  r2.openTicket('one job', 'ann');
+  r2.openTicket('two job', 'bob');
+  r2.openTicket('three job', 'cat');
+  await r2.advance(75, 1);
+  assert.equal(r2.sent.ntfy.length, 0, 'single-seat 413 refusal must not trigger hub outage page');
+  assert.ok(r2.sent.dm.some((m) => m.to === 'cat'));
 });
 
