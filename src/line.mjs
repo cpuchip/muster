@@ -45,6 +45,10 @@ export const firstLine = (s) => {
   if (gs.length <= 140 && words.length <= 600) return words;
   let cut = ''; let k = 0;
   for (const g of gs) { if (k === 137 || cut.length + g.length > 600) break; cut += g; k += 1; }
-  const { cut: safeEnd } = cutBeforeUrl(words, cut.length);
+  const { cut: safeEnd, cutMidUrl, urlEnd } = cutBeforeUrl(words, cut.length);
+  if (cutMidUrl && safeEnd === 0) {
+    if (urlEnd <= 600) return words.slice(0, urlEnd) + (urlEnd < words.length ? '...' : '');
+    return 'a long link...';
+  }
   return words.slice(0, safeEnd) + '...';
 };

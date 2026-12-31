@@ -512,6 +512,33 @@ test('T717 firstLine & cleanLine: never cut mid-URL (real note + 1 char before, 
   const clAfter = cleanLine('x'.repeat(168) + ' ' + url + ' trailing words', 200); // uStart=169, uEnd=199
   assert.ok(linkifyPlainText(clAfter).includes(`href="${url}"`), `cleanLine 1 char after end must keep full link: ${clAfter}`);
 
+  // hmi #41875 (a): line starting with a >137-char URL keeps whole URL up to 600, or "a long link..." above 600 (never just "...")
+  const startUrl200 = 'https://example.org/' + 'a'.repeat(180);
+  const flStart200 = firstLine(startUrl200);
+  assert.equal(flStart200, startUrl200);
+  assert.ok(linkifyPlainText(flStart200).includes(`href="${startUrl200}"`));
+  const flStart200More = firstLine(startUrl200 + ' trailing words');
+  assert.equal(flStart200More, startUrl200 + '...');
+  assert.ok(linkifyPlainText(flStart200More).includes(`href="${startUrl200}"`));
+  const startUrl700 = 'https://example.org/' + 'a'.repeat(680);
+  const flStart700 = firstLine(startUrl700);
+  assert.equal(flStart700, 'a long link...');
+  assert.doesNotMatch(linkifyPlainText(flStart700), /<a\b/);
+
+  // hmi #41875 (b): two addresses beside each other at the end of cleanLine must not chop last char of the first
+  const twoAdj = 'x'.repeat(179) + ' https://a.org/xyz https://b.org/123456'; // first ends at 198, second starts at 199
+  const clAdj = cleanLine(twoAdj, 200);
+  assert.ok(linkifyPlainText(clAdj).includes('href="https://a.org/xyz"'), `must preserve full first URL: ${clAdj}`);
+  assert.doesNotMatch(clAdj, /b\.org/, `must not keep second truncated URL: ${clAdj}`);
+
+  // hmi #41875 (c): .md addresses in <...> and quotation marks become links while escaped HTML attributes stay plain text
+  const mdWrapped = renderSafeMarkdown('Angle <https://example.org/ang>, double "https://example.org/dbl", single \'https://example.org/sgl\', raw <iframe src="https://evil.test/f"></iframe>.');
+  assert.ok(mdWrapped.includes('href="https://example.org/ang"'));
+  assert.ok(mdWrapped.includes('href="https://example.org/dbl"'));
+  assert.ok(mdWrapped.includes('href="https://example.org/sgl"'));
+  assert.ok(mdWrapped.includes('&lt;iframe src=&quot;https://evil.test/f&quot;&gt;&lt;/iframe&gt;'));
+  assert.doesNotMatch(mdWrapped, /href="https:\/\/evil\.test\/f"/);
+
   // End-to-end on /: working ticket with hmi's real note must NEVER render a shortened suno.com link
   const { srv, app, now } = setupBoard();
   const addr = await srv.listen(0, '127.0.0.1');

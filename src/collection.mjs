@@ -193,7 +193,7 @@ export function renderSafeMarkdown(raw, opts = null) {
       };
       out = out.replace(/(^|[^\w:/])(https?:\/\/(?:[^\s\u0000<>"'`&]|&amp;)+)/gi, (m, pre, cand, off, str) => {
         const beforeEnd = off + pre.length;
-        if (pre === ';' && /&(?:quot|#39|lt|gt);$/i.test(str.slice(Math.max(0, beforeEnd - 6), beforeEnd))) {
+        if (pre === ';' && /=(?:&quot;|&#39;)$/i.test(str.slice(Math.max(0, beforeEnd - 7), beforeEnd))) {
           advanceBold(str.slice(scanPos, beforeEnd));
           scanPos = beforeEnd;
           return m;

@@ -79,11 +79,11 @@ export const URL_CAND_RE = /(^|[^\w:/])(https?:\/\/[^\s<>"'`]+)/gi;
 
 /* When shortening a single-line string at cutIdx, never cut inside an http(s) URL.
  * If cutIdx falls strictly inside a URL (uStart < cutIdx < uEnd), back up to before the URL
- * (trimming spaces before it) and report cutMidUrl: true so the caller can append "...".
- * A URL that fits whole (uEnd <= cutIdx) is left intact. */
+ * (trimming spaces before it) and report cutMidUrl: true and urlEnd so callers can handle
+ * URL-at-start cleanly without truncating any address. */
 export function cutBeforeUrl(text, cutIdx) {
   const s = String(text ?? '');
-  if (cutIdx >= s.length || !/https?:\/\//i.test(s)) return { cut: Math.min(cutIdx, s.length), cutMidUrl: false };
+  if (cutIdx >= s.length || !/https?:\/\//i.test(s)) return { cut: Math.min(cutIdx, s.length), cutMidUrl: false, urlEnd: 0 };
   const re = new RegExp(URL_CAND_RE.source, 'gi');
   let m;
   while ((m = re.exec(s)) !== null) {
@@ -95,10 +95,10 @@ export function cutBeforeUrl(text, cutIdx) {
     if (uStart < cutIdx && cutIdx < uEnd) {
       let end = uStart;
       while (end > 0 && /\s/.test(s[end - 1])) end -= 1;
-      return { cut: end, cutMidUrl: true };
+      return { cut: end, cutMidUrl: true, urlEnd: uEnd };
     }
   }
-  return { cut: cutIdx, cutMidUrl: false };
+  return { cut: cutIdx, cutMidUrl: false, urlEnd: 0 };
 }
 
 /* Escape plain text and turn bare http(s) URLs (outside inline `code` spans) into safe new-tab links.

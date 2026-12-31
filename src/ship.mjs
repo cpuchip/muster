@@ -82,8 +82,8 @@ export function cleanLine(s, max = 180) {
   if (flat.length <= max) return flat;
   const { cut, cutMidUrl } = cutBeforeUrl(flat, max);
   if (cutMidUrl) {
-    const limit = Math.max(0, max - 3);
-    return flat.slice(0, Math.min(cut, limit)).trimEnd() + '...';
+    if (cut === 0) return 'a long link...';
+    return flat.slice(0, cut) + '...';
   }
   return flat.slice(0, max);
 }
@@ -2721,7 +2721,11 @@ ${CLIENT_LINKIFY_JS}
       hd.appendChild(allLink);
       sec.appendChild(hd);
       const stack = el('div', 'asks-stack');
-      if (today.summary) stack.appendChild(el('p', 'ask-why', today.summary));
+      if (today.summary) {
+        const sp = el('p', 'ask-why');
+        appendLinkedText(sp, today.summary, !isStation);
+        stack.appendChild(sp);
+      }
       if (today.audioSrc) {
         stack.appendChild(makePlayCard({
           title: "Today's Work Log",
@@ -2738,7 +2742,7 @@ ${CLIENT_LINKIFY_JS}
         for (const w of today.work) {
           const li = el('li', 'entry-row');
           if (w.seat) li.appendChild(el('span', 'entry-seat', w.seat));
-          li.appendChild(document.createTextNode(w.text));
+          appendLinkedText(li, w.text, !isStation);
           ul.appendChild(li);
         }
         stack.appendChild(ul);
