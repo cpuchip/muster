@@ -251,6 +251,19 @@ header.top .name{font-weight:600;font-size:20px;color:var(--ink);text-decoration
 nav{display:flex;flex-wrap:wrap;gap:0 16px;border-bottom:1px solid var(--line)}
 nav a{color:var(--muted);text-decoration:none;min-height:44px;display:inline-flex;align-items:center;border-bottom:2px solid transparent;font-size:14px}
 nav a.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+header.top nav{position:relative;flex-wrap:nowrap;align-items:center;gap:0 14px}
+header.top nav>a{white-space:nowrap;flex:0 0 auto}
+.nav-more{position:relative;flex:0 0 auto}
+.nav-more>summary{list-style:none;cursor:pointer;color:var(--muted);min-height:44px;display:inline-flex;align-items:center;gap:4px;border-bottom:2px solid transparent;font-size:14px;white-space:nowrap;user-select:none}
+.nav-more>summary::-webkit-details-marker{display:none}
+.nav-more>summary::after{content:'\\25BE';font-size:11px;line-height:1}
+.nav-more[open]>summary::after{content:'\\25B4'}
+.nav-more>summary.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.nav-more-list{position:absolute;top:calc(100% + 1px);left:0;min-width:184px;max-width:min(240px,calc(100vw - 32px));max-height:min(420px,calc(100vh - 110px));max-height:min(420px,calc(100dvh - 110px));overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:4px 0;box-shadow:0 10px 28px rgba(0,0,0,.18);z-index:60;display:flex;flex-direction:column}
+.nav-more-list a{color:var(--muted);text-decoration:none;min-height:44px;padding:0 14px;display:flex;align-items:center;font-size:14px;white-space:nowrap;border-bottom:none}
+.nav-more-list a:hover,.nav-more-list a:focus-visible{background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--ink)}
+.nav-more-list a.on{color:var(--ink);font-weight:600;background:color-mix(in srgb,var(--accent) 14%,transparent);border-bottom:none}
+@media (max-width:480px){header.top nav{gap:0 9px}header.top nav>a,.nav-more>summary{font-size:13px}.nav-more{margin-left:auto}.nav-more>summary{max-width:86px;overflow:hidden;text-overflow:ellipsis}.nav-more-list{left:auto;right:0}}
 main{display:flex;flex-direction:column;gap:32px;padding-top:16px}
 h1{font-size:25px;font-weight:600;line-height:1.2;margin:0;text-wrap:balance}
 h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 8px}
@@ -643,7 +656,9 @@ main.querySelectorAll('form[data-post="/api/tickets"]').forEach((pf)=>{const sf=
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
-const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());clearStoredDrafts(true)};
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());document.querySelectorAll('header.top nav details.nav-more').forEach((d)=>{d.removeAttribute('open');if(!d.querySelector('a')){d.remove();return}if(!d.querySelector('a.on')){const s=d.querySelector('summary');if(s){s.classList.remove('on');s.textContent='More'}}});clearStoredDrafts(true)};
+document.addEventListener('click',(e)=>{document.querySelectorAll('header.top nav details.nav-more[open]').forEach((d)=>{if(!d.contains(e.target))d.removeAttribute('open')})});
+document.addEventListener('keydown',(e)=>{if(e.key==='Escape')document.querySelectorAll('header.top nav details.nav-more[open]').forEach((d)=>{d.removeAttribute('open');const s=d.querySelector('summary');if(s)s.focus()})});
 const stripOwnerControls=()=>{stripStationNav();clearPasteTrays(document);document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 const tabId='v-'+Math.random().toString(36).slice(2)+'-'+Date.now();
 const bc=typeof BroadcastChannel==='function'?new BroadcastChannel('muster-session'):null;
@@ -724,25 +739,31 @@ const BRIDGE = '<img hidden alt="" src="x:" onerror="if(!document.body.dataset.b
 function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const showExternalNav = Boolean(who && who.role === 'human' && who.ownScreen === true);
   const isStation = Boolean(who && who.isStation === true);
-  const localNav = [
+  const primaryNav = [
     ['/', 'Short list'],
     ...(!isStation ? [['/new', 'New']] : []),
-    ['/p', 'Projects'],
-    ['/crew', 'Crew'],
     ['/reports', 'Reports'],
-    ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
+    ['/crew', 'Crew'],
     ...(callNavEnabled ? [['/call', 'Call']] : []),
-    ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
+  ];
+  const moreNav = [
+    ['/p', 'Projects'],
     ['/tickets', 'Tickets'],
     ['/holdings', 'Holdings'],
     ['/hub', 'Hub'],
     ['/canvas', 'Canvas'],
     ...(!isStation ? [['/usage', 'Tokens'], ['/grants', 'Setup']] : []),
+    ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
+    ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
   ];
-  const nav = localNav
-    .map(([h, l, ext]) => ext
-      ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
-      : `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${l}</a>`).join('');
+  const renderNavItem = ([h, l, ext]) => ext
+    ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`
+    : `<a href="${h}"${active === h ? ' class="on" aria-current="page"' : ''}>${esc(l)}</a>`;
+  const activeMore = moreNav.find(([h, , ext]) => !ext && active === h);
+  const moreHtml = moreNav.length
+    ? `<details class="nav-more"><summary${activeMore ? ' class="on"' : ''}>${esc(activeMore ? activeMore[1] : 'More')}</summary><div class="nav-more-list">${moreNav.map(renderNavItem).join('')}</div></details>`
+    : '';
+  const nav = primaryNav.map(renderNavItem).join('') + moreHtml;
   // any page with a form or a one-tap action on it carries one No wake-up box, unless the page placed its own (cards carry theirs)
   // (a form that only asks to see something, method="get", is not an action and gets no box)
   const hush = who && !body.includes('id="hush"') && /<form(?! method="get")|data-post=/.test(body)
