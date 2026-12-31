@@ -374,7 +374,13 @@ export function openStore(path = ':memory:', opts = {}) {
 
   const inbox = {
     push(seat, item, now = Date.now()) {
-      db.prepare('INSERT INTO inbox (seat, ticket, kind, text, at) VALUES (?, ?, ?, ?, ?)').run(seat, item.ticket || null, item.kind, item.text, now);
+      const r = db.prepare('INSERT INTO inbox (seat, ticket, kind, text, at) VALUES (?, ?, ?, ?, ?)').run(seat, item.ticket || null, item.kind, item.text, now);
+      return Number(r.lastInsertRowid);
+    },
+    byIds(ids) {
+      const clean = (ids || []).filter((x) => Number.isInteger(x));
+      if (!clean.length) return [];
+      return db.prepare(`SELECT id, seat, delivered, gave_up, acked FROM inbox WHERE id IN (${clean.map(() => '?').join(',')})`).all(...clean);
     },
     pending: (seat) => db.prepare('SELECT id, ticket, kind, text, at, delivered FROM inbox WHERE seat = ? AND acked IS NULL ORDER BY id').all(seat),
     undelivered: () => db.prepare('SELECT id, seat, ticket, kind, text, at FROM inbox WHERE delivered IS NULL AND acked IS NULL ORDER BY id').all(),

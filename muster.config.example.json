@@ -51,6 +51,12 @@
       { "box": "box-a", "lead": "bob" }
     ]
   },
+  "backupAlertSeats": {
+    "box-drill": ["ann", "bob"],
+    "backup": ["bob", "lead"],
+    "files": ["bob", "lead"],
+    "_default": ["ann", "bob"]
+  },
   "watchers": {
     "boxes": [
       { "box": "box-a", "token": "box-a-collector", "everyMinutes": 5 }

@@ -149,6 +149,27 @@ function parseHubOutageConfig(chillacksCfg, fallbackTz) {
   return { afterMs: afterMinutes * MIN, hubName, meeting, lead, notifyBack, message, tz, timeFmt };
 }
 
+/* parseBackupAlertSeats(cfg): optional two-seat routing map for backup/drill/missing-file alerts.
+ * Each entry maps a copy name (or "backup", "files", "_default") to two distinct seat names. */
+function parseBackupAlertSeats(cfg) {
+  if (!cfg || typeof cfg !== 'object') return null;
+  const nearMiss = Object.keys(cfg).find((k) => k !== 'backupAlertSeats' && /^backup[_-]?alert[_-]?seats?$/i.test(k));
+  if (nearMiss) throw new Error(`backupAlertSeats: the config has "${nearMiss}", which the board would ignore; the setting is spelled backupAlertSeats`);
+  const raw = cfg.backupAlertSeats;
+  if (raw === undefined || raw === null) return null;
+  const bad = (why) => new Error('backupAlertSeats: ' + why);
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw bad('must be an object mapping copy keys to [seat1, seat2]');
+  const out = new Map();
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key || /[\u0000-\u001f\u007f]/.test(key) || key.length > 64) throw bad(`bad key "${String(key).slice(0, 40)}"`);
+    if (!Array.isArray(val) || val.length !== 2) throw bad(`"${key}" must name two distinct seat names`);
+    const cleaned = val.map((s) => (typeof s === 'string' && s.isWellFormed() && !/[\u0000-\u001f\u007f\s]/.test(s) ? s.trim() : ''));
+    if (!cleaned[0] || !cleaned[1] || cleaned[0] === cleaned[1]) throw bad(`"${key}" must name two distinct seat names`);
+    out.set(key, cleaned);
+  }
+  return out;
+}
+
 export function makeApp(cfg = {}, deps = {}) {
   // where each ticket stands, in one line, kept until the ticket's next event (the home page asks on every draw)
   const lastLines = new Map();
@@ -313,6 +334,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const dm = makeChillacks(cfg.chillacks, deps);
   const hubOutageCfg = parseHubOutageConfig(cfg.chillacks, deferTz);
   const waitAlarmCfg = parseWaitAlarmConfig(cfg, deferTz);
+  const backupAlertSeats = parseBackupAlertSeats(cfg);
   const verify = makeVerifier(cfg.forge, deps);
   const wakeGap = num(cfg.wakeGapMinutes, 3) * MIN;
   // a wake waits until its seat's burst has been quiet this long (or the gap has passed), so five events are one wake
@@ -776,6 +798,45 @@ export function makeApp(cfg = {}, deps = {}) {
     else queueUrgent(text);
   }
 
+  const loadBackupAlerts = () => {
+    try {
+      const raw = JSON.parse(store.meta.get('backup_alerts') || '{}');
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch { return {}; }
+  };
+  let backupAlerts = loadBackupAlerts();
+  const saveBackupAlerts = () => store.meta.set('backup_alerts', JSON.stringify(backupAlerts));
+  const seatsForBackupKey = (key) => {
+    if (!backupAlertSeats) return null;
+    return backupAlertSeats.get(key) || backupAlertSeats.get('_default') || null;
+  };
+  const raiseBackupAlert = (key, kind, text, at = now()) => {
+    const seats = seatsForBackupKey(key);
+    if (!seats) { problem(key, text); return; }
+    const day = new Date(at).toISOString().slice(0, 10);
+    const prev = backupAlerts[key];
+    if (!prev) {
+      const inboxIds = seats.map((seat) => store.inbox.push(seat, { ticket: null, kind: 'backup', text }, at));
+      backupAlerts[key] = { kind, text, since: at, lastSeatDay: day, inboxIds, hubEscalatedAt: null, redEscalatedAt: null };
+      saveBackupAlerts();
+      return;
+    }
+    prev.text = text;
+    if (prev.lastSeatDay !== day) {
+      prev.lastSeatDay = day;
+      prev.inboxIds = seats.map((seat) => store.inbox.push(seat, { ticket: null, kind: 'backup', text }, at));
+    }
+    saveBackupAlerts();
+  };
+  const healBackupAlert = (key, recoveryText, at = now()) => {
+    if (!backupAlertSeats || !backupAlerts[key]) return;
+    delete backupAlerts[key];
+    saveBackupAlerts();
+    const seats = seatsForBackupKey(key);
+    if (seats && recoveryText) {
+      for (const seat of seats) store.inbox.push(seat, { ticket: null, kind: 'backup', text: recoveryText }, at);
+    }
+  };
   function problem(key, text) {
     const k = key + ':' + new Date(now()).toISOString().slice(0, 10);
     if (!urgentTold.has(k)) { urgentTold.add(k); queueUrgent(text); }
@@ -2323,8 +2384,18 @@ export function makeApp(cfg = {}, deps = {}) {
       if (body.every !== undefined && !(Number.isInteger(body.every) && body.every >= 1 && body.every <= 168)) return bad(400, 'bad_request', 'every is how often this copy runs, in whole hours from 1 to 168');
       const kept = { ...(detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {}), by: actor.name };
       if (body.every !== undefined) kept.every = body.every; else delete kept.every;
-      store.drills.record('restore', body.pass === true, kept, now());
-      if (body.pass !== true) problem('restore', 'A backup restore drill failed');
+      const at = now();
+      store.drills.record('restore', body.pass === true, kept, at);
+      if (body.pass !== true) {
+        const errPart = typeof kept.error === 'string' && kept.error.trim() ? `: ${kept.error.trim().slice(0, 160)}` : '';
+        if (backupAlertSeats) {
+          raiseBackupAlert(actor.name, 'drill', `${actor.name}: restore check failed (unproven copy)${errPart}`, at);
+        } else {
+          problem('restore', 'A backup restore drill failed');
+        }
+      } else if (backupAlertSeats) {
+        healBackupAlert(actor.name, `${actor.name}: restore check passed (recovered and green again)`, at);
+      }
       return { status: 200, body: { ok: true } };
     }
     return bad(404, 'not_found', 'no such path');
@@ -2475,6 +2546,44 @@ export function makeApp(cfg = {}, deps = {}) {
         saveHubOutage();
       } catch (err) { log('page failed: ' + err.message); }
     }
+    // Two-seat backup & missing-file escalations (checked live outside quiet hours so healed overnight issues drop silently).
+    if (backupAlertSeats) {
+      for (const [key, entry] of Object.entries(backupAlerts)) {
+        // 2h hub-down / unreachable-seats escalation: a seat is reached only when delivered != null AND gave_up == null.
+        if (!entry.hubEscalatedAt && at - entry.since >= 2 * HOUR) {
+          const rows = store.inbox.byIds(entry.inboxIds || []);
+          const reachedAny = rows.some((r) => r.delivered !== null && r.gave_up === null);
+          if (!reachedAny) {
+            try {
+              await ntfy({
+                title: 'Backup alert (seats unreachable)',
+                message: `Could not reach either seat for ${key} in 2 h: ${entry.text}`,
+                priority: 4,
+                tags: 'warning',
+                click: cfg.publicUrl || '',
+              });
+              entry.hubEscalatedAt = at;
+              saveBackupAlerts();
+            } catch (err) { log('page failed: ' + err.message); }
+          }
+        }
+        // Still-red escalation: 4h for missing attached files, 24h for backup/restore drills.
+        const redWait = entry.kind === 'files' ? 4 * HOUR : DAY;
+        if (!entry.redEscalatedAt && at - entry.since >= redWait) {
+          try {
+            await ntfy({
+              title: entry.kind === 'files' ? 'Missing attached files' : 'Backup needs attention',
+              message: entry.text,
+              priority: 4,
+              tags: 'warning',
+              click: cfg.publicUrl || '',
+            });
+            entry.redEscalatedAt = at;
+            saveBackupAlerts();
+          } catch (err) { log('page failed: ' + err.message); }
+        }
+      }
+    }
     // problems and decisions are separate notices with separate gaps, so neither can crowd the other out
     if (urgent.length && (lastUrgent === undefined || at - lastUrgent >= pageGap)) {
       const lines = urgent; urgent = []; lastUrgent = at;
@@ -2541,14 +2650,22 @@ export function makeApp(cfg = {}, deps = {}) {
         if (w.path) copyFileSync(w.path, join(filesDir, f.sha256 + '.tmp')); else writeFileSync(join(filesDir, f.sha256 + '.tmp'), w.bytes);
         renameSync(join(filesDir, f.sha256 + '.tmp'), join(filesDir, f.sha256)); wrote += 1;
       }
-      if (lost) problem('files', `${lost} attached file${lost === 1 ? ' is' : 's are'} named in the log but missing from the board`);
+      if (lost) {
+        const msg = `${lost} attached file${lost === 1 ? ' is' : 's are'} named in the log but missing from the board`;
+        if (backupAlertSeats) raiseBackupAlert('files', 'files', msg, at);
+        else problem('files', msg);
+      } else if (backupAlertSeats) {
+        healBackupAlert('files', 'All attached files are present again (recovered)', at);
+      }
       store.drills.record('backup', true, { file: `muster-${day}.jsonl`, ...trailer, files: namedFiles.length, filesWritten: wrote, filesLost: lost }, at);
       store.meta.set('last_backup_day', day);
       if (!store.meta.get('first_backup_at')) store.meta.set('first_backup_at', at);
+      if (backupAlertSeats) healBackupAlert('backup', 'Nightly backup succeeded (recovered)', at);
       return { ok: true, file, trailer };
     } catch (err) {
       store.drills.record('backup', false, { error: String(err.message).slice(0, 300) }, at);
-      problem('backup', 'The nightly backup failed');
+      if (backupAlertSeats) raiseBackupAlert('backup', 'backup', `nightly backup failed (unproven copy): ${String(err.message).slice(0, 160)}`, at);
+      else problem('backup', 'The nightly backup failed');
       return { ok: false, error: err.message };
     }
   }
@@ -2911,7 +3028,28 @@ export function makeApp(cfg = {}, deps = {}) {
         const x = exceptions().backup.problems;
         const first = Number(store.meta.get('first_backup_at') || 0);
         // a drill that was never set up is the commonest way to have no backup: say so after two days
-        for (const p of x) if (/no backup in|no restore drill in|has never reported a restore drill/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) problem(p, 'Backups need a look: ' + p);
+        const activeSweepKeys = new Set();
+        for (const p of x) {
+          if (/no backup in|no restore drill in|has never reported a restore drill/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) {
+            if (backupAlertSeats) {
+              const copyMatch = /^([A-Za-z0-9_.-]+):/.exec(p);
+              const alertKey = copyMatch ? copyMatch[1] : 'backup';
+              const fullKey = 'sweep:' + alertKey;
+              activeSweepKeys.add(fullKey);
+              const kindLabel = /failed|has ever passed|unproven/i.test(p) ? 'restore check failed (unproven copy)' : 'missing or stale copy';
+              raiseBackupAlert(alertKey, 'drill', `${alertKey}: ${kindLabel}: ${p}`, at);
+            } else {
+              problem(p, 'Backups need a look: ' + p);
+            }
+          }
+        }
+        if (backupAlertSeats) {
+          for (const key of Object.keys(backupAlerts)) {
+            if (backupAlerts[key].kind === 'drill' && /missing or stale copy/.test(backupAlerts[key].text) && !activeSweepKeys.has('sweep:' + key)) {
+              healBackupAlert(key, `${key}: backup copy is reporting on time again (recovered)`, at);
+            }
+          }
+        }
       }
       if (waitAlarmCfg && waitAlarmCfg.enabled) try {
         const local = localClockParts(at, waitAlarmCfg.clockFmt);
