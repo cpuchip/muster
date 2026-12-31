@@ -422,7 +422,7 @@ test('T515 scope, default HIS-only, tap-only share, immediate Cut off now wipe, 
 });
 
 test('T515 gated canvas token auth, CSP, JS parse, and RULES=16', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   // Mock token-gated canvas (:8186) that refuses reads without Bearer token and tries to sneak an unmarked panel.
   const CANVAS_SECRET = 'canvas-secret-token';
   const canvasSrv = http.createServer((reqIn, resOut) => {

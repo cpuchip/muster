@@ -114,7 +114,7 @@ async function signIn(port, srv, name = 'owner1', clock = Date.now(), opts = {})
 }
 
 test('T548 shared stations never receive words from call:true notes across all pages, APIs, streams, POST replies, and live station switch', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   const clock = Date.UTC(2026, 11, 24, 19, 30, 0); // 2026-12-24
   const srv = makeServer({ callScreen: { enabled: true }, stationIdleMs: 30 * 60 * 1000 }, { now: () => clock });
   const { port } = await srv.listen(0, '127.0.0.1');

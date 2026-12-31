@@ -393,6 +393,7 @@ test('T549 /reports?signed-in check does not mark the newest report as opened', 
     assert.equal(app.api({ name: 'writer', role: 'seat' }, 'POST', `/api/tickets/${tid}/done`, { evidence: 'attached' }).status, 200);
     assert.equal(app.api({ name: 'checker', role: 'seat' }, 'POST', `/api/tickets/${tid}/check-result`, {
       pass: true,
+      method: 'read',
       evidence: `crew-report-json: ${jsonSha}`,
     }).status, 200);
 

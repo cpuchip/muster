@@ -172,7 +172,7 @@ test('the whole loop: open, claim, ask the foreman, promote, page, decide, wake,
   await app.tick();
   assert.equal(sent.dm.at(-1).to, 'bob'); // the reviewer is told
   assert.deepEqual(ok(app.api(as('bob'), 'GET', '/api/me')).toReview.map((t) => t.id), ['T1']);
-  const closed = ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'ran it: green' })).ticket;
+  const closed = ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'ran it: green' })).ticket;
   assert.equal(closed.state, 'checked_done'); assert.equal(closed.closedHow, 'peer');
   assert.deepEqual(closed.doneNote, { evidence: 'commit abc', skipped: 'the slow suite', by: 'ann', at: closed.doneNote.at });
   clock.t += 4 * MIN; await app.tick();
@@ -283,7 +283,7 @@ test('wakes: a failed check, a freed blocker, a cancel and an overturn each reac
   assert.ok(told('ann', /boss lifted the hold/));
   assert.ok(told('ann', /its check failed: test 4 fails/));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done'));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'green' }));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T3/cancel', { reason: 'not needed' }));
   clock.t += 4 * MIN; await app.tick();
   assert.ok(told('cat', /"second" can start: T1 is done and checked/));
@@ -1952,7 +1952,7 @@ test('who was told: a token limited to its own tickets reads only what it was to
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'SECRET title of another lane', worker: 'cat', blockedBy: ['T1'] }));
   ok(app.api(sol, 'POST', '/api/tickets/T1/claim', {}));
   ok(app.api(sol, 'POST', '/api/tickets/T1/done', {}));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'green' }));
   const whole = ok(app.api(as('lead'), 'GET', '/api/tickets/T1')).told;
   assert.ok(whole.some((w) => w.seat === 'bob' && w.kind === 'review')); // a wake to another seat is filed here
   assert.ok(!whole.some((w) => /SECRET/.test(w.text))); // the wake about the other ticket is filed under that ticket (T57)
@@ -2331,7 +2331,7 @@ test('sent and nothing since: a seat the ticket no longer asks is not told about
   ok(app.api(as('lead'), 'POST', '/api/tickets/T1/reassign', { to: 'cat' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('lead'), 'POST', '/api/tickets/T2/set', { fields: { reviewer: 'bob' } }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/check-result', { pass: true, evidence: 'green' })); // which lets T4 start
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T2/check-result', { pass: true, method: 'ran', evidence: 'green' })); // which lets T4 start
   ok(app.api(H, 'POST', '/api/tickets/T3/decide', { approval: 'A1', choice: 'Yes' }));
   clock.t += MIN;
   ok(app.api(as('cat'), 'POST', '/api/tickets/T3/note', { text: 'on it' }));
@@ -2595,7 +2595,7 @@ test('the house: his page lists what seats hold, what closed, what is queued and
   ok(app.api(H, 'POST', '/api/tickets/T1/note', { text: 'his own words are not the news' }));
   clock.t += MIN;
   ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: 'ran the suite: 12 of 12\nmore detail' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'saw it' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, method: 'ran', evidence: 'saw it' }));
   const closedAt = clock.t;
   ok(app.api(as('cat'), 'POST', '/api/tickets/T4/done', { evidence: 'for him' }));
   ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done', { evidence: 'tests pass at def' }));
@@ -2697,14 +2697,14 @@ test('the house: finished work is counted from its close, lines are cut whole, a
   const faces = app.exceptions().working.find((t) => t.id === 'T1').last.text;
   assert.equal(Array.from(faces).length, 140); assert.ok(faces.isWellFormed(), 'the cut never splits a character');
   // five closed tickets: four show, one folds
-  for (const id of ['T3', 'T5']) { ok(app.api(as(id === 'T3' ? 'ann' : 'cat'), 'POST', `/api/tickets/${id}/done`, { evidence: 'x'.repeat(300) })); clock.t += MIN; ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/check-result`, { pass: true, evidence: 'saw it' })); }
+  for (const id of ['T3', 'T5']) { ok(app.api(as(id === 'T3' ? 'ann' : 'cat'), 'POST', `/api/tickets/${id}/done`, { evidence: 'x'.repeat(300) })); clock.t += MIN; ok(app.api(as('bob'), 'POST', `/api/tickets/${id}/check-result`, { pass: true, method: 'ran', evidence: 'saw it' })); }
   const closedLast = clock.t;
   assert.deepEqual(idsOf(app.exceptions().finished), ['T5', 'T3']);   // newest close first
   assert.equal(app.exceptions().finished[0].result.length, 140);
   for (let i = 13; i <= 15; i++) {
     ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'small ' + i, worker: 'ann', reviewer: 'bob', check: { kind: 'review' } }));
     ok(app.api(as('ann'), 'POST', `/api/tickets/T${i}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/T${i}/done`, i === 15 ? undefined : { evidence: 'did ' + i }));
-    ok(app.api(as('bob'), 'POST', `/api/tickets/T${i}/check-result`, { pass: true, evidence: 'ok' }));
+    ok(app.api(as('bob'), 'POST', `/api/tickets/T${i}/check-result`, { pass: true, method: 'ran', evidence: 'ok' }));
   }
   const done = houseSection(views.home(app.exceptions(), H), 'Finished in the last two days \\(5\\)');
   assert.match(done, /<details class="more" data-k="house-done"><summary>1 more<\/summary>/);
@@ -2765,7 +2765,7 @@ test('the house: the line is plain, is never the opposite of where the ticket st
   ok(app.api(as('cat'), 'POST', '/api/tickets/T5/done'));                                    // marked done again, with no words: that is where it stands now
   assert.deepEqual(app.exceptions().working.find((t) => t.id === 'T5').last, { by: 'cat', you: false, text: 'marked it done', at: clock.t });
   // closed, reopened by him, and taken up again: never the old "done" line
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/check-result', { pass: true, evidence: 'fine now' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T5/check-result', { pass: true, method: 'ran', evidence: 'fine now' }));
   ok(app.api(H, 'POST', '/api/tickets/T5/reopen', { note: 'it is wrong on my phone' }));
   clock.t += MIN;
   ok(app.api(as('cat'), 'POST', '/api/tickets/T5/claim'));
@@ -2780,7 +2780,7 @@ test('the house: the line is plain, is never the opposite of where the ticket st
   const bad = '<img src=x onerror=1> & "q"'; const safe = '&lt;img src=x onerror=1&gt; &amp; &quot;q&quot;';
   says(bad);
   ok(app.api(as('ann'), 'POST', '/api/tickets/T6/block', { reason: bad }));
-  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: bad })); ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, evidence: 'ok' }));
+  ok(app.api(as('ann'), 'POST', '/api/tickets/T3/done', { evidence: bad })); ok(app.api(as('bob'), 'POST', '/api/tickets/T3/check-result', { pass: true, method: 'ran', evidence: 'ok' }));
   const page = views.home(app.exceptions(), H);
   for (const title of ['In work now \\(\\d\\)', 'Finished in the last two days \\(1\\)', 'Parked \\(1\\)']) {
     const part = houseSection(page, title);
@@ -2965,7 +2965,7 @@ test('nothing to judge, on his page: no page for it, what was skipped shows, who
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'the reviewer\'s own next', worker: 'cat', blockedBy: [rv] }));
   ok(app.api(as('ann'), 'POST', `/api/tickets/${rv}/claim`)); ok(app.api(as('ann'), 'POST', `/api/tickets/${rv}/done`));
   const before = unblocked('cat').length;
-  ok(app.api(as('cat'), 'POST', `/api/tickets/${rv}/check-result`, { pass: true, evidence: 'read it' }));
+  ok(app.api(as('cat'), 'POST', `/api/tickets/${rv}/check-result`, { pass: true, method: 'read', evidence: 'read it' }));
   assert.equal(unblocked('cat').length, before);
   // a quiet done by a steerer on a ticket he marked: both events are quiet, so the record says nobody was told
   const q = ok(app.api(H, 'POST', '/api/tickets', { title: 'quietly', worker: 'lead', check: ACK })).ticket.id;

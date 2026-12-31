@@ -38,7 +38,7 @@ test('a second reader writes on the ticket, is told when named and when the work
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'commit abc' }));
   assert.ok(inbox(app, as, 'cat').some((i) => i.kind === 'read' && /done and ready for your second read/.test(i.text)), 'told when it is done');
   refused(app.api(as('cat'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'looks fine' }), 403);
-  assert.equal(ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' })).ticket.state, 'checked_done');
+  assert.equal(ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'green' })).ticket.state, 'checked_done');
   // the ticket page names the reader
   const t = app.S.tickets.get('T1');
   const page = views.ticket({ ...app.card(t), told: app.toldOf('T1') }, app.store.eventsOf('T1'), Date.now(), H);
@@ -91,7 +91,7 @@ test('the fresh reader\'s findings: a read after the check passed, no links, a r
   ok(app.api(as('lead'), 'POST', '/api/tickets', { title: 'one', project: 'alpha', worker: 'ann', reviewer: 'bob', readers: ['cat'], check: { kind: 'review' } }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/claim'));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'commit abc' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'green' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'green' }));
   assert.equal(app.S.tickets.get('T1').state, 'checked_done');
   ok(app.api(as('cat'), 'POST', '/api/tickets/T1/note', { text: 'my read, after the close' }));
   refused(app.api(as('ann'), 'POST', '/api/tickets/T1/note', { text: 'the worker after the close' }), 409, 'closed');

@@ -87,7 +87,7 @@ test('T243: done on an epic is refused while a child is open, by every door that
   ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: false, evidence: 'T4 is open' })); // sending it back is never refused
   ok(app.api(as('lead'), 'POST', '/api/tickets/T4/cancel', { reason: 'folded in' }));
   ok(app.api(as('ann'), 'POST', '/api/tickets/T1/done', { evidence: 'all of it' }));
-  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, evidence: 'fine' }));
+  ok(app.api(as('bob'), 'POST', '/api/tickets/T1/check-result', { pass: true, method: 'ran', evidence: 'fine' }));
   assert.equal(app.S.tickets.get('T1').state, 'checked_done');
   // no open child is put under a closed epic, and a done ticket with open children is not made an epic
   refused(app.api(as('lead'), 'POST', '/api/tickets', { title: 'after', project: 'alpha', parent: 'E1' }), 400, 'bad_request');

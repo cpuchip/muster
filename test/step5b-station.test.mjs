@@ -41,7 +41,7 @@ async function signIn(port, srv, name = 'owner1', clock = Date.now(), opts = {})
 }
 
 test('shared station allowlist: reads rooms and tickets, writes notes, touches, and signs itself out; other routes answer 403 station', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   let clock = 1798173000000;
   const srv = makeServer({ stationIdleMs: 5000, callScreen: { enabled: true } }, { now: () => clock });
   const app = srv.app;

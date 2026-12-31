@@ -38,7 +38,7 @@ function publish(app, over = {}, { labels = ['crew-log'], pass = true, review = 
   }));
   assert.equal(app.api(WRITER, 'POST', `/api/tickets/${id}/done`, { evidence: 'attached' }).status, 200);
   if (review) {
-    const r = app.api(CHECKER, 'POST', `/api/tickets/${id}/check-result`, { pass, evidence: evidence ?? `heard all of it\ncrew-log-json: ${json}` });
+    const r = app.api(CHECKER, 'POST', `/api/tickets/${id}/check-result`, { pass, ...(pass ? { method: 'ran' } : {}), evidence: evidence ?? `heard all of it\ncrew-log-json: ${json}` });
     assert.equal(r.status, 200, JSON.stringify(r.body));
   }
   return { id, sha, json };
@@ -114,7 +114,7 @@ test('the pages: behind his sign-in, played from the list, nothing but plain tex
       const label = { labels: ['crew-report'], evidence: 'x' };
       const { id } = publish(app, { kind: undefined, day, title: 'Daily', report: [{ seat: 'alpha', text: 'REPORT' }], audio: null }, { ...label, review: false });
       const json = app.S.tickets.get(id).files.at(-1).sha256;
-      assert.equal(app.api(CHECKER, 'POST', `/api/tickets/${id}/check-result`, { pass: true, evidence: `crew-report-json: ${json}` }).status, 200);
+      assert.equal(app.api(CHECKER, 'POST', `/api/tickets/${id}/check-result`, { pass: true, method: 'ran', evidence: `crew-report-json: ${json}` }).status, 200);
     };
     daily('2026-12-24');
     order(await (await get('/reports')).text(), 'Newest crew log', 'A &lt;b&gt;story', 'REPORT', 'Older crew logs');

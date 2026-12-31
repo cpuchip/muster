@@ -86,7 +86,7 @@ async function signIn(port, srv, name = 'owner1', clock = Date.now(), opts = {})
 }
 
 test('T516 named screens, tap & voice move ("Show Logs", "Put Engineering on Spare"), locked guard, and voice private-share refusal', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   let clock = 1798150000000;
   const srv = makeServer({
     stationIdleMs: 2000,

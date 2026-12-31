@@ -429,7 +429,7 @@ test('an overturned decision stops the work until he says go on', () => {
   ok(w.go(A, { kind: 'request_approval', ticket: 'T1', what: 'ok?', options: ['y', 'n'] }));
   ok(w.go(F, { kind: 'answer', ticket: 'T1', approval: 'A1', note: 'yours' }));
   ok(w.go(A, { kind: 'done', ticket: 'T1' }));
-  ok(w.go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  ok(w.go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'ok' }));
   ok(w.go(H, { kind: 'overturn', ticket: 'T1', approval: 'A1' }));
   assert.equal(w.t().state, 'checked_done');
 });
@@ -480,7 +480,7 @@ test('done needs a check and, for a review, a reviewer; no one who worked a tick
   no(go(H, { kind: 'set', ticket: 'T1', fields: { reviewer: 'fore' } }), 'reviewer_is_worker'); // even the human cannot make a worker the reviewer
   const other = { name: 'fore2', role: 'foreman' };
   no(go(other, { kind: 'set', ticket: 'T1', fields: { reviewer: 'fore' } }), 'reviewer_is_worker');
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ran it: green' }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'ran it: green' }));
   assert.equal(t().state, 'checked_done');
 });
 
@@ -503,7 +503,7 @@ test('a review is reported only by the assigned reviewer, with what it saw; a fa
   ok(go(B, { kind: 'check_result', ticket: 'T1', pass: false, evidence: 'test 4 fails' }));
   assert.equal(t().state, 'claimed'); assert.equal(t().lastCheck.pass, false);
   ok(go(A, { kind: 'done', ticket: 'T1' }));
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'all green' }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'all green' }));
   assert.equal(t().state, 'checked_done'); assert.equal(t().closedHow, 'peer'); assert.equal(t().closedSelf, false);
 });
 
@@ -581,7 +581,7 @@ test('blockers: a ticket waits until each is checked; a dead blocker is reported
   ok(go(A, { kind: 'claim', ticket: 'T1' }));
   ok(go(A, { kind: 'done', ticket: 'T1' }));
   no(go(B, { kind: 'claim', ticket: 'T2' }), 'blocked_by');
-  ok(go(C, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  ok(go(C, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'ok' }));
   ok(go(B, { kind: 'claim', ticket: 'T2' }));
   ok(go(F, { kind: 'open', title: 'third', project: 'alpha', blockedBy: ['T2'] }));
   ok(go(F, { kind: 'cancel', ticket: 'T2', reason: 'dropped' }));
@@ -753,7 +753,7 @@ test('requests that name no actor, no ticket or no known kind are refused, and s
   ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: null } })); // a steerer may clear a check; then nothing can pass the ticket
   no(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }), 'no_check');
   ok(go(F, { kind: 'set', ticket: 'T1', fields: { check: { kind: 'review' } } }));
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'ok' }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'ok' }));
   no(go(A, { kind: 'note', ticket: 'T1', text: 'after the close' }), 'closed');
   no(go(H, { kind: 'reopen', ticket: 'T1', note: 'x'.repeat(1001) }), 'bad_request');
   no(go(H, { kind: 'grant_create', kindName: 'releases', scope: '' }), 'bad_request');
@@ -945,7 +945,7 @@ test('the text limits raised 2026-11-22 hold at their edges: why, note, block re
   ok(go(A, { kind: 'unblock', ticket: 'T1' }));
   no(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence + 1) }), 'bad_request');
   ok(go(A, { kind: 'done', ticket: 'T1', evidence: 'e'.repeat(LIMITS.evidence) }));
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'e'.repeat(LIMITS.evidence) }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'e'.repeat(LIMITS.evidence) }));
 });
 
 /* --- goal tickets (T144) --------------------------------------------------------------------------------- */
@@ -977,7 +977,7 @@ test('goal tickets: a done that leaves a limit unanswered is refused by name; on
   assert.deepEqual(d.answers, [{ name: 'L1', limit: 'no page in quiet hours', answer: both.L1 }, { name: 'L2', limit: 'no test is deleted or skipped', answer: both.L2 }]);
   assert.deepEqual(d.spent, { hours: 3, tokens: 1200 });
   assert.equal(S.tickets.get('T1').state, 'claimed_done'); // the check is still someone else's
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'read both answers against the diff' }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'read', evidence: 'read both answers against the diff' }));
   assert.equal(S.tickets.get('T1').state, 'checked_done');
   const R = replay(JSON.parse(JSON.stringify(log)));
   assert.deepEqual(R.tickets.get('T1'), S.tickets.get('T1'));
@@ -1137,7 +1137,7 @@ test('goal: a limit keeps its name when the goal changes, a new one gets a new n
   assert.deepEqual(S.tickets.get('T1').goal.limits, [{ name: 'L4', text: 'd' }]); // taking a goal off does not hand its names out again
   ok(go(A, { kind: 'done', ticket: 'T1', answers: { L4: 'd held' }, spent: { hours: -0, tokens: -0 } }));
   assert.ok(Object.is(S.tickets.get('T1').doneNote.spent.hours, 0) && Object.is(S.tickets.get('T1').doneNote.spent.tokens, 0));
-  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, evidence: 'd held' }));
+  ok(go(B, { kind: 'check_result', ticket: 'T1', pass: true, method: 'ran', evidence: 'd held' }));
   // once it is closed its goal is the record of what it was held to
   no(go(F, { kind: 'set', ticket: 'T1', fields: { goal: null } }), 'wrong_state');
   no(go(H, { kind: 'set', ticket: 'T1', fields: { goal: { ...GOAL, budget: { hours: 99 } } } }), 'wrong_state');

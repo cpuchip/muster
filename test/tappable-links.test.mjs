@@ -375,6 +375,7 @@ test('T604/T717 http: owner sees tappable links across /, /t/:id, /advisors/:id,
     assert.equal(app.api(WORKER, 'POST', '/api/tickets/T3/done', { evidence: 'Report ready' }).status, 200);
     assert.equal(app.api(REVIEWER, 'POST', '/api/tickets/T3/check-result', {
       pass: true,
+      method: 'read',
       evidence: `Checked\ncrew-report-json: ${reportSha}`,
     }).status, 200);
 

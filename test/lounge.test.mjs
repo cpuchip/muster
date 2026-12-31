@@ -93,6 +93,7 @@ function publishReport(app, { jsonObj, audioBytes = null }) {
   assert.equal(app.api(ALPHA, 'POST', `/api/tickets/${id}/done`, { evidence: 'attached' }).status, 200);
   assert.equal(app.api(CHECKER, 'POST', `/api/tickets/${id}/check-result`, {
     pass: true,
+    method: 'read',
     evidence: `crew-report-json: ${jsonSha}`,
   }).status, 200);
   return id;

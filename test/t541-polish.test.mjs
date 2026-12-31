@@ -44,7 +44,7 @@ async function signIn(port, srv, name = 'owner1', clock = Date.now(), opts = {})
 }
 
 test('T541 crew-room pictures: accepts 400 KB image (above 256 KB JSON cap), rejects >512 KB, and cleans up old files on replace and delete', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't541-media-'));
   const filesDir = path.join(tmpDir, 'files');
   const srv = makeServer({ db: path.join(tmpDir, 'board.db') }, { filesDir });

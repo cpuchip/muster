@@ -258,6 +258,7 @@ function publishReport(app, as, { project, worker, reviewer, day, title, body })
   ok(app.api(as(worker), 'POST', `/api/tickets/${id}/done`, { evidence: 'ready' }));
   ok(app.api(as(reviewer), 'POST', `/api/tickets/${id}/check-result`, {
     pass: true,
+    method: 'ran',
     evidence: `Checked.\ncrew-report-json: ${sha}`,
   }));
   return id;

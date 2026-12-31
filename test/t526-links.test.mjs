@@ -76,6 +76,7 @@ function publishTicket(app, { label, evidenceKey, jsonObj, audioBytes = null, au
   assert.equal(app.api(WRITER, 'POST', `/api/tickets/${id}/done`, { evidence: 'attached', skipped: 'none' }).status, 200);
   assert.equal(app.api(REVIEWER, 'POST', `/api/tickets/${id}/check-result`, {
     pass: true,
+    method: 'ran',
     evidence: `Checked.\n${evidenceKey}: ${jsonSha}\n`,
   }).status, 200);
   return { id, jsonSha, audioSha };

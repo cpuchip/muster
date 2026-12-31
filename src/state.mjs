@@ -15,7 +15,7 @@ import { firstLine } from './line.mjs';
 
 /* The version of these rules. Every event carries it, and a log written under other rules is refused whole
  * rather than folded into something its writers did not mean. */
-export const RULES = 16; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
+export const RULES = 17; // 3: a ticket keeps its files (attach). 4: an asker takes back its own ask (withdraw_approval). 5: holdings (hold_grant, hold_extend, hold_close). 6: a seat's day (day_set). 7: goal tickets (goal on open and set; answers and spent on done). 8: a seat that takes a goal off does not work that ticket until someone who did not take it off sets one (goalLiftedBy). 9: second readers (readers on open and set): a named reader writes notes and attaches files on the ticket, and never passes its check. 10: blind reads, a choice per ticket (blind on open and set; on a blind ticket with readers, until its reads open, a reader's marked read and the reviewer's notes are sealed, neither attaches a file, the reviewer adds no link and gives its verdict only after they open; reads_open, by the human or by the board when every reader and the reviewer has marked a read, the ticket closes, 48 hours pass after done, or no reader is left, opens them for good; making a ticket blind again starts a new round), and a reviewer notes on a closed ticket.
 // 11, the board read like an issue tracker (epic T242, 2026-12-04), five additions under one number:
 //   T243 epics: epic on open and set; an epic is named E with its number (T stays the id, in every event), an E is read
 //     wherever a ticket is named and refused for a ticket that is not an epic; done, and a passing check, are refused on
@@ -90,7 +90,7 @@ export const FIELDS = { open: ['title', 'why', 'project', 'labels', 'owner', 'wo
   claim: [], heartbeat: ['hours'], note: ['text', 'read', 'about', 'audience', 'call'], reads_open: ['why'], link: ['url', 'label'], set: ['fields'], reassign: ['to'],
   request_approval: ['what', 'why', 'against', 'action', 'options', 'grantKind', 'recommend', 'expiresAt', 'expiresInMinutes', 'ready_for', 'effects'],
   promote: ['approval', 'recommend', 'against', 'ready_for'], tag_approval: ['approval', 'ready_for'], defer_approval: ['approval', 'until', 'when', 'label', 'clear'], answer: ['approval', 'note'], decide_approval: ['approval', 'choice', 'note', 'ends', 'grant'],
-  withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence'],
+  withdraw_approval: ['approval', 'reason'], block: ['reason'], unblock: [], done: ['evidence', 'skipped', 'answers', 'spent'], check_result: ['pass', 'evidence', 'method'],
   overturn: ['approval', 'note'], reopen: ['note'], fail: ['reason'], cancel: ['reason'], gate_close: [],
   hold_grant: ['resource', 'holder', 'terms', 'from', 'until', 'claim', 'request', 'ticket', 'boxCheck'],
   hold_extend: ['holding', 'until', 'terms'], hold_close: ['holding', 'released', 'reading'],
@@ -1425,15 +1425,33 @@ export function decide(S, actor, req, now, ctx = {}) {
         return refuse('blind', `${t.id}'s reads are blind: write your review as a note marked read; your verdict comes once the reads open`);
       }
       const stray = strayFields(req);
-      if (stray.length) return refuse('bad_request', `a check result reads pass and evidence, so ${stray.join(', ')} would be lost: send what was seen as evidence`);
+      if (stray.length) return refuse('bad_request', `a check result reads pass, evidence and method, so ${stray.join(', ')} would be lost: send what was seen as evidence`);
       if (req.pass !== true && req.pass !== false) return refuse('bad_request', 'pass must be true or false');
       // the second door to a closed epic: a child opened under it while its check waited. Sending it back stays open to all
       if (req.pass && t.epic === true) { const kids = openChildren(S, t); if (kids.length) return refuse('open_children', `${epicName(t)} is an epic and ${kids.join(', ')} under it ${kids.length === 1 ? 'is' : 'are'} still open; it passes when they are closed`); }
       if (!optText(req.evidence, LIMITS.evidence)) return refuse('bad_request', `evidence is at most ${LIMITS.evidence} characters`);
       if (k === 'review' && !(req.evidence || '').trim()) return refuse('bad_request', 'a review says what it saw: evidence is required');
+      const hasMethod = req.method !== undefined && req.method !== null;
+      let method = null;
+      if (k === 'review') {
+        if (req.pass === true) {
+          if (req.method !== 'ran' && req.method !== 'read') {
+            return refuse('bad_request', 'a passing review must say how you checked it: send method "ran" (you ran it) or "read" (you read it only)');
+          }
+          method = req.method;
+        } else if (hasMethod) {
+          if (req.method !== 'ran' && req.method !== 'read') {
+            return refuse('bad_request', 'method must be "ran" (you ran it) or "read" (you read it only)');
+          }
+          method = req.method;
+        }
+      } else if (hasMethod) {
+        return refuse('bad_request', 'method is only for peer reviews');
+      }
       // a check its own worker chose proves less than one somebody else set; the record says which it was
       const self = !!t.checkBy && t.workedBy.includes(t.checkBy);
       return accept([ev('check_result', { pass: req.pass, evidence: req.evidence || '', how: k === 'review' ? 'peer' : k === 'human' ? 'human' : 'forge', self,
+        ...(method ? { method } : {}),
         lease: req.pass ? null : nextLease(t.worker) })]);
     }
     case 'overturn': {
@@ -1985,7 +2003,7 @@ export function apply(S, e) {
     case 'unblock': t.state = 'claimed'; t.blocked = null; t.hold = null; t.lease = e.lease; break;
     case 'done': t.state = 'claimed_done'; t.doneNote = { evidence: e.evidence, skipped: e.skipped, by: e.by, at: e.at, ...(e.answers ? { answers: e.answers, spent: e.spent } : {}) }; pause(); break;
     case 'check_result':
-      t.lastCheck = { pass: e.pass, by: e.by, evidence: e.evidence, how: e.how, self: !!e.self, at: e.at };
+      t.lastCheck = { pass: e.pass, by: e.by, evidence: e.evidence, how: e.how, self: !!e.self, at: e.at, ...(e.method ? { method: e.method } : {}) };
       if (e.pass) { t.state = 'checked_done'; t.lease = null; t.closedHow = e.how; t.closedSelf = !!e.self; } else { t.state = 'claimed'; t.lease = e.lease; }
       break;
     case 'overturn': {

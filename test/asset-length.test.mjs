@@ -206,7 +206,7 @@ async function setupBoardWithAssets() {
   assert.equal(jr.status, 200);
   const jsonSha = jr.body.ticket.files.at(-1).sha256;
   assert.equal(app.api(WORKER, 'POST', `/api/tickets/${tid}/done`, { evidence: 'attached' }).status, 200);
-  assert.equal(app.api(REVIEWER, 'POST', `/api/tickets/${tid}/check-result`, { pass: true, evidence: `ok\ncrew-report-json: ${jsonSha}` }).status, 200);
+  assert.equal(app.api(REVIEWER, 'POST', `/api/tickets/${tid}/check-result`, { pass: true, method: 'read', evidence: `ok\ncrew-report-json: ${jsonSha}` }).status, 200);
 
   const { port } = await srv.listen(0, '127.0.0.1');
   const signin = await fetch(`http://127.0.0.1:${port}/signin`, {

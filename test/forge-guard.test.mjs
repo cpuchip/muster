@@ -47,7 +47,7 @@ function seedDoneCommit(app, as, { title, repo, commit = 'abc1234', branch = 'ma
 }
 
 test('T506: 50 tickets on 3 unseen repos over a simulated day ask once per repo, survive restarts, show plain notice, and resume when token appears', async () => {
-  assert.equal(RULES, 16, 'T506 must not bump RULES');
+  assert.equal(RULES, 17, 'RULES is 17');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muster-t506-'));
   const dbPath = path.join(dir, 'board.db');
   const tokenFile = path.join(dir, 'github-token');

@@ -378,7 +378,7 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
     assert.equal(epDone.status, 200, JSON.stringify(epDone.json));
     const epPass = await req(port, 'POST', `/api/tickets/${epTid}/check-result`, {
       headers: { Authorization: `Bearer ${revTok}` },
-      body: { pass: true, evidence: `Checked.\ncrew-log-json: ${jsonSha}` },
+      body: { pass: true, method: 'ran', evidence: `Checked.\ncrew-log-json: ${jsonSha}` },
     });
     assert.equal(epPass.status, 200, JSON.stringify(epPass.json));
 
@@ -410,7 +410,7 @@ test('T512 furnished: Bridge asks (why/against/decide/SSE), 1-day statuses (cap 
       assert.equal((await req(port, 'POST', `/api/tickets/${rTid}/done`, { headers: { Authorization: `Bearer ${epWorker}` }, body: { evidence: 'Report attached.', skipped: 'none' } })).status, 200);
       const rPass = await req(port, 'POST', `/api/tickets/${rTid}/check-result`, {
         headers: { Authorization: `Bearer ${revTok}` },
-        body: { pass: true, evidence: `Checked.\ncrew-report-json: ${rSha}` },
+        body: { pass: true, method: 'ran', evidence: `Checked.\ncrew-report-json: ${rSha}` },
       });
       assert.equal(rPass.status, 200, JSON.stringify(rPass.json));
     }

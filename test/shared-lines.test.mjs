@@ -71,7 +71,7 @@ test('sharedProjects config defaults empty, rejects typos, and gates sharing str
   assert.throws(() => parseSharedProjects({ shared_projects: ['alpha'] }), /sharedProjects/);
   assert.throws(() => parseSharedProjects({ sharedProjects: 'alpha' }), /array/);
   assert.ok(TOKEN_ROLES.includes('outward'));
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
 
   let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
   const s = makeServer({ db: ':memory:', humanRequireMeshOrHttps: false }, { now: () => clock });

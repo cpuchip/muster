@@ -137,7 +137,7 @@ function publishReportTicket(app, {
   }
   if (!skipDone && !skipReview && checkKind === 'review') {
     const ev = evidenceOverride !== null ? evidenceOverride : `Verified text and audio.\ncrew-report-json: ${jsonSha}`;
-    const rev = app.api(reviewer, 'POST', `/api/tickets/${id}/check-result`, { pass, evidence: ev });
+    const rev = app.api(reviewer, 'POST', `/api/tickets/${id}/check-result`, { pass, ...(pass ? { method: 'ran' } : {}), evidence: ev });
     assert.equal(rev.status, 200, `review failed: ${JSON.stringify(rev)}`);
   }
   return { id, jsonSha, audioSha };
@@ -681,7 +681,7 @@ function publishFreeAudioTicket(app, {
     const ev = evidenceOverride !== null
       ? evidenceOverride
       : `Listened.\nfree-time-day: ${day}\nfree-time-audio: ${audioSha}${secLine}`;
-    const rev = app.api(reviewer, 'POST', `/api/tickets/${id}/check-result`, { pass, evidence: ev });
+    const rev = app.api(reviewer, 'POST', `/api/tickets/${id}/check-result`, { pass, ...(pass ? { method: 'ran' } : {}), evidence: ev });
     assert.equal(rev.status, 200, `review failed: ${JSON.stringify(rev)}`);
   }
   return { id, audioSha };

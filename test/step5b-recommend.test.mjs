@@ -7,7 +7,7 @@ import { buildAsksSnapshot, CALL_JS } from '../src/call.mjs';
 import * as views from '../src/views.mjs';
 
 test('step5b point 1: changed recommendation names who recommends on Bridge, Projects, Call, and Short list', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   let clock = 1798170000000;
   const srv = makeServer({ callScreen: { enabled: true } }, { now: () => clock });
   const app = srv.app;

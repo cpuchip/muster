@@ -613,7 +613,7 @@ test('crew rooms backup & restore: items, pictures, house clearance, removals, t
     app.api({ name: 'crew2', role: 'seat' }, 'POST', '/api/heartbeat', { box: 'node-beta', vendor: 'test' });
 
     // 1. Empty board backup carries crew_rooms: 0 without bumping RULES
-    assert.equal(RULES, 16, 'RULES must stay 16');
+    assert.equal(RULES, 17, 'RULES must stay 17');
     const emptyBk = exportBackup(app.store, now());
     assert.equal(emptyBk.trailer.crew_rooms, 0);
     assert.match(emptyBk.trailer.crew_rooms_sha256, /^[0-9a-f]{64}$/);

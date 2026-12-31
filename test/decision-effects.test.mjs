@@ -115,7 +115,7 @@ test('T447 T225 shape: human decision with effects sets check and reviewer atomi
 
   // Worker can immediately file done and rev can review and close the ticket
   assert.equal(app.api(as('ann'), 'POST', `/api/tickets/${t1}/done`, { evidence: 'verified clean' }).status, 200);
-  const pass = app.api(as('rev'), 'POST', `/api/tickets/${t1}/check-result`, { pass: true, evidence: 'checked and passes' });
+  const pass = app.api(as('rev'), 'POST', `/api/tickets/${t1}/check-result`, { pass: true, method: 'ran', evidence: 'checked and passes' });
   assert.equal(pass.status, 200);
   assert.equal(pass.body.ticket.state, 'checked_done');
 

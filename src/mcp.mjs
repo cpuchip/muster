@@ -27,7 +27,7 @@ export const TOOLS = [
   tool('muster_unblock', 'Lift a hold. A worker lifts only its own block; a hold from a lead, the router or the human is lifted by them or someone above them; after an expired ask, ask again.', { id: str }, ['id']),
   tool('muster_done', 'Say your ticket is done, and say what you skipped. It is finished only when its check passes; you cannot report that yourself. One exception: a ticket he himself marked as having nothing to judge (human, mode ack, set by him; not back from a failed check; worked by you alone) closes on your word, so the first line of its evidence must say what was done. A ticket with a goal never closes on your word: answer every one of its limits by name with its evidence (answers: {"L1": "...", "L2": "..."}) and say what you spent (spent: {hours, tokens where you can count them}); a done that leaves a limit unanswered is refused.',
     { id: str, evidence: str, skipped: str, answers: { type: 'object' }, spent: { type: 'object' } }, ['id']),
-  tool('muster_review', 'As the assigned reviewer, report whether a ticket passes, with what you saw.', { id: str, pass: { type: 'boolean' }, evidence: str }, ['id', 'pass', 'evidence']),
+  tool('muster_review', 'As the assigned reviewer, report whether a ticket passes, with what you saw. A passing review must include method: "ran" (you ran it) or "read" (you read it only).', { id: str, pass: { type: 'boolean' }, evidence: str, method: { type: 'string', enum: ['ran', 'read'] } }, ['id', 'pass', 'evidence']),
   tool('muster_attach', 'Attach a file (a screenshot, a log) to a ticket you work, review, steer or were named a second reader on. data is the file in base64, up to 8 MB; for anything larger (a video, a build) run scripts/attach.sh <ticket> <file>, which streams it. A picture shows and a video or sound plays on the card the human reads. Files the human attached are fetched over HTTP: GET /api/tickets/<id>/files/<sha256>.', { id: str, name: str, type: str, data: str }, ['id', 'name', 'data']),
   tool('muster_inbox', 'What the board has for you since you last acknowledged. Each item is a nudge; the ticket is the record.'),
   tool('muster_inbox_ack', 'Acknowledge inbox items up to an id.', { upTo: { type: 'number' } }, ['upTo']),
@@ -73,7 +73,7 @@ function call(app, actor, name, a) {
     case 'muster_block': return P('block', { reason: a.reason });
     case 'muster_unblock': return P('unblock');
     case 'muster_done': return P('done', { evidence: a.evidence, skipped: a.skipped, answers: a.answers, spent: a.spent });
-    case 'muster_review': return P('check-result', { pass: a.pass, evidence: a.evidence });
+    case 'muster_review': return P('check-result', { pass: a.pass, evidence: a.evidence, ...(a.method !== undefined ? { method: a.method } : {}) });
     case 'muster_attach': return P('attach', { name: a.name, type: a.type, data: a.data });
     case 'muster_inbox': return app.api(actor, 'GET', '/api/inbox');
     case 'muster_inbox_ack': return app.api(actor, 'POST', '/api/inbox/ack', { upTo: a.upTo });

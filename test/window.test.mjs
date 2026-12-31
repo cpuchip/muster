@@ -423,7 +423,7 @@ test('live drawers populate decidedWeek from calls and freshMedia from unopened 
     assert.equal(att.status, 200);
     const sha = att.body.ticket.files.at(-1).sha256;
     assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: rep.id, evidence: 'Report ready' }).ok, true);
-    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: rep.id, pass: true, evidence: `Checked\ncrew-report-json: ${sha}` }).ok, true);
+    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: rep.id, pass: true, method: 'read', evidence: `Checked\ncrew-report-json: ${sha}` }).ok, true);
   }
 
   const r = await b.req('/api/bridge/galaxy', { cookie: b.humanCookie });
@@ -1013,14 +1013,14 @@ test('stars stay within 1 px across finish, add to 1-job project, 3 days, and ne
     const tk = openTicket(b, { title: 'Finished ' + i, project: ['Alpha', 'Beta', 'Gamma'][i % 3], worker: 'Alice', reviewer: 'Bob' });
     assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tk.id }).ok, true);
     assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: tk.id, evidence: 'ok' }).ok, true);
-    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, evidence: 'ok' }).ok, true);
+    assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, method: 'read', evidence: 'ok' }).ok, true);
     finishedIds.push(tk.id);
   }
   b.clock.t += 3600_000;
   const deltaOne = openTicket(b, { title: 'Delta solo job', project: 'Delta', worker: 'Alice', reviewer: 'Bob' });
   assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: deltaOne.id }).ok, true);
   assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: deltaOne.id, evidence: 'ok' }).ok, true);
-  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: deltaOne.id, pass: true, evidence: 'ok' }).ok, true);
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: deltaOne.id, pass: true, method: 'read', evidence: 'ok' }).ok, true);
   finishedIds.push(deltaOne.id);
 
   // Move to Tuesday 2026-03-03 10:00 CST (mid-week)
@@ -1038,7 +1038,7 @@ test('stars stay within 1 px across finish, add to 1-job project, 3 days, and ne
 
   // 1. Finish the early active job -> every other finished star stays within 1 px
   assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: earlyActive.id, evidence: 'done' }).ok, true);
-  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: earlyActive.id, pass: true, evidence: 'ok' }).ok, true);
+  assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: earlyActive.id, pass: true, method: 'read', evidence: 'ok' }).ok, true);
   await cli.triggerPoll();
   const posAfterFinish = starMap();
   assert.ok(maxMove(pos0, posAfterFinish, finishedIds) <= 1, 'finishing an early job moved other finished stars by > 1 px');
@@ -1101,7 +1101,7 @@ test('canceling a pre-week ticket at a bucket boundary does not turn arms, and a
       if (k < 10) {
         assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'claim', ticket: tk.id }).ok, true);
         assert.equal(b.app.act({ name: 'Alice', role: 'seat' }, { kind: 'done', ticket: tk.id, evidence: 'ok' }).ok, true);
-        assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, evidence: 'ok' }).ok, true);
+        assert.equal(b.app.act({ name: 'Bob', role: 'seat' }, { kind: 'check_result', ticket: tk.id, pass: true, method: 'read', evidence: 'ok' }).ok, true);
       } else if (pi === 0 && !cancelTarget) {
         cancelTarget = tk.id;
       }

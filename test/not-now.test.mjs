@@ -69,7 +69,7 @@ function makeHumanAsk(app, as, { project = 'Beta', worker = 'ann', asker = 'rout
 }
 
 test('T498 rules and backup: RULES is 16, OLDEST_RULES is 2, timed and own-words deferrals round-trip cleanly', () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   assert.equal(OLDEST_RULES, 2);
   const { app, as, clock } = rig();
   const q1 = makeHumanAsk(app, as, { what: 'Timed question' });
@@ -83,7 +83,7 @@ test('T498 rules and backup: RULES is 16, OLDEST_RULES is 2, timed and own-words
   assert.equal(r2.body.ignored, undefined);
 
   const bak = exportBackup(app.store, clock.t);
-  assert.match(bak.text.split('\n')[0], /"rules":16/);
+  assert.match(bak.text.split('\n')[0], /"rules":17/);
   const ver = verifyBackup(bak.text);
   assert.equal(ver.ok, true, ver.reason);
 

@@ -104,7 +104,7 @@ async function pairHouseScreen(port, origin, humanCookie, { name = 'Spare', room
 }
 
 test('T543 paired House screen on crew shows only second-seat passed items via shared filter, zero private leaks, strict media auth', async () => {
-  assert.equal(RULES, 16);
+  assert.equal(RULES, 17);
   let clock = 1798170000000;
   const srv = makeServer({
     houseScreenInactivityMs: 60_000,
