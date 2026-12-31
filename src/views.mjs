@@ -259,7 +259,7 @@ header.top nav>a{white-space:nowrap;flex:0 0 auto}
 .nav-more>summary::after{content:'\\25BE';font-size:11px;line-height:1}
 .nav-more[open]>summary::after{content:'\\25B4'}
 .nav-more>summary.on{color:var(--ink);border-color:var(--accent);font-weight:600}
-.nav-more-list{position:absolute;top:calc(100% + 1px);left:0;min-width:184px;max-width:min(240px,calc(100vw - 32px));max-height:min(420px,calc(100vh - 110px));max-height:min(420px,calc(100dvh - 110px));overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:4px 0;box-shadow:0 10px 28px rgba(0,0,0,.18);z-index:60;display:flex;flex-direction:column}
+.nav-more-list{position:absolute;top:calc(100% + 1px);left:0;min-width:184px;max-width:min(240px,calc(100vw - 32px));max-height:min(480px,calc(100vh - 110px));max-height:min(480px,calc(100dvh - 110px));overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:4px 0;box-shadow:0 10px 28px rgba(0,0,0,.18);z-index:60;display:flex;flex-direction:column}
 .nav-more-list a{color:var(--muted);text-decoration:none;min-height:44px;padding:0 14px;display:flex;align-items:center;font-size:14px;white-space:nowrap;border-bottom:none}
 .nav-more-list a:hover,.nav-more-list a:focus-visible{background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--ink)}
 .nav-more-list a.on{color:var(--ink);font-weight:600;background:color-mix(in srgb,var(--accent) 14%,transparent);border-bottom:none}
@@ -749,12 +749,12 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
   const moreNav = [
     ['/p', 'Projects'],
     ['/tickets', 'Tickets'],
+    ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
+    ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
     ['/holdings', 'Holdings'],
     ['/hub', 'Hub'],
     ['/canvas', 'Canvas'],
     ...(!isStation ? [['/usage', 'Tokens'], ['/grants', 'Setup']] : []),
-    ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
-    ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
   ];
   const renderNavItem = ([h, l, ext]) => ext
     ? `<a href="${esc(h)}" rel="noreferrer noopener">${esc(l)}</a>`

@@ -47,7 +47,7 @@ test('T720: primary nav has Short list, New, Reports, Crew, Call; More holds Pro
     assert.doesNotMatch(summaryMatch[1], /class="on"/);
 
     const moreLabels = [...morePart.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].map((m) => m[1]);
-    assert.deepEqual(moreLabels, ['Projects', 'Tickets', 'Holdings', 'Hub', 'Canvas', 'Tokens', 'Setup', 'Library', 'Ship', 'Chat']);
+    assert.deepEqual(moreLabels, ['Projects', 'Tickets', 'Ship', 'Chat', 'Library', 'Holdings', 'Hub', 'Canvas', 'Tokens', 'Setup']);
   });
 });
 
