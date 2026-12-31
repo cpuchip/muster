@@ -63,7 +63,7 @@ export function scanGitRepo({ path: repoPath, name, lead = null, upstream: expli
     return items;
   }
   if (fetch) {
-    const fr = git(repoPath, ['fetch', '--quiet', '--prune'], { allowFail: true });
+    const fr = git(repoPath, ['fetch', '--quiet'], { allowFail: true });
     if (!fr.ok) {
       items.push({
         kind: 'scan_warning',
@@ -122,7 +122,18 @@ export function scanRetiredBoards({ dir, defaultLead = null, now = Date.now() })
     const cardsFile = join(dir, ent.name, 'cards.json');
     if (!existsSync(cardsFile)) continue;
     let parsed;
-    try { parsed = JSON.parse(readFileSync(cardsFile, 'utf8')); } catch { continue; }
+    try {
+      parsed = JSON.parse(readFileSync(cardsFile, 'utf8'));
+    } catch {
+      items.push({
+        kind: 'scan_warning',
+        repo: clean(ent.name, 64),
+        lead: defaultLead,
+        key: `scan_warn:retired:${clean(ent.name, 40)}:cards`,
+        label: 'unreadable cards.json on retired board',
+      });
+      continue;
+    }
     const cards = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.cards) ? parsed.cards : []);
     for (const c of cards) {
       if (!c || typeof c !== 'object' || c.pick !== null) continue;
@@ -152,7 +163,18 @@ export function runWaitScan(cfg, { now = Date.now() } = {}) {
   for (const b of cfg.retiredBoards || []) {
     items.push(...scanRetiredBoards({ ...b, now }));
   }
-  return { box: clean(cfg.box, 64), items: items.slice(0, 100) };
+  let out = items;
+  if (items.length > 100) {
+    out = items.slice(0, 99);
+    out.push({
+      kind: 'scan_warning',
+      repo: null,
+      lead: cfg.defaultLead ? clean(cfg.defaultLead, 64) : null,
+      key: 'scan_warn:truncated',
+      label: `wait-scan truncated at 100 items (${items.length} found; ${items.length - 99} omitted)`,
+    });
+  }
+  return { box: clean(cfg.box, 64), items: out };
 }
 
 async function main() {

@@ -455,14 +455,18 @@ export function planPacedWakes(items, {
       continue;
     }
     if (used < roomSlots) {
-      // Keep liberty wakes standalone: if a seat has ticket wakes beside a liberty wake, send ticket wakes first
-      // and leave liberty for the next slot so it arrives in its own clean DM with no ticket footer.
-      const nonLiberty = g.items.filter((i) => i.kind !== 'liberty');
-      const libertyItems = g.items.filter((i) => i.kind === 'liberty');
+      // Keep liberty and wait_alarm wakes standalone: if a seat has ticket wakes beside one, send ticket wakes
+      // first and leave the standalone message for the next slot so it arrives cleanly with its own formatting.
+      const isStandalone = (i) => i.kind === 'liberty' || i.kind === 'wait_alarm';
+      const regular = g.items.filter((i) => !isStandalone(i));
+      const standalone = g.items.filter(isStandalone);
       let batch; let rest;
-      if (nonLiberty.length && libertyItems.length) {
-        batch = maxItemsPerDm > 0 ? nonLiberty.slice(0, maxItemsPerDm) : nonLiberty;
-        rest = [...(maxItemsPerDm > 0 ? nonLiberty.slice(maxItemsPerDm) : []), ...libertyItems];
+      if (regular.length && standalone.length) {
+        batch = maxItemsPerDm > 0 ? regular.slice(0, maxItemsPerDm) : regular;
+        rest = [...(maxItemsPerDm > 0 ? regular.slice(maxItemsPerDm) : []), ...standalone];
+      } else if (standalone.length > 1) {
+        batch = [standalone[0]];
+        rest = standalone.slice(1);
       } else {
         batch = maxItemsPerDm > 0 ? g.items.slice(0, maxItemsPerDm) : g.items;
         rest = maxItemsPerDm > 0 ? g.items.slice(maxItemsPerDm) : [];
@@ -483,11 +487,12 @@ export function planPacedWakes(items, {
 }
 
 export function wakeText(items, boardUrl) {
-  const oneLiberty = items.length === 1 && items[0].kind === 'liberty';
-  const clean = (i) => (oneLiberty ? String(i.text ?? '').replace(CTRL_KEEP_NL, ' ').trim() : sanitizeLine(i.text));
+  const preserveNl = (i) => i.kind === 'liberty' || i.kind === 'wait_alarm';
+  const oneMultiLine = items.length === 1 && preserveNl(items[0]);
+  const clean = (i) => (preserveNl(i) ? String(i.text ?? '').replace(CTRL_KEEP_NL, ' ').trim() : sanitizeLine(i.text));
   const lines = items.map((i) => '- ' + clean(i));
   const head = items.length === 1 ? '[muster] ' + clean(items[0]) : `[muster] ${items.length} things for you:\n` + lines.join('\n');
-  if (oneLiberty) return head + '\nNo reply needed.';
+  if (oneMultiLine) return head + '\nNo reply needed.';
   if (items.every((i) => i.kind === 'watcher' || i.kind === 'hub_back' || i.kind === 'wait_alarm' || i.kind === 'backup')) return head + '\nNo reply needed.'; // no ticket to point at
   const first = items.find((i) => i.ticket); // watcher news has no ticket and may sort first
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'

@@ -21,15 +21,16 @@ const SEATS_CFG = {
 function rig({ startAt = NOON, backupAlertSeats = SEATS_CFG, cfg = {} } = {}) {
   const clock = { t: startAt };
   const sent = { dm: [], ntfy: [] };
-  const net = { hubMode: 'ok', seatStatus: new Map() };
+  const net = { hubMode: 'ok', seatStatus: new Map(), away: new Set() };
   const logs = [];
   const fetch = async (url, init = {}) => {
     if (String(url).endsWith('/send')) {
       const m = JSON.parse(init.body);
       if (net.hubMode === 'network') throw new TypeError('fetch failed');
       if (net.seatStatus.has(m.to)) return { ok: false, status: net.seatStatus.get(m.to), text: async () => '' };
-      sent.dm.push({ ...m, at: clock.t });
-      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, delivered_to: 1 }) };
+      const deliveredTo = net.away.has(m.to) ? 0 : 1;
+      sent.dm.push({ ...m, at: clock.t, delivered_to: deliveredTo });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, delivered_to: deliveredTo }) };
     }
     if (String(url).startsWith('https://ntfy.example')) {
       sent.ntfy.push({ at: clock.t, title: init.headers?.Title || '', body: String(init.body || '') });
@@ -215,4 +216,32 @@ test('backupAlertSeats config validation rejects typos and non-pair seat lists',
   assert.throws(() => makeApp({ backupAlertSeats: { _default: ['ann'] } }), /two distinct seat names/);
   assert.throws(() => makeApp({ backupAlertSeats: { _default: ['ann', 'ann'] } }), /two distinct seat names/);
   assert.doesNotThrow(() => makeApp({ backupAlertSeats: SEATS_CFG }));
+});
+
+test('backup alert with both seats away (delivered_to: 0) does NOT count as reached and escalates at 2h unless acked', async () => {
+  // Case A: both seats away -> hub returns delivered_to: 0 -> neither reached -> 2h phone escalation fires!
+  const a = rig();
+  a.net.away.add('ann');
+  a.net.away.add('bob');
+  assert.equal(a.app.api(a.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: false }).status, 200);
+  for (let i = 0; i < 40; i++) {
+    await a.app.tick();
+    a.clock.t += 5 * MIN;
+  }
+  assert.equal(a.sent.ntfy.length, 1, 'both seats away (delivered_to: 0) must escalate to phone at 2h');
+  assert.match(a.sent.ntfy[0].body, /could not reach either seat/i);
+
+  // Case B: both seats away at send time, then bob reads and acks its inbox before 2h -> reached -> NO 2h escalation!
+  const b = rig();
+  b.net.away.add('ann');
+  b.net.away.add('bob');
+  assert.equal(b.app.api(b.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: false }).status, 200);
+  await b.app.tick();
+  b.clock.t += 30 * MIN;
+  const q = b.app.api(b.tok.bob, 'GET', '/api/inbox');
+  const up = Math.max(...(q.body.items || []).map((x) => x.id));
+  assert.equal(b.app.api(b.tok.bob, 'POST', '/api/inbox/ack', { upTo: up }).status, 200);
+  b.clock.t += 2 * HOUR;
+  await b.app.tick();
+  assert.equal(b.sent.ntfy.length, 0, 'inbox ack before 2h counts as reached and suppresses 2h escalation');
 });

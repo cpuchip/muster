@@ -817,7 +817,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const prev = backupAlerts[key];
     if (!prev) {
       const inboxIds = seats.map((seat) => store.inbox.push(seat, { ticket: null, kind: 'backup', text }, at));
-      backupAlerts[key] = { kind, text, since: at, lastSeatDay: day, inboxIds, hubEscalatedAt: null, redEscalatedAt: null };
+      backupAlerts[key] = { kind, text, since: at, lastSeatDay: day, inboxIds, reachedAt: null, hubEscalatedAt: null, redEscalatedAt: null };
       saveBackupAlerts();
       return;
     }
@@ -2336,8 +2336,21 @@ export function makeApp(cfg = {}, deps = {}) {
     if (seg[1] === 'inbox') {
       if (method === 'GET') return { status: 200, body: { ok: true, items: store.inbox.pending(actor.name) } };
       if (method === 'POST' && seg[2] === 'ack') {
-        const acked = store.inbox.ack(actor.name, Number.isFinite(body.upTo) ? body.upTo : 0, now());
-        if (acked > 0) notifyListeners();
+        const ackAt = now();
+        const upTo = Number.isFinite(body.upTo) ? body.upTo : 0;
+        const acked = store.inbox.ack(actor.name, upTo, ackAt);
+        if (acked > 0) {
+          if (backupAlertSeats) {
+            let changed = false;
+            for (const entry of Object.values(backupAlerts)) {
+              if (entry.reachedAt) continue;
+              const rows = store.inbox.byIds(entry.inboxIds || []);
+              if (rows.some((r) => r.acked !== null)) { entry.reachedAt = ackAt; changed = true; }
+            }
+            if (changed) saveBackupAlerts();
+          }
+          notifyListeners();
+        }
         return { status: 200, body: { ok: true, acked } };
       }
     }
@@ -2364,6 +2377,16 @@ export function makeApp(cfg = {}, deps = {}) {
       if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'wait items are posted with a reporter token');
       const c = checkWaitItemsPost(body, now());
       if (!c.ok) return bad(400, 'bad_request', c.message);
+      if (!waitAlarmCfg || !waitAlarmCfg.boxes.some((b) => b.box === c.report.box)) {
+        return bad(400, 'bad_request', `unknown wait-alarm box "${c.report.box}"`);
+      }
+      const seatSet = new Set(knownSeats());
+      const humanSet = new Set(store.human.names());
+      for (const item of c.report.items) {
+        if (item.lead && (humanSet.has(item.lead) || !seatSet.has(item.lead))) {
+          item.lead = null;
+        }
+      }
       store.meta.set('wait_items:' + c.report.box, JSON.stringify(c.report));
       let knownBoxes = [];
       try { knownBoxes = JSON.parse(store.meta.get('wait_items_boxes') || '[]'); } catch { knownBoxes = []; }
@@ -2434,7 +2457,19 @@ export function makeApp(cfg = {}, deps = {}) {
           roomWakeTimes.push(at); // only successful sends consume room-wide wake slots
           const owed = handed === 0 ? g.items.filter((i) => i.kind === 'watcher') : [];
           const delivered = g.items.filter((i) => !owed.includes(i));
-          store.inbox.markDelivered(delivered.map((i) => i.id), at);
+          const deliveredIds = delivered.map((i) => i.id);
+          store.inbox.markDelivered(deliveredIds, at);
+          if (backupAlertSeats && handed !== 0 && deliveredIds.length) {
+            const idSet = new Set(deliveredIds);
+            let changed = false;
+            for (const entry of Object.values(backupAlerts)) {
+              if (!entry.reachedAt && (entry.inboxIds || []).some((id) => idSet.has(id))) {
+                entry.reachedAt = at;
+                changed = true;
+              }
+            }
+            if (changed) saveBackupAlerts();
+          }
           if (delivered.some((i) => i.kind === 'decided')) notifyListeners();
           if (owed.length) { watcherRetryAt.set(g.key, at + WATCHER_RETRY); log(g.key + ' is away; its watcher news stays owed'); }
           else if (handed !== 0) watcherRetryAt.delete(g.key); // a wake nobody got says nothing about the seat being back
@@ -2549,10 +2584,11 @@ export function makeApp(cfg = {}, deps = {}) {
     // Two-seat backup & missing-file escalations (checked live outside quiet hours so healed overnight issues drop silently).
     if (backupAlertSeats) {
       for (const [key, entry] of Object.entries(backupAlerts)) {
-        // 2h hub-down / unreachable-seats escalation: a seat is reached only when delivered != null AND gave_up == null.
+        // 2h hub-down / unreachable-seats escalation: handed to nobody (delivered_to: 0) does NOT count as reached;
+        // a seat counts as reached only when the hub handed it to a live listener (reachedAt) or the seat acked its inbox.
         if (!entry.hubEscalatedAt && at - entry.since >= 2 * HOUR) {
           const rows = store.inbox.byIds(entry.inboxIds || []);
-          const reachedAny = rows.some((r) => r.delivered !== null && r.gave_up === null);
+          const reachedAny = Boolean(entry.reachedAt) || rows.some((r) => r.acked !== null);
           if (!reachedAny) {
             try {
               await ntfy({
@@ -3068,9 +3104,15 @@ export function makeApp(cfg = {}, deps = {}) {
               } catch { /* ignore corrupt meta */ }
             }
           }
+          let waitStartedAt = Number(store.meta.get('wait_alarm_started_at') || 0);
+          if (!waitStartedAt) {
+            waitStartedAt = at;
+            store.meta.set('wait_alarm_started_at', String(at));
+          }
           const bySeat = collectWaitItems({
             S, eventsOf: store.eventsOf, waitReports, waitCfg: waitAlarmCfg,
-            foremen: foremen(), startedAt, at,
+            foremen: foremen(), humanNames: new Set(store.human.names()),
+            knownSeats: new Set(knownSeats()), startedAt: waitStartedAt, at,
           });
           let trackedSeats = [];
           try { trackedSeats = JSON.parse(store.meta.get('wait_alarm_seats') || '[]'); } catch { trackedSeats = []; }

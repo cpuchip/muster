@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { makeApp } from '../src/app.mjs';
 import { exportBackup } from '../src/backup.mjs';
-import { scanGitRepo, scanRetiredBoards } from '../scripts/wait-scan.mjs';
+import { runWaitScan, scanGitRepo, scanRetiredBoards } from '../scripts/wait-scan.mjs';
 
 const H = { name: 'boss', role: 'human' };
 const HOUR = 60 * 60 * 1000;
@@ -47,7 +47,7 @@ function rig({ startAt = THU_14, waitAlarm = { hour: 14, tz: 'UTC', weeklyDay: 1
   for (const [n, role] of [['lead', 'foreman'], ['ann', 'seat'], ['bob', 'seat'], ['cat', 'seat'], ['rep', 'reporter']]) {
     tok[n] = app.store.tokens.verify(app.store.tokens.mint(n, role, clock.t));
   }
-  assert.equal(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: 'bob' }).status, 200);
+  assert.equal(app.api(H, 'POST', '/api/projects', { name: 'alpha', lead: 'bob', quiet: true }).status, 200);
   const digestsFor = (seat) => sent.dm.filter((m) => m.to === seat && /Waiting work|Weekly waiting-work digest/.test(m.text));
   return { app, clock, sent, logs, tok, digestsFor };
 }
@@ -263,7 +263,7 @@ test('wait-alarm: daily delta vs silence vs weekly full list, and cleared item r
 });
 
 test('POST /api/wait-items: reporter-only auth, strict input caps/sanitization, and zero scanner text in events or backups', () => {
-  const r = rig();
+  const r = rig({ waitAlarm: { hour: 14, tz: 'UTC', weeklyDay: 1, staleHours: 36, boxes: [{ box: 'box-a', lead: 'bob' }] } });
   assert.equal(r.app.api(r.tok.ann, 'POST', '/api/wait-items', { box: 'box-a', items: [] }).status, 403);
   assert.equal(r.app.api(r.tok.rep, 'POST', '/api/wait-items', { box: 'bad\nbox', items: [] }).status, 400);
   assert.equal(r.app.api(r.tok.rep, 'POST', '/api/wait-items', {
@@ -379,5 +379,112 @@ test('waitAlarm config validation rejects typos, Sunday weeklyDay, duplicate box
   assert.throws(() => makeApp({ waitAlarm: { boxes: [{ box: 'a' }, { box: 'a' }] } }), /duplicate box/);
   assert.throws(() => makeApp({ waitAlarm: { staleHours: 0 } }), /staleHours/);
   assert.doesNotThrow(() => makeApp({ waitAlarm: { enabled: true, hour: 14, weeklyDay: 1, staleHours: 36, boxes: [{ box: 'box-a', lead: 'bob' }] } }));
+});
+
+test('POST /api/wait-items rejects unconfigured box, never routes to human or unknown seat, and digest sends one line per item to hub', async () => {
+  const mon = Date.UTC(2027, 0, 4, 14, 5, 0);
+  const r = rig({
+    startAt: mon,
+    waitAlarm: { hour: 14, tz: 'UTC', weeklyDay: 1, staleHours: 36, boxes: [{ box: 'box-a', lead: 'bob' }] },
+  });
+
+  // 1. Unconfigured box is refused with 400
+  const uncfg = r.app.api(r.tok.rep, 'POST', '/api/wait-items', {
+    box: 'box-zzz',
+    items: [{ kind: 'branch', label: 'sneaky', lead: 'boss' }],
+  });
+  assert.equal(uncfg.status, 400);
+
+  // 2. Item naming human ('boss') or unknown seat ('ghost') falls back to box lead ('bob'), never to human
+  const items60 = Array.from({ length: 60 }, (_, i) => ({
+    kind: 'branch',
+    repo: 'r',
+    label: `unmerged local branch number-${i}`,
+    days: 9,
+    lead: i === 0 ? 'boss' : (i === 1 ? 'ghost' : undefined),
+  }));
+  const ok = r.app.api(r.tok.rep, 'POST', '/api/wait-items', { box: 'box-a', items: items60 });
+  assert.equal(ok.status, 200);
+  await r.app.tick();
+
+  assert.equal(r.sent.dm.filter((m) => m.to === 'boss').length, 0, 'wait-alarm must NEVER DM the human');
+  assert.equal(r.sent.dm.filter((m) => m.to === 'ghost').length, 0, 'wait-alarm must NEVER DM an unknown seat');
+  const bobDms = r.digestsFor('bob');
+  assert.equal(bobDms.length, 1);
+  // Real text received by hub has one line per item (\n- ), not flattened into one paragraph
+  assert.match(bobDms[0].text, /\n- /);
+  const seen = (bobDms[0].text.match(/number-\d+/g) || []).length;
+  assert.equal(seen, 60, 'all 60 items must reach the lead');
+
+  // 3. Even if a ticket state somehow names the human as reviewer, wait-alarm never DMs the human
+  const o = r.app.api(H, 'POST', '/api/tickets', {
+    title: 'human reviewed',
+    project: 'alpha',
+    worker: 'ann',
+    reviewer: 'cat',
+    check: { kind: 'review' },
+  });
+  assert.equal(o.status, 200);
+  assert.equal(r.app.api(r.tok.ann, 'POST', `/api/tickets/${o.body.ticket.id}/claim`, {}).status, 200);
+  assert.equal(r.app.api(r.tok.ann, 'POST', `/api/tickets/${o.body.ticket.id}/done`, { evidence: 'ok' }).status, 200);
+  r.app.S.tickets.get(o.body.ticket.id).reviewer = 'boss';
+  r.clock.t += 6 * DAY;
+  await r.app.tick();
+  assert.equal(r.sent.dm.filter((m) => m.to === 'boss').length, 0, 'human reviewer must never receive wait-alarm DM');
+});
+
+test('never-reported box timestamp persists across restarts and wait-scan warns on truncation and corrupt cards.json without --prune', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-wait-smalls-'));
+  const db = join(dir, 'muster.db');
+  const boards = join(dir, 'boards');
+  try {
+    // 1. Persisted never-reported timestamp does not jump on restart
+    const tStart = Date.UTC(2027, 0, 5, 14, 0, 0); // Tue 14:00Z
+    const wCfg = { hour: 14, tz: 'UTC', weeklyDay: 1, staleHours: 36, boxes: [{ box: 'box-a', lead: 'bob' }] };
+    const fetchStub = async (url, init) => {
+      if (String(url).endsWith('/send')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, delivered_to: 1 }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    };
+    const app1 = makeApp({
+      db, publicUrl: 'http://board.example:8150', wakeSettleSeconds: 0, unansweredMinutes: 0,
+      chillacks: { url: 'http://hub.example', from: 'muster', token: 'ht' }, waitAlarm: wCfg,
+    }, { now: () => tStart, fetch: fetchStub, log: () => {} });
+    await app1.tick();
+    const firstMsg = app1.store.inbox.ofSeat('bob')[0].text;
+    app1.store.close();
+
+    // Restart 6 days later on Monday (weekly digest repeats the never-reported line) -> must still show original date (05/01/2027), NOT 11/01/2027!
+    const tMon = Date.UTC(2027, 0, 11, 14, 0, 0);
+    const app2 = makeApp({
+      db, publicUrl: 'http://board.example:8150', wakeSettleSeconds: 0, unansweredMinutes: 0,
+      chillacks: { url: 'http://hub.example', from: 'muster', token: 'ht' }, waitAlarm: wCfg,
+    }, { now: () => tMon, fetch: fetchStub, log: () => {} });
+    await app2.tick();
+    const secondMsg = app2.store.inbox.ofSeat('bob').at(-1).text;
+    app2.store.close();
+    const since1 = firstMsg.match(/since ([^)]+)/)?.[1];
+    const since2 = secondMsg.match(/since ([^)]+)/)?.[1];
+    assert.ok(since1 && since1 === since2, `never-reported since jumped on restart: ${since1} vs ${since2}`);
+
+    // 2. Unreadable cards.json emits scan_warning (never silent)
+    mkdirSync(join(boards, 'broken-board'), { recursive: true });
+    writeFileSync(join(boards, 'broken-board', 'cards.json'), '{not valid json');
+    const badCards = scanRetiredBoards({ dir: boards, defaultLead: 'bob', now: tStart });
+    assert.equal(badCards.length, 1);
+    assert.equal(badCards[0].kind, 'scan_warning');
+    assert.match(badCards[0].label, /cards\.json/i);
+
+    // 3. > 100 items in runWaitScan emits truncation scan_warning inside the 100-item cap
+    mkdirSync(join(boards, 'huge-board'), { recursive: true });
+    const many = Array.from({ length: 105 }, (_, i) => ({ id: `c${i}`, title: `card ${i}`, frm: 'bob', pick: null, at: '2027-01-01T00:00:00Z' }));
+    writeFileSync(join(boards, 'huge-board', 'cards.json'), JSON.stringify(many));
+    const res = runWaitScan({ box: 'box-a', retiredBoards: [{ dir: boards, defaultLead: 'bob' }] }, { now: tStart });
+    assert.equal(res.items.length, 100);
+    assert.ok(res.items.some((x) => x.kind === 'scan_warning' && /truncat/i.test(x.label)), 'must emit scan_warning on truncation');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

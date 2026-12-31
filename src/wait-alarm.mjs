@@ -112,7 +112,9 @@ export function localClockParts(ms, clockFmt) {
   return { y, m, d, hh, mm, ss, weekday, day, isoWeek };
 }
 
-function localMidnightMs(y, m, d, clockFmt) {
+function localMidnightMs(y, m, d, clockFmt, cache) {
+  const k = `${y}-${m}-${d}`;
+  if (cache && cache.has(k)) return cache.get(k);
   const target = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
   let guess = target;
   for (let i = 0; i < 4; i++) {
@@ -122,12 +124,13 @@ function localMidnightMs(y, m, d, clockFmt) {
     if (diff === 0) break;
     guess -= diff;
   }
+  if (cache) cache.set(k, guess);
   return guess;
 }
 
 /* elapsedExcludingSundaysMs(fromMs, toMs, clockFmt): exact elapsed ms in [fromMs, toMs] with every
  * wall-clock Sunday in the configured timezone removed, so Monday never counts Sunday as waiting time. */
-export function elapsedExcludingSundaysMs(fromMs, toMs, clockFmt) {
+export function elapsedExcludingSundaysMs(fromMs, toMs, clockFmt, cache = null) {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return 0;
   let total = 0;
   let cur = fromMs;
@@ -135,7 +138,7 @@ export function elapsedExcludingSundaysMs(fromMs, toMs, clockFmt) {
   for (let guard = 0; guard < 4000 && cur < toMs; guard++) {
     const p = localClockParts(cur, clockFmt);
     const nextDate = new Date(Date.UTC(p.y, p.m - 1, p.d + 1));
-    let nextMid = localMidnightMs(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), clockFmt);
+    let nextMid = localMidnightMs(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), clockFmt, cache);
     if (nextMid <= cur) nextMid = cur + HOUR;
     const segEnd = Math.min(toMs, nextMid);
     if (p.weekday !== 0) total += (segEnd - cur);
@@ -205,43 +208,48 @@ export function checkWaitItemsPost(body, at) {
   return { ok: true, report: { box: bx.value, at, items } };
 }
 
-export function collectWaitItems({ S, eventsOf, waitReports, waitCfg, foremen, startedAt, at }) {
+export function collectWaitItems({ S, eventsOf, waitReports, waitCfg, foremen, humanNames = new Set(), knownSeats = null, startedAt, at }) {
   const bySeat = new Map();
+  const isHuman = (name) => Boolean(name && humanNames.has(name));
+  const isValidSeat = (name) => Boolean(name && !isHuman(name) && (!knownSeats || knownSeats.has(name)));
   const add = (seat, key, text) => {
-    if (!seat) return;
+    if (!seat || isHuman(seat)) return;
     let list = bySeat.get(seat);
     if (!list) { list = []; bySeat.set(seat, list); }
     if (!list.some((x) => x.key === key)) list.push({ key, text });
   };
   const addLeadOrForemen = (project, key, text) => {
     const lead = leadOf(S, project);
-    if (lead) add(lead, key, text);
+    if (lead && !isHuman(lead)) add(lead, key, text);
     else for (const f of foremen) add(f, key, text);
   };
   const addTargetOrForemen = (seat, key, text) => {
-    if (seat) add(seat, key, text);
+    if (seat && !isHuman(seat)) add(seat, key, text);
     else for (const f of foremen) add(f, key, text);
   };
   const fmtWhen = (ms) => waitCfg.timeFmt.format(new Date(ms));
+  const midCache = new Map();
 
   for (const t of S.tickets.values()) {
-    const evs = eventsOf(t.id);
-    const tag = `${t.id}${t.project ? ` (${t.project})` : ''} "${t.title}"`;
     if (t.state === 'claimed_done' && (!t.check || t.check.kind === 'review')) {
+      const evs = eventsOf(t.id);
+      const tag = `${t.id}${t.project ? ` (${t.project})` : ''} "${t.title}"`;
       const doneEv = evs.findLast((e) => e.kind === 'done');
       const since = doneEv ? doneEv.at : (t.doneNote ? t.doneNote.at : t.updated);
-      const elapsed = elapsedExcludingSundaysMs(since, at, waitCfg.clockFmt);
+      const elapsed = elapsedExcludingSundaysMs(since, at, waitCfg.clockFmt, midCache);
       const days = Math.floor(elapsed / DAY);
       if (days >= 3) {
         if (!t.reviewer) {
           addLeadOrForemen(t.project, `done_no_rev:${t.id}`, `${tag}: done ${days}d with no reviewer`);
+        } else if (isHuman(t.reviewer)) {
+          addLeadOrForemen(t.project, `done_rev_lead:${t.id}`, `${tag}: waiting on reviewer ${t.reviewer} (${days}d)`);
         } else {
           add(t.reviewer, `done_rev:${t.id}`, `${tag}: waiting for your review (${days}d)`);
           if (days >= 5) {
             const lead = leadOf(S, t.project);
-            if (lead && lead !== t.reviewer) {
+            if (lead && lead !== t.reviewer && !isHuman(lead)) {
               add(lead, `done_rev_lead:${t.id}`, `${tag}: waiting on reviewer ${t.reviewer} (${days}d)`);
-            } else if (!lead) {
+            } else if (!lead || isHuman(lead)) {
               for (const f of foremen) {
                 if (f !== t.reviewer) add(f, `done_rev_lead:${t.id}`, `${tag}: waiting on reviewer ${t.reviewer} (${days}d)`);
               }
@@ -251,9 +259,11 @@ export function collectWaitItems({ S, eventsOf, waitReports, waitCfg, foremen, s
       }
     } else if (t.state === 'blocked') {
       if (Number.isFinite(t.notBefore) && t.notBefore > at) continue;
+      const evs = eventsOf(t.id);
+      const tag = `${t.id}${t.project ? ` (${t.project})` : ''} "${t.title}"`;
       const blockEv = evs.findLast((e) => e.kind === 'block' || e.kind === 'approval_expire' || (e.kind === 'overturn' && e.stop));
       const since = blockEv ? blockEv.at : t.updated;
-      const elapsed = elapsedExcludingSundaysMs(since, at, waitCfg.clockFmt);
+      const elapsed = elapsedExcludingSundaysMs(since, at, waitCfg.clockFmt, midCache);
       const days = Math.floor(elapsed / DAY);
       if (days >= 14) {
         addLeadOrForemen(t.project, `blocked:${t.id}`, `${tag}: blocked ${days}d`);
@@ -275,14 +285,16 @@ export function collectWaitItems({ S, eventsOf, waitReports, waitCfg, foremen, s
     }
   }
 
-  // Fresh scanner items (branches >= 7d, retired board cards, fetch warnings)
+  // Fresh scanner items (only configured boxes; only known non-human seats, else the box's lead)
   for (const [box, rep] of waitReports) {
+    if (!boxLead.has(box)) continue;
     if (staleBoxes.has(box) || at - rep.at > waitCfg.staleMs) continue;
     const fallbackLead = boxLead.get(box) || null;
     for (const item of rep.items || []) {
       const prefix = item.repo ? `${box}/${item.repo}` : box;
       const suffix = Number.isInteger(item.days) ? ` (${item.days}d)` : '';
-      addTargetOrForemen(item.lead || fallbackLead, item.key, `${prefix}: ${item.label}${suffix}`);
+      const target = isValidSeat(item.lead) ? item.lead : fallbackLead;
+      addTargetOrForemen(target, item.key, `${prefix}: ${item.label}${suffix}`);
     }
   }
 
