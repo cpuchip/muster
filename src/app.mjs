@@ -20,6 +20,7 @@ import { checkPost, usageView } from './usage.mjs';
 import { parseClaudeAuthConfig, checkStatusPost, buildClaudeAuthView, MAX_EXPIRY_MS } from './claude-auth.mjs';
 import { parseLibertyConfig, localClock, selectLibertySeats } from './liberty.mjs';
 import { parseWatchersConfig, checkWatcherPost } from './watchers.mjs';
+import { parseWaitAlarmConfig, localClockParts, checkWaitItemsPost, collectWaitItems, buildWaitDigest } from './wait-alarm.mjs';
 import { FREE_TIME_AUDIO_LABEL, REPORT_LABEL, EPISODE_LABEL, parseReportsConfig, collectEpisodes, collectReports, fmtDurationWords, fmtShortDate, isRealCalendarDate } from './reports.mjs';
 import { parseSharedProjects, generateSharedRef, buildOutwardPayload } from './outward.mjs';
 
@@ -311,6 +312,7 @@ export function makeApp(cfg = {}, deps = {}) {
   const ntfy = makeNtfy(cfg.ntfy, deps);
   const dm = makeChillacks(cfg.chillacks, deps);
   const hubOutageCfg = parseHubOutageConfig(cfg.chillacks, deferTz);
+  const waitAlarmCfg = parseWaitAlarmConfig(cfg, deferTz);
   const verify = makeVerifier(cfg.forge, deps);
   const wakeGap = num(cfg.wakeGapMinutes, 3) * MIN;
   // a wake waits until its seat's burst has been quiet this long (or the gap has passed), so five events are one wake
@@ -1876,7 +1878,9 @@ export function makeApp(cfg = {}, deps = {}) {
     // a collector token posts the hub's counts, token counts, box checks, and dates-only Claude auth expiry, and does nothing else
     const collectorMay = method === 'POST' && (((seg[1] === 'hub' || seg[1] === 'usage' || seg[1] === 'claude-auth') && seg.length === 2) || (seg[1] === 'holdings' && seg[2] === 'check' && seg.length === 3));
     if (actor.role === 'collector' && !collectorMay) return bad(403, 'role', 'a collector token only posts the hub counts, the token counts, box checks, and Claude sign-in dates');
-    const reporterMay = (seg[1] === 'drills' && method === 'POST') || (seg[1] === 'backup' && method === 'GET');
+    const reporterMay = (seg[1] === 'drills' && method === 'POST')
+      || (seg[1] === 'backup' && method === 'GET')
+      || (seg[1] === 'wait-items' && seg.length === 2 && method === 'POST');
     if (seg[1] === 'backup' && seg[2] === 'files' && method === 'GET') {
       // the attached files (and crew room pictures), for the machine that keeps the second copy: the list, then each file by its sha256
       if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'backups are fetched with a reporter token');
@@ -2293,6 +2297,21 @@ export function makeApp(cfg = {}, deps = {}) {
       // the whole record, for the machine that keeps the second copy: a reporter token or the human, never a seat
       if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'backups are fetched with a reporter token');
       return { status: 200, text: exportBackup(store, now()).text };
+    }
+
+    if (seg[1] === 'wait-items' && seg.length === 2 && method === 'POST') {
+      if (actor.role !== 'reporter' && actor.role !== 'human') return bad(403, 'role', 'wait items are posted with a reporter token');
+      const c = checkWaitItemsPost(body, now());
+      if (!c.ok) return bad(400, 'bad_request', c.message);
+      store.meta.set('wait_items:' + c.report.box, JSON.stringify(c.report));
+      let knownBoxes = [];
+      try { knownBoxes = JSON.parse(store.meta.get('wait_items_boxes') || '[]'); } catch { knownBoxes = []; }
+      if (!Array.isArray(knownBoxes)) knownBoxes = [];
+      if (!knownBoxes.includes(c.report.box)) {
+        knownBoxes.push(c.report.box);
+        store.meta.set('wait_items_boxes', JSON.stringify(knownBoxes));
+      }
+      return { status: 200, body: { ok: true, box: c.report.box, count: c.report.items.length } };
     }
 
     if (seg[1] === 'drills' && method === 'POST') {
@@ -2894,6 +2913,50 @@ export function makeApp(cfg = {}, deps = {}) {
         // a drill that was never set up is the commonest way to have no backup: say so after two days
         for (const p of x) if (/no backup in|no restore drill in|has never reported a restore drill/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) problem(p, 'Backups need a look: ' + p);
       }
+      if (waitAlarmCfg && waitAlarmCfg.enabled) try {
+        const local = localClockParts(at, waitAlarmCfg.clockFmt);
+        // Closed Sundays send nothing; ordinary days send at or after waitAlarmCfg.hour.
+        if (local.weekday !== 0 && local.hh >= waitAlarmCfg.hour) {
+          const waitReports = new Map();
+          let boxList = [];
+          try { boxList = JSON.parse(store.meta.get('wait_items_boxes') || '[]'); } catch { boxList = []; }
+          if (Array.isArray(boxList)) {
+            for (const bx of boxList) {
+              try {
+                const rep = JSON.parse(store.meta.get('wait_items:' + bx) || 'null');
+                if (rep && typeof rep === 'object' && typeof rep.box === 'string' && Number.isFinite(rep.at)) {
+                  waitReports.set(rep.box, rep);
+                }
+              } catch { /* ignore corrupt meta */ }
+            }
+          }
+          const bySeat = collectWaitItems({
+            S, eventsOf: store.eventsOf, waitReports, waitCfg: waitAlarmCfg,
+            foremen: foremen(), startedAt, at,
+          });
+          let trackedSeats = [];
+          try { trackedSeats = JSON.parse(store.meta.get('wait_alarm_seats') || '[]'); } catch { trackedSeats = []; }
+          if (!Array.isArray(trackedSeats)) trackedSeats = [];
+          const allSeats = new Set([...trackedSeats, ...bySeat.keys()]);
+          let seatsChanged = false;
+          for (const seat of allSeats) {
+            if (!trackedSeats.includes(seat)) { trackedSeats.push(seat); seatsChanged = true; }
+            if (store.meta.get('wait_alarm_day:' + seat) === local.day) continue;
+            let seenKeys = [];
+            try { seenKeys = JSON.parse(store.meta.get('wait_alarm_seen:' + seat) || '[]'); } catch { seenKeys = []; }
+            if (!Array.isArray(seenKeys)) seenKeys = [];
+            const isWeekly = local.weekday === waitAlarmCfg.weeklyDay && store.meta.get('wait_alarm_week:' + seat) !== local.isoWeek;
+            const digest = buildWaitDigest({ items: bySeat.get(seat) || [], seenKeys, isWeekly });
+            store.meta.set('wait_alarm_seen:' + seat, JSON.stringify(digest.nextSeen));
+            store.meta.set('wait_alarm_day:' + seat, local.day);
+            if (isWeekly) store.meta.set('wait_alarm_week:' + seat, local.isoWeek);
+            if (digest.send) {
+              store.inbox.push(seat, { ticket: null, kind: 'wait_alarm', text: digest.text }, at);
+            }
+          }
+          if (seatsChanged) store.meta.set('wait_alarm_seats', JSON.stringify(trackedSeats));
+        }
+      } catch (err) { log('wait-alarm sweep failed: ' + err.message); }
       await deliver();
     } finally { ticking = false; }
   }

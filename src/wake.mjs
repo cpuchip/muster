@@ -488,7 +488,7 @@ export function wakeText(items, boardUrl) {
   const lines = items.map((i) => '- ' + clean(i));
   const head = items.length === 1 ? '[muster] ' + clean(items[0]) : `[muster] ${items.length} things for you:\n` + lines.join('\n');
   if (oneLiberty) return head + '\nNo reply needed.';
-  if (items.every((i) => i.kind === 'watcher' || i.kind === 'hub_back')) return head + '\nNo reply needed.'; // no ticket to point at
+  if (items.every((i) => i.kind === 'watcher' || i.kind === 'hub_back' || i.kind === 'wait_alarm' || i.kind === 'backup')) return head + '\nNo reply needed.'; // no ticket to point at
   const first = items.find((i) => i.ticket); // watcher news has no ticket and may sort first
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
     + (boardUrl && first ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${first.ticket})` : '') + '. No reply needed.';

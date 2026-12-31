@@ -41,6 +41,16 @@
   "pageGapMinutes": 5,
   "quietHours": { "from": "23:00", "to": "07:00", "tz": "America/Chicago" },
   "liberty": { "enabled": false, "at": "21:00", "tz": "America/Chicago", "windowHours": 18 },
+  "waitAlarm": {
+    "enabled": false,
+    "hour": 14,
+    "tz": "America/Chicago",
+    "weeklyDay": 1,
+    "staleHours": 36,
+    "boxes": [
+      { "box": "box-a", "lead": "bob" }
+    ]
+  },
   "watchers": {
     "boxes": [
       { "box": "box-a", "token": "box-a-collector", "everyMinutes": 5 }
