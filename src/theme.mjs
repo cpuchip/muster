@@ -9,7 +9,7 @@
  * Every lookup checks realpath containment against the resolved root so symlinks and traversal paths
  * can never escape the configured folder. When unconfigured or missing, every helper returns null/false.
  */
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
 
 const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -61,10 +61,49 @@ function containedFile(rootReal, candidate, maxBytes) {
   }
 }
 
-function findImage(rootReal, baseNoExt) {
+function readContainedFile(rootReal, candidate, maxBytes) {
+  if (!rootReal) return null;
+  let fd;
+  try {
+    const real = realpathSync(candidate);
+    if (!isInside(rootReal, real)) return null;
+    const st0 = statSync(real);
+    if (!st0.isFile() || st0.size <= 0 || st0.size > maxBytes) return null;
+    fd = openSync(real, 'r');
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size, 4096), 64 * 1024));
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    if (total <= 0) return null;
+    return { bytes: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function hasImage(rootReal, baseNoExt) {
+  for (const [ext] of IMAGE_EXTS) {
+    if (containedFile(rootReal, baseNoExt + ext, MAX_IMG_BYTES)) return true;
+  }
+  return false;
+}
+
+function readImage(rootReal, baseNoExt) {
   for (const [ext, type] of IMAGE_EXTS) {
-    const found = containedFile(rootReal, baseNoExt + ext, MAX_IMG_BYTES);
-    if (found) return { ...found, type };
+    const found = readContainedFile(rootReal, baseNoExt + ext, MAX_IMG_BYTES);
+    if (found) return { type, bytes: found.bytes };
   }
   return null;
 }
@@ -78,13 +117,8 @@ export function makeTheme(cfg = {}, deps = {}) {
 
   function readStyle() {
     const r = root();
-    const f = containedFile(r, r ? join(r, 'style.css') : '', MAX_CSS_BYTES);
-    if (!f) return null;
-    try {
-      return { type: 'text/css; charset=utf-8', bytes: readFileSync(f.file) };
-    } catch {
-      return null;
-    }
+    const f = readContainedFile(r, r ? join(r, 'style.css') : '', MAX_CSS_BYTES);
+    return f ? { type: 'text/css; charset=utf-8', bytes: f.bytes } : null;
   }
 
   function hasStyle() {
@@ -95,11 +129,12 @@ export function makeTheme(cfg = {}, deps = {}) {
   function readBackdrop() {
     const r = root();
     if (!r) return null;
-    return findImage(r, join(r, 'backdrop'));
+    return readImage(r, join(r, 'backdrop'));
   }
 
   function hasBackdrop() {
-    return Boolean(readBackdrop());
+    const r = root();
+    return Boolean(r && hasImage(r, join(r, 'backdrop')));
   }
 
   function readSeatPortrait(seat) {
@@ -109,11 +144,17 @@ export function makeTheme(cfg = {}, deps = {}) {
     if (!r) return null;
     const seatsRoot = resolveDir(join(r, 'seats'));
     if (!seatsRoot || !isInside(r, seatsRoot)) return null;
-    return findImage(seatsRoot, join(seatsRoot, name));
+    return readImage(seatsRoot, join(seatsRoot, name));
   }
 
   function hasSeatPortrait(seat) {
-    return Boolean(readSeatPortrait(seat));
+    const name = String(seat || '');
+    if (!SAFE_NAME_RE.test(name)) return false;
+    const r = root();
+    if (!r) return false;
+    const seatsRoot = resolveDir(join(r, 'seats'));
+    if (!seatsRoot || !isInside(r, seatsRoot)) return false;
+    return hasImage(seatsRoot, join(seatsRoot, name));
   }
 
   function readSeatClassicPortrait(seat) {
@@ -123,22 +164,28 @@ export function makeTheme(cfg = {}, deps = {}) {
     if (!r) return null;
     const classicRoot = resolveDir(join(r, 'classic'));
     if (!classicRoot || !isInside(r, classicRoot)) return null;
-    return findImage(classicRoot, join(classicRoot, name));
+    return readImage(classicRoot, join(classicRoot, name));
   }
 
   function hasSeatClassicPortrait(seat) {
-    return Boolean(readSeatClassicPortrait(seat));
+    const name = String(seat || '');
+    if (!SAFE_NAME_RE.test(name)) return false;
+    const r = root();
+    if (!r) return false;
+    const classicRoot = resolveDir(join(r, 'classic'));
+    if (!classicRoot || !isInside(r, classicRoot)) return false;
+    return hasImage(classicRoot, join(classicRoot, name));
   }
 
   function readCrewProfiles() {
     const out = new Map();
     const r = root();
     if (!r) return out;
-    const f = containedFile(r, join(r, 'crew.json'), MAX_JSON_BYTES);
+    const f = readContainedFile(r, join(r, 'crew.json'), MAX_JSON_BYTES);
     if (!f) return out;
     let raw;
     try {
-      raw = JSON.parse(readFileSync(f.file, 'utf8'));
+      raw = JSON.parse(f.bytes.toString('utf8'));
     } catch {
       return out;
     }
@@ -169,11 +216,11 @@ export function makeTheme(cfg = {}, deps = {}) {
     if (!/^[a-f0-9]{64}$/.test(key)) return null;
     const r = root();
     if (!r) return null;
-    const f = containedFile(r, join(r, 'chapters.json'), MAX_JSON_BYTES);
+    const f = readContainedFile(r, join(r, 'chapters.json'), MAX_JSON_BYTES);
     if (!f) return null;
     let raw;
     try {
-      raw = JSON.parse(readFileSync(f.file, 'utf8'));
+      raw = JSON.parse(f.bytes.toString('utf8'));
     } catch {
       return null;
     }

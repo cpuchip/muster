@@ -236,19 +236,16 @@ export function makeServer(cfg = {}, deps = {}) {
   const theme = makeTheme(cfg, deps);
   const windowAssets = makeWindowAssets(cfg, deps);
   const sendThemeAsset = (res, asset) => {
+    const bytes = asset.bytes;
     res.writeHead(200, {
       'Content-Type': asset.type,
       'Cache-Control': 'private, max-age=300',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy': "default-src 'none'; sandbox",
-      'Content-Length': asset.bytes ? asset.bytes.length : asset.size,
+      'Content-Length': bytes.length,
     });
-    if (asset.bytes !== undefined) return res.end(asset.bytes);
-    const s = createReadStream(asset.file);
-    s.on('error', () => res.destroy());
-    res.on('close', () => s.destroy());
-    return s.pipe(res);
+    return res.end(bytes);
   };
   const clientIpOf = typeof deps.clientIp === 'function' ? deps.clientIp : (req) => req.socket?.remoteAddress || '';
   const door = parseHttpsDoor(cfg);
@@ -921,6 +918,38 @@ export function makeServer(cfg = {}, deps = {}) {
     return origin === `${secure ? 'https' : 'http'}://${req.headers.host}`;
   };
 
+  /* Stream the exact byte range [from, to] already promised in Content-Length.
+   * If the file ends early, destroy the response so the connection closes at once. */
+  function streamExactRange(res, file, from, to) {
+    const expected = to - from + 1;
+    let sent = 0;
+    const s = createReadStream(file, { start: from, end: to });
+    const abort = () => {
+      s.destroy();
+      res.destroy();
+    };
+    s.on('data', (chunk) => {
+      if (res.destroyed || res.writableEnded) return s.destroy();
+      const remaining = expected - sent;
+      if (remaining <= 0) return abort();
+      const out = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      sent += out.length;
+      if (!res.write(out)) s.pause();
+      if (chunk.length > remaining) abort();
+    });
+    res.on('drain', () => {
+      if (!s.destroyed) s.resume();
+    });
+    s.on('end', () => {
+      if (res.destroyed || res.writableEnded) return;
+      if (sent !== expected) res.destroy();
+      else res.end();
+    });
+    s.on('error', () => res.destroy());
+    res.on('close', () => s.destroy());
+    return res;
+  }
+
   /* A file is served as itself only if it is a plain picture, video or sound; anything else is a download,
    * never a page. A piece of it may be asked for (Range), which is how a phone seeks in a video. A file on
    * disk is streamed, never read whole. */
@@ -944,10 +973,7 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     res.writeHead(status, { ...head, 'Content-Length': to - from + 1 });
     if (r.bytes !== undefined) return res.end(r.bytes.subarray(from, to + 1));
-    const s = createReadStream(r.file, { start: from, end: to });
-    s.on('error', () => res.destroy());
-    res.on('close', () => s.destroy());
-    return s.pipe(res);
+    return streamExactRange(res, r.file, from, to);
   }
 
   function sendReportAudio(req, res, r) {
@@ -971,10 +997,7 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     res.writeHead(status, { ...head, 'Content-Length': to - from + 1 });
     if (r.bytes !== undefined) return res.end(r.bytes.subarray(from, to + 1));
-    const s = createReadStream(r.file, { start: from, end: to });
-    s.on('error', () => res.destroy());
-    res.on('close', () => s.destroy());
-    return s.pipe(res);
+    return streamExactRange(res, r.file, from, to);
   }
 
   /* A large file: the raw body of one POST, its type in Content-Type and its name in ?name=. Whether the caller
