@@ -34,14 +34,14 @@ export function makeChillacks(cfg, { fetch: f = fetch } = {}) {
   if (!cfg || !cfg.url || !cfg.from) return null;
   return async function dm(to, text) {
     const token = cfg.token || secretFrom(cfg.tokenFile);
-    if (!token) throw new Error('chillacks: no token');
+    if (!token) throw Object.assign(new Error('chillacks: no token'), { code: 'no_token' });
     const res = await f(cfg.url.replace(/\/+$/, '') + '/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-chillacks-token': token },
       body: JSON.stringify({ from: cfg.from, to, channel: null, text }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!res.ok) throw new Error('chillacks ' + res.status);
+    if (!res.ok) throw Object.assign(new Error('chillacks ' + res.status), { status: res.status });
     // how many seats the room handed it to: 0 when the seat is away (the room keeps it on record but does not send it
     // later), null when the room does not say
     try {

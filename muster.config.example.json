@@ -17,7 +17,19 @@
   "backupDir": "backups",
   "backupHourUtc": 9,
   "ntfy": { "url": "https://ntfy.example", "topic": "your-topic", "tokenFile": "secrets/ntfy-token" },
-  "chillacks": { "url": "http://hub.example:8790", "from": "muster", "tokenFile": "secrets/chillacks-token" },
+  "chillacks": {
+    "url": "http://hub.example:8790",
+    "from": "muster",
+    "tokenFile": "secrets/chillacks-token",
+    "outage": {
+      "afterMinutes": 60,
+      "hubName": "desk",
+      "meeting": "T1",
+      "lead": "bob",
+      "notifyBack": ["bob", "lead"],
+      "tz": "America/Chicago"
+    }
+  },
   "forge": { "tokenFile": "secrets/forge-token", "repos": ["your-org/*"], "web": "https://github.com" },
   "wakeGapMinutes": 3,
   "unansweredMinutes": 30,

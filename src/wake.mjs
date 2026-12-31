@@ -340,7 +340,7 @@ export function due(items, lastSent, now, gapMs, keyOf = (i) => i.seat, { settle
  * still reach a busy seat immediately. */
 export const WORK_START_KINDS = new Set(['unblocked', 'scheduled', 'assigned', 'idle']);
 
-const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said', 'hold_check_failed']);
+const URGENT_KINDS = new Set(['overturned', 'canceled', 'failed', 'held', 'said', 'hold_check_failed', 'hub_back']);
 const ACTIVE_KINDS = new Set([
   'decided', 'answered', 'check_failed', 'released', 'triage', 'grant_call',
   'review', 'reopened', 'withdrawn', 'expired', 'stepped_in', 'dropped', 'stale',
@@ -488,7 +488,7 @@ export function wakeText(items, boardUrl) {
   const lines = items.map((i) => '- ' + clean(i));
   const head = items.length === 1 ? '[muster] ' + clean(items[0]) : `[muster] ${items.length} things for you:\n` + lines.join('\n');
   if (oneLiberty) return head + '\nNo reply needed.';
-  if (items.every((i) => i.kind === 'watcher')) return head + '\nNo reply needed.'; // no ticket to point at
+  if (items.every((i) => i.kind === 'watcher' || i.kind === 'hub_back')) return head + '\nNo reply needed.'; // no ticket to point at
   const first = items.find((i) => i.ticket); // watcher news has no ticket and may sort first
   return head + '\nThis is a nudge from the board, not a ruling: the ticket is the record'
     + (boardUrl && first ? ` (${boardUrl.replace(/\/+$/, '')}/api/tickets/${first.ticket})` : '') + '. No reply needed.';
