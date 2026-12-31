@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { REPORTS_CSP, REPORTS_SIGNOUT_SCRIPT } from '../src/reports.mjs';
 import { makeServer } from '../src/server.mjs';
 import { extractEpisodeJsonSha, parseEpisodeJson } from '../src/reports.mjs';
 
@@ -123,9 +124,11 @@ test('the pages: behind his sign-in, played from the list, nothing but plain tex
 
     const page = await get(`/reports/log/${ep.id.toLowerCase()}`);
     assert.equal(page.status, 200);
-    assert.match(page.headers.get('content-security-policy'), /script-src 'none'/);
+    assert.equal(page.headers.get('content-security-policy'), REPORTS_CSP);
     const html = await page.text();
-    assert.ok(html.includes('&lt;script&gt;alert(1)') && !html.includes('<script') && !html.includes('SECRET_SOURCE') && !html.includes(ep.sha) && !html.includes('/api/'));
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.deepEqual(scripts, [REPORTS_SIGNOUT_SCRIPT]);
+    assert.ok(html.includes('&lt;script&gt;alert(1)') && !html.includes('<script>alert') && !html.includes('SECRET_SOURCE') && !html.includes(ep.sha) && !html.includes('/api/'));
 
     const whole = await get(`/reports/log/${ep.id}/audio`);
     assert.deepEqual([whole.status, whole.headers.get('content-type'), await whole.text()], [200, 'audio/mpeg', 'ID3-sound']);

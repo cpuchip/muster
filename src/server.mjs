@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { makeApp, sanitizeForStation } from './app.mjs';
 import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
-import { REPORTS_CSP, episodePage, reportsPage } from './reports.mjs';
+import { REPORTS_CSP, REPORTS_SIGNOUT_SCRIPT, episodePage, reportsPage } from './reports.mjs';
 import { LOUNGE_CSP, LOUNGE_CSS, LOUNGE_JS, loungeAsksBySeat, loungePage } from './lounge.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { SHIP_CSP, SHIP_CSS, SHIP_JS, SHIP_ROOMS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
@@ -509,6 +509,27 @@ export function makeServer(cfg = {}, deps = {}) {
     for (const set of [streams, callStreams, shipStreams]) {
       for (const entry of [...set]) {
         if (entry.humanName === humanName) dropStream(set, entry);
+      }
+    }
+  };
+  const SIGNOUT_CHUNK = 'event: signout\ndata: {"signedOut":true}\n\n';
+  const signoutStreamsForSession = (sessionHash) => {
+    if (!sessionHash) return;
+    for (const set of [streams, callStreams, shipStreams]) {
+      for (const entry of [...set]) {
+        if (entry.sessionHash !== sessionHash) continue;
+        try { if (!entry.res.writableEnded) entry.res.write(SIGNOUT_CHUNK); } catch {}
+        dropStream(set, entry);
+      }
+    }
+  };
+  const signoutStreamsForHuman = (humanName) => {
+    if (!humanName) return;
+    for (const set of [streams, callStreams, shipStreams]) {
+      for (const entry of [...set]) {
+        if (entry.humanName !== humanName) continue;
+        try { if (!entry.res.writableEnded) entry.res.write(SIGNOUT_CHUNK); } catch {}
+        dropStream(set, entry);
       }
     }
   };
@@ -1315,10 +1336,10 @@ export function makeServer(cfg = {}, deps = {}) {
         if (actor && actor.role === 'human') {
           if (via === 'cookie' && session) {
             app.store.human.signOutOne(session);
-            closeStreamsForSession(sessionHash);
+            signoutStreamsForSession(sessionHash);
           } else {
             app.store.human.signOutAll(actor.name);
-            closeStreamsForHuman(actor.name);
+            signoutStreamsForHuman(actor.name);
           }
         }
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
@@ -1327,7 +1348,7 @@ export function makeServer(cfg = {}, deps = {}) {
         if (actor && actor.role === 'call_feed') return send(res, 403, { ok: false, code: 'role', message: 'a call_feed token only speaks for the call desk: its feed, typed messages, requests and summary' });
         if (actor && actor.role === 'human') {
           app.store.human.signOutAll(actor.name);
-          closeStreamsForHuman(actor.name);
+          signoutStreamsForHuman(actor.name);
         }
         return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie(req, '', 0) });
       }
@@ -1338,7 +1359,7 @@ export function makeServer(cfg = {}, deps = {}) {
         if (sm && req.method === 'POST') {
           const revokedHash = app.store.human.revokeSessionBySid(sm[1], actor.name);
           if (!revokedHash) return send(res, 404, { ok: false, code: 'not_found', message: 'no such session' });
-          closeStreamsForSession(revokedHash);
+          signoutStreamsForSession(revokedHash);
           const clearSelf = revokedHash === sessionHash ? { 'Set-Cookie': setCookie(req, '', 0) } : {};
           return send(res, 200, { ok: true, self: revokedHash === sessionHash }, clearSelf);
         }
@@ -2392,7 +2413,7 @@ export function makeServer(cfg = {}, deps = {}) {
     }
     if (path === '/lounge.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
-      return res.end(LOUNGE_JS);
+      return res.end(LOUNGE_JS + '\n;' + REPORTS_SIGNOUT_SCRIPT);
     }
     if (path === '/lounge.css') {
       res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });

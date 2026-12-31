@@ -1322,6 +1322,10 @@ ${CLIENT_PASTE_JS}
         engageLock(j.message);
         return null;
       }
+      if (r.status === 401) {
+        wipeSignedOut();
+        return null;
+      }
       if (!r.ok || !j || !j.ok) {
         if (apply) markDisconnected();
         return null;
@@ -4046,8 +4050,9 @@ ${CLIENT_PASTE_JS}
       clearMusterSessionDrafts();
       try {
         await fetch('/api/signout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' });
+        bcPost({ type: 'signed_out' });
       } finally {
-        location.href = '/ship';
+        wipeSignedOut();
       }
     });
   }
@@ -4115,6 +4120,7 @@ ${CLIENT_PASTE_JS}
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('muster-session') : null;
   const bcPost = (m) => { try { if (bc) bc.postMessage(Object.assign({ id: tabId }, m)); } catch {} };
   let graceTimer = null;
+  let signedOutNow = false;
   let sawActiveHidden = false;
 
   if (isStation) bcPost({ type: 'station' });
@@ -4124,8 +4130,21 @@ ${CLIENT_PASTE_JS}
     if (es) { try { es.close(); } catch {} es = null; }
   }
 
+  function wipeSignedOut() {
+    if (signedOutNow) return;
+    signedOutNow = true;
+    closeStream();
+    try { for (const set of cardInstances.values()) for (const rec of set) { if (rec.confirmTray) rec.confirmTray.clear(); if (rec.noteTray) rec.noteTray.clear(); } } catch {}
+    try { document.querySelectorAll('iframe').forEach((f) => { try { f.src = 'about:blank'; } catch {} f.remove(); }); } catch {}
+    try { document.querySelectorAll('audio,video').forEach((m) => { try { m.pause(); m.removeAttribute('src'); } catch {} }); } catch {}
+    try { document.querySelectorAll('input,textarea').forEach((e) => { e.value = ''; }); } catch {}
+    try { for (const st of [sessionStorage, localStorage]) for (const k of Object.keys(st)) if (k.indexOf('muster-') === 0) st.removeItem(k); } catch {}
+    document.body.textContent = '';
+    location.replace('/');
+  }
+
   function connect() {
-    if (locked || document.hidden) return;
+    if (locked || signedOutNow || document.hidden) return;
     if (es && es.readyState !== 2) return;
     if (es) closeStream();
     try {
@@ -4165,6 +4184,7 @@ ${CLIENT_PASTE_JS}
       bcPost({ type: 'station' });
       if (!locked) applyStationMode();
     });
+    es.addEventListener('signout', wipeSignedOut);
     es.addEventListener('room', (ev) => {
       if (locked) return;
       try {
@@ -4211,7 +4231,7 @@ ${CLIENT_PASTE_JS}
         fetch('/api/ship/state' + houseViewQuery, { credentials: 'same-origin', cache: 'no-store' }).then(async (r) => {
           if (r.status === 401) {
             const j = await r.json().catch(() => null);
-            if (!(j && j.code === 'station_locked')) location.replace('/');
+            if (!(j && j.code === 'station_locked')) wipeSignedOut();
           }
         }).catch(() => {});
       }
@@ -4226,7 +4246,7 @@ ${CLIENT_PASTE_JS}
     }
     if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
     bcPost({ type: 'tab_active', kind: 'ship' });
-    if (!locked && (!es || es.readyState === 2)) {
+    if (!locked && !signedOutNow && (!es || es.readyState !== 1)) {
       fetchState(true);
       connect();
     }

@@ -13,7 +13,8 @@
  * - Only the winning passed JSON for each real calendar day (latest passing check wins) is shown;
  *   audio is served only if `audio.sha256` matches an `audio/mpeg` attachment on the same ticket.
  * - `sources` and all unknown keys are stripped server-side and never sent to the browser.
- * - Every rendered string is HTML-escaped plain text; zero scripts (`script-src 'none'`),
+ * - Every rendered string is HTML-escaped plain text; only the single hash-pinned sign-out check script
+ *   (`script-src 'sha256-<hash>'; connect-src 'self'`, no `'self'`, no `'unsafe-inline'`, no `'unsafe-hashes'`),
  *   zero `/api/` URLs, and zero file hashes in the rendered HTML.
  * - Public muster stays generic: zero private names, portraits, or house style in code
  *   (optional theme_dir stylesheet, backdrop, and seat portraits load from /theme/*).
@@ -25,6 +26,7 @@
  *   is something to hear: one whose sound isn't attached to its own ticket isn't listed.
  * - A corrected episode is a new ticket with the same day and title; the latest pass wins.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 export const REPORT_LABEL = 'crew-report';
@@ -36,7 +38,11 @@ export const OLDER_REPORTS_LIMIT = 5;
 export const EPISODES_LIMIT = 3;
 import { linkifyPlainText } from './links.mjs';
 
-export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/* Single hash-pinned inline script so /reports pages empty themselves on sign-out without widening script-src to 'self'
+ * (which would allow attached files served from this origin if ever treated as scripts). Only this exact text may run. */
+export const REPORTS_SIGNOUT_SCRIPT = "(function(){var d=false;function o(){if(d)return;d=true;document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();m.removeAttribute('src')}catch(_){}});document.body.textContent='';location.replace('/')}function c(){if(d)return;fetch('/reports',{cache:'no-store',credentials:'same-origin'}).then(function(r){if(r.status===401)o()}).catch(function(){})}try{var b=new BroadcastChannel('muster-session');b.onmessage=function(e){if(e&&e.data&&e.data.type==='signed_out')c()}}catch(_){}document.addEventListener('visibilitychange',function(){if(!document.hidden)c()});window.addEventListener('focus',c);window.addEventListener('pageshow',function(e){if(e&&e.persisted)c()})})();";
+const REPORTS_SCRIPT_HASH = createHash('sha256').update(REPORTS_SIGNOUT_SCRIPT, 'utf8').digest('base64');
+export const REPORTS_CSP = `default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'sha256-${REPORTS_SCRIPT_HASH}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const PASS_HASH_LINE_RE = /^[ \t]*crew-report-json:[ \t]*([0-9a-f]{64})[ \t]*$/i;
@@ -1065,7 +1071,7 @@ export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPort
 function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${BASE_CSS}</style>${hasStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}<style>${PAGE_CSS}</style></head>
-<body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main></body></html>`;
+<body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main><script>${REPORTS_SIGNOUT_SCRIPT}</script></body></html>`;
 }
 
 export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false, isStation = false } = {}) {

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import { makeTheme } from '../src/theme.mjs';
-import { parseReportJson } from '../src/reports.mjs';
+import { REPORTS_CSP, parseReportJson } from '../src/reports.mjs';
 
 const HUMAN = { name: 'owner', role: 'human' };
 const FOREMAN = { name: 'lead', role: 'foreman' };
@@ -248,10 +248,10 @@ test('Observation Lounge (/reports?view=lounge) and /crew: auth walls, real voic
     const cookie = await signInHuman(baseUrl, srv);
     const headers = { Cookie: cookie };
 
-    // 2. Classic /reports stays default with script-src 'none' and links to Lounge
+    // 2. Classic /reports stays default with strict hash-pinned REPORTS_CSP and links to Lounge
     const classicRes = await fetch(`${baseUrl}/reports`, { headers });
     assert.equal(classicRes.status, 200);
-    assert.match(classicRes.headers.get('content-security-policy') || '', /script-src 'none'/);
+    assert.equal(classicRes.headers.get('content-security-policy'), REPORTS_CSP);
     const classicHtml = await classicRes.text();
     assert.match(classicHtml, /\/reports\?view=lounge/);
 

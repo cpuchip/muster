@@ -1277,7 +1277,9 @@ ${CLIENT_PASTE_JS}
     if (signedOut) return;
     signedOut = true;
     clearMusterSessionDrafts();
+    try { document.querySelectorAll('input,textarea').forEach((el) => { if (el._pasteTray) el._pasteTray.clear(); }); } catch {}
     if (es) { try { es.close(); } catch {} es = null; }
+    try { for (const st of [sessionStorage, localStorage]) for (const k of Object.keys(st)) if (k.indexOf('muster-') === 0) st.removeItem(k); } catch {}
     myTyped = [];
     renderTyped();
     askNodes.clear();
@@ -2445,6 +2447,7 @@ ${CLIENT_PASTE_JS}
       bcPost({ type: 'station' });
       applyStationDown();
     });
+    s.addEventListener('signout', handleSignedOut);
     s.onerror = () => {
       if (signedOut || document.hidden) return;
       dot.className = 'call-dot';
@@ -2486,6 +2489,7 @@ ${CLIENT_PASTE_JS}
     signedOut = true;
     if (es) { try { es.close(); } catch {} es = null; }
     await postJson('/api/signout', {});
+    bcPost({ type: 'signed_out' });
     signedOut = false;
     handleSignedOut();
   });
@@ -2506,6 +2510,7 @@ ${CLIENT_PASTE_JS}
       signedOut = true;
       if (es) { try { es.close(); } catch {} es = null; }
       await postJson('/api/signout-all', {});
+      bcPost({ type: 'signed_out' });
       signoutBar.hidden = true;
       signedOut = false;
       handleSignedOut();
@@ -2549,7 +2554,7 @@ ${CLIENT_PASTE_JS}
     }
     if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
     bcPost({ type: 'tab_active', kind: 'call' });
-    if (!signedOut && (!es || es.readyState === 2)) {
+    if (!signedOut && (!es || es.readyState !== 1)) {
       fetchState();
       connect();
     }

@@ -569,7 +569,7 @@ showSt('Saving passkey...');
 await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),attestationObject:bufToB64(cred.response.attestationObject),transports:transports}});
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
-if(b.dataset.signout){b.disabled=true;clearStoredDrafts(true);try{await post(b.dataset.signout,{});location.href='/'}catch(e){line(b,e.message);b.disabled=false}return}
+if(b.dataset.signout){b.disabled=true;clearStoredDrafts(true);try{await post(b.dataset.signout,{});bcPost({type:'signed_out'});wipeSignedOut()}catch(e){line(b,e.message);b.disabled=false}return}
 if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.elements&&form.elements.audience;if(inp)inp.value=aud;
 form.querySelectorAll('button[data-aud]').forEach((x)=>{const on=x.dataset.aud===aud;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
 const bn=form.querySelector('.aud-banner');if(bn){bn.className='aud-banner '+(aud==='shared'?'aud-shared':'aud-house');bn.textContent=aud==='shared'?bn.dataset.sharedText:bn.dataset.houseText}
@@ -649,7 +649,14 @@ const tabId='v-'+Math.random().toString(36).slice(2)+'-'+Date.now();
 const bc=typeof BroadcastChannel==='function'?new BroadcastChannel('muster-session'):null;
 const bcPost=(m)=>{try{if(bc)bc.postMessage(Object.assign({id:tabId},m))}catch(e){}};
 if(document.body.dataset.station==='1')bcPost({type:'station'});
-let es=null,stWait=false,graceTimer=null,sawActiveHidden=false,wasHidden=!!document.hidden,bgCover=null,bgCoverMsg=null,bgCoverRetry=null,bgCheckSeq=0;
+let es=null,stWait=false,signedOutNow=false,graceTimer=null,sawActiveHidden=false,wasHidden=!!document.hidden,bgCover=null,bgCoverMsg=null,bgCoverRetry=null,bgCheckSeq=0;
+const clearBoardStorage=()=>{try{for(const st of [sessionStorage,localStorage])for(const k of Object.keys(st))if(k.indexOf('muster-')===0)st.removeItem(k)}catch(e){}};
+const wipeSignedOut=()=>{if(signedOutNow)return;signedOutNow=true;closeEs();clearBoardStorage();
+try{clearPasteTrays(document)}catch(e){}
+try{document.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()})}catch(e){}
+try{document.querySelectorAll('input,textarea').forEach((el)=>{el.value=''})}catch(e){}
+try{document.querySelectorAll('audio,video').forEach((m)=>{try{m.pause();m.removeAttribute('src')}catch(e){}})}catch(e){}
+document.body.textContent='';location.replace('/')};
 const setCover=(mode,msg)=>{if(!(cg||og))return;if(!mode){if(bgCover){bgCover.hidden=true;bgCover.dataset.bgCover=''}return}
 if(!bgCover){bgCover=document.createElement('div');bgCover.className='bg-cover';bgCover.setAttribute('role','status');bgCover.setAttribute('aria-live','polite');
 const box=document.createElement('div');box.className='bg-cover-box';bgCoverMsg=document.createElement('p');bgCoverRetry=document.createElement('button');
@@ -670,34 +677,35 @@ const p=document.createElement('p');p.textContent='Do this on your own screen.';
 sec.appendChild(p);og.appendChild(h);og.appendChild(sec);closeEs()};
 const applyStation=()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}if(document.body.dataset.station!=='1')waitStationReload()};
 const wantsEs=!!(window.EventSource&&(cg||og||(main&&main.dataset.n!==undefined)||document.querySelector('header.top nav')));
-const openEs=()=>{if(!wantsEs||document.hidden)return;if(cg&&!cg.querySelector('iframe')&&!cg.querySelector('[data-mixed-fallback]')&&cg.textContent.indexOf('shared screens')>=0)return;
+const openEs=()=>{if(!wantsEs||document.hidden||signedOutNow)return;if(cg&&!cg.querySelector('iframe')&&!cg.querySelector('[data-mixed-fallback]')&&cg.textContent.indexOf('shared screens')>=0)return;
 if(og&&og.dataset.wiped==='1')return;if(es&&es.readyState!==2)return;if(es)closeEs();
 es=new EventSource('/events');
 if(main&&main.dataset.n!==undefined){es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)}}
 es.addEventListener('station',()=>{bcPost({type:'station'});applyStation()});
-if(cg||og){es.onerror=()=>{if(document.hidden)return;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
-if(r.status===401){const j=await r.json().catch(()=>null);if(j&&j.code==='station_locked'){if(cg)wipeCanvas();else wipeOwn();return}location.replace('/');return}
-if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}};
-const checkReturn=(forceCover)=>{const seq=++bgCheckSeq;const needsCover=!!(cg||og)&&!(og&&og.dataset.wiped==='1');
+es.addEventListener('signout',wipeSignedOut);
+es.onerror=()=>{if(document.hidden||signedOutNow)return;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
+if(r.status===401){const j=await r.json().catch(()=>null);if(j&&j.code==='station_locked'){if(cg)wipeCanvas();else if(og)wipeOwn();else{document.body.dataset.station='1';location.reload()}return}wipeSignedOut();return}
+if((cg||og)&&r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}};
+const checkReturn=(forceCover)=>{if(signedOutNow)return;const seq=++bgCheckSeq;const needsCover=!!(cg||og)&&!(og&&og.dataset.wiped==='1');
 if(needsCover&&(forceCover||wasHidden))setCover('checking','Checking this screen...');
-fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(seq!==bgCheckSeq)return;
+fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(seq!==bgCheckSeq||signedOutNow)return;
 if(r.status===401){const j=await r.json().catch(()=>null);if(j&&j.code==='station_locked'){if(cg)wipeCanvas();else if(og)wipeOwn();else{document.body.dataset.station='1';location.reload()}return}
-closeEs();location.replace('/');return}
+wipeSignedOut();return}
 if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(document.body.dataset.station!=='1'||cg||og)applyStation();else setCover(null);return}
 setCover(null);openEs();return}
 if(needsCover)setCover('offline','Could not reach the board. Reload when it is back.');else openEs()
-}).catch(()=>{if(seq!==bgCheckSeq)return;if(needsCover)setCover('offline','Could not reach the board. Reload when it is back.');else openEs()})};
+}).catch(()=>{if(seq!==bgCheckSeq||signedOutNow)return;if(needsCover)setCover('offline','Could not reach the board. Reload when it is back.');else openEs()})};
 if(main&&main.dataset.n!==undefined)setInterval(()=>{if(!document.hidden&&stale)fresh(false)},4000);
 if(bc){bc.onmessage=(ev)=>{const d=ev&&ev.data;if(!d||d.id===tabId)return;
 if(d.type==='tab_active'){if(document.hidden){if(sawActiveHidden)closeEs();else sawActiveHidden=true}return}
 if(d.type==='station'){if(document.body.dataset.station!=='1')applyStation();return}
-if(d.type==='signed_out'){closeEs();fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){const j=await r.json().catch(()=>null);if(!(j&&j.code==='station_locked'))location.replace('/')}}).catch(()=>{})}}}
+if(d.type==='signed_out'){closeEs();fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){const j=await r.json().catch(()=>null);if(!(j&&j.code==='station_locked'))wipeSignedOut()}}).catch(()=>{})}}}
 document.addEventListener('visibilitychange',()=>{if(document.hidden){wasHidden=true;sawActiveHidden=false;
 if((cg||og)&&!(og&&og.dataset.wiped==='1'))setCover('checking','Checking this screen...');
 if(es&&!graceTimer)graceTimer=setTimeout(closeEs,10000);return}
 if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});
 if(cg||og){checkReturn(true);wasHidden=false;return}
-wasHidden=false;if(!es||es.readyState===2)checkReturn(false)});
+wasHidden=false;if(!es||es.readyState!==1)checkReturn(false)});
 addEventListener('pagehide',closeEs);
 addEventListener('pageshow',(ev)=>{if(ev&&ev.persisted){if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});checkReturn(true)}});
 if(document.hidden){if(cg||og)setCover('checking','Checking this screen...')}else{bcPost({type:'tab_active',kind:'page'});openEs()}

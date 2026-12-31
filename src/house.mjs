@@ -1537,9 +1537,15 @@ export const HOUSE_ADMIN_JS = `(() => {
   }
 
   async function refresh() {
-    if (lockedToStation) return;
-    const r = await fetch('/api/screens', { credentials: 'same-origin' });
-    if (r.status === 403 || r.status === 401) { wipeScreens(); return; }
+    if (lockedToStation || signedOutNow) return;
+    const r = await fetch('/api/screens', { credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 401) {
+      const j = await r.json().catch(() => null);
+      if (j && j.code === 'station_locked') { wipeScreens(); return; }
+      wipeSignedOut();
+      return;
+    }
+    if (r.status === 403) { wipeScreens(); return; }
     if (!r.ok) { showMsg('Could not load screens.', true); return; }
     const data = await r.json();
     const nowMs = Date.now();
@@ -1712,11 +1718,22 @@ export const HOUSE_ADMIN_JS = `(() => {
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('muster-session') : null;
   const bcPost = (m) => { try { if (bc) bc.postMessage(Object.assign({ id: tabId }, m)); } catch {} };
   let graceTimer = null;
+  let signedOutNow = false;
   let sawActiveHidden = false;
   let bgCover = null;
   let bgCoverMsg = null;
   let bgCoverRetry = null;
   let checkSeq = 0;
+
+  function wipeSignedOut() {
+    if (signedOutNow) return;
+    signedOutNow = true;
+    closeEs();
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    try { document.querySelectorAll('input,textarea').forEach((e) => { e.value = ''; }); } catch {}
+    document.body.textContent = '';
+    location.replace('/');
+  }
 
   function setCover(mode, text) {
     if (!mode) {
@@ -1750,19 +1767,19 @@ export const HOUSE_ADMIN_JS = `(() => {
   }
 
   function openEs() {
-    if (!window.EventSource || lockedToStation || document.hidden) return;
+    if (!window.EventSource || lockedToStation || signedOutNow || document.hidden) return;
     if (es && es.readyState !== 2) return;
     if (es) closeEs();
     es = new EventSource('/events');
     es.addEventListener('station', () => { bcPost({ type: 'station' }); setCover(null); wipeScreens(); });
+    es.addEventListener('signout', wipeSignedOut);
     es.onerror = () => {
-      if (lockedToStation || document.hidden) return;
+      if (lockedToStation || signedOutNow || document.hidden) return;
       fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
         if (r.status === 401) {
           const j = await r.json().catch(() => null);
           if (j && j.code === 'station_locked') { setCover(null); wipeScreens(); return; }
-          closeEs();
-          location.replace('/');
+          wipeSignedOut();
           return;
         }
         if (r.ok) {
@@ -1774,16 +1791,15 @@ export const HOUSE_ADMIN_JS = `(() => {
   }
 
   function checkReturn() {
-    if (lockedToStation) return;
+    if (lockedToStation || signedOutNow) return;
     const seq = ++checkSeq;
     setCover('checking', 'Checking this screen...');
     fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
-      if (seq !== checkSeq || lockedToStation) return;
+      if (seq !== checkSeq || lockedToStation || signedOutNow) return;
       if (r.status === 401) {
         const j = await r.json().catch(() => null);
         if (j && j.code === 'station_locked') { setCover(null); wipeScreens(); return; }
-        closeEs();
-        location.replace('/');
+        wipeSignedOut();
         return;
       }
       if (r.ok) {
@@ -1796,13 +1812,13 @@ export const HOUSE_ADMIN_JS = `(() => {
       }
       setCover('offline', 'Could not reach the board. Reload when it is back.');
     }).catch(() => {
-      if (seq !== checkSeq || lockedToStation) return;
+      if (seq !== checkSeq || lockedToStation || signedOutNow) return;
       setCover('offline', 'Could not reach the board. Reload when it is back.');
     });
   }
 
   pollTimer = setInterval(() => {
-    if (lockedToStation || document.hidden) return;
+    if (lockedToStation || signedOutNow || document.hidden) return;
     const active = document.activeElement;
     if (active && (pendingBox.contains(active) || activeBox.contains(active) || (hisBox && hisBox.contains(active)))) return;
     if ([...pendingBox.querySelectorAll('.code-inp')].some((i) => i.value.trim())) return;
@@ -1826,7 +1842,7 @@ export const HOUSE_ADMIN_JS = `(() => {
         fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
           if (r.status === 401) {
             const j = await r.json().catch(() => null);
-            if (!(j && j.code === 'station_locked')) location.replace('/');
+            if (!(j && j.code === 'station_locked')) wipeSignedOut();
           }
         }).catch(() => {});
       }

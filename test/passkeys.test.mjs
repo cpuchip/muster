@@ -395,6 +395,9 @@ test('T502 HTTP flow: register, ntfy alert, step-up on second passkey, discovera
     const otherSes = listJ.sessions.find((s) => !s.current && s.addedFrom === 'passkey: My Laptop');
     assert.ok(otherSes, 'must list second browser session');
     assert.equal((await postJson(`/api/sessions/${otherSes.sid}/revoke`, {}, { cookie: cookie1 })).status, 200);
+    const signoutChunk = await reader.read();
+    assert.equal(signoutChunk.done, false, 'revoking a session emits event: signout before closing');
+    assert.match(new TextDecoder().decode(signoutChunk.value), /event: signout/);
     const closedChunk = await reader.read();
     assert.equal(closedChunk.done, true, 'revoking a session must immediately close its open /events stream');
     ac.abort();

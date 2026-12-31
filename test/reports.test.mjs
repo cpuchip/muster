@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
 import {
   MAX_REPORT_JSON_BYTES,
+  REPORTS_CSP,
   collectReports,
   extractFreeTimeAudioRef,
   extractReportJsonSha,
@@ -26,7 +27,9 @@ function assertStrictReportsCsp(header) {
       }),
   );
   assert.equal(directives.get('default-src'), "'none'", `expected literal default-src 'none', got: ${header}`);
-  assert.equal(directives.get('script-src'), "'none'", `expected literal script-src 'none', got: ${header}`);
+  assert.match(directives.get('script-src') || '', /^'sha256-[A-Za-z0-9+/=]+'$/, `expected hash-only script-src, got: ${header}`);
+  assert.equal(header, REPORTS_CSP, `expected exact REPORTS_CSP, got: ${header}`);
+  assert.equal(directives.get('connect-src'), "'self'", `expected connect-src 'self', got: ${header}`);
   assert.equal(directives.get('base-uri'), "'none'", `expected literal base-uri 'none', got: ${header}`);
   assert.equal(directives.get('frame-ancestors'), "'none'", `expected literal frame-ancestors 'none', got: ${header}`);
 }

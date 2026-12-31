@@ -223,7 +223,7 @@ test('T526 short list unopened strip, one-tap play, /reports/log opened tracking
     // Episode page includes configured Bridge link and marks ep2 opened
     const epPageRes = await fetch(`${base}/reports/log/${ep2.id}`, { headers: { Cookie: cookie } });
     assert.equal(epPageRes.status, 200);
-    assert.match(epPageRes.headers.get('content-security-policy') || '', /script-src 'none'/);
+    assert.match(epPageRes.headers.get('content-security-policy') || '', /script-src 'sha256-[A-Za-z0-9+/=]+'/);
     const epHtml = await epPageRes.text();
     assert.match(epHtml, /href="http:\/\/bridge\.example:8186\/s\/bridge"[^>]*rel="noreferrer noopener"[^>]*>Bridge<\/a>/);
 

@@ -267,7 +267,9 @@ and never counts as a seat or enters backups. Transcript, pending text, crew sho
 in memory, wipe on call end, clear, `callId` change, or 60 seconds without a feed, and never enter SQLite, events,
 logs, or backups. Spoken words and typed chat decide nothing; open asks and pinned cards are decided only through the
 two-tap confirm bar. `Sign out` ends only the current browser session and closes its live feeds immediately;
-`Sign out everywhere` ends every signed-in browser.
+`Sign out everywhere` ends every signed-in browser. Signing out empties every open board tab of that sign-in and shows
+the sign-in page (at once over the live line, or when looked at if the tab has no live line); raw attached files opened
+directly in their own tab (such as a picture or sound) cannot empty themselves.
 
 **Written text keeps its layout.** In notes, asks, evidence and reasons, line breaks and blank lines are kept, a
 line that starts with `- ` or `* ` gets a bullet, and `**bold**` and `` `code` `` are read. Nothing else is markup.
