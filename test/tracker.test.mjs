@@ -254,19 +254,19 @@ test('T247: commit SHAs and PR numbers on a ticket with a repo link to its forge
   assert.match(gh.p1, /Fix from <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/abc1234f" rel="noreferrer noopener">abc1234f<\/a>/);
   assert.match(gh.p1, /see <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/12" rel="noreferrer noopener">PR #12<\/a> and <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/7" rel="noreferrer noopener">PR 7<\/a> and <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/pull\/9" rel="noreferrer noopener">#9<\/a>; pull 3 files is not one\./);
   assert.match(gh.p1, /Landed <code><a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/0123abcd" rel="noreferrer noopener">0123abcd<\/a><\/code>; also <a class="ref" href="https:\/\/github\.com\/cpuchip\/muster\/commit\/5628f90"/);
-  assert.match(gh.p1, /Not 1234567 \(a number\), not deadbeef0x, not a sha256 (ab12){16}, not https:\/\/x\.example\/commit\/abc1234f, and it&#39;s fine\./);
+  assert.match(gh.p1, /Not 1234567 \(a number\), not deadbeef0x, not a sha256 (ab12){16}, not <a class="url" href="https:\/\/x\.example\/commit\/abc1234f" target="_blank" rel="noopener noreferrer">https:\/\/x\.example\/commit\/abc1234f<\/a>, and it&#39;s fine\./);
   assert.match(gh.p1, /<dt>Repo<\/dt><dd><a href="https:\/\/github\.com\/cpuchip\/muster" rel="noreferrer noopener">cpuchip\/muster<\/a><\/dd>/);
   assert.doesNotMatch(gh.p2, /github\.com\/[^"]*\/(commit|pull)\//); // a ticket with no repo links nothing
   const own = run({ api: 'https://forge.example', web: 'https://git.example/' }); // an operator's own forge, its address given
   assert.match(own.p1, /href="https:\/\/git\.example\/cpuchip\/muster\/commit\/abc1234f"/);
   const none = run({ api: 'https://forge.example' }); // its API given and no web address: text, never a guess
   assert.equal(none.forgeWeb, null);
-  assert.doesNotMatch(none.p1, /\/commit\/abc1234f"/);
+  assert.doesNotMatch(none.p1, /class="ref"[^>]*\/commit\/abc1234f"/);
   assert.match(none.p1, /Fix from abc1234f, see PR #12/);
   assert.match(none.p1, /<dt>Repo<\/dt><dd>cpuchip\/muster<\/dd>/);
   const nothing = run(undefined); // no forge set at all
   assert.equal(nothing.forgeWeb, null);
-  assert.doesNotMatch(nothing.p1, /href="[^"]*\/(commit|pull)\//);
+  assert.doesNotMatch(nothing.p1, /class="ref"[^>]*href="[^"]*\/(commit|pull)\//);
   // a web address that is not one stops the board at start, as a bad quietHours does
   assert.throws(() => rig({ forge: { web: 'javascript:alert(1)' } }), /forge\.web/);
 });

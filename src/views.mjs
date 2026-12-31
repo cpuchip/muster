@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { LIMITS, READY_FOR_LABELS, effectText, isDeferred } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ, GOOGLE_SOURCE, GOOGLE_READ, planName } from './prices.mjs';
 import { renderSafeMarkdown } from './collection.mjs';
+import { trimUrl, isSafeHttpUrl, URL_CAND_RE, linkifyPlainText } from './links.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -49,11 +50,55 @@ const forgeLink = (repo, path, text) => `<a class="ref" href="${esc(forgeWeb + '
 const forgeRefs = (s, repo) => (!forgeWeb || !repo ? s : s.replace(/(^|[^\w/#.:=&;-])(?:((?:PR)\s?#?|#)(\d{1,6})|([0-9a-f]{7,40}))(?![\w-])/gi,
   (m, pre, lead, n, sha) => (n ? `${pre}${forgeLink(repo, '/pull/' + n, lead + n)}` : SHA_WORD.test(sha) && !(REF_WORD.test(sha) && refHref(sha)) ? `${pre}${forgeLink(repo, '/commit/' + sha, sha)}` : m)));
 const codeSpan = (inner, repo) => `<code>${forgeWeb && repo && SHA_WORD.test(inner) ? forgeLink(repo, '/commit/' + inner, inner) : inner}</code>`;
-export const rich = (s, repo = null) => esc(String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim())
-  .split(/(`[^`\n]+`)/).map((part, i) => (i % 2 ? codeSpan(part.slice(1, -1), repo) : refs(forgeRefs(part, repo)))).join('')
-  .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-  .replace(/^[ \t]*[-*][ \t]+(?=\S)/gm, '\u2022 ')
-  .replace(/\n/g, '<br>');
+export const rich = (s, repo = null, opts = null) => {
+  const linkUrls = !(opts && opts.links === false);
+  const norm = String(s ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  let sent = '\x00';
+  while (norm.includes(sent)) sent += '\x00';
+  const urlTags = [];
+  let lineBoldParity = 0;
+  const rendered = norm.split(/(`[^`\n]+`)/).map((part, i) => {
+    if (i % 2) return codeSpan(esc(part.slice(1, -1)), repo);
+    let raw = part;
+    let scanPos = 0;
+    let curParity = lineBoldParity;
+    const advanceBold = (chunk) => {
+      const nl = chunk.lastIndexOf('\n');
+      const seg = nl === -1 ? chunk : chunk.slice(nl + 1);
+      const cnt = (seg.match(/\*\*/g) || []).length;
+      curParity = nl === -1 ? (curParity + cnt) % 2 : cnt % 2;
+    };
+    if (linkUrls && /https?:\/\//i.test(raw)) {
+      raw = raw.replace(new RegExp(URL_CAND_RE.source, 'gi'), (m, pre, cand, off, str) => {
+        const beforeEnd = off + pre.length;
+        advanceBold(str.slice(scanPos, beforeEnd));
+        const boldOpen = curParity === 1;
+        let leadStars = 0;
+        while (beforeEnd - 1 - leadStars >= 0 && str[beforeEnd - 1 - leadStars] === '*') leadStars += 1;
+        const starBefore = (leadStars % 2) === 1;
+        const u = trimUrl(cand, boldOpen, starBefore);
+        if (!u || !isSafeHttpUrl(u)) {
+          scanPos = beforeEnd;
+          return m;
+        }
+        scanPos = beforeEnd + u.length;
+        const tail = cand.slice(u.length);
+        const idx = urlTags.length;
+        urlTags.push(`<a class="url" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>`);
+        return `${pre}${sent}U${idx}${sent}${tail}`;
+      });
+    }
+    advanceBold(part.slice(scanPos));
+    lineBoldParity = curParity;
+    return refs(forgeRefs(esc(raw), repo));
+  }).join('')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+    .replace(/^[ \t]*[-*][ \t]+(?=\S)/gm, '\u2022 ')
+    .replace(/\n/g, '<br>');
+  if (!urlTags.length) return rendered;
+  const phRe = new RegExp(`${sent}U(\\d+)${sent}`, 'g');
+  return rendered.replace(phRe, (_, idx) => urlTags[Number(idx)]);
+};
 
 /* Split long written text for an inline preview without cutting mid-word, mid-link, mid-bold, mid-code or mid-grapheme.
  * Returns { head, rest, sep } where rich(head, repo) + sep.replace(/\n/g, '<br>') + rich(rest, repo) === rich(raw, repo). */
@@ -72,13 +117,27 @@ export function splitPreview(raw, max = 400) {
     spans.push(r);
   }
   const inCode = (pos) => codeRanges.some(([s, e]) => pos >= s && pos < e);
-  for (const re of [/\*\*[^*\n]+\*\*/g, /\[[^\[\]\n]+\]\([^)\n]+\)/g, /https?:\/\/\S+/g, /\bPR\s+#?\d{1,6}\b/gi]) {
+  for (const [re, isUrl] of [[/\*\*[^*\n]+\*\*/g, false], [/\[[^\[\]\n]+\]\([^)\n]+\)/g, false], [/https?:\/\/[^\s`]+/gi, true], [/\bPR\s+#?\d{1,6}\b/gi, false]]) {
     for (const m of scan.matchAll(re)) {
       if (m.index >= max) break;
-      if (!inCode(m.index)) spans.push([m.index, m.index + m[0].length]);
+      if (!inCode(m.index)) {
+        let s = m.index;
+        if (isUrl) while (s > 0 && !/[\s`]/.test(scan[s - 1])) s -= 1;
+        spans.push([s, m.index + m[0].length, isUrl]);
+      }
     }
   }
-  const spanAt = (pos) => spans.find(([s, e]) => s < pos && pos < e) || null;
+  const spanAt = (pos) => {
+    let minS = Infinity; let maxE = -1; let anyUrl = false;
+    for (const [s, e, isUrl] of spans) {
+      if (s < pos && pos < e) {
+        if (s < minS) minS = s;
+        if (e > maxE) maxE = e;
+        if (isUrl) anyUrl = true;
+      }
+    }
+    return maxE === -1 ? null : [minS, maxE, anyUrl];
+  };
   const trimRight = (pos) => {
     let i = pos;
     while (i > 0 && /[ \t\n]/.test(norm[i - 1])) i -= 1;
@@ -129,8 +188,19 @@ export function splitPreview(raw, max = 400) {
   }
   if (cut <= 0) {
     const sp0 = spanAt(max);
-    if (sp0 && sp0[1] < norm.length && sp0[1] <= max * 2) {
+    if (sp0 && (sp0[2] || (sp0[1] < norm.length && sp0[1] <= max * 2))) {
       cut = sp0[1];
+      while (cut < norm.length) {
+        const sp = spanAt(cut);
+        if (sp) { cut = sp[1]; continue; }
+        if (makesFalseBullet(cut)) {
+          cut = trimLeft(cut);
+          while (cut < norm.length && !/\s/.test(norm[cut])) cut += 1;
+          continue;
+        }
+        break;
+      }
+      if (cut >= norm.length) return { head: norm, rest: '', sep: '' };
     } else {
       // Single unbroken token longer than max (e.g. a 5000-char word or emoji run): cut on a grapheme boundary <= max.
       previewSeg ||= new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -281,6 +351,7 @@ label.hush{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14p
 .filters .pick{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:4px 12px}.filters .pick>div{min-width:0}
 .filters .find{display:flex;gap:8px}.filters .find input{flex:1 1 auto;min-width:0}.filters .find button{flex:none}
 a.ref{display:inline;min-height:0;font-weight:600;padding:8px 2px;margin:-8px -2px}
+a.url{display:inline;min-height:0;padding:8px 2px;margin:-8px -2px;overflow-wrap:anywhere;word-break:break-word}
 .num{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
 .meta a.num{min-height:0;display:inline-block;text-decoration:none}
 ol.log li:target,article.card:target{outline:2px solid var(--accent);outline-offset:2px;border-radius:8px}
@@ -397,7 +468,8 @@ try{await post(card.dataset.path,body,keep,card);clearDraft(card);again()}catch(
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
-document.addEventListener('click',async(ev)=>{const fl=ev.target.closest('a[data-file-view]');if(fl){try{const here=location.pathname+location.search;sessionStorage.setItem('muster-return',JSON.stringify({u:here,y:scrollY,m:marks(),t:Date.now()}))}catch(e){}return}
+document.addEventListener('click',async(ev)=>{if(ev.target.closest('a.url')){ev.stopPropagation();return}
+const fl=ev.target.closest('a[data-file-view]');if(fl){try{const here=location.pathname+location.search;sessionStorage.setItem('muster-return',JSON.stringify({u:here,y:scrollY,m:marks(),t:Date.now()}))}catch(e){}return}
 const b=ev.target.closest('button');if(!b)return;const card=b.closest('[data-card]');
 if(b.dataset.fresh!==undefined){fresh(true);return}
 if(b.dataset.listenPlay){const strip=b.closest('.listen-strip');const au=strip&&strip.querySelector('audio.listen-audio');const src=b.dataset.listenPlay;
@@ -534,7 +606,7 @@ dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he 
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());clearStoredDrafts(true)};
-const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
@@ -658,17 +730,17 @@ function wakeWent(w, now) {
 }
 /* one wake as a line he can open: who was told, when it went, what that seat did on the ticket next, and (on tap)
  * the words it was sent. on is 'ticket' for a ticket's own page and 'seat' for a seat's page */
-function wakeLine(w, now, on) {
+function wakeLine(w, now, on, isStation = false) {
   const who = on === 'ticket' ? sLink(w.seat) || esc(w.seat) : w.ticket ? tLink(w.ticket) : 'no ticket';
   const there = on === 'ticket' ? 'here' : 'there';
   const next = !w.ticket ? '' : w.next ? ` · next acted ${there} ${stampOf(w.next)}` : w.sent && w.open ? ` · <b>nothing from it ${there} since</b>` : '';
   return `<li><div class="t">${who} <span class="pill">${esc(w.kind)}</span></div>
 <div class="sub">${wakeWent(w, now)}${next}${w.routerTold ? ` · the router was told ${stampOf(w.routerTold)} that nothing followed` : ''}
-${w.hidden ? '' : `<details><summary>What it was sent</summary>${rich(w.text)}</details>`}</div></li>`;
+${w.hidden ? '' : `<details><summary>What it was sent</summary>${rich(w.text, null, { links: !isStation })}</details>`}</div></li>`;
 }
 /* the list, with what "sent" means under it; and, when a line is old enough, that the board did not yet keep a
  * give-up apart from a send */
-const wakeList = (list, now, on) => (list && list.length ? `<ul class="rows">${list.map((w) => wakeLine(w, now, on)).join('')}</ul>
+const wakeList = (list, now, on, isStation = false) => (list && list.length ? `<ul class="rows">${list.map((w) => wakeLine(w, now, on, isStation)).join('')}</ul>
 <p class="small muted">Sent means the room took the message for that seat. A seat that is signed out still takes messages, so read what it did next.</p>${list.some((w) => w.old)
     ? '<p class="small muted">The oldest lines here are from before the board recorded a send it gave up on, so one of them marked sent may never have gone.</p>' : ''}` : '');
 /* after he decides: what happened to the wakes that decision queued, one clause per seat */
@@ -763,7 +835,7 @@ function talk(t, now, isStation = false, scope = t.id) {
     const callAttr = n.call ? ` data-call-note="1" data-call-day="${esc(utcDay(n.at))}"` : '';
     const who = `<span class="small muted">${n.call ? 'From a call, kept by you' : n.human ? 'You' : esc(n.by)}${n.about ? ' · on ' + esc(n.about) : ''} · ${ago(n.at, now)}:</span>`;
     if (isStation) {
-      return `<p${callAttr}>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo)}</p>`;
+      return `<p${callAttr}>${who} ${rich(n.text.length > 400 ? n.text.slice(0, 400) + '...' : n.text, t.repo, { links: false })}</p>`;
     }
     const parts = splitPreview(n.text, 400);
     if (!parts.rest) return `<p${callAttr}>${who} ${rich(n.text, t.repo)}</p>`;
@@ -799,6 +871,7 @@ function previewsBlock(t) {
 /* an ask, whole: what, why, the case against, the options with the recommended one first, a note, the context */
 function askCard(t, now, isStation = false, pageBase = '') {
   const a = t.approval;
+  const rOpts = { links: !isStation };
   const route = a.auto ? 'came up on its own: nobody triaged it in time' : a.promotedBy ? 'via ' + esc(a.promotedBy) : '';
   const def = isDeferred(a, now) ? a.deferred : null;
   const deferPath = `/api/tickets/${esc(t.id)}/defer`;
@@ -806,12 +879,12 @@ function askCard(t, now, isStation = false, pageBase = '') {
   const deferBar = def
     ? `<div class="defer-bar"><span class="small">${def.until !== null
       ? `<b>Put off until ${esc(def.label ? `${def.label} (${utcShort(def.until)})` : utcShort(def.until))}.</b> Comes back by itself.`
-      : `<b>Put off:</b> &quot;${esc(def.when)}&quot;. ${esc(a.by || t.worker || 'The asking seat')} can bring it back when it fits.`}</span>`
+      : `<b>Put off:</b> &quot;${linkifyPlainText(def.when, rOpts)}&quot;. ${esc(a.by || t.worker || 'The asking seat')} can bring it back when it fits.`}</span>`
       + (isStation ? '<span class="small muted">Do this on your own screen.</span>' : `<button type="button" class="go" data-defer-clear="${deferPath}">Bring back</button>`) + '</div>'
     : (a.deferred && a.deferred.until !== null && now >= a.deferred.until)
       ? `<p class="small"><span class="pill wait">Back on your list</span>${a.deferred.label ? ` was put off until ${esc(a.deferred.label)}` : ''}, back ${ago(a.deferred.until, now)}</p>`
       : Number.isFinite(a.returnedAt)
-        ? `<p class="small"><span class="pill wait">Back on your list</span> brought back by ${esc(a.returnedBy || 'a seat')}${a.returnedFrom ? ` (was put off: &quot;${esc(a.returnedFrom)}&quot;)` : ''}, ${ago(a.returnedAt, now)}</p>`
+        ? `<p class="small"><span class="pill wait">Back on your list</span> brought back by ${esc(a.returnedBy || 'a seat')}${a.returnedFrom ? ` (was put off: &quot;${linkifyPlainText(a.returnedFrom, rOpts)}&quot;)` : ''}, ${ago(a.returnedAt, now)}</p>`
         : '';
   const deferControls = (def || isStation)
     ? ''
@@ -837,7 +910,7 @@ function askCard(t, now, isStation = false, pageBase = '') {
     return `<button type="button" data-pick="${esc(o)}" data-label="${esc(o)}"${eff ? ` data-effect="${esc(eff)}"` : ''}${a.recommend === o ? ' class="rec"' : ''}>${a.recommend === o && !a.action ? `<span class="tag">${recLabel}</span>` : ''}${esc(o)}${eff ? `<span class="eff">${esc(eff)}</span>` : ''}</button>`;
   }).join('');
   const why = !a.why ? '' : isStation
-    ? (a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo)}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo)}</p></details>` : `<p>${rich(a.why, t.repo)}</p>`)
+    ? (a.why.length > 300 ? `<p>${rich(a.why.slice(0, 300), t.repo, { links: false })}</p><details data-k="why-${esc(a.id)}"><summary>the rest</summary><p>${rich(a.why.slice(300), t.repo, { links: false })}</p></details>` : `<p>${rich(a.why, t.repo, { links: false })}</p>`)
     : (() => {
       const wp = splitPreview(a.why, 300);
       if (!wp.rest) return `<p>${rich(a.why, t.repo)}</p>`;
@@ -846,9 +919,9 @@ function askCard(t, now, isStation = false, pageBase = '') {
     })();
   return `<article class="card yours" id="${esc(a.id)}" data-card data-kind="approval" data-approval="${esc(a.id)}" data-path="/api/tickets/${esc(t.id)}/decide">
 ${where(t, a, now)}${t.isNext ? '<p class="small"><span class="pill wait">Next</span></p>' : ''}${route ? `<p class="small muted">${route}</p>` : ''}${recNote}${deferBar}
-<h3>${esc(a.what)}</h3>${previewsBlock(t)}${why}
+<h3>${linkifyPlainText(a.what, rOpts)}</h3>${previewsBlock(t)}${why}
 ${(t.waitingOnThis || []).length ? `<p class="small">Waiting on this: ${t.waitingOnThis.map((u) => `${tLink(u.id)} ${esc(u.title)}`).join('; ')}</p>` : ''}${shown(t, pageBase ? `${pageBase}#${a.id}` : `/t/${t.id}#${a.id}`)}${a.action ? `<p class="small muted">For you to do, not to decide. ${esc(t.worker || 'The seat')} works on other things until you have.</p>` : ''}
-${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo)}</div>` : ''}
+${a.against ? `<div class="against"><span class="lab">Against${a.recommend ? ' "' + esc(a.recommend) + '"' : ''}:</span> ${rich(a.against, t.repo, rOpts)}</div>` : ''}
 ${talk(t, now, isStation, a.id)}<div class="opts">${opts}${deferControls}<textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note to ${esc(t.worker || 'the seat')} (optional)"></textarea>${followBtn(t, a.id, isStation)}</div>
 ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc(a.id)}">Advisor view</a></p>${context(t)}</article>`;
 }
@@ -856,24 +929,26 @@ ${sendBar}<p class="small muted">On: ${esc(t.title)} · <a href="/advisors/${esc
 /* a goal, with each limit and, once the ticket is done, the answer to it and what was spent against the budget. While it
  * is done (waiting on its check, or checked) the limits shown are the words each answer was given against */
 const hrs = (h) => `${Math.round(h * 100) / 100} h`;
-function goalBlock(t) {
+function goalBlock(t, isStation = false) {
   const g = t.goal;
+  const rOpts = { links: !isStation };
   const d = ['claimed_done', 'checked_done'].includes(t.state) && t.doneNote && t.doneNote.answers ? t.doneNote : null;
-  const limits = d ? d.answers.map((a) => `<li><b>${esc(a.name)}</b> ${rich(a.limit)}<div class="answer"><span class="lab">${esc(d.by)} answers:</span> ${rich(a.answer, t.repo)}</div></li>`)
-    : g.limits.map((l) => `<li><b>${esc(l.name)}</b> ${rich(l.text)}</li>`);
+  const limits = d ? d.answers.map((a) => `<li><b>${esc(a.name)}</b> ${rich(a.limit, null, rOpts)}<div class="answer"><span class="lab">${esc(d.by)} answers:</span> ${rich(a.answer, t.repo, rOpts)}</div></li>`)
+    : g.limits.map((l) => `<li><b>${esc(l.name)}</b> ${rich(l.text, null, rOpts)}</li>`);
   const b = g.budget;
   const over = d && d.spent && (d.spent.hours > b.hours || (b.tokens && d.spent.tokens > b.tokens));
   const tok = (n) => Number(n).toLocaleString('en-US') + ' tokens';
   const spend = d && d.spent ? `<p>Spent ${hrs(d.spent.hours)} of ${hrs(b.hours)}${d.spent.tokens !== undefined ? ', ' + tok(d.spent.tokens) + (b.tokens ? ' of ' + tok(b.tokens) : '') : b.tokens ? ' (tokens not counted; the budget was ' + tok(b.tokens) + ')' : ''}${over ? ' <span class="pill bad">over budget</span>' : ''}</p>`
     : `<p class="small muted">Budget: ${hrs(b.hours)}${b.tokens ? ', ' + tok(b.tokens) : ''}</p>`;
-  return `<section class="card goal" aria-label="The goal"><span class="lab">Goal${t.goalBy ? ', set by ' + esc(t.goalBy) : ''}</span><p><b>${rich(g.text)}</b></p>
+  return `<section class="card goal" aria-label="The goal"><span class="lab">Goal${t.goalBy ? ', set by ' + esc(t.goalBy) : ''}</span><p><b>${rich(g.text, null, rOpts)}</b></p>
 <p class="small muted">What must still hold when it is reached:</p><ol class="limits">${limits.join('')}</ol>
-${g.out ? `<p class="small muted">Out of scope: ${rich(g.out)}</p>` : ''}${spend}</section>`;
+${g.out ? `<p class="small muted">Out of scope: ${rich(g.out, null, rOpts)}</p>` : ''}${spend}</section>`;
 }
 
 /* a ticket that is done when he says so: what the worker says it did, what it skipped, and two plain options */
 function checkCard(t, now, isStation = false, pageBase = '') {
   const d = t.doneNote;
+  const rOpts = { links: !isStation };
   const ack = t.check && t.check.mode === 'ack';
   const yes = (t.check && t.check.yes) || (ack ? 'Got it' : 'Looks right');
   const no = (t.check && t.check.no) || (ack ? 'Not what I asked' : 'Send it back');
@@ -883,10 +958,10 @@ function checkCard(t, now, isStation = false, pageBase = '') {
 <textarea rows="1" aria-label="Note to ${esc(t.worker || 'the seat')}" placeholder="Note (needed if it is not right)"></textarea>${followBtn(t, nm(t))}</div>`;
   return `<article class="card yours" id="check-${esc(t.id)}" data-card data-kind="check" data-path="/api/tickets/${esc(t.id)}/check-result">
 ${where(t, null, now)}<h3>${esc(t.title)}</h3>${previewsBlock(t)}
-${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence, t.repo)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
+${d && d.evidence ? `<p><span class="small muted">${esc(d.by)} says:</span> ${rich(d.evidence, t.repo, rOpts)}</p>` : `<p class="small muted">The worker gave no evidence.</p>`}
 <p class="small muted">${ack ? 'For you to see. It closes when you have.' : 'It is done when you say it is right.'}</p>
-${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo)}</div>` : ''}
-${t.goal ? goalBlock(t) : ''}
+${d && d.skipped ? `<div class="skipped"><span class="lab">Skipped:</span> ${rich(d.skipped, t.repo, rOpts)}</div>` : ''}
+${t.goal ? goalBlock(t, isStation) : ''}
 ${shown(t, pageBase ? `${pageBase}#check-${t.id}` : `/t/${t.id}#check-${t.id}`)}${talk(t, now, isStation, t.id)}${controls}
 ${sendBar}${context(t)}</article>`;
 }
@@ -965,15 +1040,16 @@ const fold = (list, now, sub, show = 5, key = '') => (!list.length ? '' : rows(l
   + (list.length > show ? `<details class="more"${key ? ` data-k="${esc(key)}"` : ''}><summary>${list.length - show} more</summary>${rows(list.slice(show), now, sub)}</details>` : ''));
 /* why a ticket is held, in one line. The pill already says "blocked by its worker", so the holder is named here
  * only when it is someone else */
-const heldWhy = (t) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t)) + ': ' : ''}${esc(t.reason || 'no reason given')}`;
+const heldWhy = (t, rOpts) => `${t.hold && t.hold.kind !== 'worker' ? esc(holdWords(t)) + ': ' : ''}${linkifyPlainText(t.reason || 'no reason given', rOpts)}`;
 /* the whole house, under what waits on him and under what is stuck: what seats hold now, what closed in the last
  * two days, what nobody has taken, and what a seat or a lead has parked. Each row carries one plain line saying
  * where the ticket stands, so he need not open a card or a chat to know what is going on. The board asks him for
  * nothing here, but a seat's words may: so the heading claims nothing, and parked work shows its reasons open.
  * A hold only he can lift is not here; it has its own section above */
-function house(x, now) {
+function house(x, now, isStation = false) {
+  const rOpts = { links: !isStation };
   // who, and the words; with the line's own age when something lesser (a file, a link) touched the ticket since
-  const said = (t) => `${t.checkProblem ? esc(t.checkProblem) + ' · ' : ''}${t.last.you ? 'you' : esc(t.last.by)}${t.touched - t.last.at > 90000 ? ', ' + ago(t.last.at, now) : ''}: ${esc(t.last.text)}`;
+  const said = (t) => `${t.checkProblem ? esc(t.checkProblem) + ' · ' : ''}${t.last.you ? 'you' : esc(t.last.by)}${t.touched - t.last.at > 90000 ? ', ' + ago(t.last.at, now) : ''}: ${linkifyPlainText(t.last.text, rOpts)}`;
   const working = (x.working || []).map((t) => ({ ...t, updated: t.touched })); const queued = x.queuedUp || [];
   // a finished row's age is the age of its close, not of a note someone filed on it afterwards
   const finished = (x.finished || []).map((t) => ({ ...t, updated: t.closedAt || t.updated }));
@@ -983,9 +1059,9 @@ function house(x, now) {
   if (!working.length && !queued.length && !finished.length && !parked.length) return '';
   return `<section class="stack" aria-label="The rest of the house"><h2>Everything else</h2><p class="small muted">What the seats are doing.</p></section>
 ${section(`In work now (${working.length})`, fold(working, now, said, 6, 'house-work'))}
-${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? esc(t.result) : 'closed with no evidence line') + (t.skipped ? ' · Skipped: ' + esc(t.skipped) : ''), 4, 'house-done'))}
+${section(`Finished in the last two days (${finished.length})`, fold(finished, now, (t) => (t.result ? linkifyPlainText(t.result, rOpts) : 'closed with no evidence line') + (t.skipped ? ' · Skipped: ' + linkifyPlainText(t.skipped, rOpts) : ''), 4, 'house-done'))}
 ${section(`Queued (${queued.length})`, fold(queued, now, (t) => [t.gate ? `gate · wakes at ${esc(utcShort(t.notBefore))}` : t.waitingTime && t.notBefore ? `wakes at ${esc(utcShort(t.notBefore))} (in ${span(t.notBefore - now)})` : '', !t.gate && !t.worker ? 'no worker yet' : '', t.waitsOn.length ? `waits on ${t.waitsOn.map((id) => tLink(id)).join(', ')}` : ''].filter(Boolean).join(' · '), 3, 'house-queued'))}
-${section(`Parked (${parked.length})`, rows(parked, now, heldWhy))}`;
+${section(`Parked (${parked.length})`, rows(parked, now, (t) => heldWhy(t, rOpts)))}`;
 }
 
 const QUEUE_STATUS = {
@@ -1047,6 +1123,7 @@ function listenStrip(m) {
 export function home(x, who, opts = {}) {
   const now = x.at;
   const isStation = Boolean(who && who.isStation === true);
+  const rOpts = { links: !isStation };
   const by = opts.by === 'project' || opts.by === 'seat' ? opts.by : 'now';
   const listenHtml = listenStrip(opts.unopenedMedia);
   const ca = x.claudeAuth || { due: [], recentlyRenewed: [], boxes: [], meshUrl: null };
@@ -1062,7 +1139,7 @@ export function home(x, who, opts = {}) {
     ? `<section class="stack" aria-label="Put off for later"><details class="more" id="put-off" data-k="put-off"><summary>Put off for later (${deferredList.length})</summary><p class="small muted">Not answered. Timed cards come back by themselves; cards with your own words wait for the asking seat or your tap on Bring back.</p><div class="stack">${deferredList.map(cardOf).join('')}</div></details></section>`
     : '';
   const tabs = `<div class="view-tabs" role="navigation" aria-label="List view"><a href="/" class="tab${by === 'now' ? ' on' : ''}"${by === 'now' ? ' aria-current="page"' : ''}>Now</a><a href="/?by=project" class="tab${by === 'project' ? ' on' : ''}"${by === 'project' ? ' aria-current="page"' : ''}>By project</a><a href="/?by=seat" class="tab${by === 'seat' ? ' on' : ''}"${by === 'seat' ? ' aria-current="page"' : ''}>By seat</a></div>`;
-  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${esc(d.what)}"${d.applied ? ` · ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${esc(d.note)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
+  const decided = x.justDecided.map((d) => `<div class="strip">You chose: <b>${esc(d.choice)}</b> on "${linkifyPlainText(d.what, rOpts)}"${d.applied ? ` · ${esc(effectText(d.applied))}` : ''}${d.note ? ` · note "${linkifyPlainText(d.note, rOpts)}"` : ''} · ${toldWords(d)} · ${tLink(d.ticket.id, 'Open ' + esc(d.ticket.id))}</div>`).join('');
   const tally = n + x.justDecided.length ? `<div class="tally" aria-hidden="true">${x.justDecided.map(() => '<i class="d"></i>').join('')}${Array.from({ length: n }, () => '<i></i>').join('')}</div>` : '';
   const restTodo = his.todo.length + his.older.length;
   const subLinks = [
@@ -1121,7 +1198,7 @@ ${putOffBlock}
   const todoBlock = restTodo ? `<section class="stack" id="todo" aria-label="Yours to do"><h2>Yours to do, when you can (${restTodo})</h2><p class="small muted">Nothing here is a decision and nothing here pages you.</p>${few(his.todo, 3, 'todo-more', 'more to do')}${his.older.length ? `<details class="more" data-k="todo-older"><summary>Older (${his.older.length})</summary><div class="stack">${his.older.map(cardOf).join('')}</div></details>` : ''}</section>` : '';
   const calls = x.calls.map((c) => `<li data-card data-kind="overturn" data-approval="${esc(c.approval)}" data-path="/api/tickets/${esc(c.ticket.id)}/overturn" style="display:block;padding:8px 16px">
 <div class="meta">${pLink(c.ticket.project)}${tLink(c.ticket.id)}<span>${sLink(c.by)} ${c.answered ? 'answered it as the seat\'s own to do' : 'under ' + esc(c.under)}, ${ago(c.at, now)}</span></div>
-<div>${esc(c.what)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${esc(c.note)})</span>` : ''}</div>
+<div>${linkifyPlainText(c.what, rOpts)}${c.answered ? '' : `: <b>${esc(c.choice)}</b>`}${c.note ? ` <span class="muted">(${linkifyPlainText(c.note, rOpts)})</span>` : ''}</div>
 ${c.overturned ? '<span class="pill bad">overturned</span>' : (isStation ? '<span class="small muted">Do this on your own screen.</span>' : `<button type="button" class="quiet" data-reveal="1">Overturn</button>
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="Why (the seat, its lead and the router are told; the work stops until you say go on)"></textarea><button type="button" class="go">Overturn it</button></div><p class="err" hidden role="alert"></p>`)}</li>`).join('');
   const trouble = x.stale.length + x.idle.length + (x.seatless || []).length + x.blocked.length + x.deadBlocked.length + x.unchecked.length + x.failed.length + x.backup.problems.length + (x.door ? x.door.problems.length : 0) + (x.forge && x.forge.unseen ? x.forge.unseen.length : 0);
@@ -1144,24 +1221,24 @@ ${nextBlock}
 ${newBlock}
 ${cards ? `<section class="stack" aria-label="Your short list">${his.fresh.length || his.next ? '<h2>Waiting longer</h2>' : ''}${cards}</section>` : (trouble || his.fresh.length || his.next || (x.todo && x.todo.length) || deferredList.length ? '' : '<p class="calm">Nothing is stuck. The crew is working.</p>')}
 ${renewedStrips ? `<section class="stack"><h2>Renewed recently</h2>${renewedStrips}</section>` : ''}
-${section('After these', rows(his.after, now, (t) => esc(t.approval ? t.approval.what : 'done: yours to check'), (t) => (t.approval ? t.approval.id : '')))}
+${section('After these', rows(his.after, now, (t) => (t.approval ? linkifyPlainText(t.approval.what, rOpts) : 'done: yours to check'), (t) => (t.approval ? t.approval.id : '')))}
 ${decided ? `<section class="stack"><h2>Decided in the last hour</h2>${decided}</section>` : ''}
 ${todoBlock}
 ${putOffBlock}
-${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${esc(t.approval.what)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
-${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, heldWhy))}
-${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => esc(t.reason)))}
-${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, heldWhy))}
+${section('With a lead or the router, not yet yours', rows(x.inFlight, now, (t) => `${esc(t.approval.by)} asks: ${linkifyPlainText(t.approval.what, rOpts)} · with ${esc(t.holder || 'its lead')} · climbs in ${span(t.climbsAt - now)}`))}
+${section('Held, and only you can lift it', rows(x.blocked.filter((t) => t.his), now, (t) => heldWhy(t, rOpts)))}
+${section('Blocked on you: a seat parked it waiting on you, with no ask', rows(x.blocked.filter((t) => t.onHim), now, (t) => linkifyPlainText(t.reason, rOpts)))}
+${section('An ask ran out with no answer', rows(x.blocked.filter((t) => t.ranOut), now, (t) => heldWhy(t, rOpts)))}
 ${x.door && x.door.problems.length ? `<section><h2>The HTTPS address</h2><div class="warn">${x.door.problems.map(esc).join('; ')}. The http address still works.</div></section>` : ''}
 ${forgeWarn}
 ${x.backup.problems.length ? `<section><h2>Backups</h2><div class="warn">${x.backup.problems.map(esc).join('; ')}.</div></section>` : ''}
 ${section('Stale: the worker went quiet', rows(x.stale, now))}
-${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.${t.state === 'blocked' && t.blocked ? ' It was parked: ' + esc(t.blocked) : ''}`))}
+${section('Given to a name the board has no seat for', rows(x.seatless || [], now, (t) => `${t.noSeat.map(esc).join(' and ')} hold${t.noSeat.length === 1 ? 's' : ''} no board token, so nobody can take it. Open it and give it to another seat.${t.state === 'blocked' && t.blocked ? ' It was parked: ' + linkifyPlainText(t.blocked, rOpts) : ''}`))}
 ${section('Could start, and nobody has touched it for over a day', rows(x.idle, now, (t) => (t.worker ? `assigned to ${esc(t.worker)}; told after a day, then its lead, then the router` : t.lead ? `no worker; its lead ${esc(t.lead)} is told, then the router` : 'no worker and no lead; the router is told')))}
 ${section('Cannot start: waits on a ticket that was canceled or failed', rows(x.deadBlocked, now, (t) => 'waits on ' + t.deadBlockers.map((id) => tLink(id)).join(', ')))}
 ${section('Marked done, not yet checked for over a day', rows(x.unchecked, now, (t) => (t.checkProblem ? esc(t.checkProblem) : '')))}
 ${section('Failed this week', rows(x.failed, now))}
-${house(x, now)}
+${house(x, now, isStation)}
 ${wakeQueueBlock(x.wakeQueue, now)}
 ${section('Calls made in your name (7 days)', calls ? `<ul class="rows">${calls}</ul>` : '')}
 <section class="stack"><h2>The board</h2>
@@ -1191,6 +1268,7 @@ ${worker ? `<input type="hidden" name="worker" value="${esc(worker)}">` : '<labe
 export function project(v, who) {
   const now = v.at;
   const isStation = Boolean(who && who.isStation === true);
+  const rOpts = { links: !isStation };
   const isOpen = (t) => !['checked_done', 'failed', 'canceled'].includes(t.state);
   const yours = v.tickets.filter((t) => t.state === 'needs_human' || (t.state === 'claimed_done' && t.check && t.check.kind === 'human'));
   // a ticket with an ask still with its lead or the router, whatever stage its other asks are at (T245)
@@ -1201,9 +1279,9 @@ export function project(v, who) {
 <form class="card" data-post="/api/projects"><input type="hidden" name="name" value="${esc(v.name)}"><label for="p-lead">Lead (a seat's name; empty for none)</label>
 <input id="p-lead" type="text" name="lead" maxlength="64" value="${esc(v.lead || '')}"><button type="submit" class="go">Set the lead</button></form></section>`;
   const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span>Lead: ${v.lead ? sLink(v.lead) : 'none; asks go to the router'}</span></p></div>
-${section('Yours', rows(yours, now, (t) => (asksAt(t, ['human']).map((a) => esc(a.what)).join('; ') || 'done: yours to check')))}
-${section('Asks with its lead or the router', rows(asks, now, (t) => asksAt(t, ['lead', 'foreman']).map((a) => `${esc(a.by)} asks: ${esc(a.what)}`).join('; ')))}
-${section('Open', rows(open, now, (t) => (t.state === 'blocked' ? esc(holdWords(t)) + (t.blocked ? ': ' + esc(t.blocked) : '') : '')) || '<p class="muted">Nothing open.</p>')}
+${section('Yours', rows(yours, now, (t) => (asksAt(t, ['human']).map((a) => linkifyPlainText(a.what, rOpts)).join('; ') || 'done: yours to check')))}
+${section('Asks with its lead or the router', rows(asks, now, (t) => asksAt(t, ['lead', 'foreman']).map((a) => `${esc(a.by)} asks: ${linkifyPlainText(a.what, rOpts)}`).join('; ')))}
+${section('Open', rows(open, now, (t) => (t.state === 'blocked' ? esc(holdWords(t)) + (t.blocked ? ': ' + linkifyPlainText(t.blocked, rOpts) : '') : '')) || '<p class="muted">Nothing open.</p>')}
 ${section('Closed (latest 10)', rows(closed, now))}
 ${actSec}`;
   return layout(v.name, '/p', body, who);
@@ -1219,15 +1297,16 @@ function mediaLinkLine(m) {
 export function seat(v, who) {
   const now = v.at;
   const isStation = Boolean(who && who.isStation === true);
+  const rOpts = { links: !isStation };
   const giveWork = isStation ? '' : `<section class="stack"><h2>Give it work</h2>${v.leads.length ? openForm(v.leads[0], v.name) : `<p class="small muted">Open a ticket for ${esc(v.name)} from a project's page.</p>`}</section>`;
   const body = `<div class="stack"><h1>${esc(v.name)}</h1><p class="meta"><span class="pill ${v.live ? 'ok' : ''}">${v.live ? 'live' : 'quiet'}</span>
 <span>${[v.vendor, v.box].filter(Boolean).map(esc).join(' on ')}</span><span>seen ${ago(v.lastSeen, now)}</span><span>woken ${v.wakes} time${v.wakes === 1 ? '' : 's'} this week</span>
 ${v.leads.length ? `<span>leads ${v.leads.map(pLink).join(', ')}</span>` : ''}</p>${mediaLinkLine(v.latestMedia)}</div>
-${section('What it holds', rows(v.holds, now, (t) => (asksAt(t).length ? `asks: ${asksAt(t).map((a) => esc(a.what)).join('; ')}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
-${v.days && v.days.length ? `<section class="stack"><h2>Its days</h2>${v.days.map((d) => dayCard(d)).join('')}</section>` : ''}
+${section('What it holds', rows(v.holds, now, (t) => (asksAt(t).length ? `asks: ${asksAt(t).map((a) => linkifyPlainText(a.what, rOpts)).join('; ')}` : t.state === 'blocked' ? esc(holdWords(t)) : '')) || '<p class="muted">Nothing open. Open a ticket for it below.</p>')}
+${v.days && v.days.length ? `<section class="stack"><h2>Its days</h2>${v.days.map((d) => dayCard(d, true, isStation)).join('')}</section>` : ''}
 ${section('Reviews it owes', rows(v.reviews, now))}
 ${section('Closed lately', rows(v.closed, now))}
-${section('What the board told it lately', wakeList(v.wakeLog, now, 'seat'))}
+${section('What the board told it lately', wakeList(v.wakeLog, now, 'seat', isStation))}
 <p class="small muted">To say something to ${esc(v.name)}, open one of its tickets: what you say there reaches it in your words.</p>
 ${giveWork}`;
   return layout(v.name, '/crew', body, who);
@@ -1335,33 +1414,36 @@ ${s.open.length ? `<details class="crew-tickets"><summary>${s.open.length} open 
 /* a seat's day: its lines by kind, then each journal entry folded, with the tickets it worked */
 const DAY_HEAD = [['bet', 'Bets'], ['choice', 'Choices'], ['unsure', 'Unsure'], ['ask', 'Asks for you']];
 const dayLink = (d, seat) => `/days?d=${enc(d)}#${enc(seat)}`;
-function dayCard(d, withAsks = true) {
+function dayCard(d, withAsks = true, isStation = false) {
+  const rOpts = { links: !isStation };
   const groups = DAY_HEAD.filter(([k]) => withAsks || k !== 'ask').map(([k, head]) => [head, d.lines.filter((l) => l.kind === k)]).filter(([, ls]) => ls.length);
   return `<article class="card" id="${esc(d.seat)}"><div class="meta"><b style="color:var(--ink)">${sLink(d.seat)}</b><span>${esc(d.date)}</span><span>written ${stampOf(d.at)}</span></div>
-${groups.map(([head, ls]) => `<div><b>${head}</b><ul class="day">${ls.map((l) => `<li>${rich(l.text)}</li>`).join('')}</ul></div>`).join('')}
-${d.journals.map((j, i) => `<details data-k="j-${esc(d.seat)}-${esc(d.date)}-${i}"><summary>${esc(j.title)}</summary>${j.tickets.length ? `<p class="small muted">worked ${j.tickets.map((t) => tLink(t)).join(', ')}</p>` : ''}<div>${rich(j.text)}</div></details>`).join('')}</article>`;
+${groups.map(([head, ls]) => `<div><b>${head}</b><ul class="day">${ls.map((l) => `<li>${rich(l.text, null, rOpts)}</li>`).join('')}</ul></div>`).join('')}
+${d.journals.map((j, i) => `<details data-k="j-${esc(d.seat)}-${esc(d.date)}-${i}"><summary>${esc(j.title)}</summary>${j.tickets.length ? `<p class="small muted">worked ${j.tickets.map((t) => tLink(t)).join(', ')}</p>` : ''}<div>${rich(j.text, null, rOpts)}</div></details>`).join('')}</article>`;
 }
 
 /* one date across every seat that wrote it: what they ask of him first, then each seat's day */
 export function days(x, who) {
+  const isStation = Boolean(who && who.isStation === true);
   if (!x.date) return layout('Days', '/crew', '<h1>Days</h1><p class="muted">No seat has written a day yet.</p>', who);
-  const asks = x.days.flatMap((d) => d.lines.filter((l) => l.kind === 'ask').map((l) => `<li><span class="t">${rich(l.text)}</span><span class="small muted">${sLink(d.seat)}</span></li>`));
+  const asks = x.days.flatMap((d) => d.lines.filter((l) => l.kind === 'ask').map((l) => `<li><span class="t">${rich(l.text, null, { links: !isStation })}</span><span class="small muted">${sLink(d.seat)}</span></li>`));
   const nav = x.dates.map((d) => (d === x.date ? `<b>${esc(d)}</b>` : `<a href="/days?d=${enc(d)}">${esc(d)}</a>`)).join(' · ');
   const body = `<h1>Days</h1><p class="small muted">${nav}</p>
 ${asks.length ? `<section><h2>Asks for you</h2><ul class="rows">${asks.join('')}</ul></section>` : ''}
-<section class="stack"><h2>${esc(x.date)}: ${x.days.length} seat${x.days.length === 1 ? '' : 's'}</h2>${x.days.map((d) => dayCard(d, false)).join('')}</section>`;
+<section class="stack"><h2>${esc(x.date)}: ${x.days.length} seat${x.days.length === 1 ? '' : 's'}</h2>${x.days.map((d) => dayCard(d, false, isStation)).join('')}</section>`;
   return layout('Days', '/crew', body, who);
 }
 
 /* who holds which shared card or box: what is held now, overdue first, and what was closed in the last 7 days */
 export function holdings(x, who) {
   const at = x.at;
+  const rOpts = { links: !(who && who.isStation === true) };
   const claim = (h) => (h.claim ? ` · claim #${esc(h.claim)}` : '');
   const ext = (h) => (h.extended.length ? ` · extended ${h.extended.length} time${h.extended.length === 1 ? '' : 's'}` : '');
   const held = x.held.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
 <span class="small muted">${esc(h.id)}${h.request ? ` · req ${esc(h.request)}` : ''}${h.ticket ? ` · <a href="/t/${enc(h.ticket)}">${esc(h.ticket)}</a>` : ''} · since ${stampOf(h.from)} · until ${stampOf(h.until)}${claim(h)}${ext(h)}</span>
 ${h.overdue ? `<span class="pill bad">overdue ${span(at - h.until)}</span>` : `<span class="pill ok">ends in ${span(h.until - at)}</span>`}
-<span class="sub">${rich(h.terms)}</span></li>`).join('');
+<span class="sub">${rich(h.terms, null, rOpts)}</span></li>`).join('');
   const queues = (x.queues || []).filter((q) => q.requests.length || q.paused || q.waitingForCheck || q.lastCheck).map((q) => {
     const statusPill = q.paused
       ? `<span class="pill bad">paused</span>`
@@ -1380,14 +1462,14 @@ ${h.overdue ? `<span class="pill bad">overdue ${span(at - h.until)}</span>` : `<
       const lenMin = Math.round(r.lengthMs / 60000);
       return `<li><span class="t"><b>#${r.place}</b> ${esc(r.id)} · ${sLink(r.seat)} · ${lenMin} min${r.ticket ? ` · <a href="/t/${enc(r.ticket)}">${esc(r.ticket)}</a>` : ''}</span>
 <span class="pill${r.estimatedStartAt === null ? ' bad' : ''}">${esc(est)}</span>
-<span class="sub">${rich(r.terms)}</span></li>`;
+<span class="sub">${rich(r.terms, null, rOpts)}</span></li>`;
     }).join('');
     return `<div class="card" style="margin-bottom:10px"><h3>${esc(q.resource)} ${statusPill}</h3>${pauseLine}${checkLine ? `<div>${checkLine}</div>` : ''}${reorderLine ? `<div>${reorderLine}</div>` : ''}<ul class="rows">${rows || '<li class="muted">No requests queued.</li>'}</ul></div>`;
   }).join('');
   const recent = x.recent.map((h) => `<li><span class="t"><b>${esc(h.resource)}</b> ${sLink(h.holder)}</span>
 <span class="small muted">${esc(h.id)} · ${stampOf(h.from)} to ${stampOf(h.until)} · released ${stampOf(h.closed.released)} · checked ${stampOf(h.closed.verifiedAt)}${claim(h)}${ext(h)}</span>
 ${h.late ? `<span class="pill wait">released ${span(h.closed.released - h.until)} late</span>` : '<span class="pill">in time</span>'}
-<span class="sub">${rich(h.closed.reading)}</span></li>`).join('');
+<span class="sub">${rich(h.closed.reading, null, rOpts)}</span></li>`).join('');
   const overdue = x.held.filter((h) => h.overdue).length;
   const pausedCount = (x.queues || []).filter((q) => q.paused).length;
   const body = `<h1>Holdings</h1><p class="muted small" style="margin-bottom:8px">Who holds a shared card or box, and who is waiting in line. When a holding closes and the collector box check passes, the next request is granted automatically.</p>
@@ -1779,11 +1861,12 @@ export function ticket(t, events, now, who) {
       fail: `failed${e.reason ? ': ' + e.reason : ''}`, cancel: `canceled${e.reason ? ': ' + e.reason : ''}` }[e.kind] || e.kind;
     // the place an "A21" link lands: the ask's own card when it is open on this page, else the line where it was asked
     const callLiAttr = e.kind === 'note' && e.call ? ` data-call-note="1" data-call-day="${esc(e.day || utcDay(e.at))}"` : '';
-    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}${callLiAttr}>${stamp}<br>${rich(d, t.repo)}${retractForm}</li>`;
+    return `<li${e.kind === 'request_approval' && n && !cardAsks.has(n) ? ` id="${esc(n)}"` : ''}${callLiAttr}>${stamp}<br>${rich(d, t.repo, { links: !isStationView })}${retractForm}</li>`;
   };
   const shown = events.filter((e) => e.kind !== 'heartbeat');
   const closed = ['checked_done', 'failed', 'canceled'].includes(t.state);
-  const isStation = Boolean(who && who.isStation === true);
+  const isStation = isStationView;
+  const rOpts = { links: !isStation };
   const path = `/api/tickets/${esc(t.id)}`;
   const act = (label, form) => `<details class="more"><summary>${label}</summary>${form}</details>`;
   const more = (closed || isStation) ? '' : `<section class="stack"><h2>More you can do</h2>
@@ -1793,8 +1876,8 @@ ${t.state === 'claimed_done' && t.check && t.check.kind !== 'human' ? act('Take 
 ${t.blind && !t.readsOpened && events.some((e) => e.sealed) ? act('Open the sealed reads now', `<div class="card"><p class="small muted">They open by themselves when every reader and the reviewer is in, when the ticket closes, or 48 hours after the work was done. Until then each reader sees only its own.</p><button type="button" class="go" data-post="${path}/open-reads">Open them for everyone</button></div>`) : ''}
 ${act('Name a reviewer', `<form class="card" data-post="${path}/set"><label for="a-rev">Reviewer (a seat that has not worked it)</label><input id="a-rev" type="text" name="fields.reviewer" required maxlength="64"><button type="submit" class="go">Set the reviewer</button></form>`)}
 ${act('Cancel it', `<form class="card" data-post="${path}/cancel"><label for="a-cancel">Why (the worker is told)</label><input id="a-cancel" type="text" name="reason" required maxlength="500"><button type="submit" class="go">Cancel the ticket</button></form>`)}</section>`;
-  const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${t.shared === true ? '<span class="pill ok">shared</span>' : ''}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${previewsBlock(t)}${t.why ? `<p>${rich(t.why, t.repo)}</p>` : ''}</div>
-${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t) : ''}
+  const body = `<div class="stack"><p class="meta"><span class="num">${esc(nm(t))}</span>${t.epic ? `<span>epic, ticket ${esc(t.id)}</span>` : ''}${pLink(t.project)}${pillFor(t, now)}${t.shared === true ? '<span class="pill ok">shared</span>' : ''}${(t.files || []).length ? `<a href="#files">${t.files.length} file${t.files.length === 1 ? '' : 's'}</a>` : ''}</p><h1>${esc(t.title)}</h1>${previewsBlock(t)}${t.why ? `<p>${rich(t.why, t.repo, rOpts)}</p>` : ''}</div>
+${t.goal && !(t.state === 'claimed_done' && t.check && t.check.kind === 'human') ? goalBlock(t, isStation) : ''}
 ${t.goalLiftedBy && t.goalLiftedBy.length ? `<p class="small muted">A goal was taken off this ticket by ${esc(t.goalLiftedBy.join(' and '))}, and ${t.goalLiftedBy.length === 1 ? 'it does' : 'they do'} not work it until someone who did not take it off sets one.</p>` : ''}
 ${his.length ? `<section class="stack" aria-label="${his.length === 1 ? 'The ask' : 'The asks'}">${his.map((a) => askCard({ ...t, approval: a }, now, isStation)).join('')}</section>` : ''}
 ${t.state === 'claimed_done' && t.check && t.check.kind === 'human' ? `<section class="stack">${checkCard(t, now, isStation)}</section>` : ''}
@@ -1802,8 +1885,8 @@ ${early.map((a) => `<section><details class="more"><summary>Step in: decide this
 ${childrenBlock(t, now)}${filesBlock(t)}
 <section class="card"><dl class="kv">${linkLines(t)}<dt>Owner</dt><dd>${sLink(t.owner) || esc(t.owner || '')}${t.selfOpened ? ' (opened it for itself)' : ''}</dd><dt>Lead</dt><dd>${t.lead ? sLink(t.lead) : 'none'}</dd><dt>Worker</dt><dd>${t.worker ? sLink(t.worker) : 'unclaimed'}</dd><dt>Reviewer</dt><dd>${t.reviewer ? sLink(t.reviewer) : 'none'}</dd>${(t.readers || []).length ? `<dt>Second readers</dt><dd>${t.readers.map((n) => sLink(n)).join(', ')}${t.blind ? ' (blind reads)' : ''}</dd>` : ''}
 <dt>Done when</dt><dd>${checkWords(t)}</dd>${t.checkProblem ? `<dt>Check status</dt><dd><span class="pill bad">${esc(t.checkProblem)}</span></dd>` : ''}${t.gate ? `<dt>Gate</dt><dd>dated gate · closes itself at ${esc(utcShort(t.notBefore))}</dd>` : ''}${t.notBefore ? `<dt>Wakes at</dt><dd>${esc(utcShort(t.notBefore))}${t.waitingTime ? ` (in ${span(t.notBefore - now)})` : ''}</dd>` : ''}${t.waitsOn.length ? `<dt>Waits on</dt><dd>${t.waitsOn.map((id) => tLink(id)).join(', ')}</dd>` : ''}
-${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + esc(t.blocked) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${esc(t.heldAfter.reason)}</dd>` : ''}${(t.dropped || []).length ? `<dt>Asks closed unanswered</dt><dd>${t.dropped.map((d) => `${esc(d.approval)} &quot;${esc(d.what)}&quot; (asked by ${esc(d.asker)}), by ${esc(d.by)}: ${esc(d.reason)}`).join('<br>')}</dd>` : ''}${(t.leftOpen || []).length ? `<dt>Closed with children open</dt><dd>${t.leftOpen.map((id) => tLink(id)).join(', ')}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo)}</dd>` : ''}
-${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${esc(t.closedWhy)}</dd>` : ''}
+${t.state === 'blocked' ? `<dt>${t.hold && t.hold.kind !== 'worker' ? 'Held' : 'Blocked'}</dt><dd>${esc(holdWords(t))}${t.blocked ? ': ' + linkifyPlainText(t.blocked, rOpts) : ''}</dd>` : ''}${t.heldAfter ? `<dt>Held once its asks close</dt><dd>${esc(holdWords({ hold: t.heldAfter }))}: ${linkifyPlainText(t.heldAfter.reason, rOpts)}</dd>` : ''}${(t.dropped || []).length ? `<dt>Asks closed unanswered</dt><dd>${t.dropped.map((d) => `${esc(d.approval)} &quot;${linkifyPlainText(d.what, rOpts)}&quot; (asked by ${esc(d.asker)}), by ${esc(d.by)}: ${linkifyPlainText(d.reason, rOpts)}`).join('<br>')}</dd>` : ''}${(t.leftOpen || []).length ? `<dt>Closed with children open</dt><dd>${t.leftOpen.map((id) => tLink(id)).join(', ')}</dd>` : ''}${t.lastCheck && t.lastCheck.how !== 'none' ? `<dt>Last check</dt><dd>${t.lastCheck.pass ? 'passed' : 'failed'} · ${rich(t.lastCheck.evidence || '', t.repo, rOpts)}</dd>` : ''}
+${t.state === 'checked_done' ? `<dt>Closed</dt><dd>${esc(checkedBy(t))}${t.lastCheck && t.closedHow !== 'peer' ? ' (' + esc(t.lastCheck.by) + ')' : ''}</dd>` : ''}${t.closedWhy ? `<dt>Why</dt><dd>${linkifyPlainText(t.closedWhy, rOpts)}</dd>` : ''}
 ${t.reopened ? `<dt>Reopened</dt><dd>${t.reopened} time${t.reopened === 1 ? '' : 's'}</dd>` : ''}
 ${(t.links || []).length ? `<dt>Links</dt><dd>${t.links.map((l) => `<a class="tap" href="${esc(l.url)}" rel="noreferrer noopener">${esc(l.label || l.url)}</a>`).join('')}</dd>` : ''}</dl></section>
 ${(closed || isStation) ? '' : `<div class="opts"><button type="button" class="quiet follow" data-attach="${path}/upload">Add a picture or file</button></div>`}
@@ -1813,7 +1896,7 @@ ${(closed && !isStation) ? `<section class="card" data-card data-kind="reopen" d
 <div class="confirm" hidden><textarea aria-label="Why" placeholder="What is not right (the seat, its lead and the router are told)"></textarea><button type="button" class="go">Reopen</button></div><p class="err" hidden role="alert"></p></section>` : ''}
 <label class="hush"><input type="checkbox" id="hush"> No wake-up: do not wake any seat for what I do on this page</label>
 ${closed ? '' : `<section>${sayBox(t, isStation)}</section>`}${more}
-${section('Who was told', wakeList(t.told, now, 'ticket'))}
+${section('Who was told', wakeList(t.told, now, 'ticket', isStation))}
 <section><h2>What happened</h2><ol class="log">${shown.map(line).join('')}</ol>${events.length !== shown.length ? `<p class="small muted">${events.length - shown.length} heartbeats not shown.</p>` : ''}</section>`;
   return layout(`${nm(t)} ${t.title}`, '', body, who);
 }

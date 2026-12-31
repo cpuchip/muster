@@ -20,6 +20,7 @@
  */
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 import { sanitizeForStation } from './app.mjs';
+import { CLIENT_LINKIFY_JS } from './links.mjs';
 
 export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -1006,6 +1007,7 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
   color: var(--ink-soft); overflow-wrap: anywhere; word-break: break-word; }
 .preview-go { color: var(--accent); font-weight: 700; flex-shrink: 0; }
 .ask-why, .ask-against { font-size: 14px; color: var(--ink-soft); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+a.url { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; word-break: break-word; display: inline; padding: 6px 2px; margin: -6px -2px; }
 .ask-opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .btn-has-eff { flex-direction: column; align-items: flex-start; text-align: left; gap: 2px; max-width: 100%; overflow-wrap: anywhere; }
 .opt-eff { font-size: 12px; font-weight: 600; color: var(--warn); overflow-wrap: anywhere; }
@@ -1138,6 +1140,7 @@ export const CALL_JS = `(function () {
   const sayInput = document.getElementById('say-input');
   const saySend = document.getElementById('say-send');
   let isStation = document.body && document.body.dataset && document.body.dataset.station === '1';
+${CLIENT_LINKIFY_JS}
   const btnSignout = document.getElementById('btn-signout');
   const btnSignoutAll = document.getElementById('btn-signout-all');
   const signoutBar = document.getElementById('signout-all-bar');
@@ -1440,7 +1443,7 @@ export const CALL_JS = `(function () {
     const what = rec.what || (rec.ask && (rec.ask.what || rec.ask.ticketTitle)) || '';
     if (what) parts.push(what);
     if (rec.note) parts.push('note "' + rec.note + '"');
-    info.appendChild(document.createTextNode(parts.join(' · ')));
+    appendLinkedText(info, parts.join(' · '), !isStation);
     const tid = (rec.ask && rec.ask.ticketId) || rec.ticketId || '';
     const tname = (rec.ask && rec.ask.ticketName) || rec.ticketName || tid;
     if (tid) {
@@ -1490,7 +1493,9 @@ export const CALL_JS = `(function () {
     }
     card.appendChild(meta);
 
-    card.appendChild(el('p', 'ask-what', a.what || a.ticketTitle));
+    const whatP = el('p', 'ask-what');
+    appendLinkedText(whatP, a.what || a.ticketTitle, !isStation);
+    card.appendChild(whatP);
     const previews = Array.isArray(a.preview)
       ? a.preview.filter((p) => p && typeof p.url === 'string' && /^https?:\\/\\//i.test(p.url) && typeof p.label === 'string' && p.label)
       : [];
@@ -1516,8 +1521,17 @@ export const CALL_JS = `(function () {
       }
       card.appendChild(pWrap);
     }
-    if (a.why) card.appendChild(el('p', 'ask-why', a.why));
-    if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
+    if (a.why) {
+      const whyP = el('p', 'ask-why');
+      appendLinkedText(whyP, a.why, !isStation);
+      card.appendChild(whyP);
+    }
+    if (a.against) {
+      const agP = el('p', 'ask-against');
+      agP.appendChild(document.createTextNode('Against: '));
+      appendLinkedText(agP, a.against, !isStation);
+      card.appendChild(agP);
+    }
 
     const opts = el('div', 'ask-opts');
     const optButtons = [];
@@ -1891,9 +1905,17 @@ export const CALL_JS = `(function () {
           const main = el('div', '');
           main.appendChild(document.createTextNode('You chose: '));
           main.appendChild(el('strong', '', d.choice));
-          if (d.what) main.appendChild(document.createTextNode(' on "' + d.what + '"'));
+          if (d.what) {
+            main.appendChild(document.createTextNode(' on "'));
+            appendLinkedText(main, d.what, !isStation);
+            main.appendChild(document.createTextNode('"'));
+          }
           if (d.applied) main.appendChild(document.createTextNode(' · ' + d.applied));
-          if (d.note) main.appendChild(document.createTextNode(' · note "' + d.note + '"'));
+          if (d.note) {
+            main.appendChild(document.createTextNode(' · note "'));
+            appendLinkedText(main, d.note, !isStation);
+            main.appendChild(document.createTextNode('"'));
+          }
           item.appendChild(main);
 
           const sub = el('div', 'decided-item-sub');
@@ -2323,6 +2345,7 @@ export const CALL_JS = `(function () {
     s.addEventListener('station', () => {
       isStation = true;
       clearMusterSessionDrafts();
+      stripLinkedUrls(document);
       if (document.body) document.body.dataset.station = '1';
       if (sayForm) sayForm.remove();
       if (btnSignoutAll) btnSignoutAll.remove();

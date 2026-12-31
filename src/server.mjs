@@ -2512,6 +2512,7 @@ export function makeServer(cfg = {}, deps = {}) {
           readAudioChapters: (sha) => theme.readAudioChapters(sha),
           knownSeats,
           asksBySeat: loungeAsksBySeat(app, now()),
+          isStation: stationState.isStation,
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
@@ -2521,6 +2522,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
         ownScreen,
+        isStation: stationState.isStation,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
@@ -2534,6 +2536,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
         ownScreen,
+        isStation: stationState.isStation,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path.startsWith('/reports/')) {
@@ -2552,6 +2555,7 @@ export function makeServer(cfg = {}, deps = {}) {
           readAudioChapters: (sha) => theme.readAudioChapters(sha),
           knownSeats,
           asksBySeat: loungeAsksBySeat(app, now()),
+          isStation: stationState.isStation,
         }), { 'Content-Security-Policy': LOUNGE_CSP, 'Cache-Control': 'private, no-store' });
       }
       return send(res, 200, reportsPage(view, {
@@ -2560,6 +2564,7 @@ export function makeServer(cfg = {}, deps = {}) {
         hasPortrait: (seat) => theme.hasSeatPortrait(seat),
         navLinks,
         ownScreen,
+        isStation: stationState.isStation,
       }), { 'Content-Security-Policy': REPORTS_CSP });
     }
     if (path === '/advisors' || path === '/advisors/') {

@@ -9,6 +9,7 @@ import { fmtDurationWords, fmtShortDate } from './reports.mjs';
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 import { sanitizeForStation } from './app.mjs';
 import { filterHouseRoomItems, isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
+import { CLIENT_LINKIFY_JS } from './links.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -807,6 +808,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .ask-what{margin:0;font-size:16px;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
 .ask-what a{color:var(--ink);text-decoration:none}
 .ask-what a:hover{color:var(--teal);text-decoration:underline}
+.ask-what a.url,a.url{color:var(--teal);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere;word-break:break-word;display:inline;padding:6px 2px;margin:-6px -2px}
 .ask-why,.ask-against{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
 .ask-against{color:#d8c4a0}
 .ask-files{border:1px solid rgba(79,209,197,.42);background:rgba(79,209,197,.08);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-width:0}
@@ -1026,6 +1028,7 @@ export const SHIP_JS = `(() => {
   let activeRoom = VALID_ROOMS.includes(cfg.room) ? cfg.room : 'bridge';
   let isStation = cfg.station === '1';
   let stationTouchBound = false;
+${CLIENT_LINKIFY_JS}
   let locked = false;
   let es = null;
   let lastTouchSent = 0;
@@ -1449,7 +1452,7 @@ export const SHIP_JS = `(() => {
     const what = rec.what || (rec.ask && (rec.ask.what || rec.ask.ticketTitle)) || '';
     if (what) parts.push(what);
     if (rec.note) parts.push('note "' + rec.note + '"');
-    info.appendChild(document.createTextNode(parts.join(' · ')));
+    appendLinkedText(info, parts.join(' · '), !isStation);
     const tid = (rec.ask && rec.ask.ticketId) || rec.ticketId || '';
     if (tid) {
       if (parts.length) info.appendChild(document.createTextNode(' · '));
@@ -1788,6 +1791,11 @@ export const SHIP_JS = `(() => {
       }
     }
     if (whoParts.length) meta.appendChild(el('span', '', whoParts.join(' · ')));
+    if (a.ticketId) {
+      const tLink = el('a', '', a.ticketName || a.ticketId);
+      tLink.href = '/t/' + encodeURIComponent(a.ticketId);
+      meta.appendChild(tLink);
+    }
     if (a.id) {
       const advLink = el('a', '', 'Advisors');
       advLink.href = '/advisors/' + encodeURIComponent(a.id);
@@ -1796,16 +1804,19 @@ export const SHIP_JS = `(() => {
     card.appendChild(meta);
 
     const whatP = el('p', 'ask-what');
-    if (a.ticketId) {
-      const qLink = el('a', '', a.what || a.ticketTitle);
-      qLink.href = '/t/' + encodeURIComponent(a.ticketId);
-      whatP.appendChild(qLink);
-    } else {
-      whatP.textContent = a.what || a.ticketTitle;
-    }
+    appendLinkedText(whatP, a.what || a.ticketTitle, !isStation);
     card.appendChild(whatP);
-    if (a.why) card.appendChild(el('p', 'ask-why', a.why));
-    if (a.against) card.appendChild(el('p', 'ask-against', 'Against: ' + a.against));
+    if (a.why) {
+      const whyP = el('p', 'ask-why');
+      appendLinkedText(whyP, a.why, !isStation);
+      card.appendChild(whyP);
+    }
+    if (a.against) {
+      const agP = el('p', 'ask-against');
+      agP.appendChild(document.createTextNode('Against: '));
+      appendLinkedText(agP, a.against, !isStation);
+      card.appendChild(agP);
+    }
     const filesBox = renderAskFiles(a, opts.backPath || (location.pathname && location.pathname.startsWith('/ship') ? location.pathname : '/ship'));
     if (filesBox) card.appendChild(filesBox);
 
@@ -3032,20 +3043,22 @@ export const SHIP_JS = `(() => {
           const row = el('div', 'snooze-row');
           const info = el('div', 'snooze-info');
           const whatDiv = el('div', 'snooze-what');
-          if (s.ticketId) {
-            const a = el('a', '', s.what);
-            a.href = '/t/' + encodeURIComponent(s.ticketId);
-            whatDiv.appendChild(a);
-          } else {
-            whatDiv.textContent = s.what;
-          }
+          appendLinkedText(whatDiv, s.what, !isStation);
           info.appendChild(whatDiv);
           const mBits = [];
           if (s.worker) mBits.push(s.worker);
           if (s.until) mBits.push('Until ' + fmtDateShort(s.until));
           else if (s.when) mBits.push(s.when);
           else mBits.push('Put off');
-          info.appendChild(el('div', 'snooze-meta', mBits.join(' · ')));
+          const sm = el('div', 'snooze-meta');
+          if (s.ticketId) {
+            const ta = el('a', '', s.ticketId);
+            ta.href = '/t/' + encodeURIComponent(s.ticketId);
+            sm.appendChild(ta);
+            if (mBits.length) sm.appendChild(document.createTextNode(' · '));
+          }
+          appendLinkedText(sm, mBits.join(' · '), !isStation);
+          info.appendChild(sm);
           const bringErr = el('div', 'status-msg');
           info.appendChild(bringErr);
           row.appendChild(info);
@@ -3556,6 +3569,7 @@ export const SHIP_JS = `(() => {
       return el('span', 'state-tag', ownScreensLabel);
     };
 
+    const allowCrewLinks = !isStation && !houseView;
     const features = contentItems.filter((it) => it.kind === 'feature');
     const captions = contentItems.filter((it) => it.kind === 'caption');
     const shelf = contentItems.filter((it) => it.kind === 'shelf');
@@ -3593,12 +3607,18 @@ export const SHIP_JS = `(() => {
             const text = line.slice(idx + 4).trim();
             const pair = el('div', 'feature-pair');
             pair.appendChild(el('p', 'feature-pair-head', head));
-            if (text) pair.appendChild(el('p', 'feature-pair-text', text));
+            if (text) {
+              const pt = el('p', 'feature-pair-text');
+              appendLinkedText(pt, text, allowCrewLinks);
+              pair.appendChild(pt);
+            }
             grid.appendChild(pair);
           }
           card.appendChild(grid);
         } else {
-          card.appendChild(el('div', 'feature-prose', feat.body));
+          const fp = el('div', 'feature-prose');
+          appendLinkedText(fp, feat.body, allowCrewLinks);
+          card.appendChild(fp);
         }
       }
       sec.appendChild(card);
@@ -3612,7 +3632,9 @@ export const SHIP_JS = `(() => {
       hd.appendChild(el('span', 'room-pill', String(shelf.length)));
       sec.appendChild(hd);
       for (const cap of captions) {
-        sec.appendChild(el('p', 'room-caption', cap.body || cap.title));
+        const cp = el('p', 'room-caption');
+        appendLinkedText(cp, cap.body || cap.title, allowCrewLinks);
+        sec.appendChild(cp);
       }
       if (shelf.length) {
         const grid = el('div', 'shelf-grid');
@@ -3633,7 +3655,11 @@ export const SHIP_JS = `(() => {
           const vt = visTag(it);
           if (vt) trow.appendChild(vt);
           body.appendChild(trow);
-          if (it.body) body.appendChild(el('p', 'shelf-text', it.body));
+          if (it.body) {
+            const st = el('p', 'shelf-text');
+            appendLinkedText(st, it.body, allowCrewLinks);
+            body.appendChild(st);
+          }
           if (it.linkUrl) {
             const a = el('a', '', it.linkLabel || 'Open link');
             a.href = it.linkUrl;
@@ -3665,7 +3691,11 @@ export const SHIP_JS = `(() => {
           const vt = visTag(it);
           if (vt) top.appendChild(vt);
           row.appendChild(top);
-          if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+          if (it.body) {
+            const nb = el('div', 'note-item-body');
+            appendLinkedText(nb, it.body, allowCrewLinks);
+            row.appendChild(nb);
+          }
           stack.appendChild(row);
         }
         sec.appendChild(stack);
@@ -3685,7 +3715,11 @@ export const SHIP_JS = `(() => {
           const vt = visTag(it);
           if (vt) top.appendChild(vt);
           row.appendChild(top);
-          if (it.body) row.appendChild(el('div', 'note-item-body', it.body));
+          if (it.body) {
+            const nb = el('div', 'note-item-body');
+            appendLinkedText(nb, it.body, allowCrewLinks);
+            row.appendChild(nb);
+          }
           if (it.linkUrl) {
             const a = el('a', '', it.linkLabel || 'Open link');
             a.href = it.linkUrl;
@@ -3748,6 +3782,7 @@ export const SHIP_JS = `(() => {
   function applyStationMode() {
     savedDrafts.clear();
     clearMusterSessionDrafts();
+    stripLinkedUrls(document);
     document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
     if (isStation) return;
     isStation = true;

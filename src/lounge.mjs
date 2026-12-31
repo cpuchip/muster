@@ -14,6 +14,7 @@
  */
 import { asksOf, isDeferred, WAITING } from './state.mjs';
 import { fmtClock, fmtLongDate, fmtShortDate } from './reports.mjs';
+import { CLIENT_LINKIFY_JS, linkifyPlainText } from './links.mjs';
 
 export const LOUNGE_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -133,6 +134,7 @@ export const LOUNGE_CSS = `
 html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px;line-height:1.5;-webkit-text-size-adjust:100%;overflow-x:hidden}
 a{color:var(--amber);text-decoration:none}
 a:hover{text-decoration:underline}
+a.url{color:var(--teal);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere;word-break:break-word;display:inline;padding:6px 2px;margin:-6px -2px;touch-action:pan-y}
 .lg-shell{max-width:1040px;margin:0 auto;padding:12px 12px calc(28px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:12px}
 .lg-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;min-width:0}
 .lg-top{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
@@ -211,6 +213,8 @@ export const LOUNGE_JS = `(function(){
   try { state = JSON.parse(dataEl.textContent || '{}'); } catch { return; }
   var chapters = Array.isArray(state.chapters) ? state.chapters : [];
   if (!chapters.length) return;
+  var allowLinks = !state.isStation;
+${CLIENT_LINKIFY_JS}
 
   var WAIT_KEY = 'muster_lounge_wait';
   var POS_KEY = 'muster_lounge_pos_' + (state.day || 'latest');
@@ -353,7 +357,7 @@ export const LOUNGE_JS = `(function(){
 
       var what = document.createElement('p');
       what.className = 'lg-ask-what';
-      what.textContent = a.what || a.title;
+      appendLinkedText(what, a.what || a.title, allowLinks);
       li.appendChild(what);
 
       if (a.title && a.title !== a.what) {
@@ -427,7 +431,10 @@ export const LOUNGE_JS = `(function(){
         pillsEl.appendChild(rl);
       }
     }
-    if (textEl) textEl.textContent = ch.text || '';
+    if (textEl) {
+      textEl.textContent = '';
+      appendLinkedText(textEl, ch.text || '', allowLinks);
+    }
     if (chipWrap) {
       var btns = chipWrap.querySelectorAll('.lg-chip');
       for (var i = 0; i < btns.length; i++) {
@@ -713,6 +720,7 @@ export function loungePage(view, {
   readAudioChapters = () => null,
   knownSeats = null,
   asksBySeat = {},
+  isStation = false,
 } = {}) {
   const allDays = [view?.current, ...(view?.older || [])].filter(Boolean);
   let entry = view?.current || null;
@@ -823,6 +831,7 @@ ${waitControlsHtml}`
     hasAudio: Boolean(entry.hasAudio),
     audioSeconds: entry.audioSeconds || 0,
     hasMeasuredTiming,
+    isStation: Boolean(isStation),
     chapters,
     asksBySeat,
   };
@@ -852,7 +861,7 @@ ${newerHtml}
         <div id="lounge-pills" class="lg-pills"></div>
       </div>
     </div>
-    <p id="lounge-text" class="lg-text">${esc(first?.text || '')}</p>
+    <p id="lounge-text" class="lg-text">${linkifyPlainText(first?.text || '', { links: !isStation })}</p>
   </section>
   <aside id="lounge-asks-panel" class="lg-panel" aria-label="Open asks for speaker"${first && !first.isSeat ? ' hidden' : ''}>
     <h2 id="lounge-asks-title" class="lg-aside-title">Open asks</h2>

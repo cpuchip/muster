@@ -34,6 +34,8 @@ export const MAX_REPORT_JSON_BYTES = 64 * 1024;
 export const MAX_SHORT_WORDS = 100;
 export const OLDER_REPORTS_LIMIT = 5;
 export const EPISODES_LIMIT = 3;
+import { linkifyPlainText } from './links.mjs';
+
 export const REPORTS_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const SHA_RE = /^[0-9a-f]{64}$/i;
@@ -744,6 +746,11 @@ html, body {
 .entry-body {
   min-width: 0; flex: 1; overflow-wrap: anywhere;
 }
+a.url {
+  color: var(--sb-teal-light); text-decoration: underline; text-underline-offset: 3px;
+  overflow-wrap: anywhere; word-break: break-word; display: inline;
+  padding: 6px 2px; margin: -6px -2px;
+}
 .seat-name {
   font-weight: 800; color: var(--sb-gold-bright);
 }
@@ -900,7 +907,8 @@ function replacedHtml(entry) {
   return `<p class="replaced-note">${esc(howMany + prev)}.</p>`;
 }
 
-function renderReportCard(entry, hasPortrait) {
+function renderReportCard(entry, hasPortrait, { links = true } = {}) {
+  const rOpts = { links };
   const dateLabel = fmtShortDate(entry.day);
   if (entry.freeOnly) {
     const heading = `Free time · ${dateLabel}`;
@@ -939,7 +947,7 @@ function renderReportCard(entry, hasPortrait) {
   }
 
   const itemsHtml = entry.report.length
-    ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${esc(it.text)}</div></li>`).join('')}</ul>`
+    ? `<ul class="entry-list">${entry.report.map((it) => `<li class="entry-item">${avatarHtml(it.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(it.seat)}.</span> ${linkifyPlainText(it.text, rOpts)}</div></li>`).join('')}</ul>`
     : '<p class="checked-meta">No entries in this report.</p>';
 
   const audioHtml = renderAudioSection(entry, { hasShort });
@@ -956,11 +964,11 @@ function renderReportCard(entry, hasPortrait) {
           const tks = (w.tickets || []).length
             ? `<div class="tk-row">${w.tickets.map((tk) => `<a class="tk-chip" href="/t/${enc(tk)}">${esc(tk)}</a>`).join('')}</div>`
             : '';
-          return `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(w.seat)}.</span> ${esc(w.text)}</div>${tks}</li>`;
+          return `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(w.seat)}.</span> ${linkifyPlainText(w.text, rOpts)}</div>${tks}</li>`;
         }).join('')}</ul>`
       : '';
     const freeBlock = freeCount > 0
-      ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(f.seat)}.</span> ${esc(f.text)}</div></li>`).join('')}</ul>`
+      ? `<h2 class="extra-subhead">Free time</h2><ul class="extra-list">${entry.free.map((f) => `<li class="extra-item"><div class="extra-text"><span class="seat-name">${esc(f.seat)}.</span> ${linkifyPlainText(f.text, rOpts)}</div></li>`).join('')}</ul>`
       : '';
     extraHtml = `<details class="sb-panel extra-card"><summary>More from this day (${esc(parts.join(' · '))})</summary><div class="extra-body">${workBlock}${freeBlock}</div></details>`;
   }
@@ -969,7 +977,7 @@ function renderReportCard(entry, hasPortrait) {
     const shortCard = `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
 <p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>${replacedHtml(entry)}
-<div class="short-block"><h2 class="short-label">In short</h2><p class="short-text">${esc(entry.short)}</p></div>
+<div class="short-block"><h2 class="short-label">In short</h2><p class="short-text">${linkifyPlainText(entry.short, rOpts)}</p></div>
 </section>`;
     const crewCard = `<section class="sb-panel report-card">
 <h2 class="section-subhead">From the crew</h2>
@@ -1037,9 +1045,10 @@ function renderTopLinks(navLinks = [], ownScreen = false) {
     .join('');
 }
 
-export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false } = {}) {
+export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false, isStation = false } = {}) {
   const extra = renderTopLinks(navLinks, ownScreen);
-  const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${esc(l.text)}</div></li>`).join('');
+  const rOpts = { links: !isStation };
+  const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${linkifyPlainText(l.text, rOpts)}</div></li>`).join('');
   return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div>${extra}<a class="top-link" href="/">Board</a></header>
 <section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(ep.title)}</h1></div>
@@ -1059,7 +1068,7 @@ function shell(title, body, { hasStyle = false, hasBackdrop = false } = {}) {
 <body>${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="reports-shell">${body}</main></body></html>`;
 }
 
-export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false } = {}) {
+export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPortrait = () => false, navLinks = [], ownScreen = false, isStation = false } = {}) {
   const extra = renderTopLinks(navLinks, ownScreen);
   const loungeHref = view.requestedDay ? `/reports/${enc(view.requestedDay)}?view=lounge` : '/reports?view=lounge';
   const header = `<header class="sb-panel top-line"><a class="top-link" href="/">&#8592; Board</a><div class="top-title">Reports</div><a class="top-link" href="${esc(loungeHref)}">Lounge</a>${extra}<a class="top-link" href="/advisors">Advisors</a></header>`;
@@ -1081,7 +1090,7 @@ export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPo
     return shell('Reports · muster', `${header}${newestHtml}${brokenNotice}${episodesHtml}`, { hasStyle, hasBackdrop });
   }
 
-  const mainCard = renderReportCard(view.current, hasPortrait);
+  const mainCard = renderReportCard(view.current, hasPortrait, { links: !isStation });
   const brokenBanner = view.unplacedBrokenCount > 0
     ? `<section class="sb-panel notice-card"><h2>Another report can't be shown</h2><p>${esc(view.unplacedBrokenCount === 1 ? 'One passed report could not be read or exceeded the 64 KB limit.' : `${view.unplacedBrokenCount} passed reports could not be read or exceeded the 64 KB limit.`)}</p></section>`
     : '';

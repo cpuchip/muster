@@ -15,6 +15,7 @@
  */
 
 import { effectText } from './state.mjs';
+import { linkifyPlainText } from './links.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -250,6 +251,8 @@ html, body {
 }
 .bubble-box.against .bubble-hdr { color: var(--sb-teal-light); }
 .speech-bubble p { font-size: 14px; color: var(--sb-text-primary); line-height: 1.46; white-space: pre-wrap; overflow-wrap: anywhere; }
+a.url { color: var(--sb-gold-bright); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; word-break: break-word; display: inline; padding: 6px 2px; margin: -6px -2px; }
+.bubble-box.against a.url { color: var(--sb-teal-light); }
 .more-mark {
   flex-shrink: 0;
   padding: 4px 12px;
@@ -460,12 +463,12 @@ function figureHtml(seat, roleLabel, hasPortrait) {
   return `<div class="advisor-stage-fig"><div class="advisor-img-box">${media}</div><div class="advisor-nameplate"><strong>${esc(seat)}</strong><span>${esc(roleLabel)}</span></div></div>`;
 }
 
-function bubbleHtml(title, body, isAgainst, { id = '', scrollable = true } = {}) {
+function bubbleHtml(title, body, isAgainst, { id = '', scrollable = true, linkUrls = true } = {}) {
   const boxCls = isAgainst ? 'bubble-box against' : 'bubble-box';
   const dot = isAgainst ? 'sb-berry teal' : 'sb-berry lit';
   const scrollAttr = scrollable ? ` tabindex="0" role="region" aria-label="${esc(title)}" data-scroll-box` : '';
   const mark = scrollable ? '<div class="more-mark" data-more-mark hidden>More below (scroll or arrow keys) &#8595;</div>' : '';
-  return `<div class="${boxCls}"${id ? ` id="${esc(id)}"` : ''}><div class="speech-bubble"${scrollAttr}><div class="bubble-hdr"><span class="${dot}" aria-hidden="true"></span><span>${esc(title)}</span></div><p>${esc(body)}</p></div>${mark}</div>`;
+  return `<div class="${boxCls}"${id ? ` id="${esc(id)}"` : ''}><div class="speech-bubble"${scrollAttr}><div class="bubble-hdr"><span class="${dot}" aria-hidden="true"></span><span>${esc(title)}</span></div><p>${linkifyPlainText(body, { links: linkUrls })}</p></div>${mark}</div>`;
 }
 
 function shell(title, body, { hasStyle = false, hasBackdrop = false, script = '', isStation = false } = {}) {
@@ -487,25 +490,26 @@ export function advisorsPage(view, { hasStyle = false, hasBackdrop = false, hasP
   const header = `<header class="sb-panel top-line"><div class="top-brand"><h1>Ask ${esc(view.id)} · ${esc(tName)}</h1></div>
 <div class="top-links"><a class="back-link" href="/t/${enc(tid)}">Back to ticket</a><a class="back-link" href="/">Short list</a></div></header>`;
 
+  const rOpts = { links: !isStation };
   if (view.kind === 'decided') {
     const d = view.decision;
     const body = `${header}<section class="sb-panel status-card"><h2>${d.answered ? 'Already answered' : 'Already decided'}</h2>
-<p>${esc(d.what || view.ticket.title)}</p>
+<p>${linkifyPlainText(d.what || view.ticket.title, rOpts)}</p>
 <p>${d.choice ? `Choice: ${esc(d.choice)}` : 'Answered without a choice'}${d.applied ? ` · ${esc(effectText(d.applied))}` : ''} · by ${esc(d.by || 'unknown')}</p>
-${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
+${d.note ? `<p>Note: ${linkifyPlainText(d.note, rOpts)}</p>` : ''}
 <div class="status-actions">${view.nextAskId ? `<a class="sb-btn sb-pri" href="/advisors/${enc(view.nextAskId)}">Next open ask (${esc(view.nextAskId)})</a>` : ''}
 <a class="sb-btn" href="/t/${enc(tid)}">Open ticket ${esc(tName)}</a><a class="sb-btn" href="/">Short list</a></div></section>`;
-    return shell(`Ask ${view.id} · muster`, body, { hasStyle, hasBackdrop });
+    return shell(`Ask ${view.id} · muster`, body, { hasStyle, hasBackdrop, isStation });
   }
 
   if (view.kind === 'withdrawn') {
     const w = view.withdrawn;
     const body = `${header}<section class="sb-panel status-card"><h2>Ask withdrawn</h2>
-<p>${esc(w.what || view.ticket.title)}</p>
-<p>Withdrawn by ${esc(w.by || 'unknown')}${w.reason ? `: ${esc(w.reason)}` : ''}</p>
+<p>${linkifyPlainText(w.what || view.ticket.title, rOpts)}</p>
+<p>Withdrawn by ${esc(w.by || 'unknown')}${w.reason ? `: ${linkifyPlainText(w.reason, rOpts)}` : ''}</p>
 <div class="status-actions">${view.nextAskId ? `<a class="sb-btn sb-pri" href="/advisors/${enc(view.nextAskId)}">Next open ask (${esc(view.nextAskId)})</a>` : ''}
 <a class="sb-btn" href="/t/${enc(tid)}">Open ticket ${esc(tName)}</a><a class="sb-btn" href="/">Short list</a></div></section>`;
-    return shell(`Ask ${view.id} · muster`, body, { hasStyle, hasBackdrop });
+    return shell(`Ask ${view.id} · muster`, body, { hasStyle, hasBackdrop, isStation });
   }
 
   const a = view.ask;
@@ -542,12 +546,12 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
   let stageInner = '';
   if (twoDifferent) {
     const leftRole = recommendByOther ? 'Asker' : 'For';
-    stageInner = `<div class="advisor-col" id="col-for">${figureHtml(forSeat, leftRole, hasPortrait(forSeat))}${bubbleHtml(forTitle, forBody, false)}</div>`
+    stageInner = `<div class="advisor-col" id="col-for">${figureHtml(forSeat, leftRole, hasPortrait(forSeat))}${bubbleHtml(forTitle, forBody, false, { linkUrls: !isStation })}</div>`
       + centerHtml
-      + `<div class="advisor-col against right-facing phone-hidden" id="col-against">${figureHtml(againstSeat, 'Against', hasPortrait(againstSeat))}${bubbleHtml('Against', a.against, true)}</div>`;
+      + `<div class="advisor-col against right-facing phone-hidden" id="col-against">${figureHtml(againstSeat, 'Against', hasPortrait(againstSeat))}${bubbleHtml('Against', a.against, true, { linkUrls: !isStation })}</div>`;
   } else {
     const roleLabel = hasAgainst ? 'both sides' : (a.action || recommendByOther ? 'Asker' : 'For');
-    const bubbles = bubbleHtml(forTitle, forBody, false, { id: 'col-for', scrollable: false }) + (hasAgainst ? bubbleHtml('Against', a.against, true, { id: 'col-against', scrollable: false }) : '');
+    const bubbles = bubbleHtml(forTitle, forBody, false, { id: 'col-for', scrollable: false, linkUrls: !isStation }) + (hasAgainst ? bubbleHtml('Against', a.against, true, { id: 'col-against', scrollable: false, linkUrls: !isStation }) : '');
     stageInner = `<div class="single-wrap">${figureHtml(forSeat, roleLabel, hasPortrait(forSeat))}<div class="bubble-stack-wrap"><div class="bubble-stack" tabindex="0" role="region" aria-label="Advisor reasons" data-scroll-box>${bubbles}</div><div class="more-mark" data-more-mark hidden>More below (scroll or arrow keys) &#8595;</div></div></div>${centerHtml}`;
   }
 
@@ -590,7 +594,7 @@ ${d.note ? `<p>Note: ${esc(d.note)}</p>` : ''}
     : `<div class="phone-tabs single-seat-row"><div class="sb-panel phone-seat-bar">${esc(singleHeaderLabel)}</div></div>`;
 
   const body = `${header}
-<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraMeta}</span></div><p class="q-text">${esc(a.what)}</p>${canTalk ? '<button type="button" class="sb-btn talk-open" id="talk-open" aria-expanded="false" aria-controls="talk-panel">Talk about this</button>' : ''}
+<section class="sb-panel q-bar"><div class="q-meta"><span class="q-tag">${a.action ? 'To-do' : 'Question'}</span><span class="q-sub">On ${esc(tName)}: ${esc(view.ticket.title)}${extraMeta}</span></div><p class="q-text">${linkifyPlainText(a.what, rOpts)}</p>${canTalk ? '<button type="button" class="sb-btn talk-open" id="talk-open" aria-expanded="false" aria-controls="talk-panel">Talk about this</button>' : ''}
 ${canTalk ? `<section class="sb-panel talk-panel" id="talk-panel" aria-label="Talk about this" hidden>
   <div class="talk-head"><strong id="talk-title">Who should be on the call?</strong><button type="button" class="sb-btn" id="talk-close">Close</button></div>
   <p class="talk-line" id="talk-line" role="status">Asking the desk...</p>
@@ -813,7 +817,7 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
-if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
+if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){document.querySelectorAll('a.url').forEach(function(a){a.replaceWith(document.createTextNode(a.textContent||''))});if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
 })();`;
 
   return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script, isStation });
