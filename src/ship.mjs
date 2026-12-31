@@ -1367,7 +1367,13 @@ ${CLIENT_PASTE_JS}
     }
   }
 
+  let shipCallActive = false;
   function applyCall(call) {
+    shipCallActive = Boolean(call && call.active);
+    if (!shipCallActive && document.hidden && es && !graceTimer) {
+      if (sawActiveHidden) closeStream();
+      else graceTimer = setTimeout(closeStream, 10000);
+    }
     if (!callStrip || !callText) return;
     if (latestSnap && latestSnap.callEnabled === false) {
       callStrip.hidden = true;
@@ -4105,8 +4111,23 @@ ${CLIENT_PASTE_JS}
     });
   }
 
+  const tabId = 'sh-' + Math.random().toString(36).slice(2) + '-' + Date.now();
+  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('muster-session') : null;
+  const bcPost = (m) => { try { if (bc) bc.postMessage(Object.assign({ id: tabId }, m)); } catch {} };
+  let graceTimer = null;
+  let sawActiveHidden = false;
+
+  if (isStation) bcPost({ type: 'station' });
+
+  function closeStream() {
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    if (es) { try { es.close(); } catch {} es = null; }
+  }
+
   function connect() {
-    if (locked) return;
+    if (locked || document.hidden) return;
+    if (es && es.readyState !== 2) return;
+    if (es) closeStream();
     try {
       es = new EventSource('/ship/events?room=' + encodeURIComponent(activeRoom) + houseViewQuery.replace('?', '&'));
     } catch {
@@ -4141,6 +4162,7 @@ ${CLIENT_PASTE_JS}
       engageLock(msg);
     });
     es.addEventListener('station', () => {
+      bcPost({ type: 'station' });
       if (!locked) applyStationMode();
     });
     es.addEventListener('room', (ev) => {
@@ -4159,16 +4181,75 @@ ${CLIENT_PASTE_JS}
       } catch {}
     });
     es.onerror = () => {
-      if (locked) return;
+      if (locked || document.hidden) return;
       fetchState(true).then((j) => { if (!j && !locked) markDisconnected(); });
     };
   }
+
+  if (bc) {
+    bc.onmessage = (ev) => {
+      const d = ev && ev.data;
+      if (!d || d.id === tabId) return;
+      if (d.type === 'tab_active') {
+        if (document.hidden) {
+          if (shipCallActive) {
+            if (d.kind === 'ship') closeStream();
+          } else if (sawActiveHidden) {
+            closeStream();
+          } else {
+            sawActiveHidden = true;
+          }
+        }
+        return;
+      }
+      if (d.type === 'station') {
+        if (!isStation && !locked) applyStationMode();
+        return;
+      }
+      if (d.type === 'signed_out') {
+        closeStream();
+        fetch('/api/ship/state' + houseViewQuery, { credentials: 'same-origin', cache: 'no-store' }).then(async (r) => {
+          if (r.status === 401) {
+            const j = await r.json().catch(() => null);
+            if (!(j && j.code === 'station_locked')) location.replace('/');
+          }
+        }).catch(() => {});
+      }
+    };
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      sawActiveHidden = false;
+      if (!shipCallActive && es && !graceTimer) graceTimer = setTimeout(closeStream, 10000);
+      return;
+    }
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    bcPost({ type: 'tab_active', kind: 'ship' });
+    if (!locked && (!es || es.readyState === 2)) {
+      fetchState(true);
+      connect();
+    }
+  });
+
+  window.addEventListener('pagehide', closeStream);
+  window.addEventListener('pageshow', (ev) => {
+    if (ev && ev.persisted && !locked) {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      bcPost({ type: 'tab_active', kind: 'ship' });
+      fetchState(true);
+      connect();
+    }
+  });
 
   // Shared card builder for follow-on rooms so every room uses per-card confirm and ask-level send state.
   window.ShipUI = { createAskCard, syncAskCards };
 
   setRoom(activeRoom, false);
-  connect();
+  if (!document.hidden) {
+    bcPost({ type: 'tab_active', kind: 'ship' });
+    connect();
+  }
 })();
 `;
 

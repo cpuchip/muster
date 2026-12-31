@@ -2107,7 +2107,7 @@ export function makeServer(cfg = {}, deps = {}) {
             }
             const unlockedLive = [...liveByHash.values()].sort((a, b) => b.connectedAt - a.connectedAt);
             if (unlockedLive.length === 0) {
-              return send(res, 404, { ok: false, code: 'no_active_screen', message: 'No unlocked Ship screen is open right now. Name a screen (for example "Spare").' });
+              return send(res, 404, { ok: false, code: 'no_active_screen', message: "That screen isn't in view. Look at it once, then ask again." });
             }
             if (isVoiceFeed && unlockedLive.length > 1) {
               const names = unlockedLive.map((e) => {
@@ -2163,6 +2163,7 @@ export function makeServer(cfg = {}, deps = {}) {
             ok: true,
             kind: 'his',
             screen: { id: targetHis.sid, name: hisDisplayName(targetHis), room: targetRoom, roomLabel: roomMeta.label, delivered },
+            ...(delivered === 0 ? { message: "That screen isn't in view. Look at it once, then ask again." } : {}),
           });
         }
 
@@ -2351,7 +2352,7 @@ export function makeServer(cfg = {}, deps = {}) {
       const door = doorFor(req);
       const hasPasskeys = !actor && app.store.passkeys.countActive() > 0;
       const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/';
-      return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry, passkeyDoor: door, hasPasskeys, nextPath }));
+      return send(res, actor ? 403 : 401, views.signedOut(actor ? 'Pages are for the human. Seats use /api and /mcp.' : '', { retry, passkeyDoor: door, hasPasskeys, nextPath, broadcastSignedOut: !actor }));
     }
     if (path === '/events') return events(req, res, actor, session, sessionHash);
     if (path === '/call/events') {

@@ -2157,6 +2157,11 @@ ${CLIENT_PASTE_JS}
       onStation = true;
       if (sayForm) sayForm.hidden = true;
       callStatus.textContent = c.active ? 'A call is on.' : 'No active call.';
+      wasCallActive = Boolean(c.active);
+      if (!wasCallActive && document.hidden && es && !graceTimer) {
+        if (sawActiveHidden) closeStream();
+        else graceTimer = setTimeout(closeStream, 10000);
+      }
       callLines.textContent = '';
       callLines.appendChild(el('p', 'empty', 'This is a shared station. What is said on a call shows only on your own screens.'));
       lastLinesSig = 'station';
@@ -2169,6 +2174,10 @@ ${CLIENT_PASTE_JS}
 
     if (!c || !c.active) {
       wasCallActive = false;
+      if (document.hidden && es && !graceTimer) {
+        if (sawActiveHidden) closeStream();
+        else graceTimer = setTimeout(closeStream, 10000);
+      }
       callStatus.className = 'talk-status';
       callStatus.textContent = 'No active call.';
       if (lastSeatsSig !== '[]') {
@@ -2370,8 +2379,44 @@ ${CLIENT_PASTE_JS}
     return null;
   }
 
+  const tabId = 'c-' + Math.random().toString(36).slice(2) + '-' + Date.now();
+  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('muster-session') : null;
+  const bcPost = (m) => { try { if (bc) bc.postMessage(Object.assign({ id: tabId }, m)); } catch {} };
+  let graceTimer = null;
+  let sawActiveHidden = false;
+
+  if (isStation) bcPost({ type: 'station' });
+
+  function closeStream() {
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    if (es) { try { es.close(); } catch {} es = null; }
+    if (!signedOut) {
+      dot.className = 'call-dot';
+      liveLabel.textContent = 'Paused';
+    }
+  }
+
+  function applyStationDown() {
+    if (isStation) return;
+    isStation = true;
+    clearMusterSessionDrafts();
+    document.querySelectorAll('input,textarea').forEach((el) => { if (el._pasteTray) el._pasteTray.clear(); });
+    stripLinkedUrls(document);
+    if (document.body) document.body.dataset.station = '1';
+    if (sayForm) sayForm.remove();
+    if (btnSignoutAll) btnSignoutAll.remove();
+    if (signoutBar) signoutBar.remove();
+    askNodes.clear();
+    asksList.textContent = '';
+    lastAsksSig = null;
+    lastShowSig = null;
+    lastLinesSig = null;
+    fetchState();
+  }
+
   function connect() {
-    if (signedOut || !window.EventSource) return;
+    if (signedOut || !window.EventSource || document.hidden) return;
+    if (es && es.readyState !== 2) return;
     if (es) { try { es.close(); } catch {} es = null; }
     const s = new EventSource('/call/events');
     es = s;
@@ -2397,23 +2442,11 @@ ${CLIENT_PASTE_JS}
       try { renderCanvas(JSON.parse(ev.data)); } catch {}
     });
     s.addEventListener('station', () => {
-      isStation = true;
-      clearMusterSessionDrafts();
-      document.querySelectorAll('input,textarea').forEach((el) => { if (el._pasteTray) el._pasteTray.clear(); });
-      stripLinkedUrls(document);
-      if (document.body) document.body.dataset.station = '1';
-      if (sayForm) sayForm.remove();
-      if (btnSignoutAll) btnSignoutAll.remove();
-      if (signoutBar) signoutBar.remove();
-      askNodes.clear();
-      asksList.textContent = '';
-      lastAsksSig = null;
-      lastShowSig = null;
-      lastLinesSig = null;
-      fetchState();
+      bcPost({ type: 'station' });
+      applyStationDown();
     });
     s.onerror = () => {
-      if (signedOut) return;
+      if (signedOut || document.hidden) return;
       dot.className = 'call-dot';
       liveLabel.textContent = 'Reconnecting...';
       fetchState();
@@ -2479,21 +2512,63 @@ ${CLIENT_PASTE_JS}
     });
   }
 
-  window.addEventListener('pagehide', () => {
-    if (es) { try { es.close(); } catch {} es = null; }
-    if (!signedOut) {
-      dot.className = 'call-dot';
-      liveLabel.textContent = 'Paused';
+  if (bc) {
+    bc.onmessage = (ev) => {
+      const d = ev && ev.data;
+      if (!d || d.id === tabId) return;
+      if (d.type === 'tab_active') {
+        if (document.hidden) {
+          if (wasCallActive) {
+            if (d.kind === 'call') closeStream();
+          } else if (sawActiveHidden) {
+            closeStream();
+          } else {
+            sawActiveHidden = true;
+          }
+        }
+        return;
+      }
+      if (d.type === 'station') {
+        if (!isStation && !signedOut) applyStationDown();
+        return;
+      }
+      if (d.type === 'signed_out') {
+        closeStream();
+        fetch('/api/call/state', { cache: 'no-store' }).then((r) => {
+          if (r.status === 401) handleSignedOut();
+        }).catch(() => {});
+      }
+    };
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      sawActiveHidden = false;
+      if (!wasCallActive && es && !graceTimer) graceTimer = setTimeout(closeStream, 10000);
+      return;
     }
-  });
-  window.addEventListener('pageshow', (ev) => {
-    if (signedOut) return;
-    if (ev.persisted || !es || es.readyState === 2) {
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    bcPost({ type: 'tab_active', kind: 'call' });
+    if (!signedOut && (!es || es.readyState === 2)) {
       fetchState();
       connect();
     }
   });
-  fetchState();
-  connect();
+
+  window.addEventListener('pagehide', closeStream);
+  window.addEventListener('pageshow', (ev) => {
+    if (signedOut) return;
+    if (ev.persisted || !es || es.readyState === 2) {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      bcPost({ type: 'tab_active', kind: 'call' });
+      fetchState();
+      connect();
+    }
+  });
+  if (!document.hidden) {
+    bcPost({ type: 'tab_active', kind: 'call' });
+    fetchState();
+    connect();
+  }
 })();
 `;

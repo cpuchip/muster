@@ -657,7 +657,7 @@ test('T516 screens page delivered=0 wording: wall and his screens report honest 
     new Function(jsRes.text);
     assert.ok(jsRes.text.includes("isn\\'t open right now. It will show ") || jsRes.text.includes("isn't open right now. It will show "));
     assert.ok(jsRes.text.includes("when it\\'s next on.") || jsRes.text.includes("when it's next on."));
-    assert.ok(jsRes.text.includes("isn\\'t open right now, so nothing moved.") || jsRes.text.includes("isn't open right now, so nothing moved."));
+    assert.ok(jsRes.text.includes("isn\\'t in view. Look at it once, then ask again.") || jsRes.text.includes("isn't in view. Look at it once, then ask again."));
   } finally {
     await srv.close();
   }

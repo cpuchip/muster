@@ -474,9 +474,11 @@ function bubbleHtml(title, body, isAgainst, { id = '', scrollable = true, linkUr
 }
 
 function shell(title, body, { hasStyle = false, hasBackdrop = false, script = '', isStation = false } = {}) {
+  const stScript = isStation && !script ? '(function(){try{var c=new BroadcastChannel("muster-session");c.postMessage({type:"station"});c.close()}catch(_){}})();' : '';
+  const finalScript = script || stScript;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(title)}</title><style>${BASE_CSS}</style>${hasStyle ? '<link rel="stylesheet" href="/theme/style.css">' : ''}<style>${PAGE_CSS}</style></head>
-<body data-station="${isStation ? '1' : '0'}">${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="council-shell">${body}</main>${script ? `<script>${script}</script>` : ''}</body></html>`;
+<body data-station="${isStation ? '1' : '0'}">${hasBackdrop ? '<div class="bg-backdrop" aria-hidden="true"></div>' : ''}<main class="council-shell">${body}</main>${finalScript ? `<script>${finalScript}</script>` : ''}</body></html>`;
 }
 
 export function advisorsEmpty({ hasStyle = false, hasBackdrop = false } = {}) {
@@ -828,7 +830,19 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
-if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){if(noteTray)noteTray.clear();document.querySelectorAll('a.url').forEach(function(a){a.replaceWith(document.createTextNode(a.textContent||''))});if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
+var tabId='a-'+Math.random().toString(36).slice(2)+'-'+Date.now(),bc=typeof BroadcastChannel==='function'?new BroadcastChannel('muster-session'):null;
+function bcPost(m){try{if(bc)bc.postMessage(Object.assign({id:tabId},m))}catch(_){}}
+if(document.body.dataset.station==='1')bcPost({type:'station'});
+var aes=null,stWait=false,graceTimer=null,sawActiveHidden=false;
+function closeAes(){if(graceTimer){clearTimeout(graceTimer);graceTimer=null}if(aes){try{aes.close()}catch(_){}aes=null}}
+function onStation(){if(noteTray)noteTray.clear();document.querySelectorAll('a.url').forEach(function(a){a.replaceWith(document.createTextNode(a.textContent||''))});if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()}
+function openAes(){if(!window.EventSource||document.body.dataset.station==='1'||document.hidden)return;if(aes&&aes.readyState!==2)return;if(aes)closeAes();aes=new EventSource('/events');aes.addEventListener('station',function(){bcPost({type:'station'});onStation()})}
+function checkAdv(){fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){return r.json().catch(function(){return null}).then(function(j){if(j&&j.code==='station_locked'){document.body.dataset.station='1';location.reload();return}closeAes();location.replace('/')})}if(r.ok){return r.json().catch(function(){return null}).then(function(j){if(j&&j.isStation&&document.body.dataset.station!=='1'){onStation();return}openAes()})}openAes()}).catch(function(){openAes()})}
+if(bc){bc.onmessage=function(ev){var d=ev&&ev.data;if(!d||d.id===tabId)return;if(d.type==='tab_active'){if(document.hidden){if(sawActiveHidden)closeAes();else sawActiveHidden=true}return}if(d.type==='station'){if(document.body.dataset.station!=='1')onStation();return}if(d.type==='signed_out'){closeAes();fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401)r.json().catch(function(){return null}).then(function(j){if(!(j&&j.code==='station_locked'))location.replace('/')})}).catch(function(){})}}}
+document.addEventListener('visibilitychange',function(){if(document.hidden){sawActiveHidden=false;if(aes&&!graceTimer)graceTimer=setTimeout(closeAes,10000);return}if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});if(!aes||aes.readyState===2)checkAdv()});
+window.addEventListener('pagehide',closeAes);
+window.addEventListener('pageshow',function(ev){if(ev&&ev.persisted){if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});checkAdv()}});
+if(!document.hidden){bcPost({type:'tab_active',kind:'page'});openAes()}
 })();`;
 
   return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script, isStation });

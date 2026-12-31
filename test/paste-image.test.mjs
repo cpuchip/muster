@@ -523,17 +523,22 @@ function bootInlineScript(html, { pathname = '/', fetchImpl }) {
   }
   dom.win.location.pathname = pathname;
   dom.win.fetch = fetchImpl;
+  const unrefInterval = (cb, ms) => {
+    const t = setInterval(cb, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
   const fn = new Function(
     'window', 'document', 'sessionStorage', 'location', 'history', 'innerHeight', 'scrollY',
-    'scrollTo', 'scrollBy', 'addEventListener', 'FormData', 'DOMParser', 'EventSource',
+    'scrollTo', 'scrollBy', 'addEventListener', 'FormData', 'DOMParser', 'EventSource', 'BroadcastChannel',
     'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'btoa',
     sm[1],
   );
   fn(
     dom.win, dom.doc, dom.win.sessionStorage, dom.win.location, dom.win.history,
     dom.win.innerHeight, dom.win.scrollY, dom.win.scrollTo, dom.win.scrollBy,
-    dom.win.addEventListener, dom.win.FormData, dom.win.DOMParser, dom.win.EventSource,
-    fetchImpl, setTimeout, clearTimeout, setInterval, clearInterval, dom.win.btoa,
+    dom.win.addEventListener, dom.win.FormData, dom.win.DOMParser, dom.win.EventSource, undefined,
+    fetchImpl, setTimeout, clearTimeout, unrefInterval, clearInterval, dom.win.btoa,
   );
   return dom;
 }

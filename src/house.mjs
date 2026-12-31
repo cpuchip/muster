@@ -1433,6 +1433,9 @@ a:hover{text-decoration:underline}
 .tag.lock{background:var(--red-bg);color:#fecaca}
 .msg{margin-top:10px;font-size:14px;min-height:20px;color:var(--teal)}
 .msg.err{color:#fecaca}
+.bg-cover{position:fixed;inset:0;z-index:9999;background:var(--bg,#081121);color:var(--ink,#eef4ff);display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
+.bg-cover[hidden]{display:none}
+.bg-cover-box{max-width:26rem;display:grid;gap:12px;justify-items:center}
 `;
 
 export const HOUSE_ADMIN_JS = `(() => {
@@ -1694,7 +1697,7 @@ export const HOUSE_ADMIN_JS = `(() => {
             const msg = !res.ok
               ? (res.j.message || 'Could not move.')
               : (del === 0
-                ? ('"' + hs.name + '" isn\\'t open right now, so nothing moved.')
+                ? ('"' + hs.name + '" isn\\'t in view. Look at it once, then ask again.')
                 : ('Moved "' + hs.name + '" to ' + roomLabel + '.'));
             showMsg(msg, !res.ok);
             await refresh();
@@ -1705,27 +1708,158 @@ export const HOUSE_ADMIN_JS = `(() => {
     }
   }
 
-  refresh();
-  pollTimer = setInterval(() => {
+  const tabId = 's-' + Math.random().toString(36).slice(2) + '-' + Date.now();
+  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('muster-session') : null;
+  const bcPost = (m) => { try { if (bc) bc.postMessage(Object.assign({ id: tabId }, m)); } catch {} };
+  let graceTimer = null;
+  let sawActiveHidden = false;
+  let bgCover = null;
+  let bgCoverMsg = null;
+  let bgCoverRetry = null;
+  let checkSeq = 0;
+
+  function setCover(mode, text) {
+    if (!mode) {
+      if (bgCover) { bgCover.hidden = true; bgCover.dataset.bgCover = ''; }
+      return;
+    }
+    if (!bgCover) {
+      bgCover = el('div', 'bg-cover');
+      bgCover.setAttribute('role', 'status');
+      bgCover.setAttribute('aria-live', 'polite');
+      const box = el('div', 'bg-cover-box');
+      bgCoverMsg = el('p', '', '');
+      bgCoverRetry = el('button', 'btn', 'Try again');
+      bgCoverRetry.type = 'button';
+      bgCoverRetry.hidden = true;
+      bgCoverRetry.addEventListener('click', () => checkReturn());
+      box.appendChild(bgCoverMsg);
+      box.appendChild(bgCoverRetry);
+      bgCover.appendChild(box);
+      document.body.appendChild(bgCover);
+    }
+    bgCover.dataset.bgCover = mode;
+    bgCoverMsg.textContent = text || 'Checking this screen...';
+    bgCoverRetry.hidden = mode !== 'offline';
+    bgCover.hidden = false;
+  }
+
+  function closeEs() {
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    if (es) { try { es.close(); } catch {} es = null; }
+  }
+
+  function openEs() {
+    if (!window.EventSource || lockedToStation || document.hidden) return;
+    if (es && es.readyState !== 2) return;
+    if (es) closeEs();
+    es = new EventSource('/events');
+    es.addEventListener('station', () => { bcPost({ type: 'station' }); setCover(null); wipeScreens(); });
+    es.onerror = () => {
+      if (lockedToStation || document.hidden) return;
+      fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
+        if (r.status === 401) {
+          const j = await r.json().catch(() => null);
+          if (j && j.code === 'station_locked') { setCover(null); wipeScreens(); return; }
+          closeEs();
+          location.replace('/');
+          return;
+        }
+        if (r.ok) {
+          const j = await r.json().catch(() => null);
+          if (j && j.isStation) { setCover(null); wipeScreens(); }
+        }
+      }).catch(() => {});
+    };
+  }
+
+  function checkReturn() {
     if (lockedToStation) return;
+    const seq = ++checkSeq;
+    setCover('checking', 'Checking this screen...');
+    fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
+      if (seq !== checkSeq || lockedToStation) return;
+      if (r.status === 401) {
+        const j = await r.json().catch(() => null);
+        if (j && j.code === 'station_locked') { setCover(null); wipeScreens(); return; }
+        closeEs();
+        location.replace('/');
+        return;
+      }
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.isStation) { setCover(null); wipeScreens(); return; }
+        setCover(null);
+        openEs();
+        refresh();
+        return;
+      }
+      setCover('offline', 'Could not reach the board. Reload when it is back.');
+    }).catch(() => {
+      if (seq !== checkSeq || lockedToStation) return;
+      setCover('offline', 'Could not reach the board. Reload when it is back.');
+    });
+  }
+
+  pollTimer = setInterval(() => {
+    if (lockedToStation || document.hidden) return;
     const active = document.activeElement;
     if (active && (pendingBox.contains(active) || activeBox.contains(active) || (hisBox && hisBox.contains(active)))) return;
     if ([...pendingBox.querySelectorAll('.code-inp')].some((i) => i.value.trim())) return;
     refresh();
   }, 5000);
-  if (window.EventSource) {
-    es = new EventSource('/events');
-    es.addEventListener('station', wipeScreens);
-    es.onerror = () => {
-      if (lockedToStation) return;
-      fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
-        if (r.status === 401) { wipeScreens(); return; }
-        if (r.ok) {
-          const j = await r.json().catch(() => null);
-          if (j && j.isStation) wipeScreens();
+
+  if (bc) {
+    bc.onmessage = (ev) => {
+      const d = ev && ev.data;
+      if (!d || d.id === tabId) return;
+      if (d.type === 'tab_active') {
+        if (document.hidden) {
+          if (sawActiveHidden) closeEs();
+          else sawActiveHidden = true;
         }
-      }).catch(() => {});
+        return;
+      }
+      if (d.type === 'station') { setCover(null); wipeScreens(); return; }
+      if (d.type === 'signed_out') {
+        closeEs();
+        fetch('/api/ship/state', { cache: 'no-store' }).then(async (r) => {
+          if (r.status === 401) {
+            const j = await r.json().catch(() => null);
+            if (!(j && j.code === 'station_locked')) location.replace('/');
+          }
+        }).catch(() => {});
+      }
     };
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      sawActiveHidden = false;
+      if (!lockedToStation) setCover('checking', 'Checking this screen...');
+      if (es && !graceTimer) graceTimer = setTimeout(closeEs, 10000);
+      return;
+    }
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    bcPost({ type: 'tab_active', kind: 'page' });
+    checkReturn();
+  });
+
+  window.addEventListener('pagehide', closeEs);
+  window.addEventListener('pageshow', (ev) => {
+    if (ev && ev.persisted) {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      bcPost({ type: 'tab_active', kind: 'page' });
+      checkReturn();
+    }
+  });
+
+  if (document.hidden) {
+    setCover('checking', 'Checking this screen...');
+  } else {
+    bcPost({ type: 'tab_active', kind: 'page' });
+    refresh();
+    openEs();
   }
 })();
 `;

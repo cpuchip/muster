@@ -1333,7 +1333,7 @@ export function handleCollectionRequest({ req, res, path, url, actor, via, stati
       const retry = via === null ? sameBoardRetry(req.url, url) : '';
       const hasPasskeys = app.store.passkeys.countActive() > 0;
       const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/collection';
-      send(res, 401, views.signedOut('', { retry, passkeyDoor: doorFor(req), hasPasskeys, nextPath }));
+      send(res, 401, views.signedOut('', { retry, passkeyDoor: doorFor(req), hasPasskeys, nextPath, broadcastSignedOut: true }));
       return true;
     }
     if (!ownScreen) {

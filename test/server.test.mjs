@@ -745,7 +745,7 @@ test('samesite bounce: cross-site GET page retries once on this board without we
       const r = await call(p);
       assert.equal(r.status, 401, p);
       const html = await r.text();
-      assert.doesNotMatch(html, /<script|http-equiv="refresh"/i, p);
+      assert.doesNotMatch(html, /location\.replace|http-equiv="refresh"/i, p);
     }
 
     // 4. Signed-in arrival on bounced URL strips _r cleanly via 303; direct address-bar GET stays 200
@@ -763,7 +763,7 @@ test('samesite bounce: cross-site GET page retries once on this board without we
     for (const bad of ['//evil.com/phish', '///evil.com/phish', '/\\evil.com/phish', '/.//evil.com/x', '/a/..//evil.com/x']) {
       const r = await rawGet(bad);
       assert.equal(r.status, 401, bad);
-      assert.doesNotMatch(r.text, /<script|http-equiv="refresh"|evil\.com/i, bad);
+      assert.doesNotMatch(r.text, /location\.replace|http-equiv="refresh"|evil\.com/i, bad);
     }
     for (const badSignedIn of ['/.//evil.com/x?_r=1', '/a/..//evil.com/x?_r=1', '/%2e//evil.com?_r=1']) {
       const r = await rawGet(badSignedIn, { Cookie: cookie });
@@ -792,7 +792,7 @@ test('samesite bounce: cross-site GET page retries once on this board without we
 
     const ev = await call('/events');
     assert.equal(ev.status, 401);
-    assert.doesNotMatch(await ev.text(), /<script|http-equiv="refresh"/i);
+    assert.doesNotMatch(await ev.text(), /location\.replace|http-equiv="refresh"/i);
 
     const postPage = await call(`/t/${t.id}`, { method: 'POST', body: {} });
     assert.equal(postPage.status, 405);
@@ -804,7 +804,7 @@ test('samesite bounce: cross-site GET page retries once on this board without we
 
     const badCookie = await call('/', { cookie: 'muster_session=expired-token' });
     assert.equal(badCookie.status, 401);
-    assert.doesNotMatch(await badCookie.text(), /<script|http-equiv="refresh"/i);
+    assert.doesNotMatch(await badCookie.text(), /location\.replace|http-equiv="refresh"/i);
   } finally { await s.close(); }
 });
 

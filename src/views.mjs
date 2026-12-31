@@ -426,6 +426,9 @@ a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
 .crew-tickets{margin-top:4px}
 .crew-tickets summary{min-height:44px;display:inline-flex;align-items:center;cursor:pointer;color:var(--muted);font-size:.9rem;font-weight:600}
 ${PASTE_CSS}
+.bg-cover{position:fixed;inset:0;z-index:9999;background:var(--bg,#121212);color:var(--ink,#f2f2f2);display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
+.bg-cover[hidden]{display:none}
+.bg-cover-box{max-width:26rem;display:grid;gap:12px;justify-items:center}
 `;
 
 const JS = `
@@ -642,27 +645,62 @@ const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());clearStoredDrafts(true)};
 const stripOwnerControls=()=>{stripStationNav();clearPasteTrays(document);document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
-let es=null,stWait=false;
+const tabId='v-'+Math.random().toString(36).slice(2)+'-'+Date.now();
+const bc=typeof BroadcastChannel==='function'?new BroadcastChannel('muster-session'):null;
+const bcPost=(m)=>{try{if(bc)bc.postMessage(Object.assign({id:tabId},m))}catch(e){}};
+if(document.body.dataset.station==='1')bcPost({type:'station'});
+let es=null,stWait=false,graceTimer=null,sawActiveHidden=false,wasHidden=!!document.hidden,bgCover=null,bgCoverMsg=null,bgCoverRetry=null,bgCheckSeq=0;
+const setCover=(mode,msg)=>{if(!(cg||og))return;if(!mode){if(bgCover){bgCover.hidden=true;bgCover.dataset.bgCover=''}return}
+if(!bgCover){bgCover=document.createElement('div');bgCover.className='bg-cover';bgCover.setAttribute('role','status');bgCover.setAttribute('aria-live','polite');
+const box=document.createElement('div');box.className='bg-cover-box';bgCoverMsg=document.createElement('p');bgCoverRetry=document.createElement('button');
+bgCoverRetry.type='button';bgCoverRetry.className='quiet';bgCoverRetry.textContent='Try again';bgCoverRetry.hidden=true;
+bgCoverRetry.addEventListener('click',()=>{checkReturn(true)});box.appendChild(bgCoverMsg);box.appendChild(bgCoverRetry);bgCover.appendChild(box);document.body.appendChild(bgCover)}
+bgCover.dataset.bgCover=mode;bgCoverMsg.textContent=msg||'Checking this screen...';bgCoverRetry.hidden=(mode!=='offline');bgCover.hidden=false};
+const closeEs=()=>{if(graceTimer){clearTimeout(graceTimer);graceTimer=null}if(es){try{es.close()}catch(e){}es=null}};
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
-const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
+const wipeCanvas=()=>{if(!cg)return;setCover(null);cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});
 stripStationNav();cg.textContent='';const h=document.createElement('h1');h.textContent='Canvas';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent="The canvas isn't shown on shared screens.";
-sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);if(es){es.close();es=null}};
-const wipeOwn=()=>{if(!og)return;og.dataset.wiped='1';try{window.dispatchEvent(new CustomEvent('muster:station-wipe'))}catch(e){}stripStationNav();og.textContent='';
+sec.appendChild(p);cg.appendChild(h);cg.appendChild(sec);closeEs()};
+const wipeOwn=()=>{if(!og)return;setCover(null);og.dataset.wiped='1';try{window.dispatchEvent(new CustomEvent('muster:station-wipe'))}catch(e){}stripStationNav();og.textContent='';
 const h=document.createElement('h1');h.textContent='Your own screen';
 const sec=document.createElement('section');sec.className='card';
 const p=document.createElement('p');p.textContent='Do this on your own screen.';
-sec.appendChild(p);og.appendChild(h);og.appendChild(sec);if(es){es.close();es=null}};
-if(window.EventSource&&(cg||og||(main&&main.dataset.n!==undefined)||document.querySelector('header.top nav'))){
+sec.appendChild(p);og.appendChild(h);og.appendChild(sec);closeEs()};
+const applyStation=()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}if(document.body.dataset.station!=='1')waitStationReload()};
+const wantsEs=!!(window.EventSource&&(cg||og||(main&&main.dataset.n!==undefined)||document.querySelector('header.top nav')));
+const openEs=()=>{if(!wantsEs||document.hidden)return;if(cg&&!cg.querySelector('iframe')&&!cg.querySelector('[data-mixed-fallback]')&&cg.textContent.indexOf('shared screens')>=0)return;
+if(og&&og.dataset.wiped==='1')return;if(es&&es.readyState!==2)return;if(es)closeEs();
 es=new EventSource('/events');
-if(main&&main.dataset.n!==undefined){
-es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)};
-setInterval(()=>{if(stale)fresh(false)},4000)}
-es.addEventListener('station',()=>{if(cg){wipeCanvas();return}if(og){wipeOwn();return}if(document.body.dataset.station!=='1')waitStationReload()});
-if(cg||og){es.onerror=()=>{fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
-if(r.status===401){if(cg)wipeCanvas();else wipeOwn();return}
-if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}}
+if(main&&main.dataset.n!==undefined){es.onmessage=(ev)=>{if(String(ev.data)!==String(main.dataset.n))fresh(false)}}
+es.addEventListener('station',()=>{bcPost({type:'station'});applyStation()});
+if(cg||og){es.onerror=()=>{if(document.hidden)return;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{
+if(r.status===401){const j=await r.json().catch(()=>null);if(j&&j.code==='station_locked'){if(cg)wipeCanvas();else wipeOwn();return}location.replace('/');return}
+if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(cg)wipeCanvas();else wipeOwn()}}}).catch(()=>{})}}};
+const checkReturn=(forceCover)=>{const seq=++bgCheckSeq;const needsCover=!!(cg||og)&&!(og&&og.dataset.wiped==='1');
+if(needsCover&&(forceCover||wasHidden))setCover('checking','Checking this screen...');
+fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(seq!==bgCheckSeq)return;
+if(r.status===401){const j=await r.json().catch(()=>null);if(j&&j.code==='station_locked'){if(cg)wipeCanvas();else if(og)wipeOwn();else{document.body.dataset.station='1';location.reload()}return}
+closeEs();location.replace('/');return}
+if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){if(document.body.dataset.station!=='1'||cg||og)applyStation();else setCover(null);return}
+setCover(null);openEs();return}
+if(needsCover)setCover('offline','Could not reach the board. Reload when it is back.');else openEs()
+}).catch(()=>{if(seq!==bgCheckSeq)return;if(needsCover)setCover('offline','Could not reach the board. Reload when it is back.');else openEs()})};
+if(main&&main.dataset.n!==undefined)setInterval(()=>{if(!document.hidden&&stale)fresh(false)},4000);
+if(bc){bc.onmessage=(ev)=>{const d=ev&&ev.data;if(!d||d.id===tabId)return;
+if(d.type==='tab_active'){if(document.hidden){if(sawActiveHidden)closeEs();else sawActiveHidden=true}return}
+if(d.type==='station'){if(document.body.dataset.station!=='1')applyStation();return}
+if(d.type==='signed_out'){closeEs();fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){const j=await r.json().catch(()=>null);if(!(j&&j.code==='station_locked'))location.replace('/')}}).catch(()=>{})}}}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){wasHidden=true;sawActiveHidden=false;
+if((cg||og)&&!(og&&og.dataset.wiped==='1'))setCover('checking','Checking this screen...');
+if(es&&!graceTimer)graceTimer=setTimeout(closeEs,10000);return}
+if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});
+if(cg||og){checkReturn(true);wasHidden=false;return}
+wasHidden=false;if(!es||es.readyState===2)checkReturn(false)});
+addEventListener('pagehide',closeEs);
+addEventListener('pageshow',(ev)=>{if(ev&&ev.persisted){if(graceTimer){clearTimeout(graceTimer);graceTimer=null}bcPost({type:'tab_active',kind:'page'});checkReturn(true)}});
+if(document.hidden){if(cg||og)setCover('checking','Checking this screen...')}else{bcPost({type:'tab_active',kind:'page'});openEs()}
 if(location.protocol==='https:'){document.querySelectorAll('iframe.canvas-frame[data-http-url]').forEach((f)=>{const w=f.parentNode&&f.parentNode.querySelector('[data-mixed-fallback]');if(w)w.hidden=false;f.remove()})}
 `;
 
@@ -1031,12 +1069,13 @@ export function signinConfirm(code) {
 <form method="post" action="/signin"><input type="hidden" name="code" value="${esc(code)}"><div class="confirm"><button type="submit" class="go">Sign in</button></div></form>`, null);
 }
 
-export function signedOut(message = '', { retry = '', passkeyDoor = null, hasPasskeys = false, nextPath = '/' } = {}) {
+export function signedOut(message = '', { retry = '', passkeyDoor = null, hasPasskeys = false, nextPath = '/', broadcastSignedOut = false } = {}) {
   const safe = typeof retry === 'string' && retry.startsWith('/') && !retry.startsWith('//') && !retry.includes('\\') ? retry : '';
   const safeNext = typeof nextPath === 'string' && nextPath.startsWith('/') && !nextPath.startsWith('//') && !nextPath.includes('\\') ? nextPath : '/';
   const head = safe ? `<noscript><meta http-equiv="refresh" content="0;url=${esc(safe.replace(/;/g, '%3B').replace(/'/g, '%27'))}"></noscript>` : '';
   const jsLit = safe ? JSON.stringify(safe).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') : '';
   const bounce = safe ? `<script>(function(){try{var u=new URL(${jsLit}+location.hash,location.origin);if(u.origin===location.origin)location.replace(u.href);}catch(_){}})();</script>` : '';
+  const bcSignout = broadcastSignedOut ? '<script>(function(){try{var c=new BroadcastChannel("muster-session");c.postMessage({type:"signed_out"});c.close();}catch(_){}})();</script>' : '';
   const nextLit = JSON.stringify(safeNext).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   const pkBlock = hasPasskeys && passkeyDoor && passkeyDoor.allowed
     ? `<section class="card"><div class="opts"><button type="button" class="go" id="pk-login-btn">Sign in with fingerprint / passkey</button></div><p class="small muted">Uses your phone, tablet, or laptop passkey.</p><p class="err" id="pk-login-err" hidden role="alert"></p></section>`
@@ -1056,7 +1095,7 @@ export function signedOut(message = '', { retry = '', passkeyDoor = null, hasPas
       ? `<p class="small muted">${esc(passkeyDoor.reason)}</p>`
       : '');
   return layout('muster', '', `<h1>Sign in</h1>${pkBlock}<p>${hasPasskeys ? 'Or use a one-time sign-in link (stays available as the way back).' : 'This board is read with a one-time sign-in link.'}</p>
-<p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}${bounce}`, null, { head });
+<p class="muted">Ask the board's operator for one (<span class="mono">muster signin</span>). A link works once and for 15 minutes.</p>${message ? `<p class="err">${esc(message)}</p>` : ''}${bcSignout}${bounce}`, null, { head });
 }
 
 export function meshOnly(publicUrl = '') {
