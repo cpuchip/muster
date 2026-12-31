@@ -12,6 +12,7 @@ import { LIMITS, READY_FOR_LABELS, effectText, isDeferred } from './state.mjs';
 import { SOURCE as PRICE_SOURCE, READ as PRICE_READ, GOOGLE_SOURCE, GOOGLE_READ, planName } from './prices.mjs';
 import { renderSafeMarkdown } from './collection.mjs';
 import { trimUrl, isSafeHttpUrl, URL_CAND_RE, linkifyPlainText } from './links.mjs';
+import { PASTE_CSS, CLIENT_PASTE_JS } from './paste.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -424,6 +425,7 @@ a.doc-back:hover{background:var(--accent);color:var(--accent-ink)}
 .crew-bio{margin:2px 0 0;color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
 .crew-tickets{margin-top:4px}
 .crew-tickets summary{min-height:44px;display:inline-flex;align-items:center;cursor:pointer;color:var(--muted);font-size:.9rem;font-weight:600}
+${PASTE_CSS}
 `;
 
 const JS = `
@@ -440,6 +442,10 @@ function hold(ms){for(const m of ms){const e=find(m[0]);if(e&&e.getBoundingClien
 function held(){try{const h=JSON.parse(sessionStorage.getItem('muster-hold')||'null');return h&&Date.now()-h.t<15000?h:null}catch(e){return null}}
 function retHeld(){try{const h=JSON.parse(sessionStorage.getItem('muster-return')||'null');return h&&Date.now()-h.t<1800000?h:null}catch(e){return null}}
 function isStationPage(){return !!(document.body&&document.body.dataset.station==='1')}
+${CLIENT_PASTE_JS}
+function ticketUploadPath(path){const m=/^\\/api\\/tickets\\/([^/]+)\\//.exec(String(path||''));return m?'/api/tickets/'+m[1]+'/upload':''}
+function bindPasteBoxes(scope){if(isStationPage())return;(scope||document).querySelectorAll('textarea').forEach((ta)=>{const f=ta.closest('form[data-intake],form[data-post="/api/tickets"],form[data-post^="/api/tickets/"]');const c=ta.closest('[data-card]');if(!f&&!(c&&ticketUploadPath(c.dataset.path)))return;if(ta.required)ta.dataset.origReq='1';attachPasteTray(ta,{isStation:isStationPage,onChange:(items)=>{if(ta.dataset.origReq==='1')ta.required=items.length===0}})})}
+function clearPasteTrays(scope){(scope||document).querySelectorAll('textarea').forEach((ta)=>{if(ta._pasteTray)ta._pasteTray.clear()})}
 function clearStoredDrafts(includeReturn){try{for(const k of Object.keys(sessionStorage))if(k.indexOf('muster-col-draft:')===0||k.indexOf('muster-note-draft:')===0||(includeReturn&&k==='muster-return'))sessionStorage.removeItem(k)}catch(e){}}
 function draftKey(ta){if(!ta||ta.tagName!=='TEXTAREA')return '';const c=ta.closest('[data-card]');if(c)return 'muster-note-draft:'+location.pathname+location.search+'|c|'+key(c);const f=ta.closest('form[data-post]');if(f)return 'muster-note-draft:'+location.pathname+location.search+'|f|'+(f.dataset.post||'')+'|'+(ta.id||ta.name||'text');return ''}
 function saveDraft(ta){if(isStationPage())return;const k=draftKey(ta);if(!k)return;try{if(ta.value)sessionStorage.setItem(k,ta.value);else sessionStorage.removeItem(k)}catch(e){}}
@@ -458,14 +464,14 @@ async function post(path, body, keep, card){if(hushOn(card))body=Object.assign({
 const r=await fetch(path,{method:'POST',keepalive:!!keep,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));return j}
 function say(card,msg){const e=card.querySelector('.err');if(e){e.textContent=msg;e.hidden=!msg}}
-function pick(card,b){const kind=card.dataset.kind,note=(card.querySelector('textarea')||{}).value||'';say(card,'');
+function pick(card,b){const kind=card.dataset.kind,ta=card.querySelector('textarea'),note=(ta&&ta.value)||'';say(card,'');
 if(kind==='check'&&b.dataset.pick==='fail'&&!note.trim()){say(card,'Say what is not right, so the seat knows what to change.');return}
 const body=kind==='approval'?{approval:card.dataset.approval,choice:b.dataset.pick,note:note}:{pass:b.dataset.pick==='pass',evidence:note};
 const opts=card.querySelector('.opts'),bar=card.querySelector('.sending'),what=bar.querySelector('.what');let n=5;
 const eff=b.dataset.effect?' ('+b.dataset.effect+')':'';
 opts.hidden=true;bar.hidden=false;const tick=()=>{what.textContent='Sending "'+b.dataset.label+'"'+eff+' in '+n+' s.'};tick();
 card._send=async(keep)=>{clearInterval(card._t);card._send=null;what.textContent='Sending...';
-try{await post(card.dataset.path,body,keep,card);clearDraft(card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
+try{const tray=ta&&ta._pasteTray,up=ticketUploadPath(card.dataset.path);if(tray&&tray.hasPending()&&up){what.textContent='Uploading pictures...';await tray.uploadAll(up,{quiet:hushOn(card)});what.textContent='Sending...'}await post(card.dataset.path,body,keep,card);if(tray)tray.clear();clearDraft(card);again()}catch(e){bar.hidden=true;opts.hidden=false;say(card,e.message+' Your choice was not sent.')}};
 card._t=setInterval(()=>{n-=1;if(n<=0)card._send();else tick()},1000)}
 function undo(card){clearInterval(card._t);card._send=null;card.querySelector('.sending').hidden=true;card.querySelector('.opts').hidden=false}
 addEventListener('pagehide',()=>{document.querySelectorAll('[data-card]').forEach((c)=>{if(c._send)c._send(true)})});
@@ -525,14 +531,14 @@ else if(b.dataset.deferDate!==undefined){const di=box&&box.querySelector('input.
 else{const wi=box&&box.querySelector('input.defer-when');const v=((wi&&wi.value)||'').trim();if(!v){say(card,'Say when to bring it back (for example "a quiet hour").');if(wi)wi.focus();return}body.when=v}
 const btns=box?[...box.querySelectorAll('button')]:[b];btns.forEach((x)=>{x.disabled=true});
 try{await post(box.dataset.deferPath,body,false,card);again()}catch(e){btns.forEach((x)=>{x.disabled=false});say(card,e.message)}return}
-if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();say(card,'');
-if(!text){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
+if(b.dataset.follow&&card){const ta=card.querySelector('textarea');const text=(ta.value||'').trim();const tray=ta&&ta._pasteTray;const hasPics=!!(tray&&tray.hasPending());say(card,'');
+if(!text&&!hasPics){say(card,'Write the follow-up first. It is sent as a note and decides nothing.');ta.focus();return}
 const body={text:text};if(b.dataset.about)body.about=b.dataset.about;
-b.disabled=true;try{await post(b.dataset.follow,body,false,card);clearDraft(card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
+b.disabled=true;try{const up=ticketUploadPath(b.dataset.follow);if(hasPics&&up)await tray.uploadAll(up,{quiet:hushOn(card)});if(text)await post(b.dataset.follow,body,false,card);if(tray)tray.clear();clearDraft(card);again()}catch(e){say(card,e.message+' Your follow-up was not sent.');b.disabled=false}return}
 if(b.dataset.reveal&&card){card.querySelector('.confirm').hidden=false;b.hidden=true;return}
-if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')&&!b.dataset.post&&!b.dataset.deferClear){say(card,'');b.disabled=true;const note=(card.querySelector('textarea')||{}).value||'';
+if(b.classList.contains('go')&&card&&card.dataset.path&&!b.closest('form')&&!b.dataset.post&&!b.dataset.deferClear){say(card,'');b.disabled=true;const ta=card.querySelector('textarea');const note=(ta&&ta.value)||'';const tray=ta&&ta._pasteTray;
 const k=card.dataset.kind;const body=k==='overturn'?{approval:card.dataset.approval,note:note}:k==='reopen'?{note:note}:{};
-try{await post(card.dataset.path,body,false,card);clearDraft(card);again()}catch(e){say(card,e.message);b.disabled=false}return}
+try{const up=ticketUploadPath(card.dataset.path);if(tray&&tray.hasPending()&&up)await tray.uploadAll(up,{quiet:hushOn(card)});await post(card.dataset.path,body,false,card);if(tray)tray.clear();clearDraft(card);again()}catch(e){say(card,e.message);b.disabled=false}return}
 if(b.dataset.pkRegister!==undefined){const box=b.closest('[data-pk-add]');if(!box)return;const errEl=box.querySelector('.pk-err'),stEl=box.querySelector('.pk-status'),inp=box.querySelector('#pk-new-name');
 const showErr=(m)=>{if(errEl){errEl.textContent=m;errEl.hidden=!m}};const showSt=(m)=>{if(stEl){stEl.textContent=m;stEl.hidden=!m}};
 showErr('');showSt('');
@@ -571,17 +577,32 @@ document.addEventListener('submit',async(ev)=>{const f=ev.target;if(!f.matches||
 new FormData(f).forEach((v,k)=>{if(k.indexOf('.')>0){const p=k.split('.');b[p[0]]=b[p[0]]||{};b[p[0]][p[1]]=v===''?null:v}else b[k]=v===''?null:v});
 if(f.dataset.check){if(b.check==='later')delete b.check;else if(b.check==='ack')b.check={kind:'human',mode:'ack'};else b.check={kind:b.check}}
 const btn=f.querySelector('button[type="submit"]')||f.querySelector('button');btn.disabled=true;
-try{await post(f.dataset.post,b);clearDraft(f);if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');if(d){d.textContent=f.dataset.done;d.hidden=false}btn.disabled=false}else again()}catch(e){line(btn,e.message);btn.disabled=false}});
+const ta=f.querySelector('textarea');const tray=ta&&ta._pasteTray;const hasPics=!!(tray&&tray.hasPending());const up=ticketUploadPath(f.dataset.post);
+try{
+if(f.dataset.post==='/api/tickets'){
+let tid=f.dataset.createdTicket||'';
+if(!tid){const created=await post(f.dataset.post,b,false,f);tid=(created&&created.ticket&&created.ticket.id)||'';if(tid)f.dataset.createdTicket=tid}
+if(hasPics&&tid)await tray.uploadAll('/api/tickets/'+encodeURIComponent(tid)+'/upload',{quiet:hushOn(f)});
+if(tray)tray.clear();delete f.dataset.createdTicket;clearDraft(f);again();return}
+if(hasPics&&up)await tray.uploadAll(up,{quiet:hushOn(f)});
+const isNoteForm=/^\\/api\\/tickets\\/[^/]+\\/note$/.test(f.dataset.post||'');
+if(!isNoteForm||(b.text&&String(b.text).trim()))await post(f.dataset.post,b,false,f);
+if(tray)tray.clear();clearDraft(f);
+if(hasPics){again()}else if(f.dataset.done){f.reset();const hb=f.querySelector('button[data-aud="house"]');if(hb)hb.click();const d=f.querySelector('.done');if(d){d.textContent=f.dataset.done;d.hidden=false}btn.disabled=false}else again()
+}catch(e){line(btn,e.message);btn.disabled=false}});
 document.addEventListener('submit',async(ev)=>{const nf=ev.target;if(!nf.matches||!nf.matches('form[data-intake]'))return;ev.preventDefault();const btn=nf.querySelector('button');btn.disabled=true;btn.textContent='Sending...';
+const ta=nf.querySelector('textarea');const tray=ta&&ta._pasteTray;
 try{const files=[];for(const f of nf.querySelector('[type=file]').files){if(f.size>8*1024*1024)throw new Error(f.name+' is over 8 MB');
 const buf=new Uint8Array(await f.arrayBuffer());let s='';for(let i=0;i<buf.length;i+=32768)s+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
 files.push({name:f.name,type:f.type||'application/octet-stream',data:btoa(s)})}
-const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});location.href='/t/'+j.ticket.id}
+if(tray&&tray.hasPending()){const pasted=await tray.toBase64List();for(const pf of pasted)files.push(pf)}
+if(files.length>10)throw new Error('At most ten files at a time');
+const d=new FormData(nf);const j=await post('/api/intake',{text:d.get('text'),to:d.get('to')||'',project:d.get('project')||'',files:files});if(tray)tray.clear();location.href='/t/'+j.ticket.id}
 catch(e){line(btn,e.message);btn.disabled=false;btn.textContent='Send'}});
 function grow(a){a.style.height='auto';a.style.height=Math.min(a.scrollHeight+2,Math.round(innerHeight*0.7))+'px'}
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')grow(ev.target)});
 document.addEventListener('input',(ev)=>{if(ev.target.tagName==='TEXTAREA')saveDraft(ev.target)});
-restoreDrafts();
+restoreDrafts();bindPasteBoxes();
 document.addEventListener('change',(ev)=>{const f=ev.target.tagName==='SELECT'&&ev.target.closest('form[data-auto]');if(f)f.submit()});
 /* a link to one card (/#D12) or fold (/#put-off) opens the folds it sits in, then goes to it */
 function toHash(){let e=null;try{e=document.getElementById(decodeURIComponent(location.hash.slice(1)))}catch(x){}if(!e||!location.hash)return;let shut=false;
@@ -593,6 +614,7 @@ function idle(){const a=document.activeElement;if(a&&/^(TEXTAREA|INPUT|SELECT)$/
 if([...document.querySelectorAll('textarea,input[type=text],input[type=date]')].some((e)=>e.value!==e.defaultValue))return false;
 if([...document.querySelectorAll('input[type=checkbox]')].some((e)=>e.checked!==e.defaultChecked))return false;
 if([...document.querySelectorAll('input[type=file]')].some((e)=>e.files&&e.files.length))return false;
+if(document.querySelector('.paste-tray:not([hidden])'))return false;
 if([...document.querySelectorAll('video,audio')].some((m)=>m.currentTime>0&&!m.ended))return false;
 if(document.querySelector('.sending:not([hidden]),.confirm:not([hidden]),.defer-box:not([hidden]),.renew-active,.pk-busy'))return false;
 return !document.fullscreenElement}
@@ -602,12 +624,12 @@ b.innerHTML='<span>Something changed on the board. It shows when you are done he
 async function fresh(force){if(busy)return;if(!force&&!idle()){stale=true;bar(true);return}busy=true;
 try{const r=await fetch(location.href,{headers:{Accept:'text/html'}});if(r.ok&&!r.redirected){const d=new DOMParser().parseFromString(await r.text(),'text/html');const m=d.querySelector('main');
 if(m&&(d.body.dataset.b||'')!==(document.body.dataset.b||'')){if(force||idle()){again();return}stale=true;bar(true)}
-else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';
+else if(m&&(force||idle())){const dk=(r)=>{let i=0;return [...r.querySelectorAll('details')].map((x)=>[x,x.dataset.k||'#'+(i++)])};const open=new Set(dk(main).filter((q)=>q[0].open).map((q)=>q[1]));const ms=marks(),top=scrollY<=4;main.innerHTML=m.innerHTML;main.dataset.n=m.dataset.n||'';bindPasteBoxes(main);
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
 const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());clearStoredDrafts(true)};
-const stripOwnerControls=()=>{stripStationNav();document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
+const stripOwnerControls=()=>{stripStationNav();clearPasteTrays(document);document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
 let es=null,stWait=false;
 const waitStationReload=()=>{stripOwnerControls();if(stWait)return;stWait=true;let tries=0;const poll=()=>{tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(async(r)=>{if(r.status===401){document.body.dataset.station='1';location.reload();return}if(r.ok){const j=await r.json().catch(()=>null);if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}}if(tries<30)setTimeout(poll,100)}).catch(()=>{if(tries<30)setTimeout(poll,100)})};poll()};
 const wipeCanvas=()=>{if(!cg)return;cg.querySelectorAll('iframe').forEach((f)=>{try{f.src='about:blank'}catch(e){}f.remove()});

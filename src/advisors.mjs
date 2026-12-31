@@ -16,6 +16,7 @@
 
 import { effectText } from './state.mjs';
 import { linkifyPlainText } from './links.mjs';
+import { PASTE_CSS, CLIENT_PASTE_JS } from './paste.mjs';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const enc = (s) => encodeURIComponent(String(s ?? ''));
@@ -453,6 +454,7 @@ a.url { color: var(--sb-gold-bright); text-decoration: underline; text-underline
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
+${PASTE_CSS}
 `;
 
 function figureHtml(seat, roleLabel, hasPortrait) {
@@ -626,6 +628,7 @@ ${phoneTabs}
 
   const clientData = {
     decidePath: `/api/tickets/${enc(tid)}/decide`,
+    uploadPath: `/api/tickets/${enc(tid)}/upload`,
     approval: a.id,
     crew: canTalk ? view.crew || [] : null,
     initialPic,
@@ -680,6 +683,8 @@ syncMore();
 if(window.requestAnimationFrame)requestAnimationFrame(syncMore);
 var bar=document.getElementById('confirm-bar'),lbl=document.getElementById('confirm-label'),noteEl=document.getElementById('confirm-note');
 var btnGo=document.getElementById('btn-confirm'),btnNo=document.getElementById('btn-cancel'),errEl=document.getElementById('err-line'),hushEl=document.getElementById('hush');
+${CLIENT_PASTE_JS}
+var noteTray=noteEl?attachPasteTray(noteEl,{isStation:function(){return document.body.dataset.station==='1'}}):null;
 function showErr(m){if(!errEl)return;errEl.textContent=m||'';errEl.hidden=!m}
 function clearPick(){
   if(sending)return;
@@ -803,6 +808,11 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
   if(sending||!picked||!armed)return;
   sending=true;showErr('');btnGo.disabled=true;btnGo.textContent='Sending...';
   try{
+    if(noteTray&&noteTray.hasPending()&&D.uploadPath){
+      btnGo.textContent='Uploading pictures...';
+      await noteTray.uploadAll(D.uploadPath,{quiet:!!(hushEl&&hushEl.checked)});
+      btnGo.textContent='Sending...';
+    }
     var body={approval:D.approval,choice:picked.text,note:(noteEl&&noteEl.value)||''};
     if(hushEl&&hushEl.checked)body.quiet=true;
     var r;
@@ -810,6 +820,7 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     catch(_){throw {net:true};}
     var j={};try{j=await r.json()}catch(_){}
     if(!r.ok)throw new Error(j.message||('refused ('+r.status+')'));
+    if(noteTray)noteTray.clear();
     location.reload();
   }catch(e){
     sending=false;btnGo.disabled=false;btnGo.textContent='Send answer';
@@ -817,7 +828,7 @@ if(btnGo){btnGo.disabled=true;btnGo.addEventListener('click',async function(){
     else{showErr((e&&e.message?e.message:'Send failed')+'. Your choice was not sent.');}
   }
 });}
-if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){document.querySelectorAll('a.url').forEach(function(a){a.replaceWith(document.createTextNode(a.textContent||''))});if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
+if(window.EventSource&&document.body.dataset.station!=='1'){var aes=new EventSource('/events'),stWait=false;aes.addEventListener('station',function(){if(noteTray)noteTray.clear();document.querySelectorAll('a.url').forEach(function(a){a.replaceWith(document.createTextNode(a.textContent||''))});if(row){row.querySelectorAll('[data-opt-idx]').forEach(function(b){var idx=Number(b.dataset.optIdx);if(D.options[idx]&&D.options[idx].effect){var box=document.createElement('div');box.className=b.className;box.setAttribute('aria-disabled','true');box.textContent=D.options[idx].text+' · '+D.options[idx].effect+' · Do this on your own screen';b.replaceWith(box);}});}if(picked&&picked.effect)clearPick();if(stWait)return;stWait=true;var tries=0;(function poll(){tries+=1;fetch('/api/ship/state',{cache:'no-store'}).then(function(r){if(r.status===401){document.body.dataset.station='1';location.reload();return null}return r.ok?r.json().catch(function(){return null}):null}).then(function(j){if(j&&j.isStation){document.body.dataset.station='1';location.reload();return}if(tries<30)setTimeout(poll,100)}).catch(function(){if(tries<30)setTimeout(poll,100)})})()})}
 })();`;
 
   return shell(`Ask ${view.id} · ${tName} · muster`, body, { hasStyle, hasBackdrop, script, isStation });

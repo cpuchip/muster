@@ -10,6 +10,7 @@ import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 import { sanitizeForStation } from './app.mjs';
 import { filterHouseRoomItems, isEffectiveHouse, serializeRoomItem } from './crew-rooms.mjs';
 import { CLIENT_LINKIFY_JS, cutBeforeUrl } from './links.mjs';
+import { PASTE_CSS, CLIENT_PASTE_JS } from './paste.mjs';
 
 export const STATION_IDLE_MS = 30 * 60 * 1000;
 const STATUS_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -816,6 +817,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .ask-what a{color:var(--ink);text-decoration:none}
 .ask-what a:hover{color:var(--teal);text-decoration:underline}
 .ask-what a.url,a.url{color:var(--teal);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere;word-break:break-word;display:inline;padding:6px 2px;margin:-6px -2px}
+${PASTE_CSS}
 .ask-why,.ask-against{margin:0;font-size:13.5px;color:#c3d2e8;white-space:pre-wrap;overflow-wrap:anywhere}
 .ask-against{color:#d8c4a0}
 .ask-files{border:1px solid rgba(79,209,197,.42);background:rgba(79,209,197,.08);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-width:0}
@@ -1036,6 +1038,7 @@ export const SHIP_JS = `(() => {
   let isStation = cfg.station === '1';
   let stationTouchBound = false;
 ${CLIENT_LINKIFY_JS}
+${CLIENT_PASTE_JS}
   let locked = false;
   let es = null;
   let lastTouchSent = 0;
@@ -1860,6 +1863,7 @@ ${CLIENT_LINKIFY_JS}
     confirmBtns.appendChild(btnNo);
     confirmBar.appendChild(confirmLabel);
     confirmBar.appendChild(confirmNote);
+    const confirmTray = attachPasteTray(confirmNote, { isStation: () => isStation });
     confirmBar.appendChild(confirmBtns);
 
     const noteRow = el('div', 'note-row');
@@ -1894,9 +1898,11 @@ ${CLIENT_LINKIFY_JS}
       confirmBar,
       confirmLabel,
       confirmNote,
+      confirmTray,
       btnYes,
       btnNo,
       noteInput,
+      noteTray: null,
       noteBtn,
       noteSaved,
       statusMsg,
@@ -1977,12 +1983,25 @@ ${CLIENT_LINKIFY_JS}
       showPageAlert('');
       syncAskCards(key);
 
+      if (confirmTray && confirmTray.hasPending()) {
+        try {
+          await confirmTray.uploadAll('/api/tickets/' + encodeURIComponent(a.ticketId) + '/upload');
+        } catch (err) {
+          op.decideSending = false;
+          op.decideError = 'Could not send your picture: ' + (err && err.message ? err.message : 'upload failed') + ' Your words and picture are still here; tap Try again.';
+          const shownOnCard = syncAskCards(key);
+          if (!shownOnCard) showPageAlert(op.decideError);
+          return;
+        }
+      }
+
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
         approval: a.id,
         choice,
         note: sentNote,
       });
       if (r.ok) {
+        if (confirmTray) confirmTray.clear();
         const fresh = await fetchState(false);
         const freshDecided = fresh && fresh.asks && Array.isArray(fresh.asks.justDecided) ? fresh.asks.justDecided : [];
         const srv = freshDecided.find((d) => d.approval === a.id) || latestJustDecided.find((d) => d.approval === a.id) || null;
@@ -2018,16 +2037,39 @@ ${CLIENT_LINKIFY_JS}
       const op = getOp(key);
       if (op.noteSending) return;
       const text = noteInput.value.trim();
-      if (!text) return;
+      const hasPics = !!(cardRec.noteTray && cardRec.noteTray.hasPending());
+      if (!text && !hasPics) return;
       op.noteSending = true;
       op.noteError = '';
       op.noteSaved = '';
       showPageAlert('');
       syncAskCards(key);
 
+      if (hasPics) {
+        try {
+          await cardRec.noteTray.uploadAll('/api/tickets/' + encodeURIComponent(a.ticketId) + '/upload');
+        } catch (err) {
+          op.noteSending = false;
+          op.noteError = 'Could not send your picture: ' + (err && err.message ? err.message : 'upload failed') + ' Your words and picture are still here; tap Try again.';
+          const shownOnCard = syncAskCards(key);
+          if (!shownOnCard) showPageAlert(op.noteError);
+          return;
+        }
+      }
+      if (!text) {
+        op.noteSending = false;
+        if (cardRec.noteTray) cardRec.noteTray.clear();
+        op.noteSaved = 'Picture attached.';
+        op.noteError = '';
+        syncAskCards(key);
+        schedulePendingFlush(20);
+        return;
+      }
+
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/note', { text });
       op.noteSending = false;
       if (r.ok) {
+        if (cardRec.noteTray) cardRec.noteTray.clear();
         const cur = savedDrafts.get(key);
         if (cur) { cur.note = ''; saveShipDraft(key, cur); }
         op.noteSaved = 'Note saved.';
@@ -2044,6 +2086,7 @@ ${CLIENT_LINKIFY_JS}
     card.appendChild(optsBox);
     card.appendChild(confirmBar);
     card.appendChild(noteRow);
+    cardRec.noteTray = attachPasteTray(noteInput, { isStation: () => isStation, afterEl: noteRow });
     card.appendChild(noteSaved);
     card.appendChild(statusMsg);
 
@@ -2114,6 +2157,7 @@ ${CLIENT_LINKIFY_JS}
     const active = document.activeElement;
     if (active && entry.node.contains(active)) return true;
     if (entry.cardRec && entry.cardRec.selectedChoice) return true;
+    if (entry.cardRec && ((entry.cardRec.confirmTray && entry.cardRec.confirmTray.hasPending()) || (entry.cardRec.noteTray && entry.cardRec.noteTray.hasPending()))) return true;
     const draft = savedDrafts.get(key);
     if (draft && ((draft.note && draft.note.trim()) || (draft.confirmNote && draft.confirmNote.trim()))) return true;
     const op = askOps.get(key);
@@ -3798,6 +3842,12 @@ ${CLIENT_LINKIFY_JS}
   function applyStationMode() {
     savedDrafts.clear();
     clearMusterSessionDrafts();
+    for (const set of cardInstances.values()) {
+      for (const rec of set) {
+        if (rec.confirmTray) rec.confirmTray.clear();
+        if (rec.noteTray) rec.noteTray.clear();
+      }
+    }
     stripLinkedUrls(document);
     document.querySelectorAll('.ship-meta a[href="/screens"]').forEach((a) => a.remove());
     if (isStation) return;

@@ -21,6 +21,7 @@
 import { asksOf, effectText, isDeferred, WAITING } from './state.mjs';
 import { sanitizeForStation } from './app.mjs';
 import { CLIENT_LINKIFY_JS } from './links.mjs';
+import { PASTE_CSS, CLIENT_PASTE_JS } from './paste.mjs';
 
 export const CALL_CSP = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -1008,6 +1009,7 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
 .preview-go { color: var(--accent); font-weight: 700; flex-shrink: 0; }
 .ask-why, .ask-against { font-size: 14px; color: var(--ink-soft); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 a.url { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; word-break: break-word; display: inline; padding: 6px 2px; margin: -6px -2px; }
+${PASTE_CSS}
 .ask-opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .btn-has-eff { flex-direction: column; align-items: flex-start; text-align: left; gap: 2px; max-width: 100%; overflow-wrap: anywhere; }
 .opt-eff { font-size: 12px; font-weight: 600; color: var(--warn); overflow-wrap: anywhere; }
@@ -1141,6 +1143,7 @@ export const CALL_JS = `(function () {
   const saySend = document.getElementById('say-send');
   let isStation = document.body && document.body.dataset && document.body.dataset.station === '1';
 ${CLIENT_LINKIFY_JS}
+${CLIENT_PASTE_JS}
   const btnSignout = document.getElementById('btn-signout');
   const btnSignoutAll = document.getElementById('btn-signout-all');
   const signoutBar = document.getElementById('signout-all-bar');
@@ -1566,6 +1569,7 @@ ${CLIENT_LINKIFY_JS}
     confirmBtns.appendChild(btnNo);
     confirmBar.appendChild(confirmLabel);
     confirmBar.appendChild(confirmNote);
+    const confirmTray = attachPasteTray(confirmNote, { isStation: () => isStation });
     confirmBar.appendChild(confirmBtns);
 
     function effectFor(choice) {
@@ -1655,12 +1659,29 @@ ${CLIENT_LINKIFY_JS}
       statusMsg.removeAttribute('role');
       statusMsg.textContent = '';
       deciding.add(key);
+      if (confirmTray && confirmTray.hasPending()) {
+        try {
+          await confirmTray.uploadAll('/api/tickets/' + encodeURIComponent(a.ticketId) + '/upload');
+        } catch (err) {
+          deciding.delete(key);
+          btnYes.disabled = false;
+          btnNo.disabled = false;
+          confirmNote.disabled = false;
+          for (const b of optButtons) b.disabled = false;
+          btnYes.textContent = 'Try again';
+          statusMsg.className = 'status-msg err';
+          statusMsg.setAttribute('role', 'alert');
+          statusMsg.textContent = 'Could not send your picture: ' + (err && err.message ? err.message : 'upload failed') + ' Your words and picture are still here; tap Try again.';
+          return;
+        }
+      }
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/decide', {
         approval: a.id,
         choice,
         note: sentNote,
       });
       if (r.ok) {
+        if (confirmTray) confirmTray.clear();
         deciding.delete(key);
         const srv = latestJustDecided.find((d) => d.approval === a.id) || null;
         showDecidedInPlace(a, key, card, noteInput, { choice, note: sentNote, srv });
@@ -1713,10 +1734,12 @@ ${CLIENT_LINKIFY_JS}
       }
     });
 
+    let noteTray = null;
     noteBtn.addEventListener('click', async () => {
       if (noteBtn.disabled) return;
       const text = noteInput.value.trim();
-      if (!text) return;
+      const hasPics = !!(noteTray && noteTray.hasPending());
+      if (!text && !hasPics) return;
       noteBtn.disabled = true;
       noteInput.disabled = true;
       noteBtn.textContent = 'Sending';
@@ -1726,10 +1749,35 @@ ${CLIENT_LINKIFY_JS}
       statusMsg.className = 'status-msg';
       statusMsg.removeAttribute('role');
       statusMsg.textContent = '';
+      if (hasPics) {
+        try {
+          await noteTray.uploadAll('/api/tickets/' + encodeURIComponent(a.ticketId) + '/upload');
+        } catch (err) {
+          noteBtn.disabled = false;
+          noteInput.disabled = false;
+          noteBtn.textContent = 'Try again';
+          statusMsg.className = 'status-msg err';
+          statusMsg.setAttribute('role', 'alert');
+          statusMsg.textContent = 'Could not send your picture: ' + (err && err.message ? err.message : 'upload failed') + ' Your words and picture are still here; tap Try again.';
+          return;
+        }
+      }
+      if (!text) {
+        noteBtn.disabled = false;
+        noteInput.disabled = false;
+        noteBtn.textContent = 'Note';
+        if (noteTray) noteTray.clear();
+        const msg = 'Picture attached on ' + a.ticketName + '.';
+        savedNoteMsg.set(key, msg);
+        noteSaved.textContent = msg;
+        noteSaved.hidden = false;
+        return;
+      }
       const r = await postJson('/api/tickets/' + encodeURIComponent(a.ticketId) + '/note', { text });
       noteBtn.disabled = false;
       noteInput.disabled = false;
       if (r.ok) {
+        if (noteTray) noteTray.clear();
         noteBtn.textContent = 'Note';
         noteInput.value = '';
         const cur = savedDrafts.get(key);
@@ -1753,6 +1801,7 @@ ${CLIENT_LINKIFY_JS}
       card.appendChild(confirmBar);
     }
     card.appendChild(noteRow);
+    noteTray = attachPasteTray(noteInput, { isStation: () => isStation, afterEl: noteRow });
     card.appendChild(noteSaved);
     card.appendChild(statusMsg);
     return card;
@@ -1801,7 +1850,8 @@ ${CLIENT_LINKIFY_JS}
       localDecided.delete(key);
       const cardSig = (isStation ? 'S:' : 'O:') + JSON.stringify(a);
       const existing = askNodes.get(key);
-      if (existing && !existing.closed && !existing.decided && existing.sig === cardSig) {
+      const hasPendingPaste = !!(existing && existing.node && existing.node.querySelector && existing.node.querySelector('.paste-tray:not([hidden])'));
+      if (existing && !existing.closed && !existing.decided && (existing.sig === cardSig || hasPendingPaste)) {
         openNodes.push(existing.node);
       } else {
         const carry = existing && !existing.decided
@@ -2349,6 +2399,7 @@ ${CLIENT_LINKIFY_JS}
     s.addEventListener('station', () => {
       isStation = true;
       clearMusterSessionDrafts();
+      document.querySelectorAll('input,textarea').forEach((el) => { if (el._pasteTray) el._pasteTray.clear(); });
       stripLinkedUrls(document);
       if (document.body) document.body.dataset.station = '1';
       if (sayForm) sayForm.remove();
