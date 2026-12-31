@@ -287,6 +287,41 @@ test('backup sweep parses per-copy name for routing and survives a passing night
     r.clock.t += 5 * MIN;
     await r.app.tick();
     assert.equal(r.sent.dm.filter((m) => m.to === 'ann' && /recovered|green again/i.test(m.text)).length, 1);
+
+    // Stale copy -> failing drill -> tick() must NOT falsely heal or send "recovered"
+    r.sent.dm.length = 0;
+    r.sent.ntfy.length = 0;
+    r.clock.t += 40 * HOUR;
+    await r.app.tick(); // sweep raises box-drill with sweep: true
+    assert.equal(r.sent.dm.filter((m) => m.to === 'ann' && /no restore drill/.test(m.text)).length, 1);
+    r.sent.dm.length = 0;
+    assert.equal(r.app.api(r.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: false, every: 24 }).status, 200);
+    r.clock.t += 5 * MIN;
+    await r.app.tick();
+    assert.equal(r.sent.dm.filter((m) => /recovered/i.test(m.text)).length, 0, 'failing drill after stale sweep must NOT send false recovered DM');
+    const saved = JSON.parse(r.app.store.meta.get('backup_alerts') || '{}');
+    assert.ok(saved['box-drill'], 'box-drill alert must remain active after failing drill');
+    assert.equal(saved['box-drill'].sweep, false);
+
+    // First-ever restore drill fails while "no restore drill has ever passed" ('restore') is active -> no false recovered DM
+    const dir2 = mkdtempSync(join(tmpdir(), 'muster-restore-first-fail-'));
+    try {
+      const r2 = rig({
+        backupAlertSeats: { 'box-drill': ['ann', 'bob'], backup: ['bob', 'lead'], restore: ['bob', 'lead'], _default: ['ann', 'bob'] },
+        cfg: { backupDir: join(dir2, 'backups'), filesDir: join(dir2, 'files') },
+      });
+      r2.app.writeBackup();
+      r2.clock.t += 3 * 24 * HOUR;
+      r2.app.writeBackup();
+      await r2.app.tick(); // raises 'restore' ("no restore drill has ever passed")
+      r2.sent.dm.length = 0;
+      assert.equal(r2.app.api(r2.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: false, every: 24 }).status, 200);
+      r2.clock.t += 5 * MIN;
+      await r2.app.tick();
+      assert.equal(r2.sent.dm.filter((m) => /recovered/i.test(m.text)).length, 0, 'first failing drill must NOT send false recovered DM for restore key');
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

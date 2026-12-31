@@ -822,6 +822,7 @@ export function makeApp(cfg = {}, deps = {}) {
       return;
     }
     prev.text = text;
+    if (!sweep) prev.sweep = false;
     if (prev.lastSeatDay !== day) {
       prev.lastSeatDay = day;
       prev.inboxIds = seats.map((seat) => store.inbox.push(seat, { ticket: null, kind: 'backup', text }, at));
@@ -3081,7 +3082,12 @@ export function makeApp(cfg = {}, deps = {}) {
         if (backupAlertSeats) {
           for (const key of Object.keys(backupAlerts)) {
             if (backupAlerts[key].sweep === true && !activeSweepKeys.has(key)) {
-              healBackupAlert(key, `${key}: backup copy is reporting on time again (recovered)`, at);
+              if (key === 'restore' && store.drills.last('restore')?.pass !== true) {
+                delete backupAlerts[key];
+                saveBackupAlerts();
+              } else {
+                healBackupAlert(key, `${key}: backup copy is reporting on time again (recovered)`, at);
+              }
             }
           }
         }
