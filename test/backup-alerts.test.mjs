@@ -245,3 +245,49 @@ test('backup alert with both seats away (delivered_to: 0) does NOT count as reac
   await b.app.tick();
   assert.equal(b.sent.ntfy.length, 0, 'inbox ack before 2h counts as reached and suppresses 2h escalation');
 });
+
+test('backup sweep parses per-copy name for routing and survives a passing nightly writeBackup without false recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muster-sweep-copy-'));
+  try {
+    // box-drill maps to ['ann', 'bob']; backup maps to ['bob', 'lead']; restore maps to ['bob', 'lead']
+    const r = rig({
+      backupAlertSeats: { 'box-drill': ['ann', 'bob'], backup: ['bob', 'lead'], restore: ['bob', 'lead'], _default: ['ann', 'bob'] },
+      cfg: { backupDir: join(dir, 'backups'), filesDir: join(dir, 'files') },
+    });
+    // Record an initial passing backup and passing restore drill for box-drill (every: 24h -> grace 36h)
+    r.app.writeBackup();
+    assert.equal(r.app.api(r.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: true, every: 24 }).status, 200);
+    await r.app.tick();
+    r.sent.dm.length = 0;
+
+    // 40h later: box-drill is stale ("the copy box-drill has reported no restore drill in 36 hours")
+    r.clock.t += 40 * HOUR;
+    await r.app.tick();
+
+    // Must route to box-drill's mapped seats (ann & bob), NOT backup's seats (lead)
+    assert.equal(r.sent.dm.filter((m) => m.to === 'ann' && /box-drill.*no restore drill/.test(m.text)).length, 1, 'ann must get box-drill stale alert');
+    assert.equal(r.sent.dm.filter((m) => m.to === 'bob' && /box-drill.*no restore drill/.test(m.text)).length, 1, 'bob must get box-drill stale alert');
+    assert.equal(r.sent.dm.filter((m) => m.to === 'lead' && /box-drill/.test(m.text)).length, 0, 'lead must NOT receive box-drill alert under backup key');
+
+    // A passing nightly writeBackup() MUST NOT heal box-drill's active alert or send false recovery!
+    r.clock.t += 1 * HOUR;
+    r.app.writeBackup();
+    await r.app.tick();
+    assert.equal(r.sent.dm.filter((m) => /recovered/i.test(m.text)).length, 0, 'passing writeBackup must not falsely heal stale copy alert');
+
+    // 24h after stale alert started (without box-drill reporting), phone escalates once (clock was NOT reset by writeBackup!)
+    r.clock.t += 24 * HOUR;
+    r.app.writeBackup();
+    await r.app.tick();
+    assert.equal(r.sent.ntfy.length, 1, 'stale copy alert must still escalate at 24h despite passing nightly writeBackup');
+    assert.match(r.sent.ntfy[0].body, /box-drill/);
+
+    // Once box-drill reports a passing drill, alert heals cleanly
+    assert.equal(r.app.api(r.tok['box-drill'], 'POST', '/api/drills', { kind: 'restore', pass: true, every: 24 }).status, 200);
+    r.clock.t += 5 * MIN;
+    await r.app.tick();
+    assert.equal(r.sent.dm.filter((m) => m.to === 'ann' && /recovered|green again/i.test(m.text)).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

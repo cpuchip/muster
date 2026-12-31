@@ -134,7 +134,21 @@ export function scanRetiredBoards({ dir, defaultLead = null, now = Date.now() })
       });
       continue;
     }
-    const cards = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.cards) ? parsed.cards : []);
+    let cards;
+    if (Array.isArray(parsed)) {
+      cards = parsed;
+    } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.cards)) {
+      cards = parsed.cards;
+    } else {
+      items.push({
+        kind: 'scan_warning',
+        repo: clean(ent.name, 64),
+        lead: defaultLead,
+        key: `scan_warn:retired:${clean(ent.name, 40)}:cards`,
+        label: 'unreadable cards.json on retired board',
+      });
+      continue;
+    }
     for (const c of cards) {
       if (!c || typeof c !== 'object' || c.pick !== null) continue;
       const id = clean(c.id || c.title || 'card', 40);

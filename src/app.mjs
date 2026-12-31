@@ -810,14 +810,14 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!backupAlertSeats) return null;
     return backupAlertSeats.get(key) || backupAlertSeats.get('_default') || null;
   };
-  const raiseBackupAlert = (key, kind, text, at = now()) => {
+  const raiseBackupAlert = (key, kind, text, at = now(), { sweep = false } = {}) => {
     const seats = seatsForBackupKey(key);
     if (!seats) { problem(key, text); return; }
     const day = new Date(at).toISOString().slice(0, 10);
     const prev = backupAlerts[key];
     if (!prev) {
       const inboxIds = seats.map((seat) => store.inbox.push(seat, { ticket: null, kind: 'backup', text }, at));
-      backupAlerts[key] = { kind, text, since: at, lastSeatDay: day, inboxIds, reachedAt: null, hubEscalatedAt: null, redEscalatedAt: null };
+      backupAlerts[key] = { kind, text, since: at, lastSeatDay: day, inboxIds, reachedAt: null, hubEscalatedAt: null, redEscalatedAt: null, sweep: Boolean(sweep) };
       saveBackupAlerts();
       return;
     }
@@ -3068,12 +3068,11 @@ export function makeApp(cfg = {}, deps = {}) {
         for (const p of x) {
           if (/no backup in|no restore drill in|has never reported a restore drill/.test(p) || (/has ever passed/.test(p) && first && at - first > 2 * DAY)) {
             if (backupAlertSeats) {
-              const copyMatch = /^([A-Za-z0-9_.-]+):/.exec(p);
-              const alertKey = copyMatch ? copyMatch[1] : 'backup';
-              const fullKey = 'sweep:' + alertKey;
-              activeSweepKeys.add(fullKey);
+              const copyMatch = /^the copy ([A-Za-z0-9_.-]+)(?:'s)?\b/.exec(p);
+              const alertKey = copyMatch ? copyMatch[1] : (/^no backup in\b/i.test(p) ? 'backup' : 'restore');
+              activeSweepKeys.add(alertKey);
               const kindLabel = /failed|has ever passed|unproven/i.test(p) ? 'restore check failed (unproven copy)' : 'missing or stale copy';
-              raiseBackupAlert(alertKey, 'drill', `${alertKey}: ${kindLabel}: ${p}`, at);
+              raiseBackupAlert(alertKey, 'drill', `${alertKey}: ${kindLabel}: ${p}`, at, { sweep: true });
             } else {
               problem(p, 'Backups need a look: ' + p);
             }
@@ -3081,7 +3080,7 @@ export function makeApp(cfg = {}, deps = {}) {
         }
         if (backupAlertSeats) {
           for (const key of Object.keys(backupAlerts)) {
-            if (backupAlerts[key].kind === 'drill' && /missing or stale copy/.test(backupAlerts[key].text) && !activeSweepKeys.has('sweep:' + key)) {
+            if (backupAlerts[key].sweep === true && !activeSweepKeys.has(key)) {
               healBackupAlert(key, `${key}: backup copy is reporting on time again (recovered)`, at);
             }
           }

@@ -468,13 +468,14 @@ test('never-reported box timestamp persists across restarts and wait-scan warns 
     const since2 = secondMsg.match(/since ([^)]+)/)?.[1];
     assert.ok(since1 && since1 === since2, `never-reported since jumped on restart: ${since1} vs ${since2}`);
 
-    // 2. Unreadable cards.json emits scan_warning (never silent)
+    // 2. Unreadable cards.json and JSON null cards.json both emit scan_warning (never silent or uncaught throw)
     mkdirSync(join(boards, 'broken-board'), { recursive: true });
     writeFileSync(join(boards, 'broken-board', 'cards.json'), '{not valid json');
+    mkdirSync(join(boards, 'null-board'), { recursive: true });
+    writeFileSync(join(boards, 'null-board', 'cards.json'), 'null');
     const badCards = scanRetiredBoards({ dir: boards, defaultLead: 'bob', now: tStart });
-    assert.equal(badCards.length, 1);
-    assert.equal(badCards[0].kind, 'scan_warning');
-    assert.match(badCards[0].label, /cards\.json/i);
+    assert.equal(badCards.length, 2);
+    assert.ok(badCards.every((x) => x.kind === 'scan_warning' && /cards\.json/i.test(x.label)));
 
     // 3. > 100 items in runWaitScan emits truncation scan_warning inside the 100-item cap
     mkdirSync(join(boards, 'huge-board'), { recursive: true });
