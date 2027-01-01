@@ -342,4 +342,12 @@ test('T735: allowlisted snapshot, live working ticket + asks, portrait gating, t
 
   // Zero innerHTML in client JS
   assert.equal(DECK_JS.includes('innerHTML'), false);
+
+  // Stage 5A (T739): valid JS syntax, single Escape handler, history/popstate wired
+  assert.doesNotThrow(() => new Function(DECK_JS));
+  assert.equal((DECK_JS.match(/=== "Escape"|!== "Escape"/g) || []).length, 1, 'exactly one Escape keydown check');
+  assert.match(DECK_JS, /addEventListener\("popstate"/);
+  assert.match(DECK_JS, /history\.replaceState/);
+  assert.match(DECK_JS, /history\.pushState/);
+  assert.match(DECK_JS, /history\.back\(\)/);
 });

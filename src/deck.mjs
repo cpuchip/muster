@@ -496,15 +496,20 @@ export const DECK_JS = `(() => {
     }
   }
 
-  function enterRoom(id, spawnX, spawnY) {
+  function enterRoom(id, spawnX, spawnY, opts = {}) {
     const idx = DATA.rooms.findIndex((r) => r.id === id);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     roomIdx = idx;
     const r = curRoom();
     player.x = player.tx = Number.isFinite(spawnX) ? spawnX : r.spawnX;
     player.y = player.ty = Number.isFinite(spawnY) ? spawnY : r.spawnY;
     pendingAction = null;
     syncRoomHeader();
+    if (!opts.silent) {
+      currentState = { deck: "room", room: r.id, depth: 0 };
+      replaceHistory(currentState, formatHash(r.id));
+    }
+    return true;
   }
 
   function updateCamera() {
@@ -621,6 +626,7 @@ export const DECK_JS = `(() => {
   }
 
   function openDrawer(title, sub, buildFn) {
+    pendingAction = null;
     backdropPointerDown = false;
     drawerTitle.textContent = title;
     drawerSub.textContent = sub || "";
@@ -631,7 +637,7 @@ export const DECK_JS = `(() => {
     drawerBody.scrollTop = 0;
   }
 
-  function closeDrawer() {
+  function closeDrawerDom() {
     backdropPointerDown = false;
     backdrop.classList.remove("open");
     backdrop.setAttribute("aria-hidden", "true");
@@ -641,7 +647,7 @@ export const DECK_JS = `(() => {
   const artLbImg = document.getElementById("artLbImg");
   const artLbTitle = document.getElementById("artLbTitle");
   const artLbClose = document.getElementById("artLbClose");
-  function openArtLightbox(src, title) {
+  function showArtLightboxDom(src, title) {
     if (!artLb || !artLbImg) return;
     artLbTitle.textContent = title || "Drawing";
     artLbImg.src = src;
@@ -649,26 +655,94 @@ export const DECK_JS = `(() => {
     artLb.classList.add("open");
     artLb.setAttribute("aria-hidden", "false");
   }
-  function closeArtLightbox() {
+  function closeArtLightboxDom() {
     if (!artLb) return;
     artLb.classList.remove("open");
     artLb.setAttribute("aria-hidden", "true");
   }
-  if (artLbClose) artLbClose.addEventListener("click", closeArtLightbox);
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && artLb && artLb.classList.contains("open")) closeArtLightbox();
-  });
 
-  drawerClose.addEventListener("click", closeDrawer);
+  function parseHash() {
+    const raw = (window.location.hash || "").replace(/^#/, "");
+    const params = new URLSearchParams(raw);
+    return { room: params.get("room") || "", book: params.get("book") || "" };
+  }
+
+  function formatHash(roomId, bookId) {
+    let h = "#room=" + encodeURIComponent(roomId);
+    if (bookId) h += "&book=" + encodeURIComponent(bookId);
+    return h;
+  }
+
+  function replaceHistory(st, hash) {
+    try { window.history.replaceState(st, "", hash); } catch {}
+  }
+
+  function pushHistory(st, hash) {
+    try { window.history.pushState(st, "", hash); } catch {}
+  }
+
+  let currentState = { deck: "room", room: curRoom().id, depth: 0 };
+  let pendingRoomSwitch = null;
+  let goingBack = false;
+  let goingBackTimer = null;
+  let bookshelfScrollTop = 0;
+
+  function triggerBack() {
+    if (goingBack) return;
+    goingBack = true;
+    clearTimeout(goingBackTimer);
+    goingBackTimer = setTimeout(() => { goingBack = false; }, 500);
+    window.history.back();
+  }
+
+  function stepBack() {
+    if (currentState && currentState.depth > 0) {
+      triggerBack();
+      return;
+    }
+    if (artLb && artLb.classList.contains("open")) {
+      closeArtLightboxDom();
+      return;
+    }
+    if (backdrop.classList.contains("open")) {
+      closeDrawerDom();
+      currentState = { deck: "room", room: curRoom().id, depth: 0 };
+      replaceHistory(currentState, formatHash(curRoom().id));
+    }
+  }
+
+  function openArtLightbox(src, title) {
+    if (!artLb || !artLbImg) return;
+    showArtLightboxDom(src, title);
+    const next = {
+      deck: "lightbox",
+      room: curRoom().id,
+      bookId: currentState.bookId || null,
+      from: currentState.from || "direct",
+      src,
+      title: title || "Drawing",
+      depth: currentState.deck === "lightbox" ? currentState.depth : (currentState.depth || 0) + 1,
+    };
+    if (currentState.deck === "lightbox") replaceHistory(next, window.location.hash || formatHash(curRoom().id, next.bookId));
+    else pushHistory(next, window.location.hash || formatHash(curRoom().id, next.bookId));
+    currentState = next;
+  }
+
+  if (artLbClose) artLbClose.addEventListener("click", stepBack);
+  drawerClose.addEventListener("click", stepBack);
   backdrop.addEventListener("pointerdown", (e) => {
     backdropPointerDown = (e.target === backdrop);
   });
   backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop && backdropPointerDown) closeDrawer();
+    if (e.target === backdrop && backdropPointerDown) stepBack();
     backdropPointerDown = false;
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && backdrop.classList.contains("open")) closeDrawer();
+    if (e.key !== "Escape") return;
+    if ((artLb && artLb.classList.contains("open")) || backdrop.classList.contains("open")) {
+      e.preventDefault();
+      stepBack();
+    }
   });
 
   function addBlock(parent, label, content, cls = "") {
@@ -702,8 +776,7 @@ export const DECK_JS = `(() => {
     } catch {}
   }
 
-  function openSeat(seat) {
-    playSoftChime();
+  function renderSeat(seat) {
     const head = seat.pronouns ? seat.name + " (" + seat.pronouns + ")" : seat.name;
     const statusSub = seat.claimed && seat.ticket
       ? "Ticket in hand: " + seat.ticket.id
@@ -797,13 +870,22 @@ export const DECK_JS = `(() => {
         btn.className = "ctrl";
         btn.type = "button";
         btn.textContent = "Read: " + ownBook.title;
-        btn.addEventListener("click", () => openBook(ownBook));
+        btn.addEventListener("click", () => openBook(ownBook, "seat"));
         body.appendChild(btn);
       }
     });
   }
 
-  function openBook(book) {
+  function openSeat(seat) {
+    playSoftChime();
+    renderSeat(seat);
+    const next = { deck: "seat", room: curRoom().id, seatId: seat.id, depth: 1 };
+    if (currentState.deck === "seat" && currentState.seatId === seat.id) replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function renderBook(book, from) {
     openDrawer(book.title, (book.author ? book.author + " · " : "") + (book.date || ""), (body) => {
       const tag = document.createElement("span");
       tag.className = "pill house";
@@ -815,7 +897,10 @@ export const DECK_JS = `(() => {
       back.type = "button";
       back.textContent = "All Books";
       back.style.marginBottom = "10px";
-      back.addEventListener("click", openBookshelf);
+      back.addEventListener("click", () => {
+        if (from === "books" && currentState.depth > 0) stepBack();
+        else openBookshelf({ replace: currentState.depth > 0 });
+      });
       body.appendChild(back);
 
       if (book.artUrl) {
@@ -918,8 +1003,25 @@ export const DECK_JS = `(() => {
     });
   }
 
+  function openBook(book, from = "direct") {
+    if (currentState.deck === "books") bookshelfScrollTop = drawerBody.scrollTop;
+    renderBook(book, from);
+    const same = currentState.deck === "book" && currentState.bookId === book.id;
+    const next = {
+      deck: "book",
+      room: curRoom().id,
+      bookId: book.id,
+      from,
+      depth: same ? currentState.depth : (currentState.depth || 0) + 1,
+    };
+    const hash = formatHash(curRoom().id, book.id);
+    if (same) replaceHistory(next, hash);
+    else pushHistory(next, hash);
+    currentState = next;
+  }
+
   let bookFilter = "all";
-  function openBookshelf() {
+  function renderBookshelf() {
     openDrawer("Bookshelf", DATA.books.length + " pieces · house-only by default", (body) => {
       const sections = [];
       for (const b of DATA.books) {
@@ -935,7 +1037,7 @@ export const DECK_JS = `(() => {
           fb.type = "button";
           fb.setAttribute("aria-pressed", bookFilter === opt ? "true" : "false");
           fb.textContent = opt === "all" ? "All (" + DATA.books.length + ")" : opt;
-          fb.addEventListener("click", () => { bookFilter = opt; openBookshelf(); });
+          fb.addEventListener("click", () => { bookFilter = opt; bookshelfScrollTop = 0; renderBookshelf(); });
           row.appendChild(fb);
         }
         body.appendChild(row);
@@ -960,13 +1062,27 @@ export const DECK_JS = `(() => {
         info.appendChild(m);
         btn.appendChild(sp);
         btn.appendChild(info);
-        btn.addEventListener("click", () => openBook(book));
+        btn.addEventListener("click", () => openBook(book, "books"));
         body.appendChild(btn);
       }
     });
   }
 
-  function openTable() {
+  function openBookshelf(opts = {}) {
+    bookshelfScrollTop = 0;
+    renderBookshelf();
+    const replace = Boolean(opts && opts.replace) || currentState.deck === "books";
+    const next = {
+      deck: "books",
+      room: curRoom().id,
+      depth: replace ? Math.max(1, currentState.depth || 1) : 1,
+    };
+    if (replace) replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function renderTable() {
     const r = curRoom();
     openDrawer(r.tableTitle || "Round Table", r.tableNote || "Pairs and shared pieces", (body) => {
       if (DATA.pairs && DATA.pairs.length) {
@@ -1000,7 +1116,7 @@ export const DECK_JS = `(() => {
               btn.className = "ctrl";
               btn.type = "button";
               btn.textContent = "Read full piece";
-              btn.addEventListener("click", () => openBook(linked));
+              btn.addEventListener("click", () => openBook(linked, "table"));
               box.appendChild(btn);
             }
           }
@@ -1014,7 +1130,15 @@ export const DECK_JS = `(() => {
     });
   }
 
-  function openMusic() {
+  function openTable() {
+    renderTable();
+    const next = { deck: "table", room: curRoom().id, depth: 1 };
+    if (currentState.deck === "table") replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function renderMusic() {
     openDrawer("Phonograph", DATA.callActive ? "Quiet while a call is on" : "Sound starts off · crew-made tunes only", (body) => {
       if (DATA.callActive) {
         const note = document.createElement("p");
@@ -1047,7 +1171,7 @@ export const DECK_JS = `(() => {
           if (currentTrackIdx === tr.idx && !bgAudio.paused) {
             bgAudio.pause();
             currentTrackIdx = null;
-            openMusic();
+            renderMusic();
             return;
           }
           soundOn = true;
@@ -1057,14 +1181,22 @@ export const DECK_JS = `(() => {
           bgAudio.src = tr.url;
           bgAudio.volume = 0.45;
           bgAudio.play().catch(() => {});
-          openMusic();
+          renderMusic();
         });
         body.appendChild(btn);
       }
     });
   }
 
-  function openRoomsMenu() {
+  function openMusic() {
+    renderMusic();
+    const next = { deck: "music", room: curRoom().id, depth: 1 };
+    if (currentState.deck === "music") replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function renderRoomsMenu() {
     openDrawer("Rooms", "Walk through any door or jump directly", (body) => {
       for (const rm of DATA.rooms) {
         const btn = document.createElement("button");
@@ -1081,13 +1213,131 @@ export const DECK_JS = `(() => {
         info.appendChild(t); info.appendChild(m);
         btn.appendChild(info);
         btn.addEventListener("click", () => {
-          enterRoom(rm.id, rm.spawnX, rm.spawnY);
-          closeDrawer();
+          if (currentState.depth > 0) {
+            if (goingBack) return;
+            pendingRoomSwitch = { id: rm.id, x: rm.spawnX, y: rm.spawnY };
+            triggerBack();
+          } else {
+            closeDrawerDom();
+            enterRoom(rm.id, rm.spawnX, rm.spawnY);
+          }
         });
         body.appendChild(btn);
       }
     });
   }
+
+  function openRoomsMenu() {
+    renderRoomsMenu();
+    const next = { deck: "rooms", room: curRoom().id, depth: 1 };
+    if (currentState.deck === "rooms") replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function renderProp(pr) {
+    openDrawer(pr.title || pr.label || "Desk", curRoom().title, (b) => {
+      const p = document.createElement("p"); p.textContent = pr.text || ""; b.appendChild(p);
+    });
+  }
+
+  function openProp(pr, propIdx) {
+    renderProp(pr);
+    const next = { deck: "prop", room: curRoom().id, propIdx, depth: 1 };
+    if (currentState.deck === "prop" && currentState.propIdx === propIdx) replaceHistory(next, formatHash(curRoom().id));
+    else pushHistory(next, formatHash(curRoom().id));
+    currentState = next;
+  }
+
+  function applyHistoryState(st) {
+    pendingAction = null;
+    if (!st || !st.deck) {
+      const h = parseHash();
+      const targetRoom = DATA.rooms.some((r) => r.id === h.room) ? h.room : DATA.rooms[0].id;
+      if (targetRoom !== curRoom().id) enterRoom(targetRoom, undefined, undefined, { silent: true });
+      const book = h.book ? DATA.books.find((b) => b.id === h.book) : null;
+      closeArtLightboxDom();
+      if (book) {
+        renderBook(book, "direct");
+        currentState = { deck: "book", room: curRoom().id, bookId: book.id, from: "direct", depth: 0 };
+        replaceHistory(currentState, formatHash(curRoom().id, book.id));
+      } else {
+        closeDrawerDom();
+        currentState = { deck: "room", room: curRoom().id, depth: 0 };
+        replaceHistory(currentState, formatHash(curRoom().id));
+      }
+      return;
+    }
+
+    const validRoom = DATA.rooms.some((r) => r.id === st.room) ? st.room : DATA.rooms[0].id;
+    if (validRoom !== curRoom().id) enterRoom(validRoom, undefined, undefined, { silent: true });
+
+    if (st.deck === "room") {
+      closeArtLightboxDom();
+      closeDrawerDom();
+      if (pendingRoomSwitch) {
+        const sw = pendingRoomSwitch;
+        pendingRoomSwitch = null;
+        enterRoom(sw.id, sw.x, sw.y);
+        return;
+      }
+      currentState = { deck: "room", room: curRoom().id, depth: 0 };
+      if (st.room !== curRoom().id) replaceHistory(currentState, formatHash(curRoom().id));
+      return;
+    }
+
+    pendingRoomSwitch = null;
+
+    if (st.deck === "lightbox") {
+      const book = st.bookId ? DATA.books.find((b) => b.id === st.bookId) : null;
+      if (book) renderBook(book, st.from || "direct");
+      if (st.src) {
+        showArtLightboxDom(st.src, st.title || "Drawing");
+        currentState = { ...st, room: curRoom().id };
+        return;
+      }
+    }
+
+    closeArtLightboxDom();
+
+    if (st.deck === "seat") {
+      const seat = curRoom().seats.find((s) => s.id === st.seatId);
+      if (seat) { renderSeat(seat); currentState = { ...st, room: curRoom().id }; return; }
+    } else if (st.deck === "books") {
+      renderBookshelf();
+      drawerBody.scrollTop = bookshelfScrollTop;
+      currentState = { ...st, room: curRoom().id };
+      return;
+    } else if (st.deck === "book") {
+      const book = DATA.books.find((b) => b.id === st.bookId);
+      if (book) { renderBook(book, st.from || "direct"); currentState = { ...st, room: curRoom().id }; return; }
+    } else if (st.deck === "table") {
+      renderTable();
+      currentState = { ...st, room: curRoom().id };
+      return;
+    } else if (st.deck === "music") {
+      renderMusic();
+      currentState = { ...st, room: curRoom().id };
+      return;
+    } else if (st.deck === "rooms") {
+      renderRoomsMenu();
+      currentState = { ...st, room: curRoom().id };
+      return;
+    } else if (st.deck === "prop") {
+      const pr = (curRoom().props || [])[st.propIdx];
+      if (pr) { renderProp(pr); currentState = { ...st, room: curRoom().id }; return; }
+    }
+
+    closeDrawerDom();
+    currentState = { deck: "room", room: curRoom().id, depth: 0 };
+    replaceHistory(currentState, formatHash(curRoom().id));
+  }
+
+  window.addEventListener("popstate", (e) => {
+    goingBack = false;
+    clearTimeout(goingBackTimer);
+    applyHistoryState(e.state);
+  });
 
   btnAvatar.addEventListener("click", () => {
     avatarIdx = (avatarIdx + 1) % AVATARS.length;
@@ -1142,12 +1392,12 @@ export const DECK_JS = `(() => {
         return;
       }
     }
-    for (const pr of r.props || []) {
+    const props = r.props || [];
+    for (let pi = 0; pi < props.length; pi++) {
+      const pr = props[pi];
       if (Math.hypot(pt.x - pr.x, pt.y - pr.y) < 16) {
         player.tx = pr.x; player.ty = Math.min(r.height - 16, pr.y + 16);
-        pendingAction = () => openDrawer(pr.title || pr.label || "Desk", r.title, (b) => {
-          const p = document.createElement("p"); p.textContent = pr.text || ""; b.appendChild(p);
-        });
+        pendingAction = () => openProp(pr, pi);
         return;
       }
     }
@@ -1441,6 +1691,7 @@ export const DECK_JS = `(() => {
   });
 
   syncRoomHeader();
+  applyHistoryState(window.history.state);
   rafId = requestAnimationFrame(stepFrame);
 })();
 `;
