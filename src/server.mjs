@@ -14,6 +14,7 @@ import * as views from './views.mjs';
 import { advisorsEmpty, advisorsPage } from './advisors.mjs';
 import { REPORTS_CSP, REPORTS_SIGNOUT_SCRIPT, episodePage, reportsPage } from './reports.mjs';
 import { LOUNGE_CSP, LOUNGE_CSS, LOUNGE_JS, loungeAsksBySeat, loungePage } from './lounge.mjs';
+import { DECK_CSP, DECK_CSS, DECK_JS, buildDeckPollSnapshot, buildDeckSnapshot, deckPage } from './deck.mjs';
 import { CALL_CSP, CALL_CSS, CALL_JS, MAX_CALL_FEED_BYTES, buildAsksSnapshot, callPageHtml, makeCallHub, parseCallScreenConfig, sanitizeCanvasPanels } from './call.mjs';
 import { SHIP_CSP, SHIP_CSS, SHIP_JS, SHIP_ROOMS, STATION_IDLE_MS, buildShipSnapshot, parseShipRoom, shipLockedHtml, shipPageHtml } from './ship.mjs';
 import { WINDOW_CSP, WINDOW_CSS, WINDOW_JS, buildGalaxySnapshot, makeWindowAssets, windowPageHtml } from './window.mjs';
@@ -139,7 +140,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) return false;
   return true;
 }
 
@@ -1243,7 +1244,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -1281,12 +1282,13 @@ export function makeServer(cfg = {}, deps = {}) {
           return false;
         })();
         if (!stationAllowed) {
-          if (path.startsWith('/api/') || path === '/window.js' || path === '/window.css' || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || req.method !== 'GET') {
+          if (path.startsWith('/api/') || path === '/window.js' || path === '/window.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || req.method !== 'GET') {
             return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
           }
           views.setCallEnabled(callCfg.enabled);
           views.setNavLinks(navLinks);
           views.setCollectionNav(null);
+          views.setDeckEnabled(false);
           return send(res, 403, views.stationOnly({ ...actor, isStation: true }), { 'Cache-Control': 'private, no-store' });
         }
       }
@@ -1621,6 +1623,12 @@ export function makeServer(cfg = {}, deps = {}) {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
         if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'human session required' });
         return send(res, 200, { ok: true, asksBySeat: loungeAsksBySeat(app, now()) }, { 'Cache-Control': 'private, no-store' });
+      }
+      if (path === '/api/deck/state') {
+        if (req.method !== 'GET') return send(res, 405, { ok: false, code: 'bad_method', message: 'GET required' }, { Allow: 'GET' });
+        if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+        if (actor.role !== 'human' || via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'human session required' });
+        return send(res, 200, buildDeckPollSnapshot(app, theme, callHub, now()), { 'Cache-Control': 'private, no-store' });
       }
       if (path.startsWith('/api/ship/')) {
         if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser to open the ship shell' });
@@ -2442,6 +2450,64 @@ export function makeServer(cfg = {}, deps = {}) {
       res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       return res.end(LOUNGE_CSS);
     }
+    if (path === '/deck.js') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'deck requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(DECK_JS + '\n;' + REPORTS_SIGNOUT_SCRIPT);
+    }
+    if (path === '/deck.css') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'deck requires a signed-in browser session' });
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
+      return res.end(DECK_CSS);
+    }
+    const deckArtM = /^\/deck\/art\/(\d+)$/.exec(path);
+    if (deckArtM) {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'deck requires a signed-in browser session' });
+      const art = theme.readDeckArt(Number(deckArtM[1]));
+      if (!art) return send(res, 404, views.signedOut('Not found.'));
+      res.writeHead(200, {
+        'Content-Type': art.type,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
+      return res.end(art.bytes);
+    }
+    const deckTrackM = /^\/deck\/tracks\/(\d+)$/.exec(path);
+    if (deckTrackM) {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'deck requires a signed-in browser session' });
+      const tr = theme.readDeckTrack(Number(deckTrackM[1]));
+      if (!tr) return send(res, 404, views.signedOut('Not found.'));
+      const size = tr.size;
+      const head = {
+        'Content-Type': tr.type,
+        'Cache-Control': 'private, no-store',
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Content-Disposition': `inline; filename="track-${tr.idx}${tr.ext}"`,
+      };
+      let from = 0; let to = size - 1; let status = 200;
+      const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+      if (req.headers.range !== undefined) {
+        if (!range || (range[1] === '' && range[2] === '')) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+        if (range[1] === '') { from = Math.max(0, size - Number(range[2])); } else { from = Number(range[1]); if (range[2] !== '') to = Math.min(Number(range[2]), size - 1); }
+        if (from > to || from >= size) { res.writeHead(416, { ...head, 'Content-Range': `bytes */${size}` }); return res.end(); }
+        status = 206; head['Content-Range'] = `bytes ${from}-${to}/${size}`;
+      }
+      res.writeHead(status, { ...head, 'Content-Length': to - from + 1 });
+      return streamExactRange(res, tr.file, from, to);
+    }
+    if (path === '/deck' || path === '/deck/') {
+      if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'deck requires a signed-in browser session' });
+      const snap = buildDeckSnapshot(app, theme, callHub, now());
+      return send(res, 200, deckPage(snap, actor, { hasThemeStyle: theme.hasStyle() }), {
+        'Content-Security-Policy': DECK_CSP,
+        'Cache-Control': 'private, no-store',
+      });
+    }
     if (path === '/ship.js') {
       if (via !== 'cookie') return send(res, 403, { ok: false, code: 'role', message: 'ship pages require a signed-in browser session' });
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
@@ -2639,6 +2705,7 @@ export function makeServer(cfg = {}, deps = {}) {
     views.setCallEnabled(callCfg.enabled);
     views.setNavLinks(navLinks);
     views.setCollectionNav(ownScreen ? app.store.collection.nav() : null);
+    views.setDeckEnabled(ownScreen && theme.hasDeck());
     const viewActor = ownScreen ? { ...actor, ownScreen: true } : { ...actor, isStation: stationState.isStation };
     const x = app.exceptions({ forStation: stationState.isStation });
     x.door = doorView();

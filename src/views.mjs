@@ -43,6 +43,8 @@ let collectionNav = null;
 export const setCollectionNav = (c) => {
   collectionNav = c && typeof c.label === 'string' && c.label ? { label: c.label } : null;
 };
+let deckNavEnabled = false;
+export const setDeckEnabled = (on) => { deckNavEnabled = Boolean(on); };
 // a word that names a ticket or an ask the board knows (D123456 is also hex) is that, not a commit: the two passes
 // never both link one word, so no link sits inside another
 const REF_WORD = /^[TADE][1-9]\d{0,5}$/;
@@ -656,7 +658,7 @@ main.querySelectorAll('form[data-post="/api/tickets"]').forEach((pf)=>{const sf=
 dk(main).forEach((q)=>{if(open.has(q[1]))q[0].open=true});/* at the very top he stays there, so a card put on top is seen; anywhere else his place is kept */if(top)scrollTo(0,0);else hold(ms);stale=false;bar(false)}else if(m){stale=true;bar(true)}}}catch(e){}busy=false}
 const cg=document.querySelector('[data-canvas-guard]');
 const og=document.querySelector('[data-own-screen-guard]');
-const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());document.querySelectorAll('header.top nav details.nav-more').forEach((d)=>{d.removeAttribute('open');if(!d.querySelector('a')){d.remove();return}if(!d.querySelector('a.on')){const s=d.querySelector('summary');if(s){s.classList.remove('on');s.textContent='More'}}});clearStoredDrafts(true)};
+const stripStationNav=()=>{document.querySelectorAll('header.top nav a[rel],header.top nav a[href="/new"],header.top nav a[href="/collection"],header.top nav a[href="/deck"],header.top nav a[href="/usage"],header.top nav a[href="/grants"]').forEach((a)=>a.remove());document.querySelectorAll('header.top nav details.nav-more').forEach((d)=>{d.removeAttribute('open');if(!d.querySelector('a')){d.remove();return}if(!d.querySelector('a.on')){const s=d.querySelector('summary');if(s){s.classList.remove('on');s.textContent='More'}}});clearStoredDrafts(true)};
 document.addEventListener('click',(e)=>{document.querySelectorAll('header.top nav details.nav-more[open]').forEach((d)=>{if(!d.contains(e.target))d.removeAttribute('open')})});
 document.addEventListener('keydown',(e)=>{if(e.key==='Escape')document.querySelectorAll('header.top nav details.nav-more[open]').forEach((d)=>{d.removeAttribute('open');const s=d.querySelector('summary');if(s)s.focus()})});
 const stripOwnerControls=()=>{stripStationNav();clearPasteTrays(document);document.querySelectorAll('a.url').forEach((a)=>{a.replaceWith(document.createTextNode(a.textContent||''))});document.querySelectorAll('textarea').forEach((ta)=>{ta.value=''});document.querySelectorAll('[data-call-note]').forEach((n)=>{const d=n.dataset.callDay||'';n.textContent=(d?d+': ':'')+'A note from a call. Read it on your own screen.'});document.querySelectorAll('[data-defer-open],.defer-box,[data-defer-clear],[data-attach],[data-effect],form[data-post="/api/tickets"],form[data-post="/api/projects"],[data-kind="unblock"],[data-kind="reopen"],[data-kind="overturn"],[data-kind="check"] button,form[data-post$="/block"],form[data-post$="/reassign"],form[data-post$="/set"],form[data-post$="/cancel"],button[data-post$="/set"],button[data-post$="/open-reads"]').forEach((n)=>n.remove())};
@@ -751,6 +753,7 @@ function layout(title, active, body, who, { wide = false, head = '' } = {}) {
     ['/tickets', 'Tickets'],
     ...(showExternalNav ? extraNavLinks.map((l) => [l.url, l.label, true]) : []),
     ...(showExternalNav && collectionNav ? [['/collection', collectionNav.label]] : []),
+    ...(showExternalNav && deckNavEnabled ? [['/deck', 'Deck']] : []),
     ['/holdings', 'Holdings'],
     ['/hub', 'Hub'],
     ['/canvas', 'Canvas'],

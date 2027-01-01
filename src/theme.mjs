@@ -21,7 +21,21 @@ const IMAGE_EXTS = [
 ];
 const MAX_CSS_BYTES = 256 * 1024;
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_DECK_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_IMG_BYTES = 8 * 1024 * 1024;
+const MAX_DECK_TRACK_BYTES = 32 * 1024 * 1024;
+const DECK_ART_TYPES = {
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+const DECK_TRACK_TYPES = {
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+};
 const CTRL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
 
 function cleanProfileText(raw, maxLen) {
@@ -239,6 +253,102 @@ export function makeTheme(cfg = {}, deps = {}) {
     return out;
   }
 
+  let deckCache = { file: null, mtimeMs: -1, size: -1, parsed: null, badKey: null };
+
+  function readDeckConfig() {
+    const r = root();
+    if (!r) {
+      deckCache = { file: null, mtimeMs: -1, size: -1, parsed: null, badKey: null };
+      return null;
+    }
+    const deckRoot = resolveDir(join(r, 'deck'));
+    if (!deckRoot || !isInside(r, deckRoot)) {
+      deckCache = { file: null, mtimeMs: -1, size: -1, parsed: null, badKey: null };
+      return null;
+    }
+    const candidate = join(deckRoot, 'deck.json');
+    let real, st;
+    try {
+      real = realpathSync(candidate);
+      if (!isInside(deckRoot, real)) return null;
+      st = statSync(real);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_DECK_JSON_BYTES) {
+        deckCache = { file: null, mtimeMs: -1, size: -1, parsed: null, badKey: null };
+        return null;
+      }
+    } catch {
+      deckCache = { file: null, mtimeMs: -1, size: -1, parsed: null, badKey: null };
+      return null;
+    }
+    if (deckCache.parsed && deckCache.file === real && deckCache.mtimeMs === st.mtimeMs && deckCache.size === st.size) {
+      return deckCache.parsed;
+    }
+    const key = `${real}:${st.mtimeMs}:${st.size}`;
+    const f = readContainedFile(deckRoot, candidate, MAX_DECK_JSON_BYTES);
+    if (!f) return deckCache.parsed;
+    let raw;
+    try {
+      raw = JSON.parse(f.bytes.toString('utf8'));
+    } catch (err) {
+      if (deckCache.badKey !== key) {
+        deckCache.badKey = key;
+        console.error('[muster] deck.json parse failed; keeping previous valid deck:', err.message);
+      }
+      return deckCache.parsed;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.rooms) || !raw.rooms.length) {
+      if (deckCache.badKey !== key) {
+        deckCache.badKey = key;
+        console.error('[muster] deck.json invalid (missing rooms array); keeping previous valid deck');
+      }
+      return deckCache.parsed;
+    }
+    deckCache = { file: real, mtimeMs: st.mtimeMs, size: st.size, parsed: raw, badKey: null };
+    return raw;
+  }
+
+  function hasDeck() {
+    return Boolean(readDeckConfig());
+  }
+
+  function readDeckArt(index) {
+    if (!Number.isInteger(index) || index < 0) return null;
+    const cfg = readDeckConfig();
+    if (!cfg || !Array.isArray(cfg.art) || index >= cfg.art.length) return null;
+    const entry = cfg.art[index];
+    const fname = typeof entry === 'string' ? entry : (entry && typeof entry.file === 'string' ? entry.file : '');
+    if (!SAFE_NAME_RE.test(fname)) return null;
+    const dot = fname.lastIndexOf('.');
+    const ext = dot >= 0 ? fname.slice(dot).toLowerCase() : '';
+    const type = DECK_ART_TYPES[ext];
+    if (!type) return null;
+    const r = root();
+    if (!r) return null;
+    const artRoot = resolveDir(join(r, 'deck', 'art'));
+    if (!artRoot || !isInside(r, artRoot)) return null;
+    const f = readContainedFile(artRoot, join(artRoot, fname), MAX_IMG_BYTES);
+    return f ? { type, bytes: f.bytes } : null;
+  }
+
+  function readDeckTrack(index) {
+    if (!Number.isInteger(index) || index < 0) return null;
+    const cfg = readDeckConfig();
+    if (!cfg || !Array.isArray(cfg.tracks) || index >= cfg.tracks.length) return null;
+    const entry = cfg.tracks[index];
+    const fname = entry && typeof entry.file === 'string' ? entry.file : '';
+    if (!SAFE_NAME_RE.test(fname)) return null;
+    const dot = fname.lastIndexOf('.');
+    const ext = dot >= 0 ? fname.slice(dot).toLowerCase() : '';
+    const type = DECK_TRACK_TYPES[ext];
+    if (!type) return null;
+    const r = root();
+    if (!r) return null;
+    const tracksRoot = resolveDir(join(r, 'deck', 'tracks'));
+    if (!tracksRoot || !isInside(r, tracksRoot)) return null;
+    const f = containedFile(tracksRoot, join(tracksRoot, fname), MAX_DECK_TRACK_BYTES);
+    return f ? { file: f.file, size: f.size, type, ext, idx: index } : null;
+  }
+
   return {
     hasStyle,
     readStyle,
@@ -250,5 +360,9 @@ export function makeTheme(cfg = {}, deps = {}) {
     readSeatClassicPortrait,
     readCrewProfiles,
     readAudioChapters,
+    hasDeck,
+    readDeckConfig,
+    readDeckArt,
+    readDeckTrack,
   };
 }
