@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeServer } from '../src/server.mjs';
-import { DECK_JS } from '../src/deck.mjs';
+import { DECK_JS, hasCustomEyePixels, sortDeckCrew, pickJumpSpot, formatUnreadBadge } from '../src/deck.mjs';
 
 const HUMAN = { name: 'owner', role: 'human' };
 const ALICE = { name: 'alice', role: 'seat' };
@@ -350,4 +350,70 @@ test('T735: allowlisted snapshot, live working ticket + asks, portrait gating, t
   assert.match(DECK_JS, /history\.replaceState/);
   assert.match(DECK_JS, /history\.pushState/);
   assert.match(DECK_JS, /history\.back\(\)/);
+});
+
+test('Stage 6: custom eye-pixel detection, crew list ordering/plural, jump-spot collision avoidance, reduced-motion & Back invariants', () => {
+  // 1. Custom eye-pixel detection (rows -15/-14, x -3..2) from sprite data alone
+  assert.equal(hasCustomEyePixels(null), false);
+  assert.equal(hasCustomEyePixels([]), false);
+  assert.equal(hasCustomEyePixels([{ c: '#facc15', r: [[-5, -19, 10, 2]] }]), false, 'hat above eyes does not block blink/gaze');
+  assert.equal(hasCustomEyePixels([{ c: '#38bdf8', r: [[-6, -15, 2, 2]] }]), false, 'left of eye band (-6..-5) does not block');
+  assert.equal(hasCustomEyePixels([{ c: '#38bdf8', r: [[3, -15, 2, 2]] }]), false, 'right of eye band (3..4) does not block');
+  assert.equal(hasCustomEyePixels([{ c: '#38bdf8', r: [[-2, -13, 4, 2]] }]), false, 'below eye band (-13..-12) does not block');
+  assert.equal(hasCustomEyePixels([{ c: '#ffffff', r: [[-2, -15, 1, 1]] }]), true, 'pixel at (-2, -15) blocks blink/gaze');
+  assert.equal(hasCustomEyePixels([{ c: '#ffffff', r: [[2, -14, 1, 1]] }]), true, 'pixel at (2, -14) blocks blink/gaze');
+  assert.equal(hasCustomEyePixels([{ c: '#94a3b8', r: [[-4, -16, 4, 3]] }]), true, 'multi-pixel visor overlapping (-3..2, -15..-14) blocks blink/gaze');
+
+  // 2. Crew list ordering & pluralization
+  const rooms = [
+    {
+      id: 'room-a',
+      title: 'Room A',
+      seats: [
+        { id: 'zoe', name: 'zoe', claimed: false, waiting: false },
+        { id: 'amy', name: 'amy', claimed: true, waiting: false },
+        { id: 'ben', name: 'ben', claimed: false, waiting: true },
+      ],
+    },
+    {
+      id: 'room-b',
+      title: 'Room B',
+      seats: [
+        { id: 'dan', name: 'dan', claimed: false, waiting: false },
+        { id: 'cal', name: 'cal', claimed: true, waiting: false },
+      ],
+    },
+  ];
+  const sorted = sortDeckCrew(rooms, { dan: 3 });
+  assert.deepEqual(
+    sorted.map((x) => x.seat.id),
+    ['dan', 'ben', 'amy', 'cal', 'zoe'],
+    'order: unread > waiting > claimed > quiet, alphabetical tiebreak'
+  );
+  assert.equal(formatUnreadBadge(1), '1 new reply');
+  assert.equal(formatUnreadBadge(3), '3 new replies');
+
+  // 3. Jump spot avoids landing on a neighbor standing directly below
+  const crowdedRoom = {
+    id: 'lounge',
+    width: 320,
+    height: 224,
+    hasTable: true,
+    tableX: 160,
+    tableY: 120,
+    seats: [
+      { id: 'top-seat', x: 70, y: 80 },
+      { id: 'below-seat', x: 70, y: 110 },
+    ],
+  };
+  const [jx, jy] = pickJumpSpot(crowdedRoom.seats[0], crowdedRoom);
+  const distToNeighbor = Math.hypot(jx - crowdedRoom.seats[1].x, jy - crowdedRoom.seats[1].y);
+  assert.ok(distToNeighbor >= 20, `jump spot (${jx},${jy}) must clear neighbor by >=20px, got ${distToNeighbor.toFixed(1)}`);
+
+  // 4. Client JS Stage 6 invariants
+  assert.doesNotThrow(() => new Function(DECK_JS));
+  assert.match(DECK_JS, /prefers-reduced-motion: reduce/);
+  assert.match(DECK_JS, /hasCustomEyePixels/);
+  assert.match(DECK_JS, /pickJumpSpot/);
+  assert.equal(DECK_JS.includes('sw.openSeat'), false, 'must not openSeat inside popstate');
 });

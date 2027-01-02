@@ -450,12 +450,63 @@ export const DECK_JS = `(() => {
   bgAudio.loop = true;
   let currentTrackIdx = null;
 
-  const player = { x: curRoom().spawnX, y: curRoom().spawnY, tx: curRoom().spawnX, ty: curRoom().spawnY, facing: "up", step: 0 };
+  const player = { x: curRoom().spawnX, y: curRoom().spawnY, tx: curRoom().spawnX, ty: curRoom().spawnY, facing: "up", step: 0, lookDx: 0 };
   let pendingAction = null;
   let backdropPointerDown = false;
   let rafId = null;
   let lastTs = 0;
   let timeSec = 0;
+  let roomFade = 0;
+  const dustPuffs = [];
+  let dustClock = 0;
+  const BLINK_PRIMES = [3.1, 3.7, 4.1, 4.3, 4.7, 5.3, 5.9, 6.1];
+  const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const motes = Array.from({ length: 6 }, (_, i) => ({
+    bx: 34 + i * 48,
+    by: 78 + (i % 3) * 44,
+    phase: i * 1.37,
+    speed: 0.35 + (i % 3) * 0.12,
+  }));
+
+  function hasCustomEyePixels(pixels) {
+    if (!Array.isArray(pixels)) return false;
+    for (const entry of pixels) {
+      if (!entry || !Array.isArray(entry.r)) continue;
+      for (const rc of entry.r) {
+        if (!Array.isArray(rc) || rc.length < 4) continue;
+        const x0 = rc[0], y0 = rc[1], x1 = x0 + rc[2] - 1, y1 = y0 + rc[3] - 1;
+        if (x1 >= -3 && x0 <= 2 && y1 >= -15 && y0 <= -14) return true;
+      }
+    }
+    return false;
+  }
+
+  function formatUnreadBadge(n) {
+    return n === 1 ? "1 new reply" : n + " new replies";
+  }
+
+  function pickJumpSpot(seat, r) {
+    const candidates = [
+      [seat.x, seat.y + 30],
+      [seat.x, seat.y - 28],
+      [seat.x - 24, seat.y],
+      [seat.x + 24, seat.y],
+      [seat.x - 22, seat.y + 22],
+      [seat.x + 22, seat.y + 22],
+    ];
+    const others = (r.seats || []).filter((o) => o.id !== seat.id);
+    let best = clampPos(seat.x, seat.y + 30, r);
+    let bestMin = -1;
+    for (const [cx, cy] of candidates) {
+      const pt = clampPos(cx, cy, r);
+      const minD = others.length
+        ? Math.min(...others.map((o) => Math.hypot(pt[0] - o.x, pt[1] - o.y)))
+        : 999;
+      if (minD >= 20) return pt;
+      if (minD > bestMin) { bestMin = minD; best = pt; }
+    }
+    return best;
+  }
 
   const cam = { scale: 2, ox: 0, oy: 0, cssW: 360, cssH: 480, dpr: 1 };
 
@@ -504,8 +555,10 @@ export const DECK_JS = `(() => {
     player.x = player.tx = Number.isFinite(spawnX) ? spawnX : r.spawnX;
     player.y = player.ty = Number.isFinite(spawnY) ? spawnY : r.spawnY;
     pendingAction = null;
+    dustPuffs.length = 0;
     syncRoomHeader();
     if (!opts.silent) {
+      if (!reduceMotion) roomFade = 1;
       currentState = { deck: "room", room: r.id, depth: 0 };
       replaceHistory(currentState, formatHash(r.id));
     }
@@ -1197,7 +1250,12 @@ export const DECK_JS = `(() => {
   }
 
   function renderRoomsMenu() {
-    openDrawer("Rooms", "Walk through any door or jump directly", (body) => {
+    openDrawer("Rooms & Crew", "Walk through any door or jump straight to a bench", (body) => {
+      const rmHd = document.createElement("div");
+      rmHd.className = "section-hd";
+      rmHd.textContent = "Rooms";
+      body.appendChild(rmHd);
+
       for (const rm of DATA.rooms) {
         const btn = document.createElement("button");
         btn.className = "book-btn";
@@ -1223,6 +1281,65 @@ export const DECK_JS = `(() => {
           }
         });
         body.appendChild(btn);
+      }
+
+      const allCrew = [];
+      for (const rm of DATA.rooms) {
+        for (const s of rm.seats || []) {
+          const unread = (DATA.unread && DATA.unread[s.id]) || 0;
+          const rank = unread > 0 ? 4 : ((s.asks && s.asks.length) || s.waiting) ? 3 : s.claimed ? 2 : 1;
+          allCrew.push({ rm, seat: s, unread, rank });
+        }
+      }
+      if (allCrew.length) {
+        allCrew.sort((a, b) => b.rank - a.rank || a.seat.name.localeCompare(b.seat.name));
+        const crHd = document.createElement("div");
+        crHd.className = "section-hd";
+        crHd.textContent = "Find a crew member (" + allCrew.length + ")";
+        body.appendChild(crHd);
+
+        for (const item of allCrew) {
+          const { rm, seat, unread } = item;
+          const btn = document.createElement("button");
+          btn.className = "book-btn";
+          btn.type = "button";
+          const info = document.createElement("div");
+          const t = document.createElement("div");
+          t.style.fontWeight = "700";
+          const badge = unread > 0
+            ? " · " + formatUnreadBadge(unread)
+            : ((seat.asks && seat.asks.length) || seat.waiting)
+              ? " · waiting"
+              : seat.claimed
+                ? " · ticket in hand"
+                : "";
+          t.textContent = seat.name + badge;
+          const m = document.createElement("div");
+          m.style.fontSize = "12px";
+          m.style.color = "#94a3b8";
+          m.textContent = rm.title + (seat.ticket && (seat.claimed || seat.waiting) ? " · " + seat.ticket.id : "");
+          info.appendChild(t); info.appendChild(m);
+          btn.appendChild(info);
+          btn.addEventListener("click", () => {
+            const [jx, jy] = pickJumpSpot(seat, rm);
+            if (rm.id !== curRoom().id) {
+              enterRoom(rm.id, jx, jy, { silent: true });
+              if (!reduceMotion) roomFade = 1;
+            } else {
+              player.x = player.tx = jx;
+              player.y = player.ty = jy;
+              pendingAction = null;
+            }
+            if (currentState.depth > 0) {
+              renderSeat(seat);
+              currentState = { deck: "seat", room: rm.id, seatId: seat.id, depth: 1 };
+              replaceHistory(currentState, formatHash(rm.id));
+            } else {
+              openSeat(seat);
+            }
+          });
+          body.appendChild(btn);
+        }
       }
     });
   }
@@ -1269,7 +1386,10 @@ export const DECK_JS = `(() => {
       return;
     }
 
-    const validRoom = DATA.rooms.some((r) => r.id === st.room) ? st.room : DATA.rooms[0].id;
+    const stayInCurrentRoom = st.deck === "room" && currentState.depth > 0 && !pendingRoomSwitch;
+    const validRoom = stayInCurrentRoom
+      ? curRoom().id
+      : (DATA.rooms.some((r) => r.id === st.room) ? st.room : DATA.rooms[0].id);
     if (validRoom !== curRoom().id) enterRoom(validRoom, undefined, undefined, { silent: true });
 
     if (st.deck === "room") {
@@ -1429,7 +1549,9 @@ export const DECK_JS = `(() => {
 
   function drawSprite(x, y, sp, opts = {}) {
     const px = Math.round(x), py = Math.round(y);
-    const bob = opts.walking ? Math.round(Math.sin(opts.step * 10) * 1) : Math.round(Math.sin(timeSec * 2 + px) * 0.4);
+    const bob = opts.walking
+      ? Math.round(Math.sin(opts.step * 10) * 1)
+      : (reduceMotion ? 0 : Math.round(Math.sin(timeSec * 2 + px) * 0.4));
     const gx = px, gy = py + 8 + bob;
     octx.fillStyle = "rgba(0,0,0,0.4)";
     octx.fillRect(px - 6, py + 7, 12, 3);
@@ -1445,9 +1567,20 @@ export const DECK_JS = `(() => {
       octx.fillRect(px - 4, py - 9 + bob, 8, 6);
       octx.fillStyle = sp.hair;
       octx.fillRect(px - 5, py - 11 + bob, 10, 3);
+      const customEyes = hasCustomEyePixels(sp.pixels);
+      const seed = Number.isInteger(opts.seed) ? opts.seed : (px * 7 + py * 13);
+      const period = BLINK_PRIMES[Math.abs(seed) % BLINK_PRIMES.length];
+      const phase = (timeSec + (Math.abs(seed) % 19) * 0.23) % period;
+      const blinking = !customEyes && !reduceMotion && phase < 0.14;
+      const gdx = customEyes ? 0 : (opts.gazeDx === -1 ? -1 : opts.gazeDx === 1 ? 1 : 0);
       octx.fillStyle = "#0f172a";
-      octx.fillRect(px - 2, py - 7 + bob, 1, 2);
-      octx.fillRect(px + 1, py - 7 + bob, 1, 2);
+      if (blinking) {
+        octx.fillRect(px - 2 + gdx, py - 6 + bob, 1, 1);
+        octx.fillRect(px + 1 + gdx, py - 6 + bob, 1, 1);
+      } else {
+        octx.fillRect(px - 2 + gdx, py - 7 + bob, 1, 2);
+        octx.fillRect(px + 1 + gdx, py - 7 + bob, 1, 2);
+      }
     }
     if (sp.pixels && sp.pixels.length) {
       drawPixels(gx, gy, sp.pixels, Boolean(opts.near), timeSec);
@@ -1498,7 +1631,7 @@ export const DECK_JS = `(() => {
       octx.fillRect(wx + 64, 10, 1, 30);
       octx.fillRect(wx + 128, 10, 1, 30);
       for (const st of stars) {
-        const bright = Math.sin(timeSec * 1.8 + st.phase) > 0.25;
+        const bright = reduceMotion ? st.gold : (Math.sin(timeSec * 1.8 + st.phase) > 0.25);
         octx.fillStyle = st.gold ? (bright ? "#fde047" : "#a16207") : (bright ? "#f8fafc" : "#64748b");
         octx.fillRect(wx + 4 + Math.floor(st.rx * 184), 12 + Math.floor(st.ry * 25), 1, 1);
       }
@@ -1535,11 +1668,17 @@ export const DECK_JS = `(() => {
       octx.fillRect(d.x - 1, d.y - 1, d.w + 2, d.h + 2);
       octx.fillStyle = "#0f172a";
       octx.fillRect(d.x, d.y, d.w, d.h);
-      octx.fillStyle = "#38bdf8";
+      const doorPulse = reduceMotion ? 0.85 : (0.68 + 0.32 * Math.sin(timeSec * 2.2 + d.x));
+      octx.fillStyle = "rgba(56, 189, 248, " + doorPulse.toFixed(2) + ")";
       octx.fillRect(d.x + 3, d.y + 3, d.w - 6, 3);
     }
 
     if (r.hasTable) {
+      if (!reduceMotion) {
+        const glowA = 0.05 + 0.03 * Math.sin(timeSec * 1.6);
+        octx.fillStyle = "rgba(250, 204, 21, " + glowA.toFixed(3) + ")";
+        octx.beginPath(); octx.ellipse(r.tableX, r.tableY, 52, 30, 0, 0, Math.PI * 2); octx.fill();
+      }
       octx.fillStyle = "#1a2847";
       octx.beginPath(); octx.ellipse(r.tableX, r.tableY, 44, 24, 0, 0, Math.PI * 2); octx.fill();
       octx.strokeStyle = "#ca8a04"; octx.lineWidth = 1; octx.stroke();
@@ -1569,15 +1708,40 @@ export const DECK_JS = `(() => {
       }
     }
 
+    if (!reduceMotion) {
+      for (const m of motes) {
+        const mx = Math.round(m.bx + Math.sin(timeSec * m.speed + m.phase) * 14);
+        const my = Math.round(m.by + Math.cos(timeSec * (m.speed * 0.8) + m.phase) * 6);
+        const ma = 0.14 + 0.12 * Math.sin(timeSec * 1.3 + m.phase);
+        octx.fillStyle = "rgba(253, 224, 71, " + ma.toFixed(2) + ")";
+        octx.fillRect(mx, my, 1, 1);
+      }
+    }
+
+    for (const puff of dustPuffs) {
+      const alpha = Math.max(0, 1 - puff.age / 0.42) * 0.45;
+      octx.fillStyle = "rgba(250, 204, 21, " + alpha.toFixed(2) + ")";
+      octx.fillRect(Math.round(puff.x), Math.round(puff.y), 2, 2);
+    }
+
     const actors = [
-      ...r.seats.map((s) => ({ y: s.y, draw: () => drawSprite(s.x, s.y, s.sprite, {
-        near: Math.hypot(player.x - s.x, player.y - s.y) < 38,
-        working: s.claimed,
-        hasAsks: Boolean((s.asks && s.asks.length) || s.waiting),
-      }) })),
+      ...r.seats.map((s, si) => {
+        const dxs = player.x - s.x;
+        const distS = Math.hypot(dxs, player.y - s.y);
+        const gazeDx = distS < 56 ? (dxs < -10 ? -1 : dxs > 10 ? 1 : 0) : 0;
+        return { y: s.y, draw: () => drawSprite(s.x, s.y, s.sprite, {
+          near: distS < 38,
+          gazeDx,
+          seed: si + roomIdx * 31,
+          working: s.claimed,
+          hasAsks: Boolean((s.asks && s.asks.length) || s.waiting),
+        }) };
+      }),
       { y: player.y, draw: () => drawSprite(player.x, player.y, AVATARS[avatarIdx], {
         walking: Math.hypot(player.tx - player.x, player.ty - player.y) > 1.5,
         step: player.step,
+        gazeDx: player.lookDx,
+        seed: 99,
       }) },
     ];
     actors.sort((a, b) => a.y - b.y);
@@ -1623,11 +1787,29 @@ export const DECK_JS = `(() => {
       player.x = nx;
       player.y = ny;
       player.step += dt;
-    } else if (pendingAction) {
-      const fn = pendingAction;
-      pendingAction = null;
-      fn();
+      player.lookDx = dx < -2 ? -1 : dx > 2 ? 1 : 0;
+      if (!reduceMotion) {
+        dustClock += dt;
+        if (dustClock >= 0.18) {
+          dustClock = 0;
+          dustPuffs.push({ x: player.x - 1, y: player.y + 6, age: 0 });
+          if (dustPuffs.length > 10) dustPuffs.shift();
+        }
+      }
+    } else {
+      player.lookDx = 0;
+      if (pendingAction) {
+        const fn = pendingAction;
+        pendingAction = null;
+        fn();
+      }
     }
+    for (let i = dustPuffs.length - 1; i >= 0; i--) {
+      dustPuffs[i].age += dt;
+      dustPuffs[i].y -= 6 * dt;
+      if (dustPuffs[i].age >= 0.42) dustPuffs.splice(i, 1);
+    }
+    if (roomFade > 0) roomFade = Math.max(0, roomFade - dt / 0.18);
 
     updateCamera();
     drawRoomToBuffer();
@@ -1648,6 +1830,11 @@ export const DECK_JS = `(() => {
     for (const d of r.doors || []) drawSharpLabel(d.x + d.w / 2, d.y - 4, d.label, "#38bdf8", -6);
     for (const s of r.seats) drawSharpLabel(s.x, s.y, s.name, s.claimed ? "#86efac" : s.waiting ? "#fde68a" : "#e2e8f0", 12);
     drawSharpLabel(player.x, player.y, "You", "#fde68a", 12);
+
+    if (roomFade > 0) {
+      ctx.fillStyle = "rgba(6, 9, 20, " + roomFade.toFixed(2) + ")";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
 
     rafId = requestAnimationFrame(stepFrame);
   }
@@ -1755,4 +1942,73 @@ export function deckPage(snapshot, _who, { hasThemeStyle = false } = {}) {
 <script id="deck-data" type="application/json">${safeJsonScript(snapshot)}</script>
 <script src="/deck.js" defer></script>
 </body></html>`;
+}
+
+export function hasCustomEyePixels(pixels) {
+  if (!Array.isArray(pixels)) return false;
+  for (const entry of pixels) {
+    if (!entry || !Array.isArray(entry.r)) continue;
+    for (const rc of entry.r) {
+      if (!Array.isArray(rc) || rc.length < 4) continue;
+      const x0 = rc[0], y0 = rc[1], x1 = x0 + rc[2] - 1, y1 = y0 + rc[3] - 1;
+      if (x1 >= -3 && x0 <= 2 && y1 >= -15 && y0 <= -14) return true;
+    }
+  }
+  return false;
+}
+
+export function formatUnreadBadge(n) {
+  return n === 1 ? "1 new reply" : `${n} new replies`;
+}
+
+export function sortDeckCrew(rooms, unreadMap = null) {
+  const allCrew = [];
+  for (const rm of rooms || []) {
+    for (const s of rm.seats || []) {
+      const unread = (unreadMap && unreadMap[s.id]) || 0;
+      const rank = unread > 0 ? 4 : ((s.asks && s.asks.length) || s.waiting) ? 3 : s.claimed ? 2 : 1;
+      allCrew.push({ roomId: rm.id, seat: s, unread, rank });
+    }
+  }
+  allCrew.sort((a, b) => b.rank - a.rank || String(a.seat.name || "").localeCompare(String(b.seat.name || "")));
+  return allCrew;
+}
+
+export function pickJumpSpot(seat, room) {
+  const clamp = (nx, ny) => {
+    let x = Math.max(16, Math.min((room.width || 320) - 16, nx));
+    let y = Math.max(54, Math.min((room.height || 224) - 14, ny));
+    if (room.hasTable) {
+      const rx = 28, ry = 18;
+      const dx = (x - room.tableX) / rx;
+      const dy = (y - (room.tableY - 2)) / ry;
+      const d = Math.hypot(dx, dy);
+      if (d < 1) {
+        const ang = d > 0.001 ? Math.atan2(dy, dx) : Math.PI / 2;
+        x = room.tableX + Math.cos(ang) * rx;
+        y = (room.tableY - 2) + Math.sin(ang) * ry;
+      }
+    }
+    return [x, y];
+  };
+  const candidates = [
+    [seat.x, seat.y + 30],
+    [seat.x, seat.y - 28],
+    [seat.x - 24, seat.y],
+    [seat.x + 24, seat.y],
+    [seat.x - 22, seat.y + 22],
+    [seat.x + 22, seat.y + 22],
+  ];
+  const others = (room.seats || []).filter((o) => o.id !== seat.id);
+  let best = clamp(seat.x, seat.y + 30);
+  let bestMin = -1;
+  for (const [cx, cy] of candidates) {
+    const pt = clamp(cx, cy);
+    const minD = others.length
+      ? Math.min(...others.map((o) => Math.hypot(pt[0] - o.x, pt[1] - o.y)))
+      : 999;
+    if (minD >= 20) return pt;
+    if (minD > bestMin) { bestMin = minD; best = pt; }
+  }
+  return best;
 }
