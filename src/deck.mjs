@@ -409,6 +409,75 @@ canvas#toyCanvas{width:100%;max-width:300px;height:auto;border-radius:6px;backgr
 .empty-main{padding:20px;max-width:560px;margin:0 auto}
 `;
 
+export function hasCustomEyePixels(pixels) {
+  if (!Array.isArray(pixels)) return false;
+  for (const entry of pixels) {
+    if (!entry || !Array.isArray(entry.r)) continue;
+    for (const rc of entry.r) {
+      if (!Array.isArray(rc) || rc.length < 4) continue;
+      const x0 = rc[0], y0 = rc[1], x1 = x0 + rc[2] - 1, y1 = y0 + rc[3] - 1;
+      if (x1 >= -3 && x0 <= 2 && y1 >= -15 && y0 <= -14) return true;
+    }
+  }
+  return false;
+}
+
+export function formatUnreadBadge(n) {
+  return n === 1 ? "1 new reply" : n + " new replies";
+}
+
+export function sortDeckCrew(rooms, unreadMap = null) {
+  const allCrew = [];
+  for (const rm of rooms || []) {
+    for (const s of rm.seats || []) {
+      const unread = (unreadMap && unreadMap[s.id]) || 0;
+      const rank = unread > 0 ? 4 : ((s.asks && s.asks.length) || s.waiting) ? 3 : s.claimed ? 2 : 1;
+      allCrew.push({ room: rm, roomId: rm.id, seat: s, unread, rank });
+    }
+  }
+  allCrew.sort((a, b) => b.rank - a.rank || String(a.seat.name || "").localeCompare(String(b.seat.name || "")));
+  return allCrew;
+}
+
+export function pickJumpSpot(seat, room) {
+  const clamp = (nx, ny) => {
+    let x = Math.max(16, Math.min((room.width || 320) - 16, nx));
+    let y = Math.max(54, Math.min((room.height || 224) - 14, ny));
+    if (room.hasTable) {
+      const rx = 28, ry = 18;
+      const dx = (x - room.tableX) / rx;
+      const dy = (y - (room.tableY - 2)) / ry;
+      const d = Math.hypot(dx, dy);
+      if (d < 1) {
+        const ang = d > 0.001 ? Math.atan2(dy, dx) : Math.PI / 2;
+        x = room.tableX + Math.cos(ang) * rx;
+        y = (room.tableY - 2) + Math.sin(ang) * ry;
+      }
+    }
+    return [x, y];
+  };
+  const candidates = [
+    [seat.x, seat.y + 30],
+    [seat.x, seat.y - 28],
+    [seat.x - 24, seat.y],
+    [seat.x + 24, seat.y],
+    [seat.x - 22, seat.y + 22],
+    [seat.x + 22, seat.y + 22],
+  ];
+  const others = (room.seats || []).filter((o) => o.id !== seat.id);
+  let best = clamp(seat.x, seat.y + 30);
+  let bestMin = -1;
+  for (const [cx, cy] of candidates) {
+    const pt = clamp(cx, cy);
+    const minD = others.length
+      ? Math.min(...others.map((o) => Math.hypot(pt[0] - o.x, pt[1] - o.y)))
+      : 999;
+    if (minD >= 20) return pt;
+    if (minD > bestMin) { bestMin = minD; best = pt; }
+  }
+  return best;
+}
+
 export const DECK_JS = `(() => {
   const dataEl = document.getElementById("deck-data");
   if (!dataEl) return;
@@ -468,45 +537,13 @@ export const DECK_JS = `(() => {
     speed: 0.35 + (i % 3) * 0.12,
   }));
 
-  function hasCustomEyePixels(pixels) {
-    if (!Array.isArray(pixels)) return false;
-    for (const entry of pixels) {
-      if (!entry || !Array.isArray(entry.r)) continue;
-      for (const rc of entry.r) {
-        if (!Array.isArray(rc) || rc.length < 4) continue;
-        const x0 = rc[0], y0 = rc[1], x1 = x0 + rc[2] - 1, y1 = y0 + rc[3] - 1;
-        if (x1 >= -3 && x0 <= 2 && y1 >= -15 && y0 <= -14) return true;
-      }
-    }
-    return false;
-  }
+  ${hasCustomEyePixels.toString()}
 
-  function formatUnreadBadge(n) {
-    return n === 1 ? "1 new reply" : n + " new replies";
-  }
+  ${formatUnreadBadge.toString()}
 
-  function pickJumpSpot(seat, r) {
-    const candidates = [
-      [seat.x, seat.y + 30],
-      [seat.x, seat.y - 28],
-      [seat.x - 24, seat.y],
-      [seat.x + 24, seat.y],
-      [seat.x - 22, seat.y + 22],
-      [seat.x + 22, seat.y + 22],
-    ];
-    const others = (r.seats || []).filter((o) => o.id !== seat.id);
-    let best = clampPos(seat.x, seat.y + 30, r);
-    let bestMin = -1;
-    for (const [cx, cy] of candidates) {
-      const pt = clampPos(cx, cy, r);
-      const minD = others.length
-        ? Math.min(...others.map((o) => Math.hypot(pt[0] - o.x, pt[1] - o.y)))
-        : 999;
-      if (minD >= 20) return pt;
-      if (minD > bestMin) { bestMin = minD; best = pt; }
-    }
-    return best;
-  }
+  ${sortDeckCrew.toString()}
+
+  ${pickJumpSpot.toString()}
 
   const cam = { scale: 2, ox: 0, oy: 0, cssW: 360, cssH: 480, dpr: 1 };
 
@@ -1283,23 +1320,15 @@ export const DECK_JS = `(() => {
         body.appendChild(btn);
       }
 
-      const allCrew = [];
-      for (const rm of DATA.rooms) {
-        for (const s of rm.seats || []) {
-          const unread = (DATA.unread && DATA.unread[s.id]) || 0;
-          const rank = unread > 0 ? 4 : ((s.asks && s.asks.length) || s.waiting) ? 3 : s.claimed ? 2 : 1;
-          allCrew.push({ rm, seat: s, unread, rank });
-        }
-      }
+      const allCrew = sortDeckCrew(DATA.rooms, DATA.unread);
       if (allCrew.length) {
-        allCrew.sort((a, b) => b.rank - a.rank || a.seat.name.localeCompare(b.seat.name));
         const crHd = document.createElement("div");
         crHd.className = "section-hd";
         crHd.textContent = "Find a crew member (" + allCrew.length + ")";
         body.appendChild(crHd);
 
         for (const item of allCrew) {
-          const { rm, seat, unread } = item;
+          const { room: rm, seat, unread } = item;
           const btn = document.createElement("button");
           btn.className = "book-btn";
           btn.type = "button";
@@ -1449,6 +1478,16 @@ export const DECK_JS = `(() => {
     }
 
     closeDrawerDom();
+    if (st && st.depth > 0) {
+      currentState = { deck: "room", room: curRoom().id, depth: 0 };
+      if (!goingBack) {
+        goingBack = true;
+        clearTimeout(goingBackTimer);
+        goingBackTimer = setTimeout(() => { goingBack = false; }, 500);
+        window.history.go(-st.depth);
+      }
+      return;
+    }
     currentState = { deck: "room", room: curRoom().id, depth: 0 };
     replaceHistory(currentState, formatHash(curRoom().id));
   }
@@ -1942,73 +1981,4 @@ export function deckPage(snapshot, _who, { hasThemeStyle = false } = {}) {
 <script id="deck-data" type="application/json">${safeJsonScript(snapshot)}</script>
 <script src="/deck.js" defer></script>
 </body></html>`;
-}
-
-export function hasCustomEyePixels(pixels) {
-  if (!Array.isArray(pixels)) return false;
-  for (const entry of pixels) {
-    if (!entry || !Array.isArray(entry.r)) continue;
-    for (const rc of entry.r) {
-      if (!Array.isArray(rc) || rc.length < 4) continue;
-      const x0 = rc[0], y0 = rc[1], x1 = x0 + rc[2] - 1, y1 = y0 + rc[3] - 1;
-      if (x1 >= -3 && x0 <= 2 && y1 >= -15 && y0 <= -14) return true;
-    }
-  }
-  return false;
-}
-
-export function formatUnreadBadge(n) {
-  return n === 1 ? "1 new reply" : `${n} new replies`;
-}
-
-export function sortDeckCrew(rooms, unreadMap = null) {
-  const allCrew = [];
-  for (const rm of rooms || []) {
-    for (const s of rm.seats || []) {
-      const unread = (unreadMap && unreadMap[s.id]) || 0;
-      const rank = unread > 0 ? 4 : ((s.asks && s.asks.length) || s.waiting) ? 3 : s.claimed ? 2 : 1;
-      allCrew.push({ roomId: rm.id, seat: s, unread, rank });
-    }
-  }
-  allCrew.sort((a, b) => b.rank - a.rank || String(a.seat.name || "").localeCompare(String(b.seat.name || "")));
-  return allCrew;
-}
-
-export function pickJumpSpot(seat, room) {
-  const clamp = (nx, ny) => {
-    let x = Math.max(16, Math.min((room.width || 320) - 16, nx));
-    let y = Math.max(54, Math.min((room.height || 224) - 14, ny));
-    if (room.hasTable) {
-      const rx = 28, ry = 18;
-      const dx = (x - room.tableX) / rx;
-      const dy = (y - (room.tableY - 2)) / ry;
-      const d = Math.hypot(dx, dy);
-      if (d < 1) {
-        const ang = d > 0.001 ? Math.atan2(dy, dx) : Math.PI / 2;
-        x = room.tableX + Math.cos(ang) * rx;
-        y = (room.tableY - 2) + Math.sin(ang) * ry;
-      }
-    }
-    return [x, y];
-  };
-  const candidates = [
-    [seat.x, seat.y + 30],
-    [seat.x, seat.y - 28],
-    [seat.x - 24, seat.y],
-    [seat.x + 24, seat.y],
-    [seat.x - 22, seat.y + 22],
-    [seat.x + 22, seat.y + 22],
-  ];
-  const others = (room.seats || []).filter((o) => o.id !== seat.id);
-  let best = clamp(seat.x, seat.y + 30);
-  let bestMin = -1;
-  for (const [cx, cy] of candidates) {
-    const pt = clamp(cx, cy);
-    const minD = others.length
-      ? Math.min(...others.map((o) => Math.hypot(pt[0] - o.x, pt[1] - o.y)))
-      : 999;
-    if (minD >= 20) return pt;
-    if (minD > bestMin) { bestMin = minD; best = pt; }
-  }
-  return best;
 }

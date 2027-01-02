@@ -379,15 +379,15 @@ test('Stage 6: custom eye-pixel detection, crew list ordering/plural, jump-spot 
       id: 'room-b',
       title: 'Room B',
       seats: [
-        { id: 'dan', name: 'dan', claimed: false, waiting: false },
+        { id: 'eli', name: 'eli', claimed: false, waiting: false },
         { id: 'cal', name: 'cal', claimed: true, waiting: false },
       ],
     },
   ];
-  const sorted = sortDeckCrew(rooms, { dan: 3 });
+  const sorted = sortDeckCrew(rooms, { eli: 3 });
   assert.deepEqual(
     sorted.map((x) => x.seat.id),
-    ['dan', 'ben', 'amy', 'cal', 'zoe'],
+    ['eli', 'ben', 'amy', 'cal', 'zoe'],
     'order: unread > waiting > claimed > quiet, alphabetical tiebreak'
   );
   assert.equal(formatUnreadBadge(1), '1 new reply');
@@ -410,10 +410,55 @@ test('Stage 6: custom eye-pixel detection, crew list ordering/plural, jump-spot 
   const distToNeighbor = Math.hypot(jx - crowdedRoom.seats[1].x, jy - crowdedRoom.seats[1].y);
   assert.ok(distToNeighbor >= 20, `jump spot (${jx},${jy}) must clear neighbor by >=20px, got ${distToNeighbor.toFixed(1)}`);
 
-  // 4. Client JS Stage 6 invariants
+  // 4. Client JS Stage 6 invariants + single-source-of-truth helpers embedded in DECK_JS
   assert.doesNotThrow(() => new Function(DECK_JS));
   assert.match(DECK_JS, /prefers-reduced-motion: reduce/);
-  assert.match(DECK_JS, /hasCustomEyePixels/);
-  assert.match(DECK_JS, /pickJumpSpot/);
+  for (const [name, fn] of [
+    ['hasCustomEyePixels', hasCustomEyePixels],
+    ['formatUnreadBadge', formatUnreadBadge],
+    ['sortDeckCrew', sortDeckCrew],
+    ['pickJumpSpot', pickJumpSpot],
+  ]) {
+    assert.ok(
+      DECK_JS.includes(fn.toString()),
+      `DECK_JS must embed the exact single-source ${name} implementation`
+    );
+  }
+  assert.match(DECK_JS, /sortDeckCrew\s*\(\s*DATA\.rooms/);
   assert.equal(DECK_JS.includes('sw.openSeat'), false, 'must not openSeat inside popstate');
+
+  // 5. Execute the actual helper implementations extracted directly from DECK_JS
+  const extractHelper = (name) => {
+    const start = DECK_JS.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `DECK_JS must contain function ${name}`);
+    let depth = 0;
+    let end = -1;
+    for (let i = DECK_JS.indexOf('{', start); i < DECK_JS.length; i++) {
+      if (DECK_JS[i] === '{') depth++;
+      else if (DECK_JS[i] === '}') {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+    assert.ok(end > start, `balanced braces for ${name}`);
+    return new Function(`return (${DECK_JS.slice(start, end)});`)();
+  };
+  const pageEyeCheck = extractHelper('hasCustomEyePixels');
+  const pageSortCrew = extractHelper('sortDeckCrew');
+  const pagePickJump = extractHelper('pickJumpSpot');
+  const pageBadge = extractHelper('formatUnreadBadge');
+  assert.equal(pageEyeCheck([{ c: '#ffffff', r: [[-2, -15, 1, 1]] }]), true, 'page hasCustomEyePixels blocks custom eyes');
+  assert.equal(pageEyeCheck([{ c: '#facc15', r: [[-5, -19, 10, 2]] }]), false, 'page hasCustomEyePixels allows hat above eyes');
+  assert.deepEqual(
+    pageSortCrew(rooms, { eli: 3 }).map((x) => x.seat.id),
+    ['eli', 'ben', 'amy', 'cal', 'zoe'],
+    'page sortDeckCrew orders unread > waiting > claimed > quiet'
+  );
+  assert.equal(pageBadge(1), '1 new reply');
+  assert.equal(pageBadge(2), '2 new replies');
+  const [pjx, pjy] = pagePickJump(crowdedRoom.seats[0], crowdedRoom);
+  assert.ok(Math.hypot(pjx - crowdedRoom.seats[1].x, pjy - crowdedRoom.seats[1].y) >= 20, 'page pickJumpSpot avoids neighbor');
+
+  // 6. Unresolvable history entry with depth > 0 pops via history.go(-st.depth) instead of duplicating room(0)
+  assert.match(DECK_JS, /if\s*\(\s*st\s*&&\s*st\.depth\s*>\s*0\s*\)[\s\S]{0,320}window\.history\.go\(-st\.depth\)/);
 });
