@@ -97,9 +97,12 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null, repor
           tell(seat, 'said', text);
           wokeAny = true;
         };
-        if (t.worker) wakeMaker(t.worker);
-        if (t.reviewer) wakeMaker(t.reviewer);
-        if (Array.isArray(reportMakers)) for (const seat of reportMakers) wakeMaker(seat);
+        if (Array.isArray(reportMakers)) {
+          for (const seat of reportMakers) wakeMaker(seat);
+        } else {
+          if (t.worker) wakeMaker(t.worker);
+          if (t.reviewer) wakeMaker(t.reviewer);
+        }
         if (!wokeAny) {
           if (lead) tell(lead, 'said', text);
           else for (const f of foremen) tell(f, 'said', text);

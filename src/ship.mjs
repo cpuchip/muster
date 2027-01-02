@@ -3846,6 +3846,11 @@ ${CLIENT_PASTE_JS}
           sessionStorage.removeItem(k);
         }
       }
+      for (const k of Object.keys(localStorage)) {
+        if (k.indexOf('muster:report-reply:') === 0) {
+          localStorage.removeItem(k);
+        }
+      }
     } catch {}
   }
 

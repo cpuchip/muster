@@ -752,7 +752,7 @@ export function makeApp(cfg = {}, deps = {}) {
         }
         if (e.quiet) continue;
         const wakeMakers = (e.kind === 'note' && e.role === 'human' && e.reportReply === true && r.ticket)
-          ? (extraCtx && Array.isArray(extraCtx.reportMakers) ? extraCtx.reportMakers : (reportReplyTarget(r.ticket.id)?.makers || null))
+          ? (extraCtx && Array.isArray(extraCtx.reportWakeSeats) ? extraCtx.reportWakeSeats : (reportReplyTarget(r.ticket.id)?.wakeSeats || []))
           : null;
         for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen(), askerOf, reportMakers: wakeMakers })) {
           store.inbox.push(w.seat, w, t);
@@ -1588,10 +1588,12 @@ export function makeApp(cfg = {}, deps = {}) {
     if (!/^T\d+$/.test(id)) return null;
     const t = S.tickets.get(id);
     if (!t) return null;
+    const knownSeats = new Set([...store.tokens.names('seat'), ...store.tokens.names('foreman')]);
+    const onlyReal = (list) => [...new Set(list.filter((s) => typeof s === 'string' && knownSeats.has(s)))];
     const ep = episodes().find((e) => e.id === id);
     if (ep) {
-      const makers = [...new Set([t.worker, t.reviewer, ...(ep.lines || []).map((l) => l.seat)].filter(Boolean))];
-      return { ticket: t, kind: 'episode', makers };
+      const makers = onlyReal([t.worker, t.reviewer, ...(ep.lines || []).map((l) => l.seat)]);
+      return { ticket: t, kind: 'episode', makers, wakeSeats: makers };
     }
     const { days } = collectReports(S, store.blobs, reportLabels());
     const rep = days.find((d) => d.ticketId === id);
@@ -1601,8 +1603,9 @@ export function makeApp(cfg = {}, deps = {}) {
         ...(rep.free || []).map((x) => x.seat),
         ...(rep.work || []).map((x) => x.seat),
       ];
-      const makers = [...new Set([t.worker, t.reviewer, ...lineSeats].filter(Boolean))];
-      return { ticket: t, kind: 'report', makers };
+      const makers = onlyReal([t.worker, t.reviewer, ...lineSeats]);
+      const wakeSeats = onlyReal([t.worker, t.reviewer]);
+      return { ticket: t, kind: 'report', makers, wakeSeats };
     }
     return null;
   }
@@ -1610,7 +1613,12 @@ export function makeApp(cfg = {}, deps = {}) {
   function reportRepliesOf(ticketId) {
     const id = String(ticketId || '').toUpperCase();
     if (!id) return [];
-    const notes = store.eventsOf(id).filter((e) => e.kind === 'note' && e.call !== true);
+    const evs = store.eventsOf(id);
+    let closedSeq = 0;
+    for (const e of evs) {
+      if (e.kind === 'check_result' && e.pass === true && e.seq > closedSeq) closedSeq = e.seq;
+    }
+    const notes = evs.filter((e) => e.seq > closedSeq && e.kind === 'note' && e.call !== true);
     const firstHuman = notes.findIndex((e) => e.role === 'human');
     if (firstHuman < 0) return [];
     return notes.slice(firstHuman).map((e) => ({
@@ -1644,7 +1652,11 @@ export function makeApp(cfg = {}, deps = {}) {
         (e) => e.kind === 'note' && e.role === 'human' && e.clientId === cleanClientId,
       );
       if (existing) {
-        return { ok: true, status: 200, duplicate: true, replies: reportRepliesOf(target.ticket.id) };
+        if (existing.text === cleanText) {
+          return { ok: true, status: 200, duplicate: true, replies: reportRepliesOf(target.ticket.id) };
+        }
+        // An id belongs to one exact text: never silently drop changed text
+        cleanClientId = null;
       }
     }
     const res = act(
@@ -1656,7 +1668,7 @@ export function makeApp(cfg = {}, deps = {}) {
         reportReply: true,
         ...(cleanClientId ? { clientId: cleanClientId } : {}),
       },
-      { reportMakers: target.makers },
+      { reportMakers: target.makers, reportWakeSeats: target.wakeSeats },
     );
     if (!res.ok) {
       return { ok: false, status: 400, code: res.code || 'bad_request', message: res.message || 'could not save reply' };
