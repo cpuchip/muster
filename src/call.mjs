@@ -1263,16 +1263,21 @@ ${CLIENT_PASTE_JS}
     renderTyped();
   }
 
+  function clearReportReplyDrafts() {
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k.indexOf('muster:report-reply:') === 0) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch {}
+  }
+
   function clearMusterSessionDrafts() {
     try {
       for (const k of Object.keys(sessionStorage)) {
         if (k.indexOf('muster-col-draft:') === 0 || k.indexOf('muster-note-draft:') === 0 || k === 'muster-return') {
           sessionStorage.removeItem(k);
-        }
-      }
-      for (const k of Object.keys(localStorage)) {
-        if (k.indexOf('muster:report-reply:') === 0) {
-          localStorage.removeItem(k);
         }
       }
     } catch {}
@@ -2407,6 +2412,7 @@ ${CLIENT_PASTE_JS}
     if (isStation) return;
     isStation = true;
     clearMusterSessionDrafts();
+    clearReportReplyDrafts();
     document.querySelectorAll('input,textarea').forEach((el) => { if (el._pasteTray) el._pasteTray.clear(); });
     stripLinkedUrls(document);
     if (document.body) document.body.dataset.station = '1';
@@ -2492,9 +2498,10 @@ ${CLIENT_PASTE_JS}
   btnSignout.addEventListener('click', async () => {
     btnSignout.disabled = true;
     signedOut = true;
+    clearReportReplyDrafts();
     if (es) { try { es.close(); } catch {} es = null; }
     await postJson('/api/signout', {});
-    bcPost({ type: 'signed_out' });
+    bcPost({ type: 'signed_out', byPerson: true });
     signedOut = false;
     handleSignedOut();
   });
@@ -2513,9 +2520,10 @@ ${CLIENT_PASTE_JS}
     btnSignoutAllYes.addEventListener('click', async () => {
       btnSignoutAllYes.disabled = true;
       signedOut = true;
+      clearReportReplyDrafts();
       if (es) { try { es.close(); } catch {} es = null; }
       await postJson('/api/signout-all', {});
-      bcPost({ type: 'signed_out' });
+      bcPost({ type: 'signed_out', byPerson: true });
       signoutBar.hidden = true;
       signedOut = false;
       handleSignedOut();

@@ -1616,7 +1616,7 @@ export function makeApp(cfg = {}, deps = {}) {
     const evs = store.eventsOf(id);
     let closedSeq = 0;
     for (const e of evs) {
-      if (e.kind === 'check_result' && e.pass === true && e.seq > closedSeq) closedSeq = e.seq;
+      if (e.kind === 'check_result' && e.pass === true) { closedSeq = e.seq; break; }
     }
     const notes = evs.filter((e) => e.seq > closedSeq && e.kind === 'note' && e.call !== true);
     const firstHuman = notes.findIndex((e) => e.role === 'human');

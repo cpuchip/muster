@@ -4056,7 +4056,7 @@ ${CLIENT_PASTE_JS}
       try {
         const r = await fetch('/api/signout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', credentials: 'same-origin' });
         if (r.ok || r.status === 401) {
-          bcPost({ type: 'signed_out' });
+          bcPost({ type: 'signed_out', byPerson: true });
           wipeSignedOut();
           return;
         }

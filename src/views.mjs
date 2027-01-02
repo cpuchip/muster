@@ -584,7 +584,7 @@ showSt('Saving passkey...');
 await post('/api/passkeys/register/finish',{attemptId:reg1.attemptId,response:{clientDataJSON:bufToB64(cred.response.clientDataJSON),attestationObject:bufToB64(cred.response.attestationObject),transports:transports}});
 box.classList.remove('pk-busy');again()}
 catch(e){box.classList.remove('pk-busy');b.disabled=false;showSt('');showErr(e&&e.message?e.message:'Passkey setup did not finish.')}return}
-if(b.dataset.signout){b.disabled=true;clearStoredDrafts(true);try{await post(b.dataset.signout,{});bcPost({type:'signed_out'});wipeSignedOut()}catch(e){line(b,e.message);b.disabled=false}return}
+if(b.dataset.signout){b.disabled=true;clearStoredDrafts(true);try{await post(b.dataset.signout,{});bcPost({type:'signed_out',byPerson:true});wipeSignedOut()}catch(e){line(b,e.message);b.disabled=false}return}
 if(b.dataset.aud){const form=b.closest('form');if(!form)return;const aud=b.dataset.aud==='shared'?'shared':'house';const inp=form.elements&&form.elements.audience;if(inp)inp.value=aud;
 form.querySelectorAll('button[data-aud]').forEach((x)=>{const on=x.dataset.aud===aud;x.classList.toggle('on',on);x.setAttribute('aria-pressed',on?'true':'false')});
 const bn=form.querySelector('.aud-banner');if(bn){bn.className='aud-banner '+(aud==='shared'?'aud-shared':'aud-house');bn.textContent=aud==='shared'?bn.dataset.sharedText:bn.dataset.houseText}
@@ -1108,7 +1108,7 @@ export function signedOut(message = '', { retry = '', passkeyDoor = null, hasPas
   const head = safe ? `<noscript><meta http-equiv="refresh" content="0;url=${esc(safe.replace(/;/g, '%3B').replace(/'/g, '%27'))}"></noscript>` : '';
   const jsLit = safe ? JSON.stringify(safe).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') : '';
   const bounce = safe ? `<script>(function(){try{var u=new URL(${jsLit}+location.hash,location.origin);if(u.origin===location.origin)location.replace(u.href);}catch(_){}})();</script>` : '';
-  const bcSignout = broadcastSignedOut ? '<script>(function(){try{for(var i=localStorage.length-1;i>=0;i--){var k=localStorage.key(i);if(k&&k.indexOf("muster:report-reply:")===0)localStorage.removeItem(k);}}catch(_){}try{var c=new BroadcastChannel("muster-session");c.postMessage({type:"signed_out"});c.close();}catch(_){}})();</script>' : '';
+  const bcSignout = broadcastSignedOut ? '<script>(function(){try{var c=new BroadcastChannel("muster-session");c.postMessage({type:"signed_out"});c.close();}catch(_){}})();</script>' : '';
   const nextLit = JSON.stringify(safeNext).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   const pkBlock = hasPasskeys && passkeyDoor && passkeyDoor.allowed
     ? `<section class="card"><div class="opts"><button type="button" class="go" id="pk-login-btn">Sign in with fingerprint / passkey</button></div><p class="small muted">Uses your phone, tablet, or laptop passkey.</p><p class="err" id="pk-login-err" hidden role="alert"></p></section>`

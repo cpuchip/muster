@@ -436,7 +436,7 @@ test('T767 must 1, 2, 3 (client script): late-answer typing kept, edited text af
   assert.equal(cids.length, 2);
   assert.notEqual(cids[0], cids[1], 'edited text after lost answer must use a new clientId');
 
-  // Must 3: plain 401 keeps draft in localStorage; BroadcastChannel signed_out clears it
+  // Must 3: plain 401 and sign-in-page signed_out (without byPerson:true) keep draft; signed_out with byPerson:true clears it
   lsMap.clear();
   lsMap.set('muster:report-reply:T9', JSON.stringify({ text: 'keep on 401', clientId: 'c1' }));
   const h3 = runScript(() => Promise.resolve({ status: 401, ok: false, json: async () => ({ ok: false }) }));
@@ -444,5 +444,31 @@ test('T767 must 1, 2, 3 (client script): late-answer typing kept, edited text af
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(lsMap.has('muster:report-reply:T9'), 'plain 401 must leave draft in localStorage');
   h3.getBc().onmessage({ data: { type: 'signed_out' } });
-  assert.equal(lsMap.has('muster:report-reply:T9'), false, 'BroadcastChannel signed_out must clear draft');
+  assert.ok(lsMap.has('muster:report-reply:T9'), 'signed_out without byPerson:true must leave draft in localStorage');
+  h3.getBc().onmessage({ data: { type: 'signed_out', byPerson: true } });
+  assert.equal(lsMap.has('muster:report-reply:T9'), false, 'BroadcastChannel signed_out with byPerson:true must clear draft');
+
+  // Sign-in page (broadcastSignedOut: true) must NOT delete report-reply drafts and must NOT mark byPerson:true
+  const { signedOut } = await import('../src/views.mjs');
+  const soHtml = signedOut('', { broadcastSignedOut: true });
+  assert.ok(!soHtml.includes('muster:report-reply:'), 'sign-in page must not delete report-reply drafts');
+  assert.ok(!soHtml.includes('byPerson'), 'sign-in page signed_out broadcast must not set byPerson');
+});
+
+test('T767 polish: thread starts at first passed check so replies stay if re-checked later', async () => {
+  const { app } = makeFixture();
+  const ep = publishEpisode(app, { day: '2027-01-02', title: 'Re-checked Episode' });
+  const r1 = app.replyToReport(HUMAN, ep.id, { text: 'First reply after first pass', clientId: 'recheck-1' });
+  assert.equal(r1.ok, true);
+  // Simulate a later second passing check_result event on the same ticket
+  const nowMs = Date.now();
+  app.store.db.prepare('INSERT INTO events (ticket, kind, at, body) VALUES (?, ?, ?, ?)').run(
+    ep.id, 'check_result', nowMs,
+    JSON.stringify({ ticket: ep.id, seq: 99, kind: 'check_result', by: 'checker', role: 'seat', at: nowMs, pass: true, method: 'ran', evidence: 'second pass' }),
+  );
+  const r2 = app.replyToReport(HUMAN, ep.id, { text: 'Second reply after recheck', clientId: 'recheck-2' });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.replies.length, 2, 'earlier human reply must stay visible after a second passing check_result');
+  assert.equal(r2.replies[0].text, 'First reply after first pass');
+  assert.equal(r2.replies[1].text, 'Second reply after recheck');
 });
