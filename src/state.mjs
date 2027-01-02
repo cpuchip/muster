@@ -903,11 +903,13 @@ export function decide(S, actor, req, now, ctx = {}) {
       const readerNote = req.kind === 'note' && (t.readers || []).includes(actor.name);
       // the reviewer's word on a closed ticket too: a second read may land after its check (2026-12-01, T214)
       const reviewerNote = req.kind === 'note' && t.reviewer === actor.name && actor.role !== 'human';
-      if (!OPEN.has(t.state) && !steers && !readerNote && !reviewerNote) return refuse('closed', `${t.id} is ${t.state}`);
+      // a maker answering the human's reply on a closed report or episode ticket (T767)
+      const reportMakerNote = req.kind === 'note' && actor.role !== 'human' && Array.isArray(ctx.reportMakers) && ctx.reportMakers.includes(actor.name);
+      if (!OPEN.has(t.state) && !steers && !readerNote && !reviewerNote && !reportMakerNote) return refuse('closed', `${t.id} is ${t.state}`);
       if (actor.role === 'service') return refuse('role', 'the board does not write notes');
       // the council project is where the leads settle the board's own business: any project's lead writes there
       const council = !!ctx.council && t.project === ctx.council && actor.role === 'seat' && [...S.projects.values()].some((p) => p.lead === actor.name);
-      if (!steers && !isWorker && t.reviewer !== actor.name && !readerNote && !council) return refuse('role', req.kind === 'link' && (t.readers || []).includes(actor.name) ? 'a second reader writes notes and attaches files; links are the worker\'s, the reviewer\'s and the steerers\'' : 'only the worker, the reviewer, a second reader, the lead, the router or the human writes on a ticket');
+      if (!steers && !isWorker && t.reviewer !== actor.name && !readerNote && !council && !reportMakerNote) return refuse('role', req.kind === 'link' && (t.readers || []).includes(actor.name) ? 'a second reader writes notes and attaches files; links are the worker\'s, the reviewer\'s and the steerers\'' : 'only the worker, the reviewer, a second reader, the lead, the router or the human writes on a ticket');
       if (isWorker && t.state === 'claimed' && !leaseOk()) return fenced();
       let extra;
       if (req.kind === 'note') {
@@ -964,7 +966,17 @@ export function decide(S, actor, req, now, ctx = {}) {
         if (audience === 'shared' && (sealed || req.read === true)) {
           return refuse('bad_request', 'a blind or marked-read note cannot be shared');
         }
-        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}), ...(audience === 'shared' ? { audience: 'shared' } : {}), ...(req.call === true ? { call: true } : {}) };
+        if (req.reportReply !== undefined && req.reportReply !== null && req.reportReply !== true) return refuse('bad_request', 'reportReply is true or left out');
+        if (req.reportReply === true && actor.role !== 'human') return refuse('role', 'only the human replies from a report or episode');
+        let clientId = null;
+        if (req.clientId !== undefined && req.clientId !== null && req.clientId !== '') {
+          if (actor.role !== 'human') return refuse('role', 'clientId is for human replies only');
+          if (typeof req.clientId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(req.clientId)) {
+            return refuse('bad_request', 'clientId must be 1 to 64 letters, digits, _ or -');
+          }
+          clientId = req.clientId;
+        }
+        extra = { text: req.text, ...(req.read === true ? { read: true } : {}), ...(sealed ? { sealed: true } : {}), ...(about ? { about } : {}), ...(audience === 'shared' ? { audience: 'shared' } : {}), ...(req.call === true ? { call: true } : {}), ...(req.reportReply === true ? { reportReply: true } : {}), ...(clientId ? { clientId } : {}) };
       } else {
         if (t.blind === true && !t.readsOpened && OPEN.has(t.state) && (t.readers || []).length && t.reviewer === actor.name && actor.role !== 'human') {
           return refuse('blind', `${t.id}'s reads are blind until they open: put your review in a note now, and links after they open`);

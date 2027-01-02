@@ -140,7 +140,7 @@ function isSafeLocalPage(reqUrl, url) {
   if (url.origin !== 'http://x') return false;
   const path = url.pathname;
   if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false;
-  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) return false;
+  if (path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || path === '/house' || path.startsWith('/house/') || path === '/signin' || path === '/healthz' || path === '/mcp' || path.startsWith('/api/') || path.startsWith('/theme/') || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || path.startsWith('/reports/reply/') || FILE_FRAME_RE.test(path)) return false;
   return true;
 }
 
@@ -1244,7 +1244,7 @@ export function makeServer(cfg = {}, deps = {}) {
       stationState = stationLockFor(session, now());
       if (stationState.locked && !isLockExempt) {
         lockSessionStreams(sessionHash);
-        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || FILE_FRAME_RE.test(path)) {
+        if (path.startsWith('/api/') || path === '/events' || path === '/call/events' || path === '/ship/events' || path === '/ship.js' || path === '/ship.css' || path === '/window.js' || path === '/window.css' || path === '/lounge.js' || path === '/lounge.css' || path === '/deck.js' || path === '/deck.css' || path.startsWith('/deck/tracks/') || path.startsWith('/deck/art/') || path === '/house-screens.js' || path === '/house-screens.css' || path === '/collection.js' || path === '/collection.css' || /^\/reports\/(?:log\/)?[^/]+\/(?:audio|free-audio)$/.test(path) || path.startsWith('/reports/reply/') || FILE_FRAME_RE.test(path)) {
           return send(res, 401, { ok: false, code: 'station_locked', message: LOCKED_MSG });
         }
         const nextPath = isSafeLocalPage(req.url, url) ? (stripRetryParam(req.url, url) || (url.pathname + url.search)) : '/ship';
@@ -1353,6 +1353,17 @@ export function makeServer(cfg = {}, deps = {}) {
       const answers = (many ? body : [body]).map((m) => mcpHandle(app, actor, m)).filter(Boolean);
       if (!answers.length) { res.writeHead(202); return res.end(); }
       return send(res, 200, many ? answers : answers[0]);
+    }
+
+    const replyMatch = /^\/reports\/reply\/(T\d+)$/i.exec(path);
+    if (replyMatch) {
+      if (req.method !== 'POST') return send(res, 405, { ok: false, code: 'post_only', message: 'POST JSON here' }, { Allow: 'POST' });
+      if (!actor) return send(res, 401, { ok: false, code: 'no_auth', message: 'sign in on a browser first' });
+      const canReply = Boolean(via === 'cookie' && actor.role === 'human' && !stationState.isStation && !stationState.locked);
+      if (!canReply) return send(res, 403, { ok: false, code: 'station', message: 'Do this on your own screen.' });
+      const r = app.replyToReport(actor, replyMatch[1].toUpperCase(), body);
+      const { status, ...payload } = r;
+      return send(res, status || 200, payload, { 'Cache-Control': 'private, no-store' });
     }
 
     if (path.startsWith('/api/')) {
@@ -2614,7 +2625,7 @@ export function makeServer(cfg = {}, deps = {}) {
         res.writeHead(200, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
         return res.end();
       }
-      const view = app.reportsView({ showAll: url.searchParams.get('all') === '1' });
+      const view = app.reportsView({ showAll: url.searchParams.get('all') === '1', includeReplies: ownScreen });
       if (url.searchParams.get('view') === 'lounge') {
         const allDays = [view.current, ...(view.older || [])].filter(Boolean);
         const audioDay = allDays.find((d) => !d.broken && !d.freeOnly && d.hasAudio) || view.current;
@@ -2638,11 +2649,11 @@ export function makeServer(cfg = {}, deps = {}) {
         navLinks,
         ownScreen,
         isStation: stationState.isStation,
-      }), { 'Content-Security-Policy': REPORTS_CSP });
+      }), { 'Content-Security-Policy': REPORTS_CSP, 'Cache-Control': 'private, no-store' });
     }
     const logPage = /^\/reports\/log\/(T\d+)\/?$/i.exec(path);
     if (logPage) {
-      const ep = app.episodeView(logPage[1]);
+      const ep = app.episodeView(logPage[1], { includeReplies: ownScreen });
       if (!ep) return send(res, 404, views.signedOut('No such crew log.'));
       app.markMediaOpened(actor.name, 'log:' + ep.id);
       return send(res, 200, episodePage(ep, {
@@ -2652,13 +2663,13 @@ export function makeServer(cfg = {}, deps = {}) {
         navLinks,
         ownScreen,
         isStation: stationState.isStation,
-      }), { 'Content-Security-Policy': REPORTS_CSP });
+      }), { 'Content-Security-Policy': REPORTS_CSP, 'Cache-Control': 'private, no-store' });
     }
     if (path.startsWith('/reports/')) {
       let day = '';
       try { day = decodeURIComponent(path.slice('/reports/'.length)); } catch { return send(res, 404, views.signedOut('No such report.')); }
       if (!day || day.includes('/')) return send(res, 404, views.signedOut('No such report.'));
-      const view = app.reportsView({ day, showAll: url.searchParams.get('all') === '1' });
+      const view = app.reportsView({ day, showAll: url.searchParams.get('all') === '1', includeReplies: ownScreen });
       if (!view.found) return send(res, 404, views.signedOut('No such report.'));
       if (view.current && view.current.day && !view.current.broken) app.markMediaOpened(actor.name, 'report:' + view.current.day);
       if (url.searchParams.get('view') === 'lounge') {
@@ -2680,7 +2691,7 @@ export function makeServer(cfg = {}, deps = {}) {
         navLinks,
         ownScreen,
         isStation: stationState.isStation,
-      }), { 'Content-Security-Policy': REPORTS_CSP });
+      }), { 'Content-Security-Policy': REPORTS_CSP, 'Cache-Control': 'private, no-store' });
     }
     if (path === '/advisors' || path === '/advisors/') {
       const first = app.firstAdvisorAsk();

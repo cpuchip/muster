@@ -34,8 +34,8 @@ const askIn = (t, id) => asksOf(t).find((x) => x.id === id) || null;
 /* what the worker is told comes next once an ask closes: the work goes on, it still waits on other asks, or it is held */
 const next = (t, goesOn) => (WAITING.has(t.state) ? ` It still waits on ${asksOf(t).map((x) => x.id).join(', ')}.` : t.state === 'blocked' ? ` It is held: ${t.blocked}.` : goesOn);
 
-/* wakes(event, before, after, store, {foremen, askerOf}) -> [{seat, ticket, kind, text}] */
-export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}) {
+/* wakes(event, before, after, store, {foremen, askerOf, reportMakers}) -> [{seat, ticket, kind, text}] */
+export function wakes(e, before, after, S, { foremen = [], askerOf = null, reportMakers = null } = {}) {
   const out = [];
   // about is the ticket the wake is about when that is not the one the event happened on (a ticket that can start
   // because its blocker closed): it is filed there, so its seat is asked about the ticket it can act on
@@ -89,6 +89,21 @@ export function wakes(e, before, after, S, { foremen = [], askerOf = null } = {}
         // a record of a call, not something he says to the seat: the worker hears that it is there, once, without its words
         const text = `${label(t)}: ${e.by} kept a piece of a call on this ticket as a record${e.about ? ` (about ${e.about})` : ''}. It is not an answer and not an approval, and nothing on the ticket changed. No reply needed; read it on ${t.id} when you work on it.`;
         if (t.worker) tell(t.worker, 'call_record', text);
+      } else if (e.role === 'human' && e.reportReply === true) {
+        const text = `${label(t)}: ${e.by} replied on the report/episode (talk only, not a decision): "${e.text}". Reply with a note on ${t.id} if you want.`;
+        let wokeAny = false;
+        const wakeMaker = (seat) => {
+          if (!seat || seat === e.by) return;
+          tell(seat, 'said', text);
+          wokeAny = true;
+        };
+        if (t.worker) wakeMaker(t.worker);
+        if (t.reviewer) wakeMaker(t.reviewer);
+        if (Array.isArray(reportMakers)) for (const seat of reportMakers) wakeMaker(seat);
+        if (!wokeAny) {
+          if (lead) tell(lead, 'said', text);
+          else for (const f of foremen) tell(f, 'said', text);
+        }
       } else if (e.role === 'human') {
         const where = e.about ? `on ${e.about}` : 'on the ticket';
         const text = `${label(t)}: ${e.by} says, ${where} (not a decision; nothing on it changed): "${e.text}". If he asked something, answer with a note on ${t.id}.`;

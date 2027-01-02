@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, unlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore, sha256OfFile } from './store.mjs';
-import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, isDeferred, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource, hasControl } from './state.mjs';
+import { isStale, isIdle, idleSince, IDLE_MS, isWaitingTime, isDeferred, openBlockers, deadBlockers, leadOf, OPEN, CLOSED, decide, onWord, strayFields, cannotWork, ticketRef, epicName, asksOf, WAITING, activeHolding, lastClosedHolding, queuedHoldRequests, normalizeGpus, checkGpuResource, hasControl, LIMITS } from './state.mjs';
 import { firstLine } from './line.mjs';
 import { wakes, wantsPage, pageText, due, wakeText, planPacedWakes, WORK_START_KINDS } from './wake.mjs';
 import { makeNtfy, makeChillacks } from './notify.mjs';
@@ -717,7 +717,18 @@ export function makeApp(cfg = {}, deps = {}) {
       }
     }
     const baseCtx = quietNow ? { ...ctx(), quiet: true } : ctx();
-    const r = store.submit(actor, req, t, extraCtx ? { ...baseCtx, ...extraCtx } : baseCtx);
+    let mergedCtx = extraCtx ? { ...baseCtx, ...extraCtx } : baseCtx;
+    if (req && req.kind === 'note' && actor && actor.role !== 'human' && typeof req.ticket === 'string') {
+      const tk = S.tickets.get(req.ticket);
+      if (tk && !OPEN.has(tk.state)) {
+        const hasHumanReply = store.eventsOf(tk.id).some((ev) => ev.kind === 'note' && ev.role === 'human' && ev.reportReply === true);
+        if (hasHumanReply) {
+          const target = reportReplyTarget(tk.id);
+          if (target && target.makers.length) mergedCtx = { ...mergedCtx, reportMakers: target.makers };
+        }
+      }
+    }
+    const r = store.submit(actor, req, t, mergedCtx);
     if (!r.ok) return r;
     // the event is the record and it is already down; a fault in telling people must not undo or hide it
     try {
@@ -740,7 +751,10 @@ export function makeApp(cfg = {}, deps = {}) {
           }
         }
         if (e.quiet) continue;
-        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen(), askerOf })) {
+        const wakeMakers = (e.kind === 'note' && e.role === 'human' && e.reportReply === true && r.ticket)
+          ? (extraCtx && Array.isArray(extraCtx.reportMakers) ? extraCtx.reportMakers : (reportReplyTarget(r.ticket.id)?.makers || null))
+          : null;
+        for (const w of wakes(e, r.before, r.ticket, S, { foremen: foremen(), askerOf, reportMakers: wakeMakers })) {
           store.inbox.push(w.seat, w, t);
           if (w.ticket && (w.kind === 'assigned' || w.kind === 'unblocked' || w.kind === 'scheduled')) {
             const wt = S.tickets.get(w.ticket);
@@ -1558,13 +1572,96 @@ export function makeApp(cfg = {}, deps = {}) {
   }
 
   /** The list for a page: no sound, no path. `lines` stay out too, except where one episode is read. */
-  const episodeList = () => episodes().map(({ _audioBlob, lines, ...ep }) => ep);
+  const episodeList = ({ includeReplies = false } = {}) => episodes().map(({ _audioBlob, lines, ...ep }) => (
+    includeReplies ? { ...ep, replies: reportRepliesOf(ep.id) } : ep
+  ));
 
-  function episodeView(id) {
+  function episodeView(id, { includeReplies = false } = {}) {
     const ep = episodes().find((e) => e.id === String(id || '').toUpperCase());
     if (!ep) return null;
     const { _audioBlob, ...pub } = ep;
-    return pub;
+    return includeReplies ? { ...pub, replies: reportRepliesOf(ep.id) } : pub;
+  }
+
+  function reportReplyTarget(ticketId) {
+    const id = String(ticketId || '').toUpperCase();
+    if (!/^T\d+$/.test(id)) return null;
+    const t = S.tickets.get(id);
+    if (!t) return null;
+    const ep = episodes().find((e) => e.id === id);
+    if (ep) {
+      const makers = [...new Set([t.worker, t.reviewer, ...(ep.lines || []).map((l) => l.seat)].filter(Boolean))];
+      return { ticket: t, kind: 'episode', makers };
+    }
+    const { days } = collectReports(S, store.blobs, reportLabels());
+    const rep = days.find((d) => d.ticketId === id);
+    if (rep) {
+      const lineSeats = [
+        ...(rep.report || []).map((x) => x.seat),
+        ...(rep.free || []).map((x) => x.seat),
+        ...(rep.work || []).map((x) => x.seat),
+      ];
+      const makers = [...new Set([t.worker, t.reviewer, ...lineSeats].filter(Boolean))];
+      return { ticket: t, kind: 'report', makers };
+    }
+    return null;
+  }
+
+  function reportRepliesOf(ticketId) {
+    const id = String(ticketId || '').toUpperCase();
+    if (!id) return [];
+    const notes = store.eventsOf(id).filter((e) => e.kind === 'note' && e.call !== true);
+    const firstHuman = notes.findIndex((e) => e.role === 'human');
+    if (firstHuman < 0) return [];
+    return notes.slice(firstHuman).map((e) => ({
+      seq: e.seq,
+      by: e.by,
+      role: e.role,
+      at: e.at,
+      text: e.text,
+    }));
+  }
+
+  function replyToReport(actor, ticketId, { text, clientId } = {}) {
+    if (!actor || actor.role !== 'human') {
+      return { ok: false, status: 403, code: 'role', message: 'only the signed-in human may reply here' };
+    }
+    const target = reportReplyTarget(ticketId);
+    if (!target) {
+      return { ok: false, status: 404, code: 'not_found', message: 'no such report or episode' };
+    }
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    if (!cleanText || cleanText.length > LIMITS.note) {
+      return { ok: false, status: 400, code: 'bad_request', message: `a reply is 1 to ${LIMITS.note} characters` };
+    }
+    let cleanClientId = null;
+    if (clientId !== undefined && clientId !== null && clientId !== '') {
+      if (typeof clientId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(clientId)) {
+        return { ok: false, status: 400, code: 'bad_request', message: 'invalid clientId' };
+      }
+      cleanClientId = clientId;
+      const existing = store.eventsOf(target.ticket.id).find(
+        (e) => e.kind === 'note' && e.role === 'human' && e.clientId === cleanClientId,
+      );
+      if (existing) {
+        return { ok: true, status: 200, duplicate: true, replies: reportRepliesOf(target.ticket.id) };
+      }
+    }
+    const res = act(
+      actor,
+      {
+        kind: 'note',
+        ticket: target.ticket.id,
+        text: cleanText,
+        reportReply: true,
+        ...(cleanClientId ? { clientId: cleanClientId } : {}),
+      },
+      { reportMakers: target.makers },
+    );
+    if (!res.ok) {
+      return { ok: false, status: 400, code: res.code || 'bad_request', message: res.message || 'could not save reply' };
+    }
+    return { ok: true, status: 200, duplicate: false, replies: reportRepliesOf(target.ticket.id) };
   }
 
   function episodeAudio(id) {
@@ -1693,12 +1790,12 @@ export function makeApp(cfg = {}, deps = {}) {
     return out;
   }
 
-  function reportsView({ day = null, showAll = false } = {}) {
+  function reportsView({ day = null, showAll = false, includeReplies = false } = {}) {
     const { days, byDay, unplacedBroken } = collectReports(S, store.blobs, reportLabels());
     const stripPrivate = (entry) => {
       if (!entry) return null;
       const { _audioBlob, _freeAudioBlob, ...pub } = entry;
-      return pub;
+      return includeReplies && pub.ticketId ? { ...pub, replies: reportRepliesOf(pub.ticketId) } : pub;
     };
     if (day !== null && day !== '') {
       if (!isRealCalendarDate(day)) return { found: false };
@@ -1709,7 +1806,7 @@ export function makeApp(cfg = {}, deps = {}) {
         found: true,
         requestedDay: day,
         current: stripPrivate(chosen),
-        episodes: episodeList(),
+        episodes: episodeList({ includeReplies }),
         older,
         showAll: Boolean(showAll),
         totalCount: days.length,
@@ -1722,7 +1819,7 @@ export function makeApp(cfg = {}, deps = {}) {
       found: true,
       requestedDay: null,
       current,
-      episodes: episodeList(),
+      episodes: episodeList({ includeReplies }),
       older,
       showAll: Boolean(showAll),
       totalCount: days.length,
@@ -3223,5 +3320,5 @@ export function makeApp(cfg = {}, deps = {}) {
     }, at);
     return { ok: true, box, loggedIn: true, expiresAt, checkedAt };
   }
-  return { store, S, forgeWeb, act, api, readTicketFile, eventsFor, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, weekClock, cfg };
+  return { store, S, forgeWeb, act, api, readTicketFile, eventsFor, holdingsView, watchersView, daysView, hubOf, usageOf, claudeAuthCfg, claudeAuthOf, recordClaudeRenew, notifyPasskeyAdded, notifyPasskeyRemoved, wakeQueue, onChange, tick, deliver, writeBackup, exceptions, activeCards, stats, projectView, seatView, askAttribution, advisorView, firstAdvisorAsk, pageMark, reportsView, episodeList, episodeView, episodeAudio, replyToReport, unopenedMedia, unopenedMediaList, markMediaOpened, seatLatestMedia, reportAudio, reportFreeAudio, intakeNames, readyFor, full, brief, card, toldOf, waiting, mayUpload, attachUpload, refHref, pagesQuiet, weekClock, cfg };
 }

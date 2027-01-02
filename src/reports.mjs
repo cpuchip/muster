@@ -38,9 +38,10 @@ export const OLDER_REPORTS_LIMIT = 5;
 export const EPISODES_LIMIT = 3;
 import { linkifyPlainText } from './links.mjs';
 
-/* Single hash-pinned inline script so /reports pages empty themselves on sign-out without widening script-src to 'self'
- * (which would allow attached files served from this origin if ever treated as scripts). Only this exact text may run. */
-export const REPORTS_SIGNOUT_SCRIPT = "(function(){var d=false;function o(){if(d)return;d=true;document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();m.removeAttribute('src')}catch(_){}});document.body.textContent='';location.replace('/')}function c(){if(d)return;fetch('/reports?signed-in',{cache:'no-store',credentials:'same-origin'}).then(function(r){if(r.status===401)o()}).catch(function(){})}try{var b=new BroadcastChannel('muster-session');b.onmessage=function(e){if(e&&e.data&&e.data.type==='signed_out')c()}}catch(_){}document.addEventListener('visibilitychange',function(){if(!document.hidden)c()});window.addEventListener('focus',c);window.addEventListener('pageshow',function(e){if(e&&e.persisted)c()})})();";
+/* Single hash-pinned inline script so /reports pages empty themselves on sign-out and handle the
+ * signed-in human's reply boxes without widening script-src to 'self' (which would allow attached
+ * files served from this origin if ever treated as scripts). Only this exact text may run. */
+export const REPORTS_SIGNOUT_SCRIPT = "(function(){var d=false;function cd(){try{if(typeof localStorage==='undefined')return;var k=[];for(var i=0;i<localStorage.length;i++){var n=localStorage.key(i);if(n&&n.indexOf('muster:report-reply:')===0)k.push(n)}for(var j=0;j<k.length;j++)localStorage.removeItem(k[j])}catch(_){}}function o(){if(d)return;d=true;cd();document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();m.removeAttribute('src')}catch(_){}});document.body.textContent='';location.replace('/')}function c(){if(d)return;fetch('/reports?signed-in',{cache:'no-store',credentials:'same-origin'}).then(function(r){if(r.status===401)o()}).catch(function(){})}try{var b=new BroadcastChannel('muster-session');b.onmessage=function(e){if(e&&e.data&&e.data.type==='signed_out')c()}}catch(_){}document.addEventListener('visibilitychange',function(){if(!document.hidden)c()});window.addEventListener('focus',c);window.addEventListener('pageshow',function(e){if(e&&e.persisted)c()});function mkId(){return 'r'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)}function initReplies(){if(typeof document==='undefined'||typeof document.querySelectorAll!=='function')return;var forms=document.querySelectorAll('[data-reply-form]');if(!forms||!forms.length)return;forms.forEach(function(form){var tid=form.getAttribute('data-reply-form');var ta=form.querySelector('textarea');var btn=form.querySelector('button[type=submit]');var st=form.querySelector('.reply-status');var box=form.closest('[data-reply-ticket]');var list=box?box.querySelector('[data-reply-list]'):null;if(!tid||!ta||!btn)return;var key='muster:report-reply:'+tid;var cid='';try{var saved=typeof localStorage!=='undefined'?localStorage.getItem(key):null;if(saved){var p=JSON.parse(saved);if(p&&typeof p.text==='string'){ta.value=p.text;cid=typeof p.clientId==='string'?p.clientId:''}}}catch(_){}function saveDraft(){try{if(typeof localStorage==='undefined')return;if(!ta.value){localStorage.removeItem(key);cid='';return}if(!cid)cid=mkId();localStorage.setItem(key,JSON.stringify({text:ta.value,clientId:cid}))}catch(_){}}function draw(items){if(!list||!Array.isArray(items))return;list.textContent='';for(var i=0;i<items.length;i++){var it=items[i];var li=document.createElement('li');li.className='reply-item'+(it.role==='human'?' reply-human':'');var who=document.createElement('span');who.className='reply-by';who.textContent=(it.by||'')+'. ';var body=document.createElement('span');body.className='reply-text';body.textContent=it.text||'';li.appendChild(who);li.appendChild(body);list.appendChild(li)}list.hidden=items.length===0}ta.addEventListener('input',saveDraft);form.addEventListener('submit',function(ev){ev.preventDefault();if(form.getAttribute('data-sending')==='1')return;var txt=String(ta.value||'').trim();if(!txt)return;if(!cid){cid=mkId();saveDraft()}form.setAttribute('data-sending','1');btn.disabled=true;if(st)st.textContent='Sending...';var ctrl=typeof AbortController!=='undefined'?new AbortController():null;var tmr=ctrl?setTimeout(function(){try{ctrl.abort()}catch(_){}},20000):null;var opts={method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt,clientId:cid})};if(ctrl)opts.signal=ctrl.signal;fetch('/reports/reply/'+encodeURIComponent(tid),opts).then(function(r){if(tmr)clearTimeout(tmr);if(r.status===401){o();return null}return r.json().then(function(j){return{ok:r.ok,j:j}})}).then(function(res){form.removeAttribute('data-sending');btn.disabled=false;if(!res)return;if(res.ok&&res.j&&res.j.ok){ta.value='';cid='';try{if(typeof localStorage!=='undefined')localStorage.removeItem(key)}catch(_){}if(res.j.replies)draw(res.j.replies);if(st)st.textContent='Sent'}else{if(st)st.textContent=(res.j&&res.j.message)?res.j.message:'Could not send yet. Your words are still in the box.'}}).catch(function(){if(tmr)clearTimeout(tmr);form.removeAttribute('data-sending');btn.disabled=false;if(st)st.textContent='Could not send yet. Your words are still in the box.'})})})}initReplies()})();";
 const REPORTS_SCRIPT_HASH = createHash('sha256').update(REPORTS_SIGNOUT_SCRIPT, 'utf8').digest('base64');
 export const REPORTS_CSP = `default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'sha256-${REPORTS_SCRIPT_HASH}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`;
 
@@ -401,6 +402,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
     }
 
     byDay.set(parsed.day, {
+      ticketId: t.id,
       broken: false,
       freeOnly: false,
       day: parsed.day,
@@ -429,7 +431,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
   }
 
   const seenFreeDays = new Set();
-  for (const { lc, ref, af } of freeCandidates) {
+  for (const { t, lc, ref, af } of freeCandidates) {
     if (seenFreeDays.has(ref.day)) continue;
     const aloc = blobs.where(af.sha256.toLowerCase());
     if (!aloc || !Number.isFinite(aloc.size) || aloc.size <= 0) continue;
@@ -447,6 +449,7 @@ export function collectReports(S, blobs, { label = REPORT_LABEL, freeAudioLabel 
       existing._freeAudioBlob = freeAudioBlob;
     } else {
       byDay.set(ref.day, {
+        ticketId: t.id,
         broken: false,
         freeOnly: true,
         day: ref.day,
@@ -863,7 +866,86 @@ details.extra-card[open] > summary::after { content: 'Hide'; }
   text-align: center; font-size: 13px; color: var(--sb-text-secondary);
   padding: 6px 0;
 }
+.reply-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: var(--sb-border-subtle);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.reply-card {
+  padding: 14px 16px;
+}
+.reply-card .reply-box {
+  margin-top: 0; padding-top: 0; border-top: none;
+}
+.reply-form {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.reply-input {
+  width: 100%;
+  min-height: 54px;
+  padding: 10px 12px;
+  border: var(--sb-border-subtle);
+  border-radius: var(--sb-radius-sm);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--sb-text-primary);
+  font-family: var(--sb-font-sans);
+  font-size: 16px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.reply-input:focus-visible { outline: none; box-shadow: var(--sb-focus-ring); }
+.reply-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.reply-send {
+  min-height: 44px;
+  padding: 0 18px;
+}
+.reply-status {
+  font-size: 13px; color: var(--sb-text-secondary);
+}
+.reply-thread {
+  list-style: none;
+  display: flex; flex-direction: column; gap: 8px;
+  margin-top: 4px;
+}
+.reply-thread[hidden] { display: none; }
+.reply-item {
+  font-size: 14px; line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: var(--sb-radius-sm);
+  background: rgba(30, 41, 59, 0.72);
+  overflow-wrap: anywhere;
+}
+.reply-item.reply-human {
+  border-left: 3px solid var(--sb-gold);
+}
+.reply-by {
+  font-weight: 800; color: var(--sb-gold-bright);
+}
+.older-row-wrap {
+  padding: 12px 16px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.older-row-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
 `;
+
+function renderReplyBox(ticketId, replies, { ownScreen = false, links = true, panel = false } = {}) {
+  if (!ownScreen || !ticketId) return '';
+  const items = Array.isArray(replies) ? replies : [];
+  const rows = items.map((r) => `<li class="reply-item${r.role === 'human' ? ' reply-human' : ''}"><span class="reply-by">${esc(r.by)}.</span> <span class="reply-text">${linkifyPlainText(r.text, { links })}</span></li>`).join('');
+  const inner = `<div class="reply-box" data-reply-ticket="${esc(ticketId)}">
+<form class="reply-form" data-reply-form="${esc(ticketId)}">
+<textarea class="reply-input" name="text" rows="2" placeholder="Write to the makers..." aria-label="Write to the makers"></textarea>
+<div class="reply-actions"><button class="sb-btn sb-pri reply-send" type="submit">Send to the makers</button><span class="reply-status" aria-live="polite"></span></div>
+</form>
+<ul class="reply-thread" data-reply-list="${esc(ticketId)}"${items.length ? '' : ' hidden'}>${rows}</ul>
+</div>`;
+  return panel ? `<section class="sb-panel reply-card">${inner}</section>` : inner;
+}
 
 function avatarHtml(seat, hasPortrait) {
   if (hasPortrait(seat)) {
@@ -913,9 +995,10 @@ function replacedHtml(entry) {
   return `<p class="replaced-note">${esc(howMany + prev)}.</p>`;
 }
 
-function renderReportCard(entry, hasPortrait, { links = true } = {}) {
+function renderReportCard(entry, hasPortrait, { links = true, ownScreen = false } = {}) {
   const rOpts = { links };
   const dateLabel = fmtShortDate(entry.day);
+  const replyPanel = renderReplyBox(entry.ticketId, entry.replies, { ownScreen, links, panel: true });
   if (entry.freeOnly) {
     const heading = `Free time · ${dateLabel}`;
     const pill = entry.freeAudioSeconds !== null && entry.freeAudioSeconds !== undefined
@@ -925,7 +1008,7 @@ function renderReportCard(entry, hasPortrait, { links = true } = {}) {
     return `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta"><span class="report-pill">${esc(pill)}</span></div></div>
 <p class="checked-meta">Checked by ${esc(entry.freeAudioCheckedBy || entry.checkedBy)}</p>
-</section>${audioHtml}`;
+</section>${audioHtml}${replyPanel}`;
   }
   const heading = entry.title && !entry.broken ? `${entry.title} · ${dateLabel}` : dateLabel;
   if (entry.broken) {
@@ -989,17 +1072,17 @@ function renderReportCard(entry, hasPortrait, { links = true } = {}) {
 <h2 class="section-subhead">From the crew</h2>
 ${itemsHtml}
 </section>`;
-    return `${shortCard}${audioHtml}${crewCard}${extraHtml}`;
+    return `${shortCard}${audioHtml}${crewCard}${extraHtml}${replyPanel}`;
   }
 
   return `<section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(heading)}</h1><div class="report-meta">${metaParts.join('')}</div></div>
 <p class="checked-meta">Checked by ${esc(entry.checkedBy)}</p>${replacedHtml(entry)}
 ${itemsHtml}
-</section>${audioHtml}${extraHtml}`;
+</section>${audioHtml}${extraHtml}${replyPanel}`;
 }
 
-function renderOlderList(older, { basePath = '/reports', showAll = false, totalCount = 0 } = {}) {
+function renderOlderList(older, { basePath = '/reports', showAll = false, totalCount = 0, ownScreen = false, links = true } = {}) {
   if (!older.length) return '';
   const visible = showAll ? older : older.slice(0, OLDER_REPORTS_LIMIT);
   const rows = visible.map((d) => {
@@ -1015,6 +1098,10 @@ function renderOlderList(older, { basePath = '/reports', showAll = false, totalC
       if (d.hasFreeAudio) sub += ' · free time audio';
     }
     if (d.replacedCount > 0) sub += ' · replaced';
+    const rBox = !d.broken ? renderReplyBox(d.ticketId, d.replies, { ownScreen, links }) : '';
+    if (rBox) {
+      return `<li class="sb-panel older-row-wrap"><div class="older-row-top"><div class="older-info"><div class="older-day">${esc(fmtLongDate(d.day))}</div><div class="older-sub">${esc(sub)}</div></div><a class="sb-btn" href="/reports/${enc(d.day)}">Read</a></div>${rBox}</li>`;
+    }
     return `<li class="sb-panel older-row"><div class="older-info"><div class="older-day">${esc(fmtLongDate(d.day))}</div><div class="older-sub">${esc(sub)}</div></div><a class="sb-btn" href="/reports/${enc(d.day)}">Read</a></li>`;
   }).join('');
   const moreLink = !showAll && older.length > OLDER_REPORTS_LIMIT
@@ -1028,16 +1115,17 @@ function episodeSub(ep) {
 }
 
 /** It plays right in the list: from any page it is one tap to here and one more to hear it. */
-function episodeRow(ep) {
+function episodeRow(ep, { ownScreen = false, links = true } = {}) {
+  const rBox = renderReplyBox(ep.id, ep.replies, { ownScreen, links });
   return `<li class="sb-panel episode-row">
 <div class="episode-head"><div class="older-info"><div class="episode-title">${esc(ep.title)}</div><div class="older-sub">${esc(episodeSub(ep))}</div></div><a class="sb-btn" href="/reports/log/${enc(ep.id)}">Read</a></div>
-<audio class="audio-player" controls preload="none" aria-label="Play ${esc(ep.title)}" src="/reports/log/${enc(ep.id)}/audio"></audio></li>`;
+<audio class="audio-player" controls preload="none" aria-label="Play ${esc(ep.title)}" src="/reports/log/${enc(ep.id)}/audio"></audio>${rBox}</li>`;
 }
 
-function renderEpisodes(episodes, { showAll = false, basePath = '/reports', onTop = false, title = 'Crew logs' } = {}) {
+function renderEpisodes(episodes, { showAll = false, basePath = '/reports', onTop = false, title = 'Crew logs', ownScreen = false, links = true } = {}) {
   if (!episodes.length) return '';
-  if (onTop) return `<h2 class="section-label" id="newest-log">Newest crew log</h2><ul class="older-list">${episodeRow(episodes[0])}</ul>`;
-  const rows = (showAll ? episodes : episodes.slice(0, EPISODES_LIMIT)).map(episodeRow).join('');
+  if (onTop) return `<h2 class="section-label" id="newest-log">Newest crew log</h2><ul class="older-list">${episodeRow(episodes[0], { ownScreen, links })}</ul>`;
+  const rows = (showAll ? episodes : episodes.slice(0, EPISODES_LIMIT)).map((ep) => episodeRow(ep, { ownScreen, links })).join('');
   const more = !showAll && episodes.length > EPISODES_LIMIT
     ? `<div class="show-all-wrap"><a class="sb-btn" href="${esc(basePath)}?all=1#logs">Show all crew logs</a></div>`
     : '';
@@ -1055,6 +1143,7 @@ export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPort
   const extra = renderTopLinks(navLinks, ownScreen);
   const rOpts = { links: !isStation };
   const lines = ep.lines.map((l) => `<li class="entry-item">${avatarHtml(l.seat, hasPortrait)}<div class="entry-body"><span class="seat-name">${esc(l.seat)}.</span> ${linkifyPlainText(l.text, rOpts)}</div></li>`).join('');
+  const replyPanel = renderReplyBox(ep.id, ep.replies, { ownScreen, links: !isStation, panel: true });
   return shell(`${ep.title} · muster`, `<header class="sb-panel top-line"><a class="top-link" href="/reports">&#8592; Reports</a><div class="top-title">Crew log</div>${extra}<a class="top-link" href="/">Board</a></header>
 <section class="sb-panel report-card">
 <div class="report-head"><h1 class="report-heading">${esc(ep.title)}</h1></div>
@@ -1065,6 +1154,7 @@ export function episodePage(ep, { hasStyle = false, hasBackdrop = false, hasPort
 <audio class="audio-player" controls preload="metadata" src="/reports/log/${enc(ep.id)}/audio"></audio>
 </section>
 <section class="sb-panel report-card"><h2 class="section-subhead">What they say</h2><ul class="entry-list">${lines}</ul></section>
+${replyPanel}
 <p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
 }
 
@@ -1082,11 +1172,13 @@ export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPo
   // The newest log comes before a report that is no newer: a long report would push it out of sight.
   const all = view.episodes || [];
   const first = !view.requestedDay && all.length && (!view.current || all[0].day >= view.current.day);
-  const newestHtml = first ? renderEpisodes(all, { onTop: true }) : '';
+  const newestHtml = first ? renderEpisodes(all, { onTop: true, ownScreen, links: !isStation }) : '';
   const episodesHtml = renderEpisodes(first ? all.slice(1) : all, {
     showAll: view.showAll,
     basePath: view.requestedDay ? `/reports/${enc(view.requestedDay)}` : '/reports',
     title: first ? 'Older crew logs' : 'Crew logs',
+    ownScreen,
+    links: !isStation,
   });
 
   if (!view.current) {
@@ -1096,7 +1188,7 @@ export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPo
     return shell('Reports · muster', `${header}${newestHtml}${brokenNotice}${episodesHtml}`, { hasStyle, hasBackdrop });
   }
 
-  const mainCard = renderReportCard(view.current, hasPortrait, { links: !isStation });
+  const mainCard = renderReportCard(view.current, hasPortrait, { links: !isStation, ownScreen });
   const brokenBanner = view.unplacedBrokenCount > 0
     ? `<section class="sb-panel notice-card"><h2>Another report can't be shown</h2><p>${esc(view.unplacedBrokenCount === 1 ? 'One passed report could not be read or exceeded the 64 KB limit.' : `${view.unplacedBrokenCount} passed reports could not be read or exceeded the 64 KB limit.`)}</p></section>`
     : '';
@@ -1104,6 +1196,8 @@ export function reportsPage(view, { hasStyle = false, hasBackdrop = false, hasPo
     basePath: view.requestedDay ? `/reports/${enc(view.requestedDay)}` : '/reports',
     showAll: view.showAll,
     totalCount: view.totalCount,
+    ownScreen,
+    links: !isStation,
   });
   const title = view.requestedDay ? `Report ${view.requestedDay} · muster` : 'Reports · muster';
   return shell(title, `${header}${newestHtml}${mainCard}${brokenBanner}${episodesHtml}${olderHtml}<p class="foot-note">Behind board sign-in</p>`, { hasStyle, hasBackdrop });
